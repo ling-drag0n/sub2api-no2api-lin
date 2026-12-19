@@ -20,6 +20,10 @@ Anthropic 非流式转发在 `gateway.non_stream_client_disconnect_timeout` 大�
 
 [媒体工坊对话附件](CUSTOM_MODELS_AND_MEDIA.md#对话附件)由浏览器组装为 `/v1/chat/completions` 的用户消息。文字、图片和 PDF 分别使用 `text`、`image_url` 和 `file` 内容块。会话沿用托管 Cookie 和网关的鉴权及计费流程。
 
+[视频理解](VIDEO_UNDERSTANDING.md)先区分客户端读取和服务器暂存。服务器模式在准入后选择直连 OAuth 或显式启用的 API Key 账号。中继先上传至该账号的 Files 接口，再改写文件引用并提交一次 Responses。取得上游文件 ID 后禁止换号重放，失败或断连仍交接已报告用量，并尝试删除上游文件。
+
+Grok Responses 和 Messages 转换在发送前修正推理项的摘要。遇到符合条件的加密内容或压缩历史解码错误，复用同一账号的一次重试，去掉不可用的密文和空推理项，保留可见摘要、正文和工具结果。见[本次审查](reviews/upstream-sync-20261218/README.md)。
+
 OpenAI Decisions 使用独立的 JSON 转发链路：`POST /v1/decisions`（并提供 `/decisions` 别名）只从 OpenAI API-key 账号中调度，原样保留 `input`、`questions` 和 typed `answers`。上游地址固定按账号 `base_url` 拼接 `/v1/decisions`；上游返回的 `usage.input_tokens`（若存在）进入统一 OpenAI 用量结算，Responses 转换器不会改写该请求。
 
 ```mermaid
@@ -178,6 +182,12 @@ OpenAI OAuth 质量探测会读取上游响应头 `X-Codex-Turn-State`。只有�
 4. `application/gateway/gateway_scheduling*.go` 或 `openai_account_scheduler.go`：确认候选账号和会话粘性。
 5. 对应 `gateway*_forward*` / `openai*_forward*`：确认上游请求与响应转换。
 6. `gateway_usage_billing.go` 或 `openai_gateway_usage.go`：确认用量解析和计费提交。
+
+### 通用网关的粘性会话与流内错误
+
+Messages、Chat Completions、Responses 和 Gemini 原生请求由 `gateway_forward_sticky.go` 按实际调度分组跟踪转发。现有绑定在尝试备用账号期间保持原有效期。新会话通过并发槽位和利润检查后才尝试占用空键。成功后用 Redis 条件写入续期或替换本次失败的账号。失败、取消和跨组回退仅撤销匹配的临时绑定。临时键保留 30 分钟，成功绑定保留 1 小时。Gemini 显式缓存仍只使用持有账号。会话数量槽的释放规则独立执行。
+
+Anthropic API Key 透传按完整 SSE 事件判断错误，首个业务事件前忽略上游心跳和注释。语义状态决定账号策略和切号资格。流已提交时透传错误并结算部分用量。Messages 转 Chat 以转换和 Fast 策略后的请求确定出站档位，沿用本项目实际档位结算规则。详见[主线审查](reviews/upstream-sync-20261219/README.md)。
 
 ### Anthropic 会话数量槽失败释放
 
@@ -351,6 +361,8 @@ API Key 账号对接其他 Sub2API 时遵循相同规则，包括
 Responses、Chat Completions 直转及其协议转换路径都识别没有顶层 `type` 的
 流内策略错误，终止当前请求并保留可用的错误码和消息；不合成成功终态、追加通用断流错误
 或向其他账号重放。错误体重建后不沿用上游的压缩和长度头，避免多层转发导致解码失败。
+
+Claude、Bedrock 和兼容转发识别明确的 Safeguard 错误与 `stop_reason=refusal`。拒答保留原响应，并入现有 cyber 处置和可信名单规则。会话屏蔽默认关闭，开启后只按 API Key 隔离的显式会话 ID 生效，包括 Claude Code 会话头和结构化 `metadata.user_id` 中的会话。普通 OpenAI 内容拒绝及未携带 Claude 特征的兼容模型拒绝使用 `openai_safety`，仅在风控范围内记录，不封禁、不计次、不通知。上游命中后才从本轮请求提取最近用户输入和工具输出，存储前脱敏。已返回部分用量时由原链路结算一次，硬拒绝且没有返回结果时才补记用量。细节见[上游安全拒绝审查](reviews/upstream-sync-20261219-followup/README.md)。
 
 普通透传请求的传输重试使用请求级总 attempt budget；上述流式号池恢复则按每个已尝试
 账号累计预算，两者都不因重选同账号而补充预算。显式
@@ -624,6 +636,8 @@ principal；若 `previous_response_id -> account_id` 或当前节点的原始连
 [Codex OAuth 模拟的有意差异](codex/intentional-divergences.md)。
 
 ## 浏览器管理请求
+
+设置页保存时只提交已修改的四个安全开关。显式刷新 OpenAI 额度时，只有无资源范围限制的管理请求收到明确的 OAuth 撤销信号才会尝试修改账号。后端在同一条 SQL 中核实凭据、代理和账号状态，并写入调度事件。前端只根据返回的 `account_error_id` 更新对应凭据账号，额度查询和重置的上游 401 不触发站内会话刷新。
 
 ### OAuth 设备证明与完整性状态
 
@@ -929,4 +943,8 @@ MCP requests pass fail-closed network rate limits, a fresh joined credential/gra
 
 [客户端读取](VIDEO_UNDERSTANDING.md)在 HTTP Responses 上只选择支持原生 Responses 的 OpenAI API Key，调用方负责处理模型请求的帧和音频。每个请求各自审核和计费。可选的服务端读取从 `POST /v1/files` 或 `POST /files` 建立调用方专属的短期文件，经 Responses 验证归属、模型权限、余额和并发后才执行上传。已上传时禁止换号重放，最后一次性提交分轮计价后的用量。删除路径为 `DELETE /v1/files/:file_id` 或根路径别名，余额不足时仍需认证和验证归属。
 
+## 模型发现与渠道限制
+
 分组启用固定目录后，普通和 Codex 列表复用相同来源顺序。先按当前账号绑定筛选，再映射每个来源、合并去重并执行分组白名单。默认仍使用原有目录。详见[同步与升级](reviews/upstream-sync-20261217-followup/README.md)。
+
+启用渠道模型限制后，`GET /v1/models`、单模型查询和 Codex 目录复用调度前的计费模型和渠道价格检查。先确定分组可见范围，再按渠道过滤，空交集不恢复默认目录。组合分组按路由和候选平台判断，Codex 使用 Responses 端点。按上游模型计费时，保留选号后才能确定的映射。共享目录不随分组修改，条件请求以过滤后的内容为准。

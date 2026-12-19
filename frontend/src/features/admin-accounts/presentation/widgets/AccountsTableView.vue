@@ -282,6 +282,7 @@
                   :upstream-quota-result="upstream.upstreamQuotaResults.get(row.id)"
                   :now="upstream.upstreamBillingNow.value"
                   @account-updated="rowActions.handleAccountUpdated"
+                  @account-error="rowActions.handleAccountError"
                 />
               </div>
             </template>

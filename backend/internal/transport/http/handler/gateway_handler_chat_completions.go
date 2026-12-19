@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/DR-lin-eng/sub2api-no2api/internal/application/routing"
 	"net/http"
 	"strconv"
 	"time"
@@ -15,10 +14,12 @@ import (
 	gatewaycore "github.com/DR-lin-eng/sub2api-no2api/internal/application/gateway"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/routing"
 	appscheduler "github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/ip"
 	middleware2 "github.com/DR-lin-eng/sub2api-no2api/internal/transport/http/server/middleware"
+
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
@@ -229,8 +230,10 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 
 	schedulingCtx := c.Request.Context()
 	schedulingGroupID := apiKey.GroupID
+	sticky := h.gatewayService.NewForwardStickySession(selectionSessionHash)
+	defer sticky.Rollback(c.Request.Context())
 	poolDenials := newCompositePoolPlatformDenials()
-	if compositePoolAttemptPolicyApplies(c, apiKey) && h.rejectCompositePoolCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatChat) {
+	if h.rejectCompositePoolCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatChat) {
 		return
 	}
 
@@ -238,7 +241,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		if failoverClientGone(c) {
 			return
 		}
-		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(poolDenials.context(schedulingCtx), schedulingGroupID, selectionSessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
+		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(sticky.SelectionContext(poolDenials.context(schedulingCtx)), schedulingGroupID, selectionSessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
 		if err != nil {
 			if poolDenials.last.denied() && len(poolDenials.denied) > 0 {
 				respondCompositePoolAttemptPolicyFailure(c, poolDenials.last, h.chatCompletionsErrorResponse)
@@ -350,11 +353,6 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		account = latest
 		selection.Account = latest
-		if selection.ProfitGateActive() {
-			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, routingGroupID, selectionSessionHash, account.ID); err != nil {
-				reqLog.Warn("gateway.cc.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-			}
-		}
 		accountReleaseFunc = wrapReleaseOnDone(slotCtx, accountReleaseFunc)
 
 		if groupPlatform == domain.PlatformGemini && account.Platform != domain.PlatformGemini {
@@ -405,6 +403,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			billingChannelMapping = attemptChannelMapping
 		}
 		// 5. Forward request
+		sticky.Admit(c.Request.Context(), selection)
 		writerSizeBeforeForward := c.Writer.Size()
 		forwardBody := body
 		if attemptChannelMapping.Mapped {
@@ -437,7 +436,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			}
 			delegatedResult, err = h.openAIGatewayService.ForwardAsChatCompletions(attemptCtx, c, account, forwardBody, "", "")
 			result = adaptOpenAIForwardResultToForwardResult(delegatedResult)
-			h.recordDelegatedCyberPolicyIfMarked(attemptCtx, c, apiKey, account, subscription, reqModel, forwardBody, err != nil, attemptChannelMapping)
+			h.recordDelegatedCyberPolicyIfMarked(attemptCtx, c, apiKey, account, subscription, reqModel, body, err != nil && delegatedResult == nil, billingChannelMapping)
 		} else if account.Platform == domain.PlatformGemini {
 			if h.geminiCompatService == nil {
 				h.chatCompletionsErrorResponse(c, http.StatusBadGateway, "upstream_error", "Gemini compatibility service is not configured")
@@ -461,6 +460,9 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			result, err = h.gatewayService.ForwardAsChatCompletions(attemptCtx, c, account, forwardBody, parsedReq)
 		}
 
+		if !delegatedForward {
+			result = h.recordGatewaySafety(c, apiKey, account, subscription, reqModel, body, billingChannelMapping, result, err, reqStream)
+		}
 		nonStreamDrain.noteForward(account, result, err)
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()
@@ -484,8 +486,10 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			quotaPlatform := gatewaycore.QuotaPlatform(attemptCtx, apiKey)
 			sessionID := gatewaycore.ExtractClientSessionID(c)
 			channelUsageFields := clientRequestedUsageFields(c, billingChannelMapping, reqModel, result.UpstreamModel)
+			cyber := gatewaycore.GetOpsCyberPolicy(c) != nil
 			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &gatewaycore.RecordUsageInput{
+					CyberBlocked:       cyber,
 					Result:             result,
 					QuotaPlatform:      quotaPlatform,
 					APIKey:             apiKey,
@@ -513,6 +517,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		if err != nil {
 			var failoverErr *domain.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
+				sticky.Failed(c.Request.Context(), account, reqModel)
 				if c.Writer.Size() != writerSizeBeforeForward {
 					// The forwarder already wrote output and its own terminal event.
 					return
@@ -546,13 +551,14 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 			)
 			// The committed response cannot fail over; route the client's retry
 			// through scheduling instead of back to this sticky account.
-			h.gatewayService.ReleaseStickySessionAfterCommittedNoContent(context.WithoutCancel(c.Request.Context()), apiKey.GroupID, selectionSessionHash, account.ID, err)
+			h.gatewayService.ReleaseStickySessionAfterCommittedNoContent(context.WithoutCancel(c.Request.Context()), schedulingKey.GroupID, selectionSessionHash, account.ID, err)
 			if result != nil {
 				submitForwardUsage(result)
 			}
 			return
 		}
 
+		sticky.Commit(c.Request.Context(), account.ID)
 		// 6. Record usage
 		submitForwardUsage(result)
 		return

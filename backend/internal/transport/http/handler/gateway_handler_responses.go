@@ -20,6 +20,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openai_compat"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openaivideo"
 	middleware2 "github.com/DR-lin-eng/sub2api-no2api/internal/transport/http/server/middleware"
+
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"go.uber.org/zap"
@@ -87,7 +88,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		if _, matched, _ := openaivideo.Reference(body); matched &&
 			(openaivideo.ClientRead(body) || h.openAIGatewayService.IsCodexVideoReadBridgeEnabled(c.Request.Context(), nil, apiKey) ||
 				h.openAIGatewayService.IsCodexVideoReadBridgeEnabledForAPIKey(c.Request.Context(), apiKey)) {
-			msg := "video_read requires an OpenAI OAuth group"
+			msg := "video_read requires an OpenAI OAuth or video_read-enabled API key group"
 			if openaivideo.ClientRead(body) {
 				msg = "client video_read requires a native OpenAI Responses account"
 			}
@@ -242,8 +243,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 
 	schedulingCtx := requestCtx
 	schedulingGroupID := apiKey.GroupID
+	sticky := h.gatewayService.NewForwardStickySession(sessionHash)
+	defer sticky.Rollback(c.Request.Context())
 	poolDenials := newCompositePoolPlatformDenials()
-	if compositePoolAttemptPolicyApplies(c, apiKey) && h.rejectCompositePoolCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatResponses) {
+	if h.rejectCompositePoolCyberSessionBlocked(c, apiKey, body, reqModel, cyberBlockFormatResponses) {
 		return
 	}
 
@@ -251,7 +254,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		if failoverClientGone(c) {
 			return
 		}
-		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(poolDenials.context(schedulingCtx), schedulingGroupID, sessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
+		selection, err := h.gatewayService.SelectAccountWithLoadAwareness(sticky.SelectionContext(poolDenials.context(schedulingCtx)), schedulingGroupID, sessionHash, reqModel, fs.FailedAccountIDs, "", int64(0))
 		if err != nil {
 			if poolDenials.last.denied() && len(poolDenials.denied) > 0 {
 				respondCompositePoolAttemptPolicyFailure(c, poolDenials.last, h.responsesErrorResponse)
@@ -371,11 +374,6 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 		account = latest
 		selection.Account = latest
-		if selection.ProfitGateActive() {
-			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(admissionCtx, routingGroupID, sessionHash, account.ID); err != nil {
-				reqLog.Warn("gateway.responses.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
-			}
-		}
 		accountReleaseFunc = wrapReleaseOnDone(slotCtx, accountReleaseFunc)
 
 		attemptCtx := selectionCtx
@@ -418,6 +416,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			billingChannelMapping = attemptChannelMapping
 		}
 		// 5. Forward request
+		sticky.Admit(c.Request.Context(), selection)
 		writerSizeBeforeForward := c.Writer.Size()
 		forwardBody := body
 		if attemptChannelMapping.Mapped {
@@ -450,7 +449,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			}
 			delegatedResult, err = h.openAIGatewayService.Forward(attemptCtx, c, account, forwardBody)
 			result = adaptOpenAIForwardResultToForwardResult(delegatedResult)
-			h.recordDelegatedCyberPolicyIfMarked(attemptCtx, c, apiKey, account, subscription, reqModel, forwardBody, err != nil, attemptChannelMapping)
+			h.recordDelegatedCyberPolicyIfMarked(attemptCtx, c, apiKey, account, subscription, reqModel, body, err != nil && delegatedResult == nil, billingChannelMapping)
 		} else if account.Platform == domain.PlatformGemini {
 			if h.geminiCompatService == nil {
 				if accountReleaseFunc != nil {
@@ -474,6 +473,9 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			result, err = h.gatewayService.ForwardAsResponses(attemptCtx, c, account, forwardBody, parsedReq)
 		}
 
+		if !delegatedForward {
+			result = h.recordGatewaySafety(c, apiKey, account, subscription, reqModel, body, billingChannelMapping, result, err, reqStream)
+		}
 		nonStreamDrain.noteForward(account, result, err)
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()
@@ -497,8 +499,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			quotaPlatform := gatewaycore.QuotaPlatform(attemptCtx, apiKey)
 			sessionID := gatewaycore.ExtractClientSessionID(c)
 			channelUsageFields := clientRequestedUsageFields(c, billingChannelMapping, reqModel, result.UpstreamModel)
+			cyber := gatewaycore.GetOpsCyberPolicy(c) != nil
 			h.submitUsageRecordTask(c.Request.Context(), func(ctx context.Context) {
 				if err := h.gatewayService.RecordUsage(ctx, &gatewaycore.RecordUsageInput{
+					CyberBlocked:       cyber,
 					Result:             result,
 					QuotaPlatform:      quotaPlatform,
 					APIKey:             apiKey,
@@ -526,6 +530,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		if err != nil {
 			var failoverErr *domain.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
+				sticky.Failed(c.Request.Context(), account, reqModel)
 				if h.gatewayService.IsDistillationGroupRequest(c, account) {
 					h.handleResponsesFailoverExhausted(c, failoverErr, streamStarted)
 					return
@@ -560,13 +565,14 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			)
 			// The committed response cannot fail over; route the client's retry
 			// through scheduling instead of back to this sticky account.
-			h.gatewayService.ReleaseStickySessionAfterCommittedNoContent(context.WithoutCancel(requestCtx), apiKey.GroupID, sessionHash, account.ID, err)
+			h.gatewayService.ReleaseStickySessionAfterCommittedNoContent(context.WithoutCancel(requestCtx), schedulingKey.GroupID, sessionHash, account.ID, err)
 			if result != nil {
 				submitForwardUsage(result)
 			}
 			return
 		}
 
+		sticky.Commit(c.Request.Context(), account.ID)
 		// 6. Record usage
 		submitForwardUsage(result)
 		return

@@ -7,3 +7,5 @@
 `gemini_compat_thinking.go` 共用 Gemini 模型分档、预算和后缀规则。原生请求可用 `ApplyGeminiThinkingEffort` 传入最终模型和档位，不需要构造 Claude 请求，也不请求思考正文。
 
 不反向依赖 service、渠道实现或有状态调度服务。
+
+`claude_safeguard.go`、`openai_safety.go` 与 `upstream_policy_mark.go` 识别上游拒绝并保留单次请求或 WS 轮次的标记。记录、会话屏蔽与结算分别由内容审核、网关和原计费路径处理。

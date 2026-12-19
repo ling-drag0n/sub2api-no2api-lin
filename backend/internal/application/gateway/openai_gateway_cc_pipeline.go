@@ -23,6 +23,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/logger"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/responseheaders"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/upstreamerror"
+
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
@@ -99,6 +100,9 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 ) *domain.UpstreamFailoverError {
 	if denied := openAIWorkspaceIPFailure(account, resp.StatusCode, resp.Header, respBody); denied != nil {
 		return denied
+	}
+	if markUpstreamSafety(c, account, resp.StatusCode, respBody, resp.Header.Get("x-request-id"), upstreamModel) || gatewayprotocol.GetOpsOpenAISafety(c) != nil {
+		return nil
 	}
 	// A context-window 400 cannot recover on another account. Stop before
 	// custom temporary-unschedulable rules can turn it into account failover.
@@ -216,6 +220,7 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	// reasoning_content. Fill only missing fields at the shared Chat endpoint;
 	// non-DeepSeek requests remain byte-identical.
 	body = ensureDeepSeekChatReasoningPlaceholders(account, body)
+	body = clampDeepSeekChatTemperature(account, body)
 	if account != nil && account.Type == domain.AccountTypeAPIKey {
 		body = prepareGeminiStudioChatHistory(targetURL, body)
 	}
@@ -394,6 +399,7 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 		return nil, domain.OpenAIUsage{}, policyErr
 	}
 
+	gatewayprotocol.MarkOpenAIUpstreamSafetyEvent(c, resp.StatusCode, respBody, resp.Header.Get("x-request-id"))
 	var ccResp apicompat.ChatCompletionsResponse
 	if err := json.Unmarshal(respBody, &ccResp); err != nil {
 		writeError(c, http.StatusBadGateway, "api_error", "Failed to parse upstream response")
