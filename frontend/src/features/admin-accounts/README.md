@@ -21,6 +21,8 @@ OpenAI OAuth 授权步骤可选择 Sign in with ChatGPT（SIWC）。完整回调
 - `presentation/openAIServiceTierBilling.ts` 与 `presentation/widgets/BulkEditServiceTierOption.vue` 控制自定义 OpenAI API Key 中转的档位选项。服务端按生效地址再次校验。单个账号换址后需重新选择，批量编辑可保持原值、启用或关闭。
 - `presentation/pages/`: 列表查询、筛选、刷新和对话框编排。
 - `presentation/widgets/AccountPriorityCell.vue`: 优先级快捷调整、450ms 合并保存与卸载清理；直接调用账号 Action，成功后由列表 owner 合并返回账号。
+- `presentation/widgets/AccountProbeHistory.vue` 与 `AccountUsageProbeSection.vue`: 用量窗口首行展示 `extra.account_quality_history` 最近 24 轮中的文字答题点，最新在右。只读取 `answer_outcome`，不从综合结果或旧版记录推断答案。悬停、点按或左右键可查看每次的题目、预期答案、实际回答和时间；`AccountUsageProbeSection` 只负责把探针展示接入用量窗口的紧凑态/详情态。复用列表刷新，不逐行请求。各平台保留原有用量展示，调度列仅在 `quality_auto_paused` 且调度关闭时标记「探针停调」。
+- `presentation/widgets/AccountUsageWindowPanel.vue` 与 `usageWindowDisplay.ts`: 负责官方额度窗口、本地请求/Token/账号费用/用户扣费和 7d 预估费用的展示选择；未知官方桶继续由用量详情区保留，窗口判定和费用估算不进入账号请求生命周期。
 - `presentation/widgets/create/`: 创建表单的领域字段。
 - `presentation/widgets/edit/`: 编辑表单的领域字段。
 - `presentation/composables/`: 有界的表单策略、OAuth 与提交编排。
@@ -96,6 +98,10 @@ extra 和模型来源名单仍由原 payload owner 保存。`OpenAIQuotaResetCel
 刷新失败保留旧窗口，账号切换和卸载使在途查询失效。启用和回退要求见
 [后续同步](../../../../docs/UPSTREAM_SYNC_20261116_FOLLOWUP.md)。
 
-`presentation/accountAutoResetCredit.ts` 还原和校验自动重置草稿，`OpenAIAutoResetCreditFields.vue` 提供独立 5h/7d 条件和阈值，`OpenAIAutoResetCreditStatus.vue` 展示账号列表状态。缺省关闭；开启至少选一窗；不把服务运行态随编辑写回。
+OpenAI OAuth 的 `OpenAIQuotaResetCell.vue` 优先显示 5h / 7d 已用比例和倒计时。额度条下方按窗口常驻显示本地请求数、Token、账号计费和用户扣费，无上游快照时仍显示已有的本地统计。仅在 7d 上游使用率和本地账号计费均为正数时，预估周窗口用满时的账号总费用。
+
+重置卡区分未知卡数和零张。用卡异常和 24 小时内到期的提示在折叠时也显示。展开详情不请求上游，可查看额度来源和采样时间、逐卡到期、自动用卡条件和状态、最近答题、额外窗口、服务端 Token 用量和每日明细。手动用卡须确认，确认时复核可用数量；成功后回读失败不复用原卡数。
+
+`presentation/accountAutoResetCredit.ts` 还原和校验自动重置草稿，`OpenAIAutoResetCreditFields.vue` 提供独立 5h/7d 条件和阈值，`OpenAIAutoResetCreditStatus.vue` 展示账号列表状态。缺省关闭；开启至少选一窗；不把服务运行态随编辑写回。`useAutoResetCreditSwitch.ts` 只在普通 OpenAI OAuth 账号上提供快捷开关，开启前确认当前条件。保存经单账号 `bulkUpdate` 按键合并 `extra.auto_reset_credit_enabled`，不回写阈值、探针历史或调度。已开启时，主动查询额度成功会通知后台按条件检查是否用卡。
 
 `AccountsDialogsHost.vue` 保持行操作菜单同步可用。检查抽屉和 11 个低频对话框直接按文件异步导入。风控页通过 `modelWhitelistSelector.ts` 使用模型选择器，模型数据与同步操作仍由账号模块持有。

@@ -15,7 +15,6 @@ import (
 	httptest "net/http/httptest"
 	"net/url"
 	regexp "regexp"
-	"sort"
 	strings "strings"
 	sync "sync"
 	time "time"
@@ -55,17 +54,6 @@ const (
 	chatgptCodexAPIURL          = "https://chatgpt.com/backend-api/codex/responses"
 	defaultAntigravityTestModel = "claude-sonnet-4-6"
 )
-
-type accountTestEffortContextKey struct{}
-
-func withAccountTestEffort(ctx context.Context, effort string) context.Context {
-	return context.WithValue(ctx, accountTestEffortContextKey{}, strings.ToLower(strings.TrimSpace(effort)))
-}
-
-func accountTestEffort(ctx context.Context) string {
-	value, _ := ctx.Value(accountTestEffortContextKey{}).(string)
-	return value
-}
 
 // isOpenAIImageModel checks if the model is an OpenAI image generation model (e.g. gpt-image-2).
 func isOpenAIImageModel(model string) bool {
@@ -237,6 +225,14 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 		return s.sendErrorAndEnd(c, "Account not found")
 	}
 	bindAccountTestPlatform(c, account)
+	// 排队后账号配置可能改变，按本次实际读取的通道与模型复核，避免发送固定题或生图。
+	if isQualityProbeRequest(ctx) {
+		requested, _, ok := qualityTextProbeModel(account, modelID)
+		if !ok {
+			return s.sendErrorAndEnd(c, "Quality probe requires a supported text model and account")
+		}
+		modelID = requested
+	}
 
 	// Synthetic UI load-test accounts exercise the real SSE parsing and modal
 	// interactions, but intentionally do not send their placeholder credentials
@@ -254,13 +250,6 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 
 	// Route to platform-specific test method
 	if account.IsOpenAI() || account.IsCNProvider() || account.IsOllamaCloud() {
-		if modelID == "" && account.IsOllamaCloud() {
-			models := account.GetOllamaCloudOutboundModels()
-			sort.Strings(models)
-			if len(models) > 0 {
-				modelID = models[0]
-			}
-		}
 		return s.TestOpenAIAccountConnection(c, account, modelID, prompt, gatewaycore.NormalizeAccountTestMode(mode))
 	}
 
@@ -570,23 +559,13 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 // testOpenAIAccountConnection tests an OpenAI account's connection
 func (s *AccountTestService) TestOpenAIAccountConnection(c *gin.Context, account *domain.Account, modelID string, prompt string, mode string) error {
 	ctx := c.Request.Context()
+	quality := isQualityProbeRequest(ctx)
 	mode = gatewaycore.NormalizeAccountTestMode(mode)
-
-	// Default to openai.DefaultTestModel for OpenAI testing
-	testModelID := modelID
-	if testModelID == "" {
-		testModelID = openai.DefaultTestModel
-		if !account.IsOpenCodeGo() {
-			if fallback := account.ModelRoutedDefaultTestModel(); fallback != "" {
-				testModelID = fallback
-			}
-		}
-	}
 
 	// Align test routing with gateway behavior. Native remote compaction v2 rides
 	// the ordinary /responses endpoint, so legacy compact-only model mappings do
 	// not apply to this probe.
-	testModelID = account.GetMappedModel(testModelID)
+	testModelID := account.GetMappedModel(openAIConnectionTestModel(account, modelID))
 	if account.IsOpenCodeGo() && gatewaycore.IsOpenCodeUnsupportedModel(testModelID) {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Model %q is not supported on OpenCode standard gateway; use its native Gemini or System One endpoint", testModelID))
 	}
@@ -605,6 +584,9 @@ func (s *AccountTestService) TestOpenAIAccountConnection(c *gin.Context, account
 
 	// Route to image generation test if a built-in or configured image model is selected.
 	if isImageModel {
+		if quality {
+			return s.sendErrorAndEnd(c, "Quality probe requires a text model")
+		}
 		imagePrompt := strings.TrimSpace(prompt)
 		if imagePrompt == "" {
 			imagePrompt = gatewayprotocol.DefaultOpenAIImageTestPrompt
@@ -692,15 +674,7 @@ func (s *AccountTestService) TestOpenAIAccountConnection(c *gin.Context, account
 	if officialKey {
 		delete(payload, "instructions")
 	}
-	if effort := accountTestEffort(ctx); effort != "" {
-		if isOAuth || mode != gatewaycore.AccountTestModeChatCompletions {
-			payload["reasoning"] = map[string]any{"effort": effort}
-		}
-		if mode == gatewaycore.AccountTestModeChatCompletions {
-			payload["reasoning_effort"] = effort
-		}
-	}
-	payloadBytes, _ := json.Marshal(payload)
+	payloadBytes := marshalOpenAITestPayload(ctx, account.Platform, upstreamTestModelID, payload, false)
 
 	// Send test_start event once. A task-invalid Agent Identity response may
 	// restart this probe after registering a replacement task.
@@ -722,7 +696,9 @@ func (s *AccountTestService) TestOpenAIAccountConnection(c *gin.Context, account
 	if credentialAccount.IsOpenAIAgentIdentity() {
 		authHeaders, authErr := gatewaycore.BuildAgentIdentityAuthenticationHeaders(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount, s.cfg)
 		if authErr != nil {
-			_ = openaiupstream.SetOpenAIAgentIdentityAccountError(ctx, s.accountRepo, s.agentIdentityWS, credentialAccount, "Agent Identity authentication failed: "+authErr.Error())
+			if !quality {
+				_ = openaiupstream.SetOpenAIAgentIdentityAccountError(ctx, s.accountRepo, s.agentIdentityWS, credentialAccount, "Agent Identity authentication failed: "+authErr.Error())
+			}
 			return s.sendErrorAndEnd(c, "Failed to build Agent Identity authentication")
 		}
 		for key, values := range authHeaders {
@@ -770,6 +746,12 @@ func (s *AccountTestService) TestOpenAIAccountConnection(c *gin.Context, account
 	}
 	defer func() { _ = resp.Body.Close() }()
 	captureAccountTestTurnState(ctx, resp.Header)
+
+	// 质量探针的请求异常只记入巡检结果，避免连接测试的错误处理改变账号状态或恢复资格。
+	if quality && resp.StatusCode != http.StatusOK {
+		body := openaiupstream.RedactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, credentialAccount, accountProbeErrorBody(resp.Body))
+		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
+	}
 
 	if isOAuth && s.accountRepo != nil {
 		if updates, err := extractOpenAICodexProbeUpdates(resp); err == nil && len(updates) > 0 {
@@ -830,13 +812,7 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 	c.Writer.Flush()
 
 	payload := createOpenAIChatCompletionsTestPayload(testModelID, prompt)
-	if collect, _ := ctx.Value(accountTestUsageContextKey{}).(bool); collect {
-		payload["stream_options"] = map[string]any{"include_usage": true}
-	}
-	if effort := accountTestEffort(ctx); effort != "" {
-		payload["reasoning_effort"] = effort
-	}
-	payloadBytes, _ := json.Marshal(payload)
+	payloadBytes := marshalOpenAITestPayload(ctx, account.Platform, testModelID, payload, true)
 
 	s.sendEvent(c, domain.TestEvent{Type: "test_start", Model: testModelID})
 	s.sendEvent(c, domain.TestEvent{Type: "status", Text: "正在通过 /v1/chat/completions 测试连接"})
@@ -866,12 +842,14 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 
 	if resp.StatusCode != http.StatusOK {
 		body := accountProbeErrorBody(resp.Body)
-		if resp.StatusCode == http.StatusTooManyRequests {
-			s.reconcileOpenAI429State(ctx, account, resp.Header, body)
-		}
-		if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil {
-			errMsg := fmt.Sprintf("Chat Completions authentication failed (401): %s", string(body))
-			_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
+		if !isQualityProbeRequest(ctx) {
+			if resp.StatusCode == http.StatusTooManyRequests {
+				s.reconcileOpenAI429State(ctx, account, resp.Header, body)
+			}
+			if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil {
+				errMsg := fmt.Sprintf("Chat Completions authentication failed (401): %s", string(body))
+				_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
+			}
 		}
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Chat Completions API (/v1/chat/completions) returned %d: %s", resp.StatusCode, string(body)))
 	}
@@ -1100,22 +1078,7 @@ func geminiDefaultTestModel(account *domain.Account) string {
 
 func (s *AccountTestService) testGeminiAccountConnection(c *gin.Context, account *domain.Account, modelID string, prompt string) error {
 	ctx := c.Request.Context()
-
-	// Determine the model to use
-	testModelID := modelID
-	if testModelID == "" {
-		testModelID = geminiDefaultTestModel(account)
-	}
-
-	// For static upstream credentials with model mapping, map the model
-	if account.Type == domain.AccountTypeAPIKey || account.Type == domain.AccountTypeServiceAccount {
-		mapping := account.GetModelMapping()
-		if len(mapping) > 0 {
-			if mappedModel, exists := mapping[testModelID]; exists {
-				testModelID = mappedModel
-			}
-		}
-	}
+	testModelID := geminiConnectionTestModel(account, modelID)
 
 	// Set SSE headers
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
@@ -1126,6 +1089,9 @@ func (s *AccountTestService) testGeminiAccountConnection(c *gin.Context, account
 
 	// Create test payload (Gemini format)
 	payload := createGeminiTestPayload(testModelID, prompt)
+	if effort := accountTestEffort(ctx); effort != "" {
+		payload = gatewayprotocol.ApplyGeminiThinkingEffort(payload, testModelID, effort)
+	}
 
 	// Build request based on account type
 	var req *http.Request
@@ -1418,11 +1384,15 @@ func (s *AccountTestService) processGeminiStream(c *gin.Context, body io.Reader)
 	reader := bufio.NewReader(body)
 	var reasoningTokens *int64
 	finished := false
+	quality := c.Request != nil && isQualityProbeRequest(c.Request.Context())
 
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			if err == io.EOF {
+				if quality && !finished {
+					return s.sendErrorAndEnd(c, "Gemini stream ended before finishReason")
+				}
 				s.sendEvent(c, domain.TestEvent{Type: "test_complete", Success: true, ReasoningTokens: reasoningTokens})
 				return nil
 			}
@@ -1436,12 +1406,18 @@ func (s *AccountTestService) processGeminiStream(c *gin.Context, body io.Reader)
 
 		jsonStr := strings.TrimPrefix(line, "data: ")
 		if jsonStr == "[DONE]" {
+			if quality && !finished {
+				return s.sendErrorAndEnd(c, "Gemini stream ended before finishReason")
+			}
 			s.sendEvent(c, domain.TestEvent{Type: "test_complete", Success: true, ReasoningTokens: reasoningTokens})
 			return nil
 		}
 
 		var data map[string]any
 		if err := json.Unmarshal([]byte(jsonStr), &data); err != nil {
+			if quality {
+				return s.sendErrorAndEnd(c, "Invalid Gemini stream data")
+			}
 			continue
 		}
 		s.captureQualityResponseIdentity(c, data)
@@ -1489,6 +1465,9 @@ func (s *AccountTestService) processGeminiStream(c *gin.Context, body io.Reader)
 
 				// Check for completion after extracting content
 				if finishReason, ok := candidate["finishReason"].(string); ok && finishReason != "" {
+					if quality && !strings.EqualFold(finishReason, "STOP") {
+						return s.sendErrorAndEnd(c, "Gemini answer did not finish normally")
+					}
 					// Some Gemini transports emit usageMetadata in a trailing
 					// event after the candidate's finishReason. Keep consuming
 					// the stream so the quality probe can retain that count.
@@ -1626,6 +1605,7 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 	reader := bufio.NewReader(body)
 	seenJSON := false
 	seenFinish := false
+	quality := c.Request != nil && isQualityProbeRequest(c.Request.Context())
 	var reasoningTokens *int64
 
 	for {
@@ -1652,6 +1632,9 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 
 		jsonStr := sseDataPrefix.ReplaceAllString(line, "")
 		if jsonStr == "[DONE]" {
+			if quality && !seenFinish {
+				return s.sendErrorAndEnd(c, "Chat Completions stream ended before finish_reason")
+			}
 			s.sendEvent(c, domain.TestEvent{Type: "status", Text: "已通过 /v1/chat/completions 验证"})
 			s.sendEvent(c, domain.TestEvent{Type: "test_complete", Success: true, ReasoningTokens: reasoningTokens})
 			return nil
@@ -1704,6 +1687,9 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 				}
 			}
 			if finishReason, ok := choice["finish_reason"].(string); ok && finishReason != "" {
+				if quality && !strings.EqualFold(finishReason, "stop") {
+					return s.sendErrorAndEnd(c, "Chat Completions answer did not finish normally")
+				}
 				seenFinish = true
 			}
 		}
@@ -1713,17 +1699,13 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 // processOpenAIStream processes the SSE stream from OpenAI Responses API
 func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader) error {
 	reader := bufio.NewReader(body)
-	seenCompleted := false
+	quality := c.Request != nil && isQualityProbeRequest(c.Request.Context())
 	var reasoningTokens *int64
 
 	for {
 		line, err := reader.ReadString('\n')
 		if err != nil {
 			if err == io.EOF {
-				if seenCompleted {
-					s.sendEvent(c, domain.TestEvent{Type: "test_complete", Success: true, ReasoningTokens: reasoningTokens})
-					return nil
-				}
 				return s.sendErrorAndEnd(c, "Stream ended before response.completed")
 			}
 			return s.sendErrorAndEnd(c, fmt.Sprintf("Stream read error: %s", err.Error()))
@@ -1736,15 +1718,14 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 
 		jsonStr := sseDataPrefix.ReplaceAllString(line, "")
 		if jsonStr == "[DONE]" {
-			if seenCompleted {
-				s.sendEvent(c, domain.TestEvent{Type: "test_complete", Success: true, ReasoningTokens: reasoningTokens})
-				return nil
-			}
 			return s.sendErrorAndEnd(c, "Stream ended before response.completed")
 		}
 
 		var data map[string]any
 		if err := json.Unmarshal([]byte(jsonStr), &data); err != nil {
+			if quality {
+				return s.sendErrorAndEnd(c, "Invalid Responses stream data")
+			}
 			continue
 		}
 		s.captureQualityResponseIdentity(c, data)
@@ -1764,8 +1745,15 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 				s.sendEvent(c, domain.TestEvent{Type: "content", Text: delta})
 			}
 		case "response.completed", "response.done":
+			if quality && qualityResponseIncomplete(data) {
+				return s.sendErrorAndEnd(c, "Incomplete Responses answer")
+			}
 			s.sendEvent(c, domain.TestEvent{Type: "test_complete", Success: true, ReasoningTokens: reasoningTokens})
 			return nil
+		case "response.incomplete":
+			if quality {
+				return s.sendErrorAndEnd(c, "Incomplete Responses answer")
+			}
 		case "response.failed":
 			errorMsg := "OpenAI response failed"
 			if responseData, ok := data["response"].(map[string]any); ok {
@@ -1810,7 +1798,7 @@ func (s *AccountTestService) sendErrorAndEnd(c *gin.Context, errorMsg string) er
 // RunTestBackground executes an account test in-memory (no real HTTP client),
 // capturing SSE output via httptest.NewRecorder, then parses the result.
 func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID int64, modelID string) (*domain.ScheduledTestResult, error) {
-	return s.runTestBackground(ctx, accountID, modelID, "", "")
+	return s.runTestBackground(ctx, accountID, modelID, "")
 }
 
 // RunQualityTestBackground executes the same account-specific transport probe
@@ -1818,11 +1806,10 @@ func (s *AccountTestService) RunTestBackground(ctx context.Context, accountID in
 // The caller owns the grader; this method only captures the upstream response
 // and preserves the existing SSE/error semantics.
 func (s *AccountTestService) RunQualityTestBackground(ctx context.Context, accountID int64, modelID, prompt, effort string) (*domain.ScheduledTestResult, error) {
-	ctx = withAccountTestUsage(ctx)
-	return s.runTestBackground(withAccountTestEffort(ctx, effort), accountID, modelID, prompt, effort)
+	return s.runTestBackground(withQualityProbe(ctx, effort), accountID, modelID, prompt)
 }
 
-func (s *AccountTestService) runTestBackground(ctx context.Context, accountID int64, modelID, prompt, _ string) (*domain.ScheduledTestResult, error) {
+func (s *AccountTestService) runTestBackground(ctx context.Context, accountID int64, modelID, prompt string) (*domain.ScheduledTestResult, error) {
 	startedAt := time.Now()
 	ctx, turnStateCapture := withAccountTestTurnStateCapture(ctx)
 

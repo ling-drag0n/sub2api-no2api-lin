@@ -7,7 +7,26 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 )
+
+func TestAccountFromServiceShallow_QualityProbePauseIsReadOnly(t *testing.T) {
+	src := &domain.Account{Extra: map[string]any{
+		domain.AccountAutoEnableSourceExtraKey:    domain.AccountAutoEnableSourceQualityProbe,
+		domain.AccountQualityAnswerStreakExtraKey: map[string]any{"passes": 1},
+		domain.AccountQualityHistoryExtraKey:      []any{map[string]any{"answer_outcome": "passed"}},
+	}}
+	got := AccountFromServiceShallow(src)
+	require.True(t, got.QualityAutoPaused)
+	require.NotContains(t, got.Extra, domain.AccountAutoEnableSourceExtraKey)
+	require.NotContains(t, got.Extra, domain.AccountQualityAnswerStreakExtraKey)
+	require.Contains(t, got.Extra, domain.AccountQualityHistoryExtraKey)
+	src.Schedulable = true
+	require.False(t, AccountFromServiceShallow(src).QualityAutoPaused)
+	src.Schedulable = false
+	src.Extra[domain.AccountAutoEnableSourceExtraKey] = domain.AccountAutoEnableSourceOpenAIOAuthFailure
+	require.False(t, AccountFromServiceShallow(src).QualityAutoPaused)
+}
 
 func TestAccountFromServiceShallow_RedactsSensitiveCredentials(t *testing.T) {
 	src := &service.Account{

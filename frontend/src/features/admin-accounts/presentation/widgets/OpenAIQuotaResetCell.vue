@@ -1,229 +1,209 @@
 <template>
-  <div v-if="visible" class="space-y-1">
-    <div v-if="displayedLiveTransport !== 'polling'" class="text-[10px] text-emerald-600 dark:text-emerald-400" data-testid="openai-live-status">
-      {{ t(displayedLiveTransport === 'websocket' ? 'admin.accounts.upstreamUsage.live' : 'admin.accounts.upstreamUsage.connecting') }}
-    </div>
-    <!--
-      Unified action row. The parent supplies the primary 查询 action through
-      #pre-actions; standalone uses render the same action here.
-
-      Local request/token/cost counters remain separate from rate-limit bars.
-      Official App Server buckets are rendered below only after the explicit
-      quota query returns them, alongside the reset-credit controls.
-    -->
-    <div class="flex flex-wrap items-center gap-1.5">
-      <slot name="pre-actions" />
-
-      <button
-        v-if="!hasPreActions"
-        type="button"
-        data-testid="openai-primary-query"
-        class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 transition-colors hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-blue-400 dark:hover:bg-blue-900/30"
-        :disabled="loading || resetting"
-        :title="countButtonTitle"
-        @click="handleQuery"
+  <div v-if="visible" class="w-full min-w-0 max-w-full space-y-1.5 whitespace-normal text-left text-[11px] leading-4 text-gray-700 dark:text-gray-200 md:w-[304px]">
+    <div class="flex min-w-0 items-center justify-end gap-2">
+      <AccountUsageProbeSection
+        :account="account"
+        :fallback="rateLimitWindows.length ? quotaSource : t('admin.accounts.openaiQuotaReset.noSnapshot')"
+      />
+      <span
+        v-if="displayedLiveTransport !== 'polling'"
+        data-testid="openai-live-status"
+        class="inline-flex shrink-0 items-center"
+        :class="displayedLiveTransport === 'websocket' ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'"
+        :title="liveLabel"
       >
-        <svg
-          class="h-2.5 w-2.5"
-          :class="{ 'animate-spin': loading }"
-          fill="none"
-          stroke="currentColor"
-          viewBox="0 0 24 24"
-        >
-          <path
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            stroke-width="2"
-            d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
-          />
+        <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M2 11V9m4 2V6m4 5V3m4 8V1" stroke-linecap="round" />
         </svg>
-        {{ t('admin.accounts.usageWindow.activeQuery') }}
-      </button>
+        <span class="sr-only">{{ liveLabel }}</span>
+      </span>
+      <slot name="pre-actions" :busy="busy" :loading="loading" :query-title="queryTitle">
+        <button
+          type="button"
+          data-testid="openai-primary-query"
+          class="inline-flex shrink-0 items-center gap-1 rounded py-0.5 font-medium text-blue-600 hover:underline disabled:opacity-50 dark:text-blue-400"
+          :disabled="busy"
+          :title="queryTitle"
+          @click="handleQuery"
+        >
+          <svg class="h-3 w-3" :class="{ 'animate-spin': loading }" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+          </svg>
+          {{ t('admin.accounts.usageWindow.activeQuery') }}
+        </button>
+      </slot>
+    </div>
 
+    <AccountUsageWindowPanel
+      :windows="mainWindows"
+      :five-hour="localWindowStats?.five_hour"
+      :seven-day="localWindowStats?.seven_day"
+      :format-reset-title="formatRateLimitResetTitle"
+    />
+
+    <div class="flex flex-wrap items-center justify-between gap-x-1.5 gap-y-1 whitespace-nowrap">
       <span
         data-testid="openai-reset-credit-count"
-        class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400"
+        class="inline-flex items-center gap-1 font-medium tabular-nums"
         :title="countButtonTitle"
         aria-live="polite"
       >
-        {{ t('admin.accounts.openaiQuotaReset.count') }}<span v-if="data"> {{ availableResetCount }}</span>
+        <svg class="hidden h-3.5 w-3.5 text-gray-500 dark:text-gray-400 md:block" fill="none" stroke="currentColor" viewBox="0 0 16 16" aria-hidden="true">
+          <rect x="1" y="3" width="14" height="10" rx="1.5" />
+          <path d="M1 6h14M3 10h4" />
+        </svg>
+        {{ t('admin.accounts.openaiQuotaReset.count') }} {{ availableResetCount ?? '—' }}
       </span>
-
+      <button
+        v-if="!isShadow"
+        type="button"
+        role="switch"
+        data-testid="openai-auto-credit-toggle"
+        :aria-checked="autoEnabled"
+        :aria-label="t('admin.accounts.autoResetCredit.title')"
+        :title="`${t('admin.accounts.autoResetCredit.title')} · ${autoConditions}`"
+        :disabled="busy"
+        class="inline-flex items-center gap-1 rounded py-1 font-medium focus-visible:ring-2 focus-visible:ring-primary-500 disabled:opacity-50"
+        :class="autoEnabled ? 'text-teal-700 dark:text-teal-300' : 'text-gray-500 dark:text-gray-400'"
+        @click="toggleAuto"
+      >
+        <span class="inline-flex h-3.5 w-6 items-center rounded-full p-0.5" :class="autoEnabled ? 'bg-teal-600' : 'bg-gray-400 dark:bg-dark-500'">
+          <span class="h-2.5 w-2.5 rounded-full bg-white shadow-sm transition-transform" :class="{ 'translate-x-2.5': autoEnabled }" />
+        </span>
+        {{ autoLabel }}
+      </button>
       <button
         type="button"
         data-testid="openai-reset-button"
-        class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-orange-600 transition-colors hover:bg-orange-50 disabled:cursor-not-allowed disabled:opacity-50 dark:text-orange-400 dark:hover:bg-orange-900/30"
-        :disabled="resetting || loading || !canReset"
+        class="rounded-md bg-orange-50 px-1.5 py-0.5 font-medium text-orange-700 hover:bg-orange-100 disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-400 dark:bg-orange-900/30 dark:text-orange-300 dark:disabled:bg-dark-800 dark:disabled:text-gray-500"
+        :disabled="busy || !canReset"
         :title="resetButtonTitle"
         @click="openResetConfirm"
       >
-        <svg
-          class="h-2.5 w-2.5"
-          :class="{ 'animate-spin': resetting }"
-          fill="none"
-          stroke="currentColor"
-          viewBox="0 0 24 24"
-        >
-          <path
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            stroke-width="2"
-            d="M20 12a8 8 0 11-2.343-5.657L20 8m0 0V4m0 4h-4"
-          />
-        </svg>
-        {{ t('admin.accounts.openaiQuotaReset.reset') }}
+        {{ resetting ? t('admin.accounts.autoResetCredit.status.resetting') : t('admin.accounts.openaiQuotaReset.reset') }}
       </button>
-      <OpenAICreditsBadge :account="account" :usage="data" />
+      <OpenAICreditsBadge :account="account" :usage="data" class="!px-0" />
+      <button
+        type="button"
+        data-testid="openai-usage-details-toggle"
+        class="inline-flex items-center gap-0.5 rounded py-1 text-blue-600 hover:underline dark:text-blue-400"
+        :aria-expanded="detailsOpen"
+        :aria-controls="detailsId"
+        @click="detailsOpen = !detailsOpen"
+      >
+        {{ t('admin.accounts.openaiQuotaReset.details') }}
+        <span v-if="extraWindows.length" :title="t('admin.accounts.openaiQuotaReset.extraWindows')">+{{ extraWindows.length }}</span>
+        <svg class="h-3 w-3 transition-transform" :class="{ '-scale-y-100': detailsOpen }" fill="none" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+          <path d="m3 6 5 5 5-5" stroke-linecap="round" stroke-linejoin="round" />
+        </svg>
+      </button>
     </div>
 
-    <!--
-      ChatGPT App Server can return more than one metered bucket (for example
-      codex and codex_other).  Keep these official windows next to the query
-      controls so the values are visible even when local response-header
-      sampling has not observed a window yet.
-    -->
+    <div v-if="autoError" role="alert" class="break-words text-red-600 dark:text-red-400">{{ autoError }}</div>
+    <OpenAIAutoResetCreditStatus v-if="autoNeedsAttention" :account="account" />
+    <div v-if="expiringSoon" class="text-amber-700 dark:text-amber-300" role="status">
+      {{ t('admin.accounts.openaiQuotaReset.expiring', { time: formatResetCreditExpiry(expiringSoon, 'short') }) }}
+    </div>
+
     <div
-      v-if="rateLimitWindows.length > 0"
-      data-testid="openai-rate-limit-buckets"
-      class="space-y-1"
+      v-if="detailsOpen"
+      :id="detailsId"
+      data-testid="openai-usage-details"
+      class="space-y-1.5 rounded-lg bg-gray-50 px-2.5 py-2 ring-1 ring-inset ring-gray-200 [overflow-wrap:anywhere] dark:bg-dark-800 dark:ring-dark-700"
     >
-      <div class="text-[10px] text-gray-500 dark:text-gray-400" data-testid="openai-quota-observed-at">
-        {{ t('admin.accounts.usageWindow.quotaObservedAt') }}
+      <div class="quota-line">
+        <span>{{ t('admin.accounts.openaiQuotaReset.source') }}</span>
+        <span>{{ rateLimitWindows.length ? quotaSource : t('admin.accounts.openaiQuotaReset.noSnapshot') }}<template v-if="displayedLiveTransport !== 'polling'"> · {{ liveLabel }}</template></span>
+      </div>
+      <div v-if="rateLimitWindows.length" class="quota-line tabular-nums" data-testid="openai-quota-observed-at">
+        <span>{{ t('admin.accounts.usageWindow.quotaObservedAt') }}</span>
         <time v-if="quotaObservedAt" :datetime="quotaObservedAt">{{ formatDateTime(quotaObservedAt) }}</time>
         <span v-else>{{ t('admin.accounts.usageWindow.quotaObservationUnknown') }}</span>
       </div>
-      <div class="flex items-center gap-1.5 text-[9px] font-medium text-gray-500 dark:text-gray-400">
-        <span>{{ t('admin.accounts.upstreamBilling.quotaModeRateLimits') }}</span>
-        <span v-if="isPassiveQuotaData" class="italic text-gray-400 dark:text-gray-500">
-          {{ t('admin.accounts.usageWindow.passiveSampled') }}
+      <div v-if="resetCreditExpirations.length" class="quota-line" data-testid="reset-credit-expiry-details">
+        <span>{{ t('admin.accounts.openaiQuotaReset.expirationDetails') }}</span>
+        <span class="flex flex-1 flex-wrap justify-end gap-x-2 gap-y-0.5 tabular-nums">
+          <time
+            v-for="(expiresAt, index) in resetCreditExpirations"
+            :key="`${expiresAt}-${index}`"
+            :datetime="expiresAt"
+            :title="t('admin.accounts.openaiQuotaReset.expiresAtFull', { time: formatResetCreditExpiry(expiresAt, 'full') })"
+            class="whitespace-nowrap"
+            :class="{ 'text-gray-500 line-through': getResetCreditExpiryTime(expiresAt) <= resetClock }"
+          >{{ formatResetCreditExpiry(expiresAt, 'short') }}</time>
         </span>
       </div>
-      <div
-        v-for="window in rateLimitWindows"
-        :key="window.key"
-        class="flex items-center gap-1"
-        :title="`${window.label} · ${formatRateLimitResetTitle(window.resetsAt)}`"
-        :data-testid="`openai-rate-limit-${window.key}`"
-      >
-        <div v-if="window.rawDetails" class="min-w-0 flex-1 whitespace-normal rounded bg-gray-50 px-1.5 py-0.5 text-[10px] text-gray-600 dark:bg-dark-800 dark:text-gray-300">
-          <span class="font-medium">{{ window.label }}:</span>
-          <span class="ml-1 break-words font-mono">{{ window.rawDetails }}</span>
+      <template v-if="!isShadow">
+        <div class="quota-line">
+          <span>{{ t('admin.accounts.autoResetCredit.conditions') }}</span>
+          <span><template v-if="!autoEnabled">{{ t('admin.accounts.autoResetCredit.off') }} · </template>{{ autoConditions }}</span>
         </div>
-        <template v-else>
+        <div v-if="autoEnabled && (!account.schedulable || account.status !== 'active')" class="text-gray-500 dark:text-gray-400">
+          {{ t('admin.accounts.autoResetCredit.inactive') }}
+        </div>
+        <OpenAIAutoResetCreditStatus v-if="!autoNeedsAttention" :account="account" />
+      </template>
+      <AccountUsageProbeSection :account="account" summary />
+      <div v-if="extraWindows.length" data-testid="openai-extra-windows" class="space-y-1">
+        <span class="text-gray-500 dark:text-gray-400">{{ t('admin.accounts.openaiQuotaReset.extraWindows') }}</span>
+        <div v-for="window in extraWindows" :key="window.key" :data-testid="`openai-rate-limit-${window.key}`">
+          <div v-if="window.rawDetails != null" class="break-all font-mono text-[10px]">
+            {{ window.label }}: {{ window.rawDetails }}
+          </div>
           <UsageProgressBar
+            v-else
+            :title="`${window.label} · ${formatRateLimitResetTitle(window.resetsAt)}`"
             :label="window.label"
             :utilization="window.usedPercent"
             :resets-at="window.resetsAt"
-            :window-stats="window.windowStats"
-            :estimated-total-cost="estimateWeeklyWindowTotalCost(window.windowDurationMins, window.usedPercent, window.windowStats)"
-            :show-now-when-idle="true"
             :color="window.color"
+            show-now-when-idle
+            stretch
           />
-          <span v-if="window.showDurationDetails !== false" class="shrink-0 text-[9px] tabular-nums text-gray-400 dark:text-gray-500">
-            {{ formatWindowDurationDetails(window.windowDurationMins) }}
-          </span>
-        </template>
+        </div>
       </div>
-    </div>
-
-    <div
-      v-if="localStatsRows.length > 0"
-      data-testid="openai-local-window-stats"
-      class="space-y-0.5 whitespace-normal text-[9px] text-gray-500 dark:text-gray-400"
-    >
-      <div class="font-medium">{{ t('admin.accounts.openaiQuotaReset.localStats') }}</div>
-      <div v-for="row in localStatsRows" :key="row.label" class="flex flex-wrap items-center gap-1.5 tabular-nums">
-        <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800">{{ row.label }}</span>
-        <span>{{ formatLocalRequests(row.stats) }} req</span>
-        <span>{{ formatLocalTokens(row.stats) }}</span>
-        <span :title="t('usage.accountBilled')">A ${{ formatLocalCost(row.stats.cost) }}</span>
-        <span v-if="row.stats.user_cost != null" :title="t('usage.userBilled')">U ${{ formatLocalCost(row.stats.user_cost) }}</span>
-      </div>
-    </div>
-
-    <div
-      v-if="serverTokenUsage"
-      data-testid="openai-server-token-usage"
-      class="w-full max-w-[390px] space-y-1 whitespace-normal rounded border border-blue-100 bg-blue-50/60 px-1.5 py-1 text-[10px] text-gray-600 dark:border-blue-900/50 dark:bg-blue-950/20 dark:text-gray-300"
-    >
-      <div class="font-medium text-blue-700 dark:text-blue-300">
-        {{ t('admin.accounts.openaiQuotaReset.serverUsage') }}
-      </div>
-      <div class="flex max-w-full flex-col gap-y-0.5 break-all tabular-nums">
-        <span v-if="serverTokenUsage.current_reset_cycle_tokens != null">
-          {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.currentResetCycleTokens') }}<template v-if="serverTokenUsage.current_reset_cycle_window_minutes"> ({{ formatWindowDuration(serverTokenUsage.current_reset_cycle_window_minutes) }})</template>: {{ formatServerCount(serverTokenUsage.current_reset_cycle_tokens) }}<template v-if="serverTokenUsage.current_reset_cycle_approximate"> ({{ t('admin.accounts.openaiQuotaReset.serverUsageFields.approximate') }})</template>
-        </span>
-        <span v-if="serverTokenUsage.summary.lifetime_tokens != null">
-          {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.lifetimeTokens') }}: {{ formatServerCount(serverTokenUsage.summary.lifetime_tokens) }}
-        </span>
-        <span v-if="serverTokenUsage.summary.peak_daily_tokens != null">
-          {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.peakDailyTokens') }}: {{ formatServerCount(serverTokenUsage.summary.peak_daily_tokens) }}
-        </span>
-        <span v-if="serverTokenUsage.summary.longest_running_turn_seconds != null">
-          {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.longestRunningTurnSec') }}: {{ serverTokenUsage.summary.longest_running_turn_seconds }}s
-        </span>
-        <span v-if="serverTokenUsage.summary.current_streak_days != null">
-          {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.currentStreakDays') }}: {{ serverTokenUsage.summary.current_streak_days }}d
-        </span>
-        <span v-if="serverTokenUsage.summary.longest_streak_days != null">
-          {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.longestStreakDays') }}: {{ serverTokenUsage.summary.longest_streak_days }}d
-        </span>
-      </div>
-      <details
-        v-if="serverTokenUsage.daily_usage_buckets?.length"
-        data-testid="openai-server-daily-buckets"
-        class="text-gray-500 dark:text-gray-400"
+      <div
+        v-if="serverTokenUsage"
+        data-testid="openai-server-token-usage"
+        class="space-y-1 rounded border border-blue-100 bg-blue-50/60 px-1.5 py-1 text-gray-600 dark:border-blue-900/50 dark:bg-blue-950/20 dark:text-gray-300"
       >
-        <summary class="cursor-pointer select-none font-medium text-blue-700 hover:underline dark:text-blue-300">
-          {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.dailyBucketsSummary', { count: serverTokenUsage.daily_usage_buckets.length }) }}
-        </summary>
-        <div class="mt-0.5 flex max-w-full flex-col gap-y-0.5 break-all pl-2 tabular-nums">
-          <span v-for="bucket in serverTokenUsage.daily_usage_buckets" :key="bucket.start_date">
-            {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.dailyBucket') }} {{ bucket.start_date }}: {{ formatServerCount(bucket.tokens) }}
+        <div class="font-medium text-blue-700 dark:text-blue-300">
+          {{ t('admin.accounts.openaiQuotaReset.serverUsage') }}
+        </div>
+        <div class="flex flex-col gap-y-0.5 tabular-nums">
+          <span v-if="serverTokenUsage.current_reset_cycle_tokens != null">
+            {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.currentResetCycleTokens') }}<template v-if="serverTokenUsage.current_reset_cycle_window_minutes"> ({{ formatWindowDuration(serverTokenUsage.current_reset_cycle_window_minutes) }})</template>: {{ formatServerCount(serverTokenUsage.current_reset_cycle_tokens) }}<template v-if="serverTokenUsage.current_reset_cycle_approximate"> ({{ t('admin.accounts.openaiQuotaReset.serverUsageFields.approximate') }})</template>
+          </span>
+          <span v-if="serverTokenUsage.summary?.lifetime_tokens != null">
+            {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.lifetimeTokens') }}: {{ formatServerCount(serverTokenUsage.summary.lifetime_tokens) }}
+          </span>
+          <span v-if="serverTokenUsage.summary?.peak_daily_tokens != null">
+            {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.peakDailyTokens') }}: {{ formatServerCount(serverTokenUsage.summary.peak_daily_tokens) }}
+          </span>
+          <span v-if="serverTokenUsage.summary?.longest_running_turn_seconds != null">
+            {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.longestRunningTurnSec') }}: {{ serverTokenUsage.summary.longest_running_turn_seconds }}s
+          </span>
+          <span v-if="serverTokenUsage.summary?.current_streak_days != null">
+            {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.currentStreakDays') }}: {{ serverTokenUsage.summary.current_streak_days }}d
+          </span>
+          <span v-if="serverTokenUsage.summary?.longest_streak_days != null">
+            {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.longestStreakDays') }}: {{ serverTokenUsage.summary.longest_streak_days }}d
           </span>
         </div>
-      </details>
-    </div>
-
-    <OpenAIAutoResetCreditStatus :account="account" />
-
-    <div v-if="primaryResetCreditExpiry" class="space-y-1">
-      <div class="flex flex-wrap items-center gap-1">
-        <span
-          class="inline-flex max-w-full items-center rounded bg-gray-100 px-1.5 py-0.5 text-[10px] leading-4 text-gray-600 tabular-nums dark:bg-dark-800 dark:text-gray-300"
-          :title="t('admin.accounts.openaiQuotaReset.expiresAtFull', { time: formatResetCreditExpiry(primaryResetCreditExpiry, 'full') })"
+        <details
+          v-if="serverTokenUsage.daily_usage_buckets?.length"
+          data-testid="openai-server-daily-buckets"
+          class="text-gray-500 dark:text-gray-400"
         >
-          {{ t('admin.accounts.openaiQuotaReset.expiresAt', { time: formatResetCreditExpiry(primaryResetCreditExpiry, 'short') }) }}
-        </span>
-        <button
-          v-if="hiddenResetCreditCount > 0"
-          type="button"
-          data-testid="reset-credit-expiry-toggle"
-          class="inline-flex items-center rounded-full bg-gray-100 px-1.5 py-0.5 text-[10px] font-medium leading-4 text-gray-600 transition-colors hover:bg-gray-200 dark:bg-dark-800 dark:text-gray-300 dark:hover:bg-dark-700"
-          :aria-expanded="showResetCreditDetails"
-          :aria-label="resetCreditDetailsToggleLabel"
-          :title="resetCreditDetailsTitle"
-          @click="toggleResetCreditDetails"
-        >
-          +{{ hiddenResetCreditCount }}
-        </button>
-      </div>
-
-      <div
-        v-if="showResetCreditDetails && resetCreditExpirations.length > 1"
-        data-testid="reset-credit-expiry-details"
-        class="inline-grid max-w-full gap-0.5 rounded border border-gray-200 bg-white px-1.5 py-1 text-[10px] leading-4 text-gray-600 shadow-sm dark:border-dark-700 dark:bg-dark-900 dark:text-gray-300"
-      >
-        <span class="sr-only">{{ t('admin.accounts.openaiQuotaReset.expirationDetails') }}</span>
-        <span
-          v-for="(expiresAt, index) in resetCreditExpirations"
-          :key="`${expiresAt}-${index}`"
-          class="flex min-w-0 items-center gap-1 tabular-nums"
-          :title="t('admin.accounts.openaiQuotaReset.expiresAtFull', { time: formatResetCreditExpiry(expiresAt, 'full') })"
-        >
-          <span class="h-1 w-1 shrink-0 rounded-full bg-gray-400 dark:bg-dark-500" />
-          <span class="truncate">{{ formatResetCreditExpiry(expiresAt, 'short') }}</span>
-        </span>
+          <summary class="cursor-pointer select-none font-medium text-blue-700 hover:underline dark:text-blue-300">
+            {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.dailyBucketsSummary', { count: serverTokenUsage.daily_usage_buckets.length }) }}
+          </summary>
+          <div class="mt-0.5 flex flex-col gap-y-0.5 pl-2 tabular-nums">
+            <span v-for="bucket in serverTokenUsage.daily_usage_buckets" :key="bucket.start_date">
+              {{ t('admin.accounts.openaiQuotaReset.serverUsageFields.dailyBucket') }} {{ bucket.start_date }}: {{ formatServerCount(bucket.tokens) }}
+            </span>
+          </div>
+        </details>
       </div>
     </div>
 
@@ -231,11 +211,11 @@
     <div
       v-if="error"
       role="alert"
-      class="text-[10px] text-red-600 dark:text-red-400"
+      class="break-words text-red-600 dark:text-red-400"
       :title="error"
     >
       <span v-if="quotaRefreshFailed">{{ t(rateLimitWindows.length > 0 ? 'admin.accounts.usageWindow.quotaRefreshFailedCached' : 'admin.accounts.usageWindow.quotaRefreshFailedUnknown') }}</span>
-      {{ truncatedError }}
+      {{ detailsOpen ? error : truncatedError }}
     </div>
     <div
       v-else-if="resetWarning"
@@ -251,9 +231,19 @@
     </div>
 
     <ConfirmDialog
+      v-if="showAutoConfirm"
+      :show="showAutoConfirm"
+      :title="t('admin.accounts.autoResetCredit.title')"
+      :message="t('admin.accounts.autoResetCredit.confirmEnable', { name: account.name, conditions: autoConditions })"
+      danger
+      @confirm="confirmAuto"
+      @cancel="showAutoConfirm = false"
+    />
+    <ConfirmDialog
+      v-if="showResetConfirm"
       :show="showResetConfirm"
       :title="t('admin.accounts.openaiQuotaReset.confirmTitle')"
-      :message="t('admin.accounts.openaiQuotaReset.confirmMessage', { count: availableResetCount })"
+      :message="t('admin.accounts.openaiQuotaReset.confirmMessage', { name: account.name, count: availableResetCount })"
       :confirm-text="t('admin.accounts.openaiQuotaReset.reset')"
       :cancel-text="t('common.cancel')"
       danger
@@ -265,7 +255,9 @@
 
 <script setup lang="ts">
 import OpenAIAutoResetCreditStatus from './OpenAIAutoResetCreditStatus.vue'
-import { ref, computed, watch, useSlots, onBeforeUnmount } from 'vue'
+import AccountUsageProbeSection from './AccountUsageProbeSection.vue'
+import AccountUsageWindowPanel from './AccountUsageWindowPanel.vue'
+import { ref, computed, watch, useId, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Account, WindowStats } from '@/types'
 import {
@@ -283,8 +275,10 @@ import ConfirmDialog from '@/common/widgets/feedback/ConfirmDialog.vue'
 import { formatCompactNumber, formatDateTime } from '@/core/utils/format'
 import UsageProgressBar from './UsageProgressBar.vue'
 import OpenAICreditsBadge from './OpenAICreditsBadge.vue'
-import { estimateWeeklyWindowTotalCost } from '@/features/admin-accounts/presentation/usageWindowCostEstimate'
 import { useOpenAIUsagePush } from '../composables/useOpenAIUsagePush'
+import { useAutoResetCreditSwitch } from '../composables/useAutoResetCreditSwitch'
+import { selectMainRateLimitWindows } from './usageWindowDisplay'
+import type { RateLimitColor, RateLimitDisplayWindow } from './usageWindowDisplay'
 
 // Account rows are replaced by the admin auto-refresh list. Keep the last
 // explicit App Server result outside the row component so a reactive row
@@ -293,6 +287,7 @@ const openAIQuotaSnapshotCache = new Map<number, OpenAIQuotaUsage>()
 
 const props = withDefaults(defineProps<{
   account: Account
+  now?: number
   localWindowStats?: {
     five_hour?: WindowStats | null
     seven_day?: WindowStats | null
@@ -311,63 +306,78 @@ const emit = defineEmits<{
 }>()
 
 const { t } = useI18n()
-const slots = useSlots()
-const hasPreActions = computed(() => Boolean(slots['pre-actions']))
+const detailsId = useId()
+const detailsOpen = ref(false)
+const {
+  autoEnabled, autoLabel, autoConditions, autoError, showAutoConfirm, savingAuto, toggleAuto, confirmAuto,
+} = useAutoResetCreditSwitch(() => props.account, next => emit('account-updated', next))
+const queryTitle = computed(() => autoEnabled.value
+  ? t('admin.accounts.autoResetCredit.queryHint', { conditions: autoConditions.value })
+  : t('admin.accounts.usageWindow.activeQueryOpenAI'))
+const autoNeedsAttention = computed(() => {
+  const state = props.account.extra?.codex_auto_reset_credit_state
+  return autoEnabled.value && (state?.status === 'failed' || state?.status === 'no_credit' || !!state?.error_code)
+})
 
 // Visible only for OpenAI OAuth accounts.
 const visible = computed(() => props.account.platform === 'openai' && props.account.type === 'oauth')
 
 const loading = ref(false)
 const resetting = ref(false)
+const busy = computed(() => loading.value || resetting.value || savingAuto.value)
 const error = ref<string | null>(null)
 const quotaRefreshFailed = ref(false)
+const resetCheckedAt = ref(0)
+const resetClock = computed(() => Math.max(props.now ?? Date.now(), resetCheckedAt.value))
+let awaitingCreditRefresh = false
 let quotaQueryVersion = 0
 onBeforeUnmount(() => { quotaQueryVersion++ })
-watch(() => props.account.id, () => { quotaQueryVersion++ })
+watch(() => props.account.id, () => {
+  quotaQueryVersion++
+  detailsOpen.value = false
+  loading.value = false
+  resetting.value = false
+  resetCheckedAt.value = 0
+  awaitingCreditRefresh = false
+  showResetConfirm.value = false
+})
 const data = ref<OpenAIQuotaUsage | null>(null)
-const cachedData = ref<OpenAIQuotaUsage | null>(null)
 const resetMessage = ref<string | null>(null)
 const resetWarning = ref<string | null>(null)
 const showResetConfirm = ref(false)
-const showResetCreditDetails = ref(false)
 
 const { transport: liveTransport } = useOpenAIUsagePush(
   () => props.account,
   () => props.liveEnabled !== false,
-  (quota) => {
-    const next = {
-      ...quota,
-      server_token_usage: quota.server_token_usage ?? data.value?.server_token_usage,
-      source: 'active' as const
-    }
-    openAIQuotaSnapshotCache.set(props.account.id, next)
-    data.value = next
-    cachedData.value = next
-    emit('quota-updated', next)
-  }
+  applyLiveQuota
 )
 
 const displayedLiveTransport = computed(() => props.liveTransport ?? liveTransport.value)
+const liveLabel = computed(() => displayedLiveTransport.value === 'websocket'
+  ? t('admin.accounts.upstreamUsage.live')
+  : t('admin.accounts.upstreamUsage.connecting'))
 
-const applyLiveQuota = (quota: OpenAIQuotaUsage | null | undefined) => {
-  if (!quota) return
+function applyLiveQuota(quota: OpenAIQuotaUsage | null | undefined) {
+  if (!quota || quota.fetched_at < (data.value?.fetched_at ?? 0)) return
+  if (quota.rate_limit_reset_credits) awaitingCreditRefresh = false
   const next = {
     ...quota,
+    // 只推送额度条时不要抹掉已知卡数；显式 null 则表示未知。
+    rate_limit_reset_credits: quota.rate_limit_reset_credits === undefined
+      ? data.value?.rate_limit_reset_credits
+      : quota.rate_limit_reset_credits,
     server_token_usage: quota.server_token_usage ?? data.value?.server_token_usage,
     source: 'active' as const
   }
   openAIQuotaSnapshotCache.set(props.account.id, next)
   data.value = next
-  cachedData.value = next
   error.value = null
   quotaRefreshFailed.value = false
   emit('quota-updated', next)
 }
 
-watch(() => props.liveQuotaResult, applyLiveQuota, { immediate: true })
-
 const quotaNumber = (value: unknown): number | null => {
-  if (value == null || (typeof value === 'string' && value.trim() === '')) return null
+  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null
   const parsed = typeof value === 'number' ? value : Number(value)
   return Number.isFinite(parsed) ? parsed : null
 }
@@ -379,6 +389,7 @@ const quotaResetUnixSeconds = (value: unknown): number | undefined => {
 }
 
 const readCachedResetCredits = (account: Account): OpenAIQuotaUsage | null => {
+  if (awaitingCreditRefresh) return null
   const cached = account.extra?.codex_reset_credit_snapshot
   if (!cached || typeof cached !== 'object' || Array.isArray(cached)) return null
 
@@ -386,9 +397,9 @@ const readCachedResetCredits = (account: Account): OpenAIQuotaUsage | null => {
     available_count?: unknown
     credits?: unknown
   }
-  if (typeof count !== 'number' || !Number.isFinite(count)) return null
+  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return null
 
-  const now = Date.now()
+  const now = resetClock.value
   const credits: { expires_at?: string }[] = []
   if (Array.isArray(rawCredits)) {
     for (const credit of rawCredits) {
@@ -396,12 +407,12 @@ const readCachedResetCredits = (account: Account): OpenAIQuotaUsage | null => {
       const expiresAt = (credit as { expires_at?: unknown }).expires_at
       if (typeof expiresAt !== 'string' || expiresAt.trim() === '') continue
       const expiryTime = new Date(expiresAt).getTime()
-      if (!Number.isNaN(expiryTime) && expiryTime <= now) continue
+      if (!Number.isFinite(expiryTime) || expiryTime <= now) continue
       credits.push({ expires_at: expiresAt })
     }
   }
 
-  const availableCount = Math.min(Math.max(Math.trunc(count), 0), credits.length)
+  const availableCount = Math.min(count, credits.length)
   if (count > 0 && availableCount <= 0) return null
   return {
     fetched_at: 0,
@@ -428,7 +439,7 @@ const readPersistedQuotaSnapshot = (account: Account): OpenAIQuotaUsage | null =
 
   const fetchedAt = Number(snapshot.fetched_at ?? snapshot.fetchedAt ?? 0)
   return {
-    source: 'active',
+    // 持久化的是额度桶，不是积分查询结果。积分使用独立的 codex_credits_snapshot。
     fetched_at: Number.isFinite(fetchedAt) ? fetchedAt : 0,
     rate_limits_by_limit_id: hasBuckets
       ? rateLimits as OpenAIQuotaUsage['rate_limits_by_limit_id']
@@ -477,62 +488,59 @@ const readPassiveQuotaSnapshot = (account: Account): OpenAIQuotaUsage | null => 
 }
 
 const quotaDataForAccount = (account: Account): OpenAIQuotaUsage | null => {
-  const snapshot = cachedQuotaSnapshot(account) ?? readPersistedQuotaSnapshot(account) ?? readPassiveQuotaSnapshot(account)
+  const cached = cachedQuotaSnapshot(account)
+  const snapshot = cached ?? readPersistedQuotaSnapshot(account) ?? readPassiveQuotaSnapshot(account)
   const credits = readCachedResetCredits(account)
   if (!snapshot) return credits
   return {
     ...snapshot,
-    rate_limit_reset_credits: credits?.rate_limit_reset_credits
+    rate_limit_reset_credits: credits?.rate_limit_reset_credits ?? cached?.rate_limit_reset_credits
   }
 }
 
-const initialQuotaData = quotaDataForAccount(props.account)
-cachedData.value = initialQuotaData
-data.value = initialQuotaData
+data.value = quotaDataForAccount(props.account)
 
 // 影子账号的额度查询会 resolve 到母账号,但影子本身不支持重置(后端返回 409);
 // 重置必须在母账号上进行。前端据此禁用影子的重置入口(外审 F6)。
 const isShadow = computed(() => props.account.parent_account_id != null)
 
-const availableResetCount = computed(() => data.value?.rate_limit_reset_credits?.available_count ?? 0)
-const isPassiveQuotaData = computed(() => data.value?.source === 'passive')
+const quotaSource = computed(() => data.value?.source === 'passive'
+  ? t('admin.accounts.usageWindow.passiveSampled')
+  : t('admin.accounts.openaiQuotaReset.upstream'))
 const quotaObservedAt = computed(() => {
   const seconds = data.value?.fetched_at
   if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return null
   const observedAt = new Date(seconds * 1000)
   return Number.isNaN(observedAt.getTime()) ? null : observedAt.toISOString()
 })
-const resetCreditExpirations = computed(() =>
-  ((data.value ?? cachedData.value)?.rate_limit_reset_credits?.credits ?? [])
-    .map((credit) => credit.expires_at?.trim() ?? '')
-    .filter((expiresAt) => expiresAt.length > 0)
-    .sort(compareResetCreditExpiry)
-)
-const primaryResetCreditExpiry = computed(() => resetCreditExpirations.value[0] ?? '')
-const hiddenResetCreditCount = computed(() => Math.max(resetCreditExpirations.value.length - 1, 0))
-const canReset = computed(() => availableResetCount.value > 0 && !isShadow.value)
-
-type RateLimitColor = 'indigo' | 'emerald' | 'purple' | 'amber'
-
-interface RateLimitDisplayWindow {
-  key: string
-  label: string
-  usedPercent: number
-  windowDurationMins: number
-  resetsAt: string | null
-  color: RateLimitColor
-  windowStats?: WindowStats | null
-  showDurationDetails?: boolean
-  rawDetails?: string
+// 只有卡片快照本身能证明数量；额度条、积分和本地统计都不等于 0 张卡。
+const resetCreditExpirations = computed(() => {
+  const entries = data.value?.rate_limit_reset_credits?.credits ?? []
+  return entries.flatMap(credit => {
+    const expiry = typeof credit?.expires_at === 'string' ? credit.expires_at.trim() : ''
+    return expiry ? [expiry] : []
+  }).sort(compareResetCreditExpiry)
+})
+const resetCountAt = (now: number) => {
+  const count = data.value?.rate_limit_reset_credits?.available_count
+  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0) return null
+  // 实时查询可能只带数量，没有逐卡日期。只扣除明确已经到期的卡。
+  const expired = resetCreditExpirations.value.filter(date => getResetCreditExpiryTime(date) <= now).length
+  return Math.max(count - expired, 0)
 }
-
-const finiteNumber = (value: unknown): number | null => {
-  const number = typeof value === 'number' ? value : Number(value)
-  return Number.isFinite(number) ? number : null
-}
+const availableResetCount = computed(() => resetCountAt(resetClock.value))
+const expiringSoon = computed(() => {
+  if (!availableResetCount.value) return null
+  const now = resetClock.value
+  return resetCreditExpirations.value.find(date => {
+    const remaining = getResetCreditExpiryTime(date) - now
+    return remaining > 0 && remaining <= 86_400_000
+  })
+})
+const canReset = computed(() => (availableResetCount.value ?? 0) > 0 && !isShadow.value)
 
 const unixSecondsToISO = (value: unknown): string | null => {
-  const number = finiteNumber(value)
+  const number = quotaNumber(value)
   if (number == null || number <= 0) return null
   // App Server documents Unix seconds; accepting milliseconds costs nothing
   // and makes the display tolerant of a few proxy implementations.
@@ -546,10 +554,6 @@ const formatWindowDuration = (minutes: number): string => {
   if (minutes >= 1440 && minutes % 1440 === 0) return `${minutes / 1440}d`
   if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60}h`
   return `${minutes}m`
-}
-
-const formatWindowDurationDetails = (minutes: number): string => {
-  return formatWindowDuration(minutes)
 }
 
 const formatRateLimitWindowLabel = (
@@ -569,22 +573,6 @@ const formatRateLimitWindowLabel = (
 }
 
 const formatServerCount = (value: number): string => formatCompactNumber(value)
-
-const formatLocalRequests = (stats: WindowStats): string => formatCompactNumber(stats.requests, { allowBillions: false })
-const formatLocalTokens = (stats: WindowStats): string => formatCompactNumber(stats.tokens)
-const formatLocalCost = (value: number): string => value.toFixed(2)
-
-const localStatsForWindow = (windowDurationMins: number): WindowStats | null => {
-  // Local usage-log windows are specifically 5h/7d. Do not attach a 5h
-  // counter to a future short bucket such as the documented 15m window.
-  if (windowDurationMins >= 240 && windowDurationMins <= 360) {
-    return props.localWindowStats?.five_hour ?? null
-  }
-  if (windowDurationMins >= 10080) {
-    return props.localWindowStats?.seven_day ?? null
-  }
-  return null
-}
 
 const formatRawValue = (value: unknown): string => {
   if (typeof value === 'string') return value
@@ -630,7 +618,6 @@ const rateLimitWindows = computed<RateLimitDisplayWindow[]>(() => {
       : { limit_id: key, raw_value: rawBucket } as OpenAIAppServerRateLimitBucket
     const limitID = String(bucket.limit_id ?? bucket.limitId ?? key).trim() || key
     const limitName = String(bucket.limit_name ?? bucket.limitName ?? limitID).trim() || limitID
-    const isKnownCodexBucket = limitID.toLowerCase() === 'codex' || limitName.toLowerCase() === 'codex'
     const bucketWindows: Array<{
       kind: 'primary' | 'secondary'
       usedPercent: unknown
@@ -673,8 +660,8 @@ const rateLimitWindows = computed<RateLimitDisplayWindow[]>(() => {
     }
 
     bucketWindows.forEach((window, windowIndex) => {
-      const usedPercent = finiteNumber(window.usedPercent)
-      const rawWindowDurationMins = finiteNumber(window.windowDurationMins)
+      const usedPercent = quotaNumber(window.usedPercent)
+      const rawWindowDurationMins = quotaNumber(window.windowDurationMins)
       const windowDurationMins = rawWindowDurationMins == null
         ? 0
         : Math.max(0, Math.round(rawWindowDurationMins))
@@ -685,9 +672,7 @@ const rateLimitWindows = computed<RateLimitDisplayWindow[]>(() => {
         usedPercent,
         windowDurationMins,
         resetsAt: unixSecondsToISO(window.resetsAt),
-        color: colors[(bucketIndex + windowIndex) % colors.length],
-        windowStats: localStatsForWindow(windowDurationMins),
-        showDurationDetails: !isKnownCodexBucket
+        color: colors[(bucketIndex + windowIndex) % colors.length]
       })
     })
 
@@ -719,9 +704,9 @@ const rateLimitWindows = computed<RateLimitDisplayWindow[]>(() => {
       ).trim() || 'codex'
       legacyWindows.forEach(({ kind, window }, index) => {
         if (!window) return
-        const usedPercent = finiteNumber(window.used_percent ?? window.usedPercent)
+        const usedPercent = quotaNumber(window.used_percent ?? window.usedPercent)
         const durationMinutes = window.window_duration_mins ?? window.windowDurationMins
-        const rawDuration = finiteNumber(
+        const rawDuration = quotaNumber(
           window.limit_window_seconds ?? (durationMinutes != null ? durationMinutes * 60 : null)
         )
         const windowDurationMins = rawDuration == null ? 0 : Math.max(0, Math.round(rawDuration / 60))
@@ -736,36 +721,27 @@ const rateLimitWindows = computed<RateLimitDisplayWindow[]>(() => {
           usedPercent,
           windowDurationMins,
           resetsAt: unixSecondsToISO(window.reset_at ?? window.resets_at ?? window.resetsAt),
-          color: colors[index % colors.length],
-          windowStats: localStatsForWindow(windowDurationMins),
-          showDurationDetails: false
+          color: colors[index % colors.length]
         })
       })
     }
   }
+  for (const window of windows) {
+    if (window.label === '5h') window.color = 'indigo'
+    if (window.label === '7d') window.color = 'emerald'
+  }
   return windows
 })
 
-const localStatsRows = computed(() => {
-  const candidates = [
-    { label: '5h', stats: props.localWindowStats?.five_hour ?? null },
-    { label: '7d', stats: props.localWindowStats?.seven_day ?? null }
-  ]
-  const consumed = new Set(
-    rateLimitWindows.value
-      .map((window) => window.windowStats)
-      .filter((stats): stats is WindowStats => stats != null)
-  )
-  return candidates.filter((row): row is { label: string; stats: WindowStats } =>
-    row.stats != null && !consumed.has(row.stats)
-  )
-})
+// primary / secondary 不代表固定时长。优先真实 Codex 窗口，其他桶及原始字段保留在详情。
+const mainWindows = computed(() => selectMainRateLimitWindows(rateLimitWindows.value))
+const extraWindows = computed(() => rateLimitWindows.value.filter(w => !mainWindows.value.includes(w)))
 
 const formatRateLimitResetTitle = (resetsAt: string | null): string => {
-  if (!resetsAt) return t('admin.accounts.openaiQuotaReset.expiresAt', { time: '-' })
+  if (!resetsAt) return t('admin.accounts.openaiQuotaReset.resetAt', { time: '—' })
   const date = new Date(resetsAt)
   if (Number.isNaN(date.getTime())) return resetsAt
-  return t('admin.accounts.openaiQuotaReset.expiresAtFull', {
+  return t('admin.accounts.openaiQuotaReset.resetAt', {
     time: new Intl.DateTimeFormat(undefined, {
       year: 'numeric',
       month: '2-digit',
@@ -776,30 +752,15 @@ const formatRateLimitResetTitle = (resetsAt: string | null): string => {
   })
 }
 
-const resetCreditDetailsTitle = computed(() =>
-  resetCreditExpirations.value
-    .map((expiresAt) => formatResetCreditExpiry(expiresAt, 'full'))
-    .join('\n')
-)
-
-const resetCreditDetailsToggleLabel = computed(() => {
-  if (showResetCreditDetails.value) {
-    return t('admin.accounts.openaiQuotaReset.collapseExpirations')
-  }
-  return t('admin.accounts.openaiQuotaReset.expandExpirations', { count: hiddenResetCreditCount.value })
-})
-
 const resetButtonTitle = computed(() => {
   if (isShadow.value) return t('admin.accounts.openaiQuotaReset.resetTooltipShadow')
-  if (!data.value) return t('admin.accounts.openaiQuotaReset.resetTooltipNeedQuery')
+  if (availableResetCount.value == null) return t('admin.accounts.openaiQuotaReset.resetTooltipNeedQuery')
   if (!canReset.value) return t('admin.accounts.openaiQuotaReset.resetTooltipNoCredits')
   return t('admin.accounts.openaiQuotaReset.resetTooltipReady')
 })
 
-// "次数" button doubles as the upstream-query trigger and the count display.
-// Tooltip differs between "click to load" (no data yet) and "click to refresh".
 const countButtonTitle = computed(() => {
-  if (!data.value) return t('admin.accounts.openaiQuotaReset.countTooltipLoad')
+  if (availableResetCount.value == null) return t('admin.accounts.openaiQuotaReset.countTooltipLoad')
   return t('admin.accounts.openaiQuotaReset.countTooltipRefresh')
 })
 
@@ -856,13 +817,8 @@ const extractErrorMessage = (e: unknown): string => {
   )
 }
 
-const toggleResetCreditDetails = () => {
-  if (hiddenResetCreditCount.value <= 0) return
-  showResetCreditDetails.value = !showResetCreditDetails.value
-}
-
 const handleQuery = async () => {
-  if (loading.value) return
+  if (busy.value) return
   const request = ++quotaQueryVersion
   const accountID = props.account.id
   loading.value = true
@@ -870,7 +826,6 @@ const handleQuery = async () => {
   quotaRefreshFailed.value = false
   resetMessage.value = null
   resetWarning.value = null
-  showResetCreditDetails.value = false
   try {
     // Start both reads together. The primary 查询 action therefore refreshes
     // local counters and the authoritative App Server snapshot as one gesture.
@@ -880,15 +835,14 @@ const handleQuery = async () => {
     await localPromise
     if (request !== quotaQueryVersion || props.account.id !== accountID) return
     const activeResult = { ...result, source: 'active' as const }
+    if (result.rate_limit_reset_credits) awaitingCreditRefresh = false
     openAIQuotaSnapshotCache.set(accountID, activeResult)
     data.value = activeResult
     emit('quota-updated', activeResult)
     if (result.account_auto_enabled && result.account) {
       emit('account-updated', result.account)
     }
-    if (result.cache_persisted) {
-      cachedData.value = activeResult
-    } else {
+    if (!result.cache_persisted) {
       resetWarning.value = t('admin.accounts.openaiQuotaReset.refreshCachePersistFailed')
     }
   } catch (e) {
@@ -903,15 +857,14 @@ const handleQuery = async () => {
 
 const clearQuotaSnapshot = () => {
   openAIQuotaSnapshotCache.delete(props.account.id)
-  const fallback = quotaDataForAccount(props.account)
-  cachedData.value = fallback
-  data.value = fallback
+  data.value = quotaDataForAccount(props.account)
 }
 
 defineExpose({ query: handleQuery, clear: clearQuotaSnapshot })
 
 const openResetConfirm = () => {
-  if (resetting.value || loading.value) return
+  if (busy.value) return
+  resetCheckedAt.value = Date.now()
   if (!canReset.value) {
     error.value = t('admin.accounts.openaiQuotaReset.noCreditsAvailable')
     return
@@ -920,29 +873,34 @@ const openResetConfirm = () => {
 }
 
 const confirmReset = async () => {
+  if (!showResetConfirm.value || busy.value) return
   showResetConfirm.value = false
-  if (resetting.value) return
+  // 共享时钟按分钟跳动，确认时按实际时间复核，并同步按钮和卡数。
+  resetCheckedAt.value = Date.now()
   if (!canReset.value) {
     error.value = t('admin.accounts.openaiQuotaReset.noCreditsAvailable')
     return
   }
   resetting.value = true
+  const accountID = props.account.id
+  const request = ++quotaQueryVersion
   error.value = null
   quotaRefreshFailed.value = false
   resetMessage.value = null
   resetWarning.value = null
   try {
-    const result: OpenAIQuotaResetResult = await resetOpenAIQuota(props.account.id)
-    showResetCreditDetails.value = false
+    const result: OpenAIQuotaResetResult = await resetOpenAIQuota(accountID)
+    if (request !== quotaQueryVersion || props.account.id !== accountID) return
+    // 用卡已成功但快照回读失败时，不能再把用卡前的列表缓存当作可用余额。
+    awaitingCreditRefresh = !result.cache_refreshed || !result.quota?.rate_limit_reset_credits
     if (result.cache_refreshed && result.quota) {
-      openAIQuotaSnapshotCache.set(props.account.id, result.quota)
-      data.value = result.quota
-      cachedData.value = result.quota
-      emit('quota-updated', result.quota)
+      const quota = { ...result.quota, source: 'active' as const }
+      openAIQuotaSnapshotCache.set(props.account.id, quota)
+      data.value = quota
+      emit('quota-updated', quota)
     } else {
       openAIQuotaSnapshotCache.delete(props.account.id)
       data.value = null
-      cachedData.value = null
       emit('quota-updated', { fetched_at: 0 })
     }
     if (result.account) emit('account-updated', result.account)
@@ -959,62 +917,64 @@ const confirmReset = async () => {
       })
     }
   } catch (e) {
-    error.value = extractErrorMessage(e)
+    if (request === quotaQueryVersion) error.value = extractErrorMessage(e)
   } finally {
-    resetting.value = false
+    if (request === quotaQueryVersion) resetting.value = false
   }
 }
 
 watch(
-  () => [
-    props.account.id,
-    props.account.extra?.codex_reset_credit_snapshot,
-    props.account.extra?.codex_rate_limit_snapshot,
-    props.account.extra?.codex_usage_updated_at,
-    props.account.extra?.codex_5h_used_percent,
-    props.account.extra?.codex_5h_window_minutes,
-    props.account.extra?.codex_5h_reset_at,
-    props.account.extra?.codex_7d_used_percent,
-    props.account.extra?.codex_7d_window_minutes,
-    props.account.extra?.codex_7d_reset_at
-  ] as const,
-  () => {
-    // Account row may be reused across paginated lists; reset local state.
-    const fallback = quotaDataForAccount(props.account)
-    cachedData.value = fallback
-    data.value = fallback
+  [
+    () => props.account.id,
+    // 卡片快照没有采样时间，列表刷新时按内容区分旧副本和实际变化。
+    () => JSON.stringify(props.account.extra?.codex_reset_credit_snapshot),
+    () => props.account.extra?.codex_rate_limit_snapshot,
+    () => props.account.extra?.codex_usage_updated_at,
+    () => props.account.extra?.codex_5h_used_percent,
+    () => props.account.extra?.codex_5h_window_minutes,
+    () => props.account.extra?.codex_5h_reset_at,
+    () => props.account.extra?.codex_7d_used_percent,
+    () => props.account.extra?.codex_7d_window_minutes,
+    () => props.account.extra?.codex_7d_reset_at
+  ],
+  ([id, credits], [previousId, previousCredits]) => {
+    const next = quotaDataForAccount(props.account)
+    if (id === previousId && credits === previousCredits && next) {
+      next.rate_limit_reset_credits = data.value?.rate_limit_reset_credits
+    }
+    data.value = next
+    if (id === previousId) return
     error.value = null
-  quotaRefreshFailed.value = false
+    quotaRefreshFailed.value = false
     resetMessage.value = null
     resetWarning.value = null
-    loading.value = false
-    resetting.value = false
-    showResetConfirm.value = false
-    showResetCreditDetails.value = false
   }
 )
 
 watch(
   () => props.externalQuotaResult,
   (result) => {
-    if (!result) return
+    if (!result || result.fetched_at < (data.value?.fetched_at ?? 0)) return
+    if (result.rate_limit_reset_credits) awaitingCreditRefresh = false
     const activeResult = { ...result, source: 'active' as const }
     openAIQuotaSnapshotCache.set(props.account.id, activeResult)
     data.value = activeResult
-    cachedData.value = activeResult
     error.value = null
-  quotaRefreshFailed.value = false
+    quotaRefreshFailed.value = false
     emit('quota-updated', activeResult)
   },
   { immediate: true }
 )
 
-watch(
-  resetCreditExpirations,
-  () => {
-    if (hiddenResetCreditCount.value <= 0) {
-      showResetCreditDetails.value = false
-    }
-  }
-)
+// 首屏已有推送时，在持久化快照和批量结果之后应用，避免被初始化覆盖。
+watch(() => props.liveQuotaResult, applyLiveQuota, { immediate: true })
 </script>
+
+<style scoped>
+.quota-line {
+  @apply flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5;
+}
+.quota-line > :first-child {
+  @apply text-gray-500 dark:text-gray-400;
+}
+</style>

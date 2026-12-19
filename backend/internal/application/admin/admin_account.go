@@ -381,7 +381,20 @@ func duplicateAccountExtra(value map[string]any) (map[string]any, error) {
 	for key := range duplicateAccountDiscardedExtraKeys {
 		delete(cloned, key)
 	}
+	stripQualityProbeState(cloned)
 	return cloned, nil
+}
+
+// 调度归属及探针结果只能由后端写入，复制账号时也不继承旧账号的连续计数。
+func stripQualityProbeState(extra map[string]any) {
+	for key := range extra {
+		if strings.HasPrefix(key, "account_quality_") {
+			delete(extra, key)
+		}
+	}
+	delete(extra, domain.AccountAutoEnableSourceExtraKey)
+	delete(extra, domain.AccountAutoEnableAtExtraKey)
+	delete(extra, domain.AccountSchedulingDisabledReasonExtraKey)
 }
 
 func canDuplicateAccountType(accountType string) bool {
@@ -696,6 +709,7 @@ func BuildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 		}
 	}
 	// Probe/session state is system-managed. New accounts always start with automatic refresh disabled.
+	stripQualityProbeState(accountExtra)
 	delete(accountExtra, domain.UpstreamBillingProbeEnabledExtraKey)
 	delete(accountExtra, domain.UpstreamBillingRateSyncEnabledExtraKey)
 	delete(accountExtra, appaccounts.UpstreamBillingGroupSyncEnabledExtraKey)
@@ -1041,6 +1055,12 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		delete(normalizedExtra, appsettings.OllamaCloudUsageSessionExtraKey)
 		delete(normalizedExtra, appsettings.OllamaCloudUsageAutoRefreshExtraKey)
 		delete(normalizedExtra, appsettings.OllamaCloudUsageSnapshotExtraKey)
+		stripQualityProbeState(normalizedExtra)
+		for key, value := range account.Extra {
+			if strings.HasPrefix(key, "account_quality_") {
+				normalizedExtra[key] = value
+			}
+		}
 		// 保留配额用量和专用服务受管字段，防止普通账号编辑意外覆盖。
 		for _, key := range []string{
 			domain.OpenAIAutoResetCreditStateExtraKey,
@@ -1363,9 +1383,7 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	delete(updates, appsettings.OllamaCloudUsageSessionExtraKey)
 	delete(updates, appsettings.OllamaCloudUsageAutoRefreshExtraKey)
 	delete(updates, appsettings.OllamaCloudUsageSnapshotExtraKey)
-	delete(updates, domain.AccountSchedulingDisabledReasonExtraKey)
-	delete(updates, domain.AccountAutoEnableSourceExtraKey)
-	delete(updates, domain.AccountAutoEnableAtExtraKey)
+	stripQualityProbeState(updates)
 	if len(updates) == 0 {
 		return nil
 	}
@@ -1433,9 +1451,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *gatewa
 	delete(input.Extra, appsettings.OllamaCloudUsageSessionExtraKey)
 	delete(input.Extra, appsettings.OllamaCloudUsageAutoRefreshExtraKey)
 	delete(input.Extra, appsettings.OllamaCloudUsageSnapshotExtraKey)
-	delete(input.Extra, domain.AccountSchedulingDisabledReasonExtraKey)
-	delete(input.Extra, domain.AccountAutoEnableSourceExtraKey)
-	delete(input.Extra, domain.AccountAutoEnableAtExtraKey)
+	stripQualityProbeState(input.Extra)
 	// BPS is only writable through the typed field after target validation.
 	delete(input.Extra, domain.ExcelBPSEnabledExtraKey)
 	delete(input.Extra, "openai_excel_bps")

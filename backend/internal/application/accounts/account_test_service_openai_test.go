@@ -153,6 +153,7 @@ func TestAccountTestService_OpenAISuccessPersistsSnapshotFromHeaders(t *testing.
 	require.NoError(t, err)
 	require.Len(t, upstream.requests, 1)
 	require.Equal(t, accounttransport.HTTPUpstreamProfileOpenAI, accounttransport.HTTPUpstreamProfileFromContext(upstream.requests[0].Context()))
+	require.False(t, gjson.GetBytes(upstream.bodies[0], "reasoning").Exists())
 	require.NotEmpty(t, repo.updatedExtra)
 	require.Equal(t, 42.0, repo.updatedExtra["codex_5h_used_percent"])
 	require.Equal(t, 88.0, repo.updatedExtra["codex_7d_used_percent"])
@@ -188,7 +189,233 @@ data: {"type":"response.completed","response":{"usage":{"output_tokens_details":
 	require.Equal(t, "captured-state", result.TurnState)
 	require.Len(t, upstream.requests, 1)
 	require.Equal(t, "injected-state", upstream.requests[0].Header.Get(gatewayprotocol.OpenAICodexTurnStateHeader))
+	require.Equal(t, "high", gjson.GetBytes(upstream.bodies[0], "reasoning.effort").String())
 	require.Equal(t, strings.TrimSpace(gatewaycore.DefaultCodexSynthInstructions("gpt-5.4")), strings.TrimSpace(gjson.GetBytes(upstream.bodies[0], "instructions").String()))
+}
+
+func TestQualityProbeDefaultEffortPreservesUsageWithoutChangingScheduledTests(t *testing.T) {
+	const stream = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"21\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens_details\":{\"reasoning_tokens\":123}}}}\n\n"
+	account := &domain.Account{
+		ID: 91, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "test-token"},
+	}
+	repo := &openAIAccountTestRepo{MockAccountRepoForGemini: testutil.MockAccountRepoForGemini{AccountsByID: map[int64]*domain.Account{account.ID: account}}}
+	upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(http.StatusOK, stream), newJSONResponse(http.StatusOK, stream)}}
+	svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream}
+	ctx := context.Background()
+	result, err := svc.RunQualityTestBackground(ctx, account.ID, "gpt-5.4", "probe question", "default")
+	require.NoError(t, err)
+	require.Equal(t, "success", result.Status)
+	require.NotNil(t, result.ReasoningTokens)
+	require.Equal(t, int64(123), *result.ReasoningTokens)
+	scheduled, err := svc.RunTestBackground(ctx, account.ID, "gpt-5.4")
+	require.NoError(t, err)
+	require.Equal(t, "success", scheduled.Status)
+	require.Len(t, upstream.bodies, 2)
+	for _, body := range upstream.bodies {
+		require.False(t, gjson.GetBytes(body, "reasoning").Exists())
+		require.False(t, gjson.GetBytes(body, "reasoning_effort").Exists())
+	}
+	require.Contains(t, string(upstream.bodies[0]), "probe question")
+	require.NotContains(t, string(upstream.bodies[1]), "probe question")
+}
+
+func TestQualityProbeEffortOnMappedModel(t *testing.T) {
+	const responses = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"21\"}\n\ndata: {\"type\":\"response.completed\"}\n\n"
+	const chat = "data: {\"choices\":[{\"delta\":{\"content\":\"21\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+	const gemini = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"21\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+	const level = "generationConfig.thinkingConfig.thinkingLevel"
+	const budget = "generationConfig.thinkingConfig.thinkingBudget"
+	for _, tc := range []struct {
+		platform, target, stream, effort, path, want string
+	}{
+		{domain.PlatformOpenAI, "gpt-5.4", responses, "default", "", ""},
+		{domain.PlatformOpenAI, "gpt-5.4", chat, "default", "", ""},
+		{domain.PlatformOpenAI, "gpt-5.4", responses, "max", "reasoning.effort", "xhigh"},
+		{domain.PlatformOpenAI, "gpt-5.4", responses, "minimal", "reasoning.effort", "none"},
+		{domain.PlatformOpenAI, "gpt-6-astra", responses, "minimal", "reasoning.effort", "low"},
+		{domain.PlatformOpenAI, "gpt-6.1-terra", responses, "minimal", "reasoning.effort", "none"},
+		{domain.PlatformOpenAI, "custom-text", chat, "xhigh", "reasoning_effort", "xhigh"},
+		{domain.PlatformOpenAI, "gpt-4o", chat, "high", "", ""},
+		{domain.PlatformGemini, "gemini-3-flash", gemini, "default", "", ""},
+		{domain.PlatformGemini, "gemini-3-flash", gemini, "medium", level, "medium"},
+		{domain.PlatformGemini, "gemini-3-pro", gemini, "xhigh", level, "high"},
+		{domain.PlatformGemini, "gemini-2.5-flash", gemini, "minimal", budget, "0"},
+		{domain.PlatformGemini, "gemini-2.5-pro", gemini, "medium", budget, "8192"},
+		{domain.PlatformGemini, "gemini-2.0-flash", gemini, "high", "", ""},
+		{domain.PlatformGemini, "gemini-3-pro-low", gemini, "high", "", ""},
+		{domain.PlatformAntigravity, "gemini-3-flash", gemini, "low", level, "low"},
+		{domain.PlatformDeepseek, "deepseek-v4-pro", chat, "xhigh", "reasoning_effort", "max"},
+		{domain.PlatformDeepseek, "deepseek-v4-pro", chat, "medium", "reasoning_effort", "high"},
+		{domain.PlatformZhipu, "glm-5.3", chat, "medium", "reasoning_effort", "high"},
+		{domain.PlatformZhipu, "glm-5.3", chat, "low", "reasoning_effort", "low"},
+		{domain.PlatformZhipu, "glm-5.2", chat, "low", "reasoning_effort", "high"},
+		{domain.PlatformKimi, "kimi-k3", chat, "high", "", ""},
+		{domain.PlatformMiniMax, "MiniMax-M3", chat, "high", "", ""},
+		{domain.PlatformOllamaCloud, "local-text", chat, "max", "", ""},
+	} {
+		t.Run(tc.platform+"/"+tc.target+"/"+tc.effort, func(t *testing.T) {
+			alias := "probe-alias"
+			if tc.platform == domain.PlatformAntigravity {
+				alias = "gemini-probe-alias"
+			}
+			account := &domain.Account{
+				ID: 100, Platform: tc.platform, Type: domain.AccountTypeAPIKey, Status: domain.StatusActive, Schedulable: true,
+				Credentials: map[string]any{
+					"api_key": "test", "base_url": "https://upstream.example",
+					"model_mapping": map[string]any{alias: tc.target},
+				},
+				Extra: map[string]any{openai_compat.ExtraKeyResponsesSupported: tc.stream == responses},
+			}
+			repo := &openAIAccountTestRepo{MockAccountRepoForGemini: testutil.MockAccountRepoForGemini{AccountsByID: map[int64]*domain.Account{account.ID: account}}}
+			upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(http.StatusOK, tc.stream)}}
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: &config.Config{}}
+			result, err := svc.RunQualityTestBackground(context.Background(), account.ID, alias, "question", tc.effort)
+			require.NoError(t, err)
+			require.Equal(t, "success", result.Status, result.ErrorMessage)
+			require.Equal(t, "21", result.ResponseText)
+			require.Len(t, upstream.bodies, 1)
+			body := upstream.bodies[0]
+			for _, path := range []string{"reasoning.effort", "reasoning_effort", level, budget} {
+				value := gjson.GetBytes(body, path)
+				if path == tc.path {
+					require.Equal(t, tc.want, value.String(), path)
+				} else {
+					require.False(t, value.Exists(), path)
+				}
+			}
+			if tc.stream == chat {
+				require.True(t, gjson.GetBytes(body, "stream_options.include_usage").Bool())
+			}
+			require.False(t, gjson.GetBytes(body, "generationConfig.thinkingConfig.includeThoughts").Exists())
+		})
+	}
+}
+
+func TestAccountTestService_QualityProbeAPIKeyRoutes(t *testing.T) {
+	for _, tc := range []struct {
+		route, platform, target, promptPath, stream string
+	}{
+		{"responses", domain.PlatformOpenAI, "gpt-5.4", "input.0.content.0.text",
+			`data: {"type":"response.output_text.delta","delta":"True"}` + "\n\ndata: {\"type\":\"response.completed\"}"},
+		{"chat", domain.PlatformOpenAI, "gpt-5.4", "messages.0.content",
+			`data: {"choices":[{"delta":{"content":"True"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]"},
+		{"gemini", domain.PlatformGemini, "gemini-3-flash", "contents.0.parts.0.text",
+			`data: {"candidates":[{"content":{"parts":[{"text":"True"}]},"finishReason":"STOP"}]}`},
+	} {
+		t.Run(tc.route, func(t *testing.T) {
+			account := &domain.Account{
+				ID: 99, Platform: tc.platform, Type: domain.AccountTypeAPIKey, Status: domain.StatusActive, Schedulable: true,
+				Credentials: map[string]any{
+					"api_key":       "test",
+					"base_url":      "https://upstream.example",
+					"model_mapping": map[string]any{"alias": tc.target, tc.target: "must-not-remap"},
+				},
+				Extra: map[string]any{openai_compat.ExtraKeyResponsesSupported: tc.route == "responses"},
+			}
+			repo := &openAIAccountTestRepo{MockAccountRepoForGemini: testutil.MockAccountRepoForGemini{AccountsByID: map[int64]*domain.Account{account.ID: account}}}
+			upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(http.StatusOK, tc.stream+"\n\n")}}
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, cfg: &config.Config{}}
+
+			result, err := svc.RunQualityTestBackground(context.Background(), account.ID, "alias", "custom question", "medium")
+			require.NoError(t, err)
+			require.Equal(t, "success", result.Status, "%s", result.ErrorMessage)
+			require.Equal(t, "True", result.ResponseText)
+			require.Len(t, upstream.bodies, 1)
+			require.Equal(t, "custom question", gjson.GetBytes(upstream.bodies[0], tc.promptPath).String())
+			if tc.platform == domain.PlatformGemini {
+				require.Contains(t, upstream.requests[0].URL.Path, tc.target)
+			} else {
+				require.Equal(t, tc.target, gjson.GetBytes(upstream.bodies[0], "model").String())
+			}
+		})
+	}
+}
+
+func TestAccountTestService_QualityErrorsDoNotChangeAccountHealth(t *testing.T) {
+	for _, route := range []string{"responses", "chat", "oauth"} {
+		for _, code := range []int{http.StatusUnauthorized, http.StatusTooManyRequests} {
+			t.Run(fmt.Sprintf("%s/%d", route, code), func(t *testing.T) {
+				account := &domain.Account{
+					ID: 99, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey, Status: domain.StatusActive, Schedulable: true,
+					Credentials: map[string]any{"api_key": "test", "base_url": "https://upstream.example"},
+					Extra:       map[string]any{openai_compat.ExtraKeyResponsesSupported: route == "responses"},
+				}
+				if route == "oauth" {
+					account.Type = domain.AccountTypeOAuth
+					account.Credentials = map[string]any{"access_token": "test-token"}
+				}
+				repo := &openAIAccountTestRepo{MockAccountRepoForGemini: testutil.MockAccountRepoForGemini{AccountsByID: map[int64]*domain.Account{account.ID: account}}}
+				resp := newJSONResponse(code, `{"error":{"type":"usage_limit_reached","resets_at":2147483647}}`)
+				resp.Header.Set("x-codex-primary-used-percent", "100")
+				resp.Header.Set("x-codex-primary-reset-after-seconds", "60")
+				resp.Header.Set("x-codex-primary-window-minutes", "300")
+				svc := &AccountTestService{accountRepo: repo, httpUpstream: &queuedHTTPUpstream{responses: []*http.Response{resp}}, cfg: &config.Config{}}
+				result, err := svc.RunQualityTestBackground(context.Background(), account.ID, "gpt-5.4", "test", "medium")
+				require.NoError(t, err)
+				require.Equal(t, "failed", result.Status)
+				require.Contains(t, result.ErrorMessage, fmt.Sprint(code))
+				require.Zero(t, repo.setErrorID)
+				require.Zero(t, repo.rateLimitedID)
+				require.Zero(t, repo.clearedErrorID)
+				require.Empty(t, repo.updatedExtra)
+				require.Nil(t, account.RateLimitResetAt)
+			})
+		}
+	}
+}
+
+func TestAccountTestService_QualityAgentIdentityErrorsPreserveRecoveryEligibility(t *testing.T) {
+	key, privateKey := newTestAgentIdentityKey(t)
+	for _, tc := range []struct{ name, secret, message string }{
+		{"missing key", "", "Failed to build Agent Identity authentication"},
+		{"forbidden", privateKey, "403"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &domain.Account{
+				ID: 23, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive,
+				Credentials: map[string]any{
+					"auth_mode": domain.OpenAIAuthModeAgentIdentity, "agent_runtime_id": key.runtimeID,
+					"agent_private_key": tc.secret, "task_id": key.taskID, "chatgpt_account_id": "account-agent-test",
+				},
+				Extra: map[string]any{domain.AccountAutoEnableSourceExtraKey: domain.AccountAutoEnableSourceQualityProbe},
+			}
+			repo := &accountTestAgentIdentityRepo{account: account}
+			invalidator := &agentIdentityWSInvalidationRecorder{}
+			upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(http.StatusForbidden, `{"error":"forbidden"}`)}}
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream, agentIdentityWS: invalidator}
+			result, err := svc.RunQualityTestBackground(context.Background(), account.ID, "gpt-5.4", "test", "medium")
+			require.NoError(t, err)
+			require.Equal(t, "failed", result.Status)
+			require.Contains(t, result.ErrorMessage, tc.message)
+			require.Zero(t, repo.setErrorCalls)
+			require.Empty(t, invalidator.accountIDs)
+			require.True(t, account.IsActive())
+			require.True(t, account.QualityAutoPaused())
+		})
+	}
+}
+
+func TestAccountTestService_ManualChatErrorsStillChangeAccountHealth(t *testing.T) {
+	for _, code := range []int{http.StatusUnauthorized, http.StatusTooManyRequests} {
+		t.Run(fmt.Sprint(code), func(t *testing.T) {
+			ctx, _ := newTestContext()
+			account := &domain.Account{
+				ID: 99, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey, Status: domain.StatusActive, Schedulable: true,
+				Credentials: map[string]any{"api_key": "test", "base_url": "https://upstream.example"},
+			}
+			repo := &openAIAccountTestRepo{}
+			resp := newJSONResponse(code, `{"error":{"type":"usage_limit_reached","resets_at":2147483647}}`)
+			svc := &AccountTestService{accountRepo: repo, httpUpstream: &queuedHTTPUpstream{responses: []*http.Response{resp}}, cfg: &config.Config{}}
+			err := svc.TestOpenAIAccountConnection(ctx, account, "gpt-5.4", "", gatewaycore.AccountTestModeChatCompletions)
+			require.ErrorContains(t, err, fmt.Sprint(code))
+			if code == http.StatusUnauthorized {
+				require.Equal(t, account.ID, repo.setErrorID)
+			} else {
+				require.Equal(t, account.ID, repo.rateLimitedID)
+			}
+		})
+	}
 }
 
 func TestAccountTestService_OpenAIOAuthTestNormalizesGPT56Alias(t *testing.T) {

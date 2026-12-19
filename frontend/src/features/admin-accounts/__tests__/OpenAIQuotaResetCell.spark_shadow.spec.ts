@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import OpenAIQuotaResetCell from '@/features/admin-accounts/presentation/widgets/OpenAIQuotaResetCell.vue'
 import type { Account } from '@/types'
+import { bulkUpdate } from '../data/datasources/adminAccountActions'
 import {
   refreshOpenAIQuota,
   resetOpenAIQuota
@@ -11,14 +12,17 @@ vi.mock('@/features/admin-accounts/data/datasources/adminAccountsDatasource', ()
   refreshOpenAIQuota: vi.fn(),
   resetOpenAIQuota: vi.fn(),
 }))
+vi.mock('../data/datasources/adminAccountActions', () => ({ bulkUpdate: vi.fn() }))
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string, params?: Record<string, unknown>) =>
-        params?.time ? `${key}:${params.time}` : params?.count ? `${key}:${params.count}` : key,
+      t: (key: string, params?: Record<string, unknown>) => {
+        if (params?.cost != null) return `${key}:$${params.cost}`
+        return params?.time ? `${key}:${params.time}` : params?.count ? `${key}:${params.count}` : key
+      },
     }),
   }
 })
@@ -52,13 +56,299 @@ function makeAccount(overrides: Partial<Account>): Account {
   }
 }
 
-// 第二个按钮(橙色)是 reset 按钮::disabled="resetting||loading||!canReset" :title="resetButtonTitle"
 const resetButton = (wrapper: ReturnType<typeof mount>) =>
   wrapper.get('[data-testid="openai-reset-button"]')
 
 beforeEach(() => {
   vi.mocked(refreshOpenAIQuota).mockReset()
   vi.mocked(resetOpenAIQuota).mockReset()
+  vi.mocked(bulkUpdate).mockReset()
+})
+
+const detailsToggle = '[data-testid="openai-usage-details-toggle"]'
+const localStats = '[data-testid="openai-local-window-stats"]'
+const estimatedCost = '[data-test="estimated-total-cost"]'
+const autoToggle = '[data-testid="openai-auto-credit-toggle"]'
+const confirmation = {
+  props: ['show', 'message'],
+  template: `<div v-if="show" role="dialog">{{ message }}
+    <button data-test="confirm" @click="$emit('confirm')" />
+    <button data-test="cancel" @click="$emit('cancel')" />
+  </div>`,
+}
+
+describe('用量窗口与探针', () => {
+  it('按 5h、7d 排序，保留额外窗口与本地费用估算，折叠不查询、不用卡', async () => {
+    const account = makeAccount({ extra: {
+      account_quality_history: [
+        { question_preset: 'tibo', answer_outcome: 'passed', checked_at: '2026-01-01T00:00:00Z' },
+      ],
+      codex_rate_limit_snapshot: { fetched_at: 1800000000, rate_limits_by_limit_id: {
+        codex: { primary: { used_percent: 80, window_duration_mins: 10080 }, secondary: { used_percent: 26, window_duration_mins: 300 } },
+        codex_other: { primary: { used_percent: 55, window_duration_mins: 60 } },
+        future: { raw_fields: { newLimit: 42 } }
+      } },
+      auto_reset_credit_enabled: true, auto_reset_credit_5h_disabled: true, auto_reset_credit_7d_threshold: 0.85
+    } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account, liveEnabled: false,
+      localWindowStats: { seven_day: { requests: 13, tokens: 1000, cost: 4, user_cost: 2, standard_cost: 6 } }
+    } })
+    const expectBilling = () => {
+      expect(wrapper.findAll(localStats)).toHaveLength(0)
+      const weekly = wrapper.get('[data-testid="openai-rate-limit-codex-primary-0"]')
+      expect(weekly.isVisible()).toBe(true)
+      expect(weekly.text()).toContain('13 req')
+      expect(weekly.text()).toContain('1.0K')
+      expect(weekly.text()).toContain('A $4.00')
+      expect(weekly.text()).toContain('U $2.00')
+      expect(wrapper.findAll(estimatedCost)).toHaveLength(1)
+      expect(weekly.get(estimatedCost).isVisible()).toBe(true)
+      expect(weekly.get(estimatedCost).attributes('title')).toBe('admin.accounts.usageWindow.estimatedTotalCostTooltip')
+    }
+    expect(wrapper.findAll('[role="listbox"]')).toHaveLength(1)
+    expect(wrapper.get('[data-testid="openai-rate-limit-buckets"]').text()).toMatch(/5h.*26%.*7d.*80%/)
+    expect(wrapper.get(detailsToggle).attributes('aria-expanded')).toBe('false')
+    expect(wrapper.text()).not.toContain('codex_other')
+    expectBilling()
+    await wrapper.get(detailsToggle).trigger('click')
+    const details = wrapper.get('[data-testid="openai-usage-details"]')
+    for (const text of ['codex_other 1h', 'newLimit: 42', '7d ≥ 85%', 'admin.accounts.answerProbe.passed']) {
+      expect(details.text()).toContain(text)
+    }
+    expect(details.find(localStats).exists()).toBe(false)
+    expect(details.find(estimatedCost).exists()).toBe(false)
+    expectBilling()
+    expect(wrapper.findAll('[role="listbox"]')).toHaveLength(1)
+    await wrapper.get(detailsToggle).trigger('click')
+    expect(wrapper.get(detailsToggle).attributes('aria-expanded')).toBe('false')
+    expectBilling()
+    await wrapper.get(detailsToggle).trigger('click')
+    await wrapper.setProps({ account: makeAccount({ id: 99 }) })
+    expect(wrapper.get(detailsToggle).attributes('aria-expanded')).toBe('false')
+    expect(refreshOpenAIQuota).not.toHaveBeenCalled()
+    expect(resetOpenAIQuota).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('无上游快照时保留两行本地数据，区分用户扣费未知和实际为零', () => {
+    const stats = { requests: 10, tokens: 500, cost: 1, standard_cost: 2 }
+    const wrapper = mount(OpenAIQuotaResetCell, { props: {
+      account: makeAccount({ extra: {} }), liveEnabled: false,
+      localWindowStats: { five_hour: stats, seven_day: { ...stats, user_cost: 0 } },
+    } })
+    const local = wrapper.get(localStats)
+    const fiveHour = local.get('[data-testid="openai-local-5h"]')
+    const sevenDay = local.get('[data-testid="openai-local-7d"]')
+    expect(fiveHour.text()).toContain('5h')
+    expect(fiveHour.text()).toContain('10 req')
+    expect(fiveHour.text()).toContain('500')
+    expect(fiveHour.text()).toContain('A $1.00')
+    expect(fiveHour.text()).not.toContain('U $')
+    expect(sevenDay.text()).toContain('7d')
+    expect(sevenDay.text()).toContain('U $0.00')
+    expect(wrapper.find(estimatedCost).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each([
+    { reason: '没有 7d 桶', minutes: 300, used: 25, cost: 4 },
+    { reason: '7d 利用率为零', minutes: 10080, used: 0, cost: 4 },
+    { reason: '7d 账号费用为零', minutes: 10080, used: 80, cost: 0 },
+  ])('$reason 时保留本地实计费用，不显示周预估', ({ minutes, used, cost }) => {
+    const account = makeAccount({ extra: {
+      codex_rate_limit_snapshot: { fetched_at: 1800000000, rate_limits_by_limit_id: {
+        codex: { primary: { used_percent: used, window_duration_mins: minutes } },
+      } },
+    } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account, liveEnabled: false,
+      localWindowStats: { seven_day: { requests: 13, tokens: 1000, cost, user_cost: 2, standard_cost: 6 } },
+    } })
+    const weekly = wrapper.findAll('[data-testid^="openai-rate-limit-"]')
+      .find(candidate => candidate.text().includes('7d'))
+      ?? wrapper.get('[data-testid="openai-local-7d"]')
+    expect(weekly.text()).toContain('7d')
+    expect(weekly.text()).toContain(`A $${cost.toFixed(2)}`)
+    expect(wrapper.find(estimatedCost).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('被动快照的未知卡数和查询后确认的 0 张卡有不同的提示', async () => {
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: makeAccount({ extra: {
+      codex_5h_used_percent: 12, account_quality_history: [{ outcome: 'passed' }],
+    } }) } })
+    const count = () => wrapper.get('[data-testid="openai-reset-credit-count"]').text()
+    expect(wrapper.find('[role="listbox"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('admin.accounts.usageWindow.passiveSampled')
+    expect(count()).toContain('—')
+    expect(resetButton(wrapper).attributes('title')).toContain('resetTooltipNeedQuery')
+    await wrapper.setProps({ externalQuotaResult: { fetched_at: 1, cache_persisted: true, rate_limit_reset_credits: { available_count: 0 } } })
+    expect(count()).toContain('0')
+    expect(resetButton(wrapper).attributes('title')).toContain('resetTooltipNoCredits')
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('首屏采用较新的推送，迟到的旧推送不能覆盖窗口和卡数', async () => {
+    const quota = (fetched_at: number, used_percent: number, available_count: number) => ({
+      fetched_at,
+      rate_limits_by_limit_id: { codex: { primary: { used_percent, window_duration_mins: 300 } } },
+      rate_limit_reset_credits: { available_count },
+    })
+    const account = makeAccount({ extra: { codex_rate_limit_snapshot: quota(1, 23, 1) } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account, liveEnabled: false,
+      externalQuotaResult: { ...quota(2, 42, 1), cache_persisted: true }, liveQuotaResult: quota(4, 77, 0),
+    } })
+    expect(wrapper.text()).toContain('77%')
+    await wrapper.setProps({ liveQuotaResult: quota(3, 55, 1) })
+    expect(wrapper.text()).toContain('77%')
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('手动用卡必须确认，取消不消耗，最早的卡临期时折叠也有提示', async () => {
+    const now = Date.now()
+    const account = makeAccount({ schedulable: false, quality_auto_paused: true, extra: {
+      codex_reset_credit_snapshot: { available_count: 1, credits: [{ expires_at: new Date(now + 3600000).toISOString() }] },
+    } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account, now }, global: { stubs: { ConfirmDialog: confirmation } } })
+    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.expiring')
+    await resetButton(wrapper).trigger('click')
+    await wrapper.get('[data-test="cancel"]').trigger('click')
+    expect(resetOpenAIQuota).not.toHaveBeenCalled()
+    vi.mocked(resetOpenAIQuota).mockResolvedValue({ code: 'ok', windows_reset: 1, cache_refreshed: true,
+      quota: { fetched_at: 1, rate_limit_reset_credits: { available_count: 0 } }, account_state_recovered: false })
+    await resetButton(wrapper).trigger('click')
+    await wrapper.get('[data-test="confirm"]').trigger('click')
+    await flushPromises()
+    expect(resetOpenAIQuota).toHaveBeenCalledExactlyOnceWith(account.id)
+    expect(wrapper.emitted('account-updated')).toBeUndefined()
+    expect(bulkUpdate).not.toHaveBeenCalled()
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    // 行刷新会创建同值的新对象，不代表卡片真的补发了。
+    await wrapper.setProps({ account: structuredClone(account) })
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.resetSuccess')
+    wrapper.unmount()
+  })
+
+  it('用卡后回读失败，即使账号响应仍带旧卡也继续禁用，直到重新查询', async () => {
+    const account = makeAccount({ extra: { codex_reset_credit_snapshot: {
+      available_count: 1, credits: [{ expires_at: new Date(Date.now() + 3600000).toISOString() }]
+    } } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account }, global: { stubs: { ConfirmDialog: confirmation } } })
+    vi.mocked(resetOpenAIQuota).mockResolvedValueOnce({
+      code: 'ok', windows_reset: 1, cache_refreshed: false, account_state_recovered: true,
+      account, warning_code: 'reset_credit_cache_refresh_failed',
+    })
+    await resetButton(wrapper).trigger('click')
+    await wrapper.get('[data-test="confirm"]').trigger('click')
+    await flushPromises()
+    await wrapper.setProps({ account: structuredClone(account) })
+    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.resetCacheRefreshFailed')
+    expect(wrapper.get('[data-testid="openai-reset-credit-count"]').text()).toContain('—')
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    vi.mocked(refreshOpenAIQuota).mockResolvedValueOnce({
+      fetched_at: 10, cache_persisted: true, rate_limit_reset_credits: { available_count: 0 },
+    })
+    await wrapper.get('[data-testid="openai-primary-query"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="openai-reset-credit-count"]').text()).toContain('0')
+    expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.resetCacheRefreshFailed')
+    wrapper.unmount()
+  })
+
+  it('确认期间卡片到期，不提交重置', async () => {
+    const now = Date.now()
+    const account = makeAccount({ extra: { codex_reset_credit_snapshot: {
+      available_count: 1, credits: [{ expires_at: new Date(now + 10000).toISOString() }]
+    } } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account, now }, global: { stubs: { ConfirmDialog: confirmation } } })
+    await resetButton(wrapper).trigger('click')
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(now + 10001)
+    try {
+      await wrapper.get('[data-test="confirm"]').trigger('click')
+      expect(resetOpenAIQuota).not.toHaveBeenCalled()
+      expect(wrapper.get('[role="alert"]').text()).toContain('admin.accounts.openaiQuotaReset.noCreditsAvailable')
+      expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    } finally {
+      spy.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
+  it('自动用卡条件改变或换号时撤销待确认操作，关闭期间仍可查看原阈值', async () => {
+    const account = makeAccount({ extra: { auto_reset_credit_7d_threshold: 0.85 } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account }, global: { stubs: { ConfirmDialog: confirmation } } })
+    await wrapper.get(detailsToggle).trigger('click')
+    expect(wrapper.get('[data-testid="openai-usage-details"]').text()).toContain('7d ≥ 85%')
+    await wrapper.get(autoToggle).trigger('click')
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true)
+    await wrapper.setProps({ account: makeAccount({ extra: { auto_reset_credit_7d_threshold: 0.75 } }) })
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    await wrapper.get(autoToggle).trigger('click')
+    await wrapper.setProps({ account: makeAccount({ id: 2, extra: { auto_reset_credit_7d_threshold: 0.75 } }) })
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false)
+    expect(bulkUpdate).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('快捷开关只提交当前账号总开关，保留 7d 阈值、停调及答题历史', async () => {
+    const account = makeAccount({ schedulable: false, quality_auto_paused: true, extra: {
+      account_quality_history: [{ answer_outcome: 'wrong' }],
+      auto_reset_credit_5h_disabled: true, auto_reset_credit_7d_threshold: 0.85,
+    } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account }, global: { stubs: { ConfirmDialog: confirmation } } })
+    vi.mocked(bulkUpdate).mockResolvedValue({ success: 1, failed: 0, results: [{ account_id: 1, success: true }] })
+    await wrapper.get(autoToggle).trigger('click')
+    await wrapper.get('[data-test="cancel"]').trigger('click')
+    expect(bulkUpdate).not.toHaveBeenCalled()
+    await wrapper.get(autoToggle).trigger('click')
+    await wrapper.get('[data-test="confirm"]').trigger('click')
+    await flushPromises()
+    expect(bulkUpdate).toHaveBeenCalledExactlyOnceWith([1], { extra: { auto_reset_credit_enabled: true } })
+    const enabled = { ...account, extra: { ...account.extra, auto_reset_credit_enabled: true } }
+    expect(wrapper.emitted('account-updated')).toEqual([[enabled]])
+    await wrapper.setProps({ account: enabled })
+    expect(wrapper.get(autoToggle).attributes('aria-checked')).toBe('true')
+    await wrapper.get(detailsToggle).trigger('click')
+    expect(wrapper.text()).toContain('admin.accounts.autoResetCredit.inactive')
+    await wrapper.get(autoToggle).trigger('click')
+    await flushPromises()
+    expect(bulkUpdate).toHaveBeenLastCalledWith([1], { extra: { auto_reset_credit_enabled: false } })
+    expect(resetOpenAIQuota).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('在途开关请求不重复提交，换账号后忽略迟到的成功结果', async () => {
+    let resolve!: (value: Awaited<ReturnType<typeof bulkUpdate>>) => void
+    vi.mocked(bulkUpdate).mockReturnValueOnce(new Promise(done => { resolve = done }))
+    const account = makeAccount({ extra: { auto_reset_credit_enabled: true } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    await wrapper.get(autoToggle).trigger('click')
+    expect(wrapper.get(autoToggle).attributes('disabled')).toBeDefined()
+    await wrapper.get(autoToggle).trigger('click')
+    expect(bulkUpdate).toHaveBeenCalledTimes(1)
+    await wrapper.setProps({ account: makeAccount({ id: 2 }) })
+    resolve({ success: 1, failed: 0, results: [{ account_id: 1, success: true }] })
+    await flushPromises()
+    expect(wrapper.emitted('account-updated')).toBeUndefined()
+    expect(wrapper.get(autoToggle).attributes('disabled')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('单账号更新失败不翻转开关，影子账号不展示开关', async () => {
+    const account = makeAccount({ extra: { auto_reset_credit_enabled: true } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    vi.mocked(bulkUpdate).mockResolvedValueOnce({ success: 0, failed: 1, results: [{ account_id: 1, success: false }] })
+    await wrapper.get(autoToggle).trigger('click')
+    await flushPromises()
+    expect(wrapper.get(autoToggle).attributes('aria-checked')).toBe('true')
+    expect(wrapper.get('[role="alert"]').text()).toContain('admin.accounts.autoResetCredit.saveFailed')
+    expect(wrapper.emitted('account-updated')).toBeUndefined()
+    await wrapper.setProps({ account: makeAccount({ id: 2, parent_account_id: 1 }) })
+    expect(wrapper.find(autoToggle).exists()).toBe(false)
+    wrapper.unmount()
+  })
 })
 
 describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
@@ -82,7 +372,7 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
     wrapper.unmount()
   })
 
-  it('查询后默认折叠为最早到期时间,点击 +N 展开完整列表', async () => {
+  it('查询后默认折叠，展开用量详情可按到期时间查看全部卡片', async () => {
     vi.mocked(refreshOpenAIQuota).mockResolvedValue({
       rate_limit_reset_credits: {
         available_count: 3,
@@ -103,23 +393,25 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
     await flushPromises()
 
     expect(refreshOpenAIQuota).toHaveBeenCalledWith(1)
-    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.expiresAt:')
-    expect(wrapper.text()).toContain('+2')
+    expect(wrapper.find('[data-testid="reset-credit-expiry-details"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('not-a-date')
 
-    const toggle = wrapper.find('[data-testid="reset-credit-expiry-toggle"]')
+    const toggle = wrapper.find(detailsToggle)
     expect(toggle.exists()).toBe(true)
     expect(toggle.attributes('aria-expanded')).toBe('false')
     await toggle.trigger('click')
 
     expect(toggle.attributes('aria-expanded')).toBe('true')
-    expect(wrapper.find('[data-testid="reset-credit-expiry-details"]').exists()).toBe(true)
+    const dates = wrapper.get('[data-testid="reset-credit-expiry-details"]').findAll('time')
+    expect(dates.map(date => date.attributes('datetime'))).toEqual([
+      '2026-07-03T04:05:06Z', '2026-07-05T04:05:06Z', 'not-a-date',
+    ])
     expect(wrapper.text()).toContain('not-a-date')
     expect(wrapper.text()).not.toContain('undefined')
     wrapper.unmount()
   })
 
-  it('只有一张重置卡时不显示展开按钮', async () => {
+  it('只有一张重置卡时，详情展示唯一到期日期', async () => {
     vi.mocked(refreshOpenAIQuota).mockResolvedValue({
       rate_limit_reset_credits: {
         available_count: 1,
@@ -137,13 +429,13 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
     await wrapper.findAll('button')[0].trigger('click')
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="reset-credit-expiry-toggle"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="reset-credit-expiry-details"]').exists()).toBe(false)
-    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.expiresAt:')
+    await wrapper.get(detailsToggle).trigger('click')
+    expect(wrapper.get('[data-testid="reset-credit-expiry-details"] time').attributes('datetime')).toBe('2026-07-03T04:05:06Z')
     wrapper.unmount()
   })
 
-  it('从账号缓存恢复次数时会丢弃过期卡并收紧可用次数', () => {
+  it('从账号缓存恢复次数时会丢弃过期卡并收紧可用次数', async () => {
     const dateNowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-08-05T00:00:00Z'))
     const account = makeAccount({
       extra: {
@@ -162,7 +454,9 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
     try {
       expect(wrapper.get('[data-testid="openai-reset-credit-count"]').text()).toContain('1')
       expect(resetButton(wrapper).attributes('disabled')).toBeUndefined()
-      expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.expiresAt:')
+      await wrapper.get(detailsToggle).trigger('click')
+      expect(wrapper.findAll('[data-testid="reset-credit-expiry-details"] time')).toHaveLength(1)
+      expect(wrapper.get('[data-testid="reset-credit-expiry-details"] time').attributes('datetime')).toBe('2026-08-10T00:00:00Z')
     } finally {
       wrapper.unmount()
       dateNowSpy.mockRestore()
@@ -467,7 +761,7 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
     wrapper.unmount()
   })
 
-  it('保留窗口本地计数并展示查询得到的服务端 Token 计数', async () => {
+  it('查询后本地窗口常驻，服务端 Token 计数仅在展开详情后显示', async () => {
     vi.mocked(refreshOpenAIQuota).mockResolvedValue({
       rate_limits_by_limit_id: {
         codex: {
@@ -502,7 +796,7 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
         account: makeAccount({}),
         localWindowStats: {
           five_hour: {
-            requests: 9,
+            requests: 16,
             tokens: 900,
             cost: 0.09,
             standard_cost: 0.09,
@@ -520,13 +814,24 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
       },
     })
 
-    await wrapper.findAll('button')[0].trigger('click')
+    await wrapper.get('[data-testid="openai-primary-query"]').trigger('click')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('5h|25|9|900|0.09|0.04')
-    expect(wrapper.find('[data-testid="openai-server-token-usage"]').text()).toContain('admin.accounts.openaiQuotaReset.serverUsageFields.lifetimeTokens: 1.2K')
-    expect(wrapper.find('[data-testid="openai-server-token-usage"]').text()).toContain('admin.accounts.openaiQuotaReset.serverUsageFields.currentResetCycleTokens (7d): 777')
-    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.serverUsageFields.dailyBucket 2026-08-23: 321')
+    expect(wrapper.text()).toContain('5h|25')
+    const local = wrapper.get('.rate-limit-bar')
+    expect(local.text()).toContain('|16|900|0.09|0.04')
+    expect(wrapper.find('[data-testid="openai-local-7d"]').exists()).toBe(false)
+    expect(wrapper.find(estimatedCost).exists()).toBe(false)
+    const serverUsage = '[data-testid="openai-server-token-usage"]'
+    expect(wrapper.find(serverUsage).exists()).toBe(false)
+    await wrapper.get(detailsToggle).trigger('click')
+    const server = wrapper.get('[data-testid="openai-usage-details"]').get(serverUsage)
+    expect(server.text()).toContain('admin.accounts.openaiQuotaReset.serverUsageFields.lifetimeTokens: 1.2K')
+    expect(server.text()).toContain('admin.accounts.openaiQuotaReset.serverUsageFields.currentResetCycleTokens (7d): 777')
+    expect(server.text()).toContain('admin.accounts.openaiQuotaReset.serverUsageFields.dailyBucket 2026-08-23: 321')
+    await wrapper.get(detailsToggle).trigger('click')
+    expect(wrapper.find(serverUsage).exists()).toBe(false)
+    expect(wrapper.get('.rate-limit-bar').text()).toContain('|16|900|0.09|0.04')
     wrapper.unmount()
   })
 
@@ -553,7 +858,8 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
     await wrapper.findAll('button')[0].trigger('click')
     await flushPromises()
 
-    const buckets = wrapper.find('[data-testid="openai-rate-limit-buckets"]')
+    await wrapper.get(detailsToggle).trigger('click')
+    const buckets = wrapper.get('[data-testid="openai-extra-windows"]')
     expect(buckets.text()).toContain('gpt-aaa')
     expect(buckets.text()).toContain('100')
     expect(buckets.text()).toContain('windowDurationMins: 100')
@@ -570,7 +876,8 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
     const wrapper = mount(OpenAIQuotaResetCell, { props: { account: makeAccount({}) } })
     await wrapper.findAll('button')[0].trigger('click')
     await flushPromises()
-    expect(wrapper.find('[data-testid="openai-rate-limit-buckets"]').text()).toContain('gpt-aaa:100')
+    await wrapper.get(detailsToggle).trigger('click')
+    expect(wrapper.get('[data-testid="openai-extra-windows"]').text()).toContain('gpt-aaa: 100')
     wrapper.unmount()
   })
 
@@ -692,6 +999,7 @@ describe('OpenAI quota observation freshness', () => {
       codex_5h_window_minutes: 300, codex_5h_reset_at: new Date(Date.now() + 3600_000).toISOString(),
     } })
     const wrapper = mount(OpenAIQuotaResetCell, { props: { account, liveEnabled: false } })
+    await wrapper.get(detailsToggle).trigger('click')
     const timestamp = () => wrapper.get('[data-testid="openai-quota-observed-at"] time').attributes('datetime')
     expect(timestamp()).toBe(new Date(observedAt).toISOString())
     vi.mocked(refreshOpenAIQuota).mockRejectedValueOnce(new Error('fixture upstream unavailable'))

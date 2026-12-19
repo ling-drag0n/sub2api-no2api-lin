@@ -47,7 +47,7 @@ func TestQualityConversationCapturesProviderIdentityWithoutReasoningText(t *test
 		t.Run(tc.name, func(t *testing.T) {
 			w := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(w)
-			c.Request = (&http.Request{}).WithContext(withAccountTestUsage(context.Background()))
+			c.Request = (&http.Request{}).WithContext(withQualityProbe(context.Background(), "default"))
 			require.NoError(t, tc.read(&AccountTestService{}, c, strings.NewReader(tc.stream)))
 			conversation, response := parseQualityResponseIdentity(w.Body.String())
 			require.Equal(t, tc.conversation, conversation)

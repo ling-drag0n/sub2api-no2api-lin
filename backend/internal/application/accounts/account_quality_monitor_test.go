@@ -14,7 +14,6 @@ import (
 )
 
 type qualityRepoStub struct {
-	ports.AccountRepository
 	groups   map[int64][]int64
 	extra    map[int64]map[string]any
 	accounts []domain.Account
@@ -29,6 +28,18 @@ func (r *qualityRepoStub) BindGroups(_ context.Context, accountID int64, ids []i
 	return nil
 }
 
+func (r *qualityRepoStub) BindQualityGroups(ctx context.Context, a *domain.Account, ids []int64, markers map[string]any) (bool, error) {
+	if err := r.BindGroups(ctx, a.ID, ids); err != nil {
+		return false, err
+	}
+	if markers == nil {
+		delete(r.extra[a.ID], domain.AccountQualityOriginalGroupsExtraKey)
+		delete(r.extra[a.ID], domain.AccountQualityRoutingGroupExtraKey)
+		return true, nil
+	}
+	return true, r.UpdateExtra(ctx, a.ID, markers)
+}
+
 func (r *qualityRepoStub) UpdateExtra(_ context.Context, accountID int64, updates map[string]any) error {
 	if r.extra[accountID] == nil {
 		r.extra[accountID] = map[string]any{}
@@ -37,6 +48,13 @@ func (r *qualityRepoStub) UpdateExtra(_ context.Context, accountID int64, update
 		r.extra[accountID][key] = value
 	}
 	return nil
+}
+
+func (r *qualityRepoStub) SaveQualityProbeResult(ctx context.Context, observed *domain.Account, updates map[string]any, pause *bool) (bool, error) {
+	if pause != nil {
+		return false, fmt.Errorf("unexpected scheduling change")
+	}
+	return true, r.UpdateExtra(ctx, observed.ID, updates)
 }
 
 type qualityGroupRepoStub struct {
@@ -67,6 +85,85 @@ func TestQualityGroupSwitchPreservesOriginalAndRestoresAfterRecovery(t *testing.
 	require.Equal(t, []int64{10, 11}, repo.groups[7])
 }
 
+// 每轮从仓储重新加载绑定，并模拟 PostgreSQL JSONB 的数组和数字解码。
+func (r *qualityRepoStub) reloadRoutingAccount(t *testing.T, id int64) *domain.Account {
+	t.Helper()
+	raw, err := json.Marshal(r.extra[id])
+	require.NoError(t, err)
+	a := &domain.Account{
+		ID: id, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+		Status: domain.StatusActive, Schedulable: true, GroupIDs: append([]int64(nil), r.groups[id]...),
+	}
+	require.NoError(t, json.Unmarshal(raw, &a.Extra))
+	return a
+}
+
+func TestQualityGroupRestoreOriginallyUngroupedAfterReload(t *testing.T) {
+	source, target := int64(10), int64(20)
+	repo := &qualityRepoStub{groups: map[int64][]int64{}, extra: map[int64]map[string]any{}}
+	group := &domain.Group{ID: target, Platform: domain.PlatformOpenAI, Status: domain.StatusActive}
+	svc := &AccountQualityMonitoringService{accountRepo: repo, groupRepo: qualityGroupRepoStub{group: group}}
+	result := &appsettings.AccountInspectionAccountResult{}
+	require.NoError(t, svc.switchQualityGroup(t.Context(), repo.reloadRoutingAccount(t, 7), &target, result))
+	require.Equal(t, "switched_group", result.QualityAction)
+	moved := repo.reloadRoutingAccount(t, 7)
+	require.Equal(t, []int64{target}, moved.GroupIDs)
+	require.Equal(t, []any{}, moved.Extra[domain.AccountQualityOriginalGroupsExtraKey])
+
+	result = &appsettings.AccountInspectionAccountResult{}
+	require.NoError(t, svc.restoreQualityGroups(t.Context(), moved, &source, &target, result))
+	require.Equal(t, "restored_group", result.QualityAction)
+	restored := repo.reloadRoutingAccount(t, 7)
+	require.Empty(t, restored.GroupIDs, "原先无分组时，即使后来指定源组也应恢复为空")
+	require.Nil(t, restored.Extra[domain.AccountQualityOriginalGroupsExtraKey])
+	require.Nil(t, restored.Extra[domain.AccountQualityRoutingGroupExtraKey])
+}
+
+func TestQualityGroupTargetChangeKeepsOriginalBindings(t *testing.T) {
+	repo := &qualityRepoStub{groups: map[int64][]int64{7: {10, 11}}, extra: map[int64]map[string]any{}}
+	group := &domain.Group{Platform: domain.PlatformOpenAI, Status: domain.StatusActive}
+	svc := &AccountQualityMonitoringService{accountRepo: repo, groupRepo: qualityGroupRepoStub{group: group}}
+	for _, target := range []int64{20, 30} {
+		group.ID = target
+		result := &appsettings.AccountInspectionAccountResult{}
+		require.NoError(t, svc.switchQualityGroup(t.Context(), repo.reloadRoutingAccount(t, 7), &target, result))
+		require.Equal(t, "switched_group", result.QualityAction)
+		moved := repo.reloadRoutingAccount(t, 7)
+		require.Equal(t, []int64{target}, moved.GroupIDs)
+		require.Equal(t, float64(target), moved.Extra[domain.AccountQualityRoutingGroupExtraKey])
+		require.Equal(t, []any{float64(10), float64(11)}, moved.Extra[domain.AccountQualityOriginalGroupsExtraKey])
+	}
+
+	result := &appsettings.AccountInspectionAccountResult{}
+	require.NoError(t, svc.restoreQualityGroups(t.Context(), repo.reloadRoutingAccount(t, 7), nil, &group.ID, result))
+	require.Equal(t, "restored_group", result.QualityAction)
+	restored := repo.reloadRoutingAccount(t, 7)
+	require.Equal(t, []int64{10, 11}, restored.GroupIDs)
+	require.Nil(t, restored.Extra[domain.AccountQualityOriginalGroupsExtraKey])
+	require.Nil(t, restored.Extra[domain.AccountQualityRoutingGroupExtraKey])
+}
+
+func TestQualityGroupSwitchPreservesAdditionalManualBindings(t *testing.T) {
+	for _, target := range []int64{20, 30} {
+		t.Run(fmt.Sprintf("target_%d", target), func(t *testing.T) {
+			repo := &qualityRepoStub{groups: map[int64][]int64{7: {10}}, extra: map[int64]map[string]any{}}
+			group := &domain.Group{ID: 20, Platform: domain.PlatformOpenAI, Status: domain.StatusActive}
+			svc := &AccountQualityMonitoringService{accountRepo: repo, groupRepo: qualityGroupRepoStub{group: group}}
+			result := &appsettings.AccountInspectionAccountResult{}
+			require.NoError(t, svc.switchQualityGroup(t.Context(), repo.reloadRoutingAccount(t, 7), &group.ID, result))
+			require.Equal(t, "switched_group", result.QualityAction)
+			require.Equal(t, []int64{20}, repo.groups[7])
+
+			repo.groups[7] = append(repo.groups[7], 40)
+			group.ID = target
+			result = &appsettings.AccountInspectionAccountResult{}
+			require.NoError(t, svc.switchQualityGroup(t.Context(), repo.reloadRoutingAccount(t, 7), &target, result))
+			require.Equal(t, "manual_group_change_preserved", result.QualityAction)
+			require.Equal(t, []int64{20, 40}, repo.reloadRoutingAccount(t, 7).GroupIDs)
+		})
+	}
+}
+
 func TestQualityGroupRestorePreservesManualGroupChange(t *testing.T) {
 	repo := &qualityRepoStub{groups: map[int64][]int64{}, extra: map[int64]map[string]any{}}
 	svc := &AccountQualityMonitoringService{accountRepo: repo}
@@ -95,17 +192,20 @@ func TestQualityDefaultPromptIsDeterministic(t *testing.T) {
 
 func TestQualityProbeEligibleUsesSourceAndDegradedGroups(t *testing.T) {
 	source, degraded := int64(10), int64(20)
+	settings := DefaultAccountQualitySettings()
+	settings.ActionMode, settings.SourceGroupID, settings.DegradedGroupID = qualityActionGroup, &source, &degraded
 	account := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: true, GroupIDs: []int64{10}}
-	require.True(t, qualityProbeEligible(account, &source, &degraded))
+	require.True(t, settings.probeEligible(account))
 	account.GroupIDs = []int64{20}
-	require.True(t, qualityProbeEligible(account, &source, &degraded), "configured degraded group must remain in the recovery queue")
+	require.True(t, settings.probeEligible(account), "configured degraded group must remain in the recovery queue")
 	account.GroupIDs = []int64{30}
-	require.False(t, qualityProbeEligible(account, &source, &degraded))
+	require.False(t, settings.probeEligible(account))
 
 	// Preserve recovery for accounts routed by an older degraded-group setting.
 	account.Extra = map[string]any{domain.AccountQualityRoutingGroupExtraKey: float64(20)}
 	account.GroupIDs = []int64{20}
-	require.True(t, qualityProbeEligible(account, &source, nil))
+	degraded = 40
+	require.True(t, settings.probeEligible(account))
 }
 
 func TestQualityGroupRestoreMovesConfiguredDegradedGroupToSource(t *testing.T) {
@@ -142,6 +242,7 @@ func TestQualityMonitoringRestoresConfiguredDegradedGroupAfterRecoveryThreshold(
 	settings.Stage2Enabled = false
 	settings.SourceGroupID = &source
 	settings.DegradedGroupID = &degraded
+	settings.ActionMode = qualityActionGroup
 	settings.RecoveryThreshold = 2
 
 	first := []appsettings.AccountInspectionAccountResult{neutralAccountInspectionResult(&account, time.Now().UTC())}
@@ -158,23 +259,23 @@ func TestQualityMonitoringRestoresConfiguredDegradedGroupAfterRecoveryThreshold(
 	require.Equal(t, 2, second[0].QualityConsecutivePasses)
 }
 
-func TestQualityProbeOnlyIncludesOAuthAccounts(t *testing.T) {
+func TestQualityProbeDefaultOnlyIncludesOAuthAccounts(t *testing.T) {
 	for _, accountType := range []string{domain.AccountTypeAPIKey, domain.AccountTypeServiceAccount} {
 		account := &domain.Account{Platform: domain.PlatformOpenAI, Type: accountType, Status: domain.StatusActive, Schedulable: true, GroupIDs: []int64{10}}
-		require.False(t, qualityProbeEligible(account, nil, nil), "account type %s must not be quality-probed", accountType)
+		require.False(t, DefaultAccountQualitySettings().probeEligible(account), "account type %s must not be quality-probed by default", accountType)
 	}
 	for _, platform := range []string{domain.PlatformOpenAI, domain.PlatformGemini} {
 		account := &domain.Account{Platform: platform, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: true, GroupIDs: []int64{10}}
-		require.True(t, qualityProbeEligible(account, nil, nil), "OAuth %s account should be eligible", platform)
+		require.True(t, DefaultAccountQualitySettings().probeEligible(account), "OAuth %s account should be eligible", platform)
 	}
 }
 
 func TestQualityProbeOnlyIncludesAccountsWithSchedulingEnabled(t *testing.T) {
 	account := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: false}
-	require.False(t, qualityProbeEligible(account, nil, nil))
+	require.False(t, DefaultAccountQualitySettings().probeEligible(account))
 
 	account.Schedulable = true
-	require.True(t, qualityProbeEligible(account, nil, nil))
+	require.True(t, DefaultAccountQualitySettings().probeEligible(account))
 }
 
 type qualityStageProbeStub struct {

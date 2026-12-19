@@ -14,6 +14,7 @@ import (
 	"database/sql"
 
 	dbent "github.com/DR-lin-eng/sub2api-no2api/ent"
+	appaccounts "github.com/DR-lin-eng/sub2api-no2api/internal/application/accounts"
 	openaiupstream "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/openai"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
@@ -58,11 +59,13 @@ var schedulerNeutralExtraKeys = map[string]struct{}{
 	"session_window_utilization":                 {},
 	domain.AccountQualityOriginalGroupsExtraKey:  {},
 	domain.AccountQualityRoutingGroupExtraKey:    {},
+	qualityOriginalPrioritiesKey:                 {},
 	"account_quality_status":                     {},
 	"account_quality_consecutive_failures":       {},
 	"account_quality_consecutive_passes":         {},
 	"account_quality_last_checked_at":            {},
-	"account_quality_history":                    {},
+	domain.AccountQualityHistoryExtraKey:         {},
+	domain.AccountQualityAnswerStreakExtraKey:    {},
 }
 
 const postgresParameterBatchSize = 50000
@@ -76,6 +79,11 @@ func NewAccountRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCache po
 // NewAdminAccountRepository exposes the account repository's atomic duplication capability
 // as an explicit dependency of the admin service.
 func NewAdminAccountRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCache ports.SchedulerCache) ports.AdminAccountRepository {
+	return newAccountRepositoryWithSQL(client, sqlDB, schedulerCache)
+}
+
+// NewAccountQualityProbeRepository 与普通账号仓储共用连接池和调度缓存，装配时检查探针读写契约。
+func NewAccountQualityProbeRepository(client *dbent.Client, sqlDB *sql.DB, schedulerCache ports.SchedulerCache) appaccounts.AccountQualityProbeRepository {
 	return newAccountRepositoryWithSQL(client, sqlDB, schedulerCache)
 }
 

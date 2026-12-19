@@ -34,6 +34,7 @@ export default {
   passiveSampled: 'Passive',
   activeQuery: 'Query',
   estimatedTotalCost: 'Est. total ${cost}',
+  estimatedTotalCostLabel: 'Est. total',
   estimatedTotalCostTooltip: 'Estimated account cost at 100% weekly utilization, based on the locally billed window cost and the upstream utilization',
   activeQueryOpenAI: 'Query upstream quota and local usage',
   localSource: 'Local',

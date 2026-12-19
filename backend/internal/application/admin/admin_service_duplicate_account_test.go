@@ -145,6 +145,9 @@ func TestDuplicateAccountCopiesConfigurationAndResetsRuntimeState(t *testing.T) 
 	}
 	source.Extra[domain.UpstreamBillingProbeEnabledExtraKey] = true
 	source.Extra[domain.UpstreamBillingProbeExtraKey] = map[string]any{"status": "ok"}
+	source.Extra[domain.AccountQualityHistoryExtraKey] = []any{map[string]any{"answer_outcome": "wrong"}}
+	source.Extra[domain.AccountQualityAnswerStreakExtraKey] = map[string]any{"failures": 2}
+	source.Extra[domain.AccountAutoEnableSourceExtraKey] = domain.AccountAutoEnableSourceQualityProbe
 	require.NoError(t, repo.Create(ctx, source))
 
 	duplicate, err := svc.DuplicateAccount(ctx, source.ID, "admin:1", "")

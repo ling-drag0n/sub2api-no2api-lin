@@ -1,4 +1,10 @@
 <template>
+  <!-- 非 OpenAI OAuth 账号也可有答题历史；保留各平台原有用量展示。 -->
+  <AccountUsageProbeSection
+    v-if="!isOpenAIOAuth"
+    :account="account"
+    class="mb-1 w-full md:w-[304px]"
+  />
   <div ref="rootRef" v-if="showUsageWindows" :aria-busy="loading || activeQueryLoading">
     <!-- Anthropic OAuth and Setup Token accounts: fetch real usage data -->
     <template
@@ -84,31 +90,31 @@
     </template>
 
     <!-- OpenAI OAuth accounts: explicit App Server buckets, with normalized passive headers as fallback. -->
-    <template v-else-if="account.platform === 'openai' && account.type === 'oauth'">
+    <template v-else-if="isOpenAIOAuth">
       <div>
         <OpenAIQuotaResetCell
           ref="openAIQuotaResetRef"
           :account="account"
+          :now="now"
           :local-window-stats="openAILocalWindowStats"
           :query-local-usage="loadActiveUsage"
           :external-quota-result="bulkOpenaiQuotaResult"
           :live-quota-result="liveQuotaResult"
           :live-transport="liveTransport"
           :live-enabled="!liveManaged && (!shouldLazyLoadOnMobile || hasEnteredViewport)"
-          class="mt-1"
           @account-updated="handleQuotaResetAccountUpdated"
           @quota-updated="handleQuotaUsageUpdated"
         >
-          <template #pre-actions>
+          <template #pre-actions="state">
             <button
               type="button"
               data-testid="openai-primary-query"
-              class="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium text-blue-600 hover:bg-blue-50 dark:text-blue-400 dark:hover:bg-blue-900/30 transition-colors disabled:cursor-not-allowed disabled:opacity-50"
-              :disabled="activeQueryLoading || loading"
-              :title="t('admin.accounts.usageWindow.activeQueryOpenAI')"
+              class="inline-flex shrink-0 items-center gap-1 rounded py-0.5 text-[11px] font-medium text-blue-600 hover:underline dark:text-blue-400 disabled:cursor-not-allowed disabled:opacity-50"
+              :disabled="state?.busy || activeQueryLoading || loading"
+              :title="state?.queryTitle ?? t('admin.accounts.usageWindow.activeQueryOpenAI')"
               @click="handleOpenAIQuotaQuery"
             >
-              <svg class="h-2.5 w-2.5" :class="{ 'animate-spin': activeQueryLoading }" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <svg class="h-3 w-3" :class="{ 'animate-spin': state?.loading || activeQueryLoading }" fill="none" stroke="currentColor" viewBox="0 0 24 24">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
               </svg>
               {{ t('admin.accounts.usageWindow.activeQuery') }}
@@ -567,6 +573,7 @@ import type { OpenAIQuotaRefreshResult, OpenAIQuotaUsage } from '@/features/admi
 import type { OpenAIUsageLiveTransport } from '../composables/useAccountsOpenAIUsagePush'
 import { getAntigravityTier, resolveAntigravityModelUsage, resolveAntigravityQuotaGroupBars } from '../antigravityQuotaDisplay'
 import UsageProgressBar from './UsageProgressBar.vue'
+import AccountUsageProbeSection from './AccountUsageProbeSection.vue'
 import AnthropicUsageWindowBars from './AnthropicUsageWindowBars.vue'
 import AccountQuotaInfo from './AccountQuotaInfo.vue'
 import ClaudeResetCreditsCell from './ClaudeResetCreditsCell.vue'
@@ -643,6 +650,7 @@ const CN_PROVIDER_USAGE_PLATFORMS: readonly string[] = [
 const isCNProviderUsagePlatform = (platform: string): boolean =>
   CN_PROVIDER_USAGE_PLATFORMS.includes(platform)
 
+const isOpenAIOAuth = computed(() => props.account.platform === 'openai' && props.account.type === 'oauth')
 const showUsageWindows = computed(() => {
   // Gemini: we can always compute local usage windows from DB logs (simulated quotas).
   if (props.account.platform === 'gemini') return true
@@ -657,16 +665,10 @@ const shouldFetchUsage = computed(() => {
   if (props.account.platform === 'gemini') {
     return true
   }
-  if (props.account.platform === 'antigravity') {
+  if (props.account.platform === 'antigravity' || props.account.platform === 'grok') {
     return props.account.type === 'oauth'
   }
-  if (props.account.platform === 'grok') {
-    return props.account.type === 'oauth'
-  }
-  if (props.account.platform === 'openai') {
-    return props.account.type === 'oauth'
-  }
-  return false
+  return isOpenAIOAuth.value
 })
 
 const showGeminiTodayStats = computed(() => {
@@ -1177,10 +1179,7 @@ const isAnthropicOAuthOrSetupToken = computed(() => {
   return props.account.platform === 'anthropic' && (props.account.type === 'oauth' || props.account.type === 'setup-token')
 })
 
-const shouldLoadPassiveUsage = computed(() =>
-  isAnthropicOAuthOrSetupToken.value ||
-  (props.account.platform === 'openai' && props.account.type === 'oauth')
-)
+const shouldLoadPassiveUsage = computed(() => isAnthropicOAuthOrSetupToken.value || isOpenAIOAuth.value)
 
 let usageRevision = 0
 const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?: boolean }) => {
@@ -1444,7 +1443,7 @@ watch(
     if (!shouldFetchUsage.value) return
 
     const source = shouldLoadPassiveUsage.value ? 'passive' : undefined
-    if (props.account.platform === 'openai' && props.account.type === 'oauth') {
+    if (isOpenAIOAuth.value) {
       clearOpenAIQuotaUsage()
       openAIQuotaResetRef.value?.clear?.()
     }

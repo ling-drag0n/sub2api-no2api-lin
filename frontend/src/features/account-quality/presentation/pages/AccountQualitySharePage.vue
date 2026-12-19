@@ -21,7 +21,7 @@
         </section>
         <section class="rounded-xl border border-slate-200 bg-white p-5 shadow-sm dark:border-dark-700 dark:bg-dark-800 sm:p-6">
           <div class="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-5 dark:border-dark-700">
-            <div class="flex items-center gap-3"><span class="rounded-lg border border-slate-200 p-2 text-xs text-slate-400 dark:border-dark-700">01</span><div><h2 class="font-semibold">{{ snapshot.model || t('common.accountQuality.subtitle') }}</h2><p class="mt-1 text-xs text-slate-500">{{ t('common.accountQuality.effort') }} · {{ snapshot.effort }}</p></div></div>
+            <div class="flex items-center gap-3"><span class="rounded-lg border border-slate-200 p-2 text-xs text-slate-400 dark:border-dark-700">01</span><div><h2 class="font-semibold">{{ snapshot.model || t('common.accountQuality.subtitle') }}</h2><p class="mt-1 text-xs text-slate-500">{{ t('common.accountQuality.effort') }} · {{ effortLabel(snapshot.effort) }}</p></div></div>
             <span v-if="snapshot.points[0]" class="rounded-md bg-slate-50 px-3 py-1 text-xs dark:bg-dark-900">{{ verdictLabel(snapshot.points[0]) }}</span>
           </div>
           <div class="mt-5 flex flex-wrap justify-between gap-2"><h3 class="text-sm font-medium">{{ t('common.accountQuality.timeline') }}</h3><p class="text-xs text-slate-400">{{ t('common.accountQuality.timelineNote') }}</p></div>
@@ -47,7 +47,7 @@
               <div class="space-y-3 p-4">
                 <div class="text-xs"><p class="text-slate-500">{{ t('common.accountQuality.conversationId') }}</p><p class="mt-1 break-all font-mono">{{ point.details?.stage1?.conversation_id || point.details?.stage2?.conversation_id || t('common.accountQuality.idUnavailable') }}</p></div>
                 <div><p class="text-xs text-slate-500">{{ t('common.accountQuality.answer') }}</p><p class="mt-1 line-clamp-3 whitespace-pre-wrap break-words text-sm leading-relaxed [overflow-wrap:anywhere]">{{ point.details?.stage1?.answer || point.details?.stage2?.answer || t('common.accountQuality.noAnswer') }}</p></div>
-                <div class="flex items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500 dark:border-dark-700"><span>{{ point.effort || snapshot.effort }} · {{ ((point.latency_ms || 0) / 1000).toFixed(1) }}s</span><button class="font-medium text-emerald-700 dark:text-emerald-400" @click="selected = point">{{ t('common.accountQuality.details') }} ↗</button></div>
+                <div class="flex items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500 dark:border-dark-700"><span>{{ effortLabel(point.effort) }} · {{ ((point.latency_ms || 0) / 1000).toFixed(1) }}s</span><button class="font-medium text-emerald-700 dark:text-emerald-400" @click="selected = point">{{ t('common.accountQuality.details') }} ↗</button></div>
               </div>
             </article>
           </div>
@@ -60,7 +60,7 @@
     </div>
     <BaseDialog :show="!!selected" :title="t('common.accountQuality.details')" width="extra-wide" @close="selected = null">
       <div v-if="selected" class="space-y-5">
-        <div class="text-xs text-slate-500"><p>{{ selected.model || snapshot?.model }} · {{ selected.effort || snapshot?.effort }} · {{ qualityTime(selected.started_at) }}</p><p class="mt-2 break-all font-mono">{{ t('common.accountQuality.runId') }}: {{ selected.id || '—' }}</p></div>
+        <div class="text-xs text-slate-500"><p>{{ selected.model || snapshot?.model }} · {{ effortLabel(selected.effort) }} · {{ qualityTime(selected.started_at) }}</p><p class="mt-2 break-all font-mono">{{ t('common.accountQuality.runId') }}: {{ selected.id || '—' }}</p></div>
         <QualityPreview v-if="hasPreview(selected)" :point="selected" />
         <div class="grid gap-4 md:grid-cols-2"><QualityConversation :title="t('common.accountQuality.stage1')" :detail="selected.details?.stage1" /><QualityConversation :title="t('common.accountQuality.stage2')" :detail="selected.details?.stage2" /></div>
       </div>
@@ -100,6 +100,10 @@ const legends = computed(() => [
   { key: 'error' as const, label: t('common.accountQuality.failed') }
 ])
 function verdictLabel(point: AccountQualityPublicPoint) { return legends.value.find(v => v.key === qualityVerdict(point))!.label }
+function effortLabel(value?: string) {
+  const effort = value || snapshot.value?.effort
+  return effort === 'default' ? t('common.accountQuality.effortDefault') : effort
+}
 const countdown = computed(() => {
   const next = Date.parse(snapshot.value?.next_run_at || '')
   if (!Number.isFinite(next)) return '—'

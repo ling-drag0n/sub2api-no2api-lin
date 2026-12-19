@@ -6,8 +6,44 @@ import (
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAccountRepositorySetQualityProbePaused(t *testing.T) {
+	for _, paused := range []bool{true, false} {
+		exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
+		repo := newAccountRepositoryWithSQL(nil, exec, nil)
+		changed, err := repo.SetQualityProbePaused(context.Background(), 42, paused)
+		require.NoError(t, err)
+		require.True(t, changed)
+		require.Len(t, exec.execQueries, 1)
+		sql := normalizeSQLWhitespace(exec.execQueries[0])
+		require.Contains(t, sql, "AND a.schedulable = $1")
+		require.Contains(t, sql, "ELSE a.extra ->> $2 = $3 END")
+		require.Contains(t, sql, "INSERT INTO scheduler_outbox")
+		require.NotContains(t, sql, "rate_limit_reset_at")
+		require.NotContains(t, sql, "temp_unschedulable_until")
+		require.Equal(t, paused, exec.execArgs[0][0])
+		require.Equal(t, domain.AccountAutoEnableSourceQualityProbe, exec.execArgs[0][2])
+
+		exec.result = rowsAffectedResult(0)
+		changed, err = repo.SetQualityProbePaused(context.Background(), 42, paused)
+		require.NoError(t, err)
+		require.False(t, changed, "手动接管后应跳过，而非报告切换成功")
+		exec.err = context.Canceled
+		changed, err = repo.SetQualityProbePaused(context.Background(), 42, paused)
+		require.ErrorIs(t, err, context.Canceled)
+		require.False(t, changed)
+	}
+}
+
+func TestAccountRepositoryQualityHistoryIsSchedulerNeutral(t *testing.T) {
+	require.False(t, shouldEnqueueSchedulerOutboxForExtraUpdates(map[string]any{
+		domain.AccountQualityHistoryExtraKey:      []any{},
+		domain.AccountQualityAnswerStreakExtraKey: nil,
+	}))
+}
 
 func TestAccountRepositorySetSchedulableWithReasonIsAtomic(t *testing.T) {
 	exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}

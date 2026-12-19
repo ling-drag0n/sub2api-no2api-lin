@@ -11,10 +11,12 @@ import (
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
-	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 )
 
 func (s *AccountQualityMonitoringService) validateQualityGroups(ctx context.Context, settings AccountQualitySettings) error {
+	if err := settings.validateProbeSettings(); err != nil {
+		return err
+	}
 	if settings.SourceGroupID == nil && settings.DegradedGroupID == nil {
 		return nil
 	}
@@ -25,13 +27,13 @@ func (s *AccountQualityMonitoringService) validateQualityGroups(ctx context.Cont
 	var err error
 	if settings.SourceGroupID != nil {
 		source, err = s.groupRepo.GetByID(ctx, *settings.SourceGroupID)
-		if err != nil || source == nil || source.Status != domain.StatusActive || (source.Platform != domain.PlatformOpenAI && source.Platform != domain.PlatformGemini) {
+		if err != nil || source == nil || source.Status != domain.StatusActive || !settings.supportsGroup(source.Platform) {
 			return fmt.Errorf("quality source group is missing, inactive, or unsupported")
 		}
 	}
 	if settings.DegradedGroupID != nil {
 		target, err = s.groupRepo.GetByID(ctx, *settings.DegradedGroupID)
-		if err != nil || target == nil || target.Status != domain.StatusActive || (target.Platform != domain.PlatformOpenAI && target.Platform != domain.PlatformGemini) {
+		if err != nil || target == nil || target.Status != domain.StatusActive || !settings.supportsGroup(target.Platform) {
 			return fmt.Errorf("quality degraded group is missing, inactive, or unsupported")
 		}
 	}
@@ -41,21 +43,18 @@ func (s *AccountQualityMonitoringService) validateQualityGroups(ctx context.Cont
 	return nil
 }
 
-type accountQualityStateWriter interface {
-	UpdateExtra(context.Context, int64, map[string]any) error
-}
-
 const (
 	accountQualityStatusExtraKey      = "account_quality_status"
 	accountQualityFailuresExtraKey    = "account_quality_consecutive_failures"
 	accountQualityPassesExtraKey      = "account_quality_consecutive_passes"
 	accountQualityLastCheckedExtraKey = "account_quality_last_checked_at"
-	accountQualityHistoryExtraKey     = "account_quality_history"
+	accountQualityHistoryExtraKey     = domain.AccountQualityHistoryExtraKey
 )
 
 // qualityStageOutcome separates answer failures from operational errors.
 type qualityStageOutcome struct {
 	status            string
+	answerOutcome     string
 	passed            bool
 	operational       bool
 	incomplete        bool
@@ -161,7 +160,13 @@ func (s *AccountQualityMonitoringService) runQualityStage(ctx context.Context, a
 		return outcome
 	}
 	if stage == "stage1" {
-		if !qualityAnswerPassesExpected(probe.ResponseText, settings.Stage1Answer) {
+		// 在推理用量和绘图判定前保留纯答题结果，供历史点和自动停调使用。
+		outcome.answerOutcome = settings.gradeQualityAnswer(probe.ResponseText)
+		switch outcome.answerOutcome {
+		case "uncertain":
+			outcome.status, outcome.operational, outcome.errorMessage = "uncertain", false, "missing or ambiguous text answer"
+			return outcome
+		case "wrong":
 			outcome.status, outcome.operational, outcome.errorMessage = "wrong", false, "answer did not match the configured answer"
 			return outcome
 		}
@@ -214,7 +219,11 @@ func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Conte
 	}
 	for i := range accounts {
 		account := accounts[i]
-		if !qualityProbeEligible(&account, settings.SourceGroupID, settings.DegradedGroupID) {
+		if !settings.probeInScope(&account, now) {
+			continue
+		}
+		requestedModel, mappedModel, supported := qualityTextProbeModel(&account, settings.Model)
+		if !supported {
 			continue
 		}
 		select {
@@ -241,6 +250,18 @@ func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Conte
 				}
 			}
 			failures, passes, status := qualityCounters(account.Extra)
+			streakKey := settings.streakKey(mappedModel)
+			oldKey := qualityStreakKey(account.Extra)
+			if oldKey != streakKey {
+				failures, passes = 0, 0
+			}
+			if account.QualityAutoPaused() || (settings.ActionMode == qualityActionGroup && inQualityRecoveryGroup(&account, settings.DegradedGroupID)) {
+				status = "degraded"
+			} else if oldKey != "" && oldKey != streakKey {
+				status = "healthy"
+			} else if prior, ok := previousByID[account.ID]; ok && prior.QualityStatus == "degraded" && account.Extra[accountQualityStatusExtraKey] == nil {
+				status = "degraded"
+			}
 			result.QualityStage1Status, result.QualityStage2Status = "disabled", "disabled"
 			if !settings.Stage1Enabled && !settings.Stage2Enabled {
 				result.QualityStatus = "disabled"
@@ -250,7 +271,7 @@ func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Conte
 			started := time.Now().UTC()
 			result.QualityStartedAt = &started
 			result.QualityStatus = "running"
-			details := domain.AccountQualityProbeDetails{Runtime: qualityRuntimeSnapshot(account, settings.Model, runtimeConfig)}
+			details := domain.AccountQualityProbeDetails{Runtime: qualityRuntimeSnapshot(account, requestedModel, runtimeConfig)}
 			var artifact *QualityArtifact
 			var stageErrors []string
 			wrong, operational, uncertain, interrupted := false, false, false, false
@@ -293,6 +314,10 @@ func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Conte
 				notify("stage1", false)
 				stage := s.runQualityStage(ctx, account, settings, "stage1", settings.Stage1Prompt, stageTurnState())
 				result.QualityStage1Status, result.QualityReasoningTokens = stage.status, stage.reasoningTokens
+				result.QualityAnswerOutcome = stage.answerOutcome
+				if result.QualityAnswerOutcome == "" {
+					result.QualityAnswerOutcome = "error"
+				}
 				details.Stage1 = &stage.detail
 				recordTurnState(stage)
 				observe("stage1", stage)
@@ -318,48 +343,38 @@ func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Conte
 				uncertain = true
 			}
 			result.QualityError = strings.Join(stageErrors, "; ")
-			if wrong {
+			// 先确定本轮处置依据，再统一更新结果页、账号持久状态和连续次数。
+			outcome := "passed"
+			switch {
+			case settings.ActionMode == qualityActionPause:
+				outcome = result.QualityAnswerOutcome
+			case wrong:
+				outcome = "wrong"
+			case operational:
+				outcome = "error"
+			case uncertain:
+				outcome = "uncertain"
+			}
+			switch outcome {
+			case "wrong":
 				failures++
 				passes = 0
 				status = "degraded"
 				result.QualityStatus = "degraded"
-			} else if operational || uncertain {
-				result.QualityStatus = "error"
-				if !operational {
-					result.QualityStatus = "uncertain"
-				}
-			} else {
+			case "passed":
 				passes++
 				failures = 0
-				if prior, ok := previousByID[account.ID]; ok && prior.QualityStatus == "degraded" && passes < settings.RecoveryThreshold {
-					status = "degraded"
-				} else {
+				if passes >= settings.RecoveryThreshold {
 					status = "healthy"
 				}
 				result.QualityStatus = status
+			default:
+				result.QualityStatus = outcome
 			}
 			result.QualityConsecutiveFailures, result.QualityConsecutivePasses = failures, passes
 			if status == "degraded" {
 				result.Reasons = appendUniqueReason(result.Reasons, "quality_probe_degraded")
 			}
-			if wrong && failures >= settings.FailureThreshold {
-				recordErr(s.switchQualityGroup(ctx, &account, settings.DegradedGroupID, result))
-			} else if !wrong && !operational && !uncertain && status == "healthy" && passes >= settings.RecoveryThreshold {
-				recordErr(s.restoreQualityGroups(ctx, &account, settings.SourceGroupID, settings.DegradedGroupID, result))
-			}
-			outcome := "passed"
-			if wrong {
-				outcome = "wrong"
-			}
-			if operational {
-				outcome = "error"
-			}
-			if uncertain {
-				outcome = "uncertain"
-			}
-			if wrong {
-				outcome = "wrong"
-			} // Match the combined verdict when another stage errors.
 			notify("saving", false)
 			if s.qualityArtifacts != nil {
 				run := &domain.AccountQualityRun{AccountID: account.ID, Model: strings.TrimSpace(settings.Model), Effort: settings.Effort, Status: outcome, StartedAt: started, FinishedAt: time.Now().UTC(), LatencyMs: result.QualityLatencyMs, Details: details, Error: result.QualityError}
@@ -376,15 +391,20 @@ func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Conte
 					result.QualityRunID = run.ID
 				}
 			}
-			updates := qualityExtraUpdate(account.Extra, status, failures, passes, now, outcome, result.QualityError)
+			updates := qualityExtraUpdate(account.Extra, status, failures, passes, started, outcome, result.QualityError)
 			if history, ok := updates[accountQualityHistoryExtraKey].([]map[string]any); ok && len(history) > 0 {
 				entry := history[len(history)-1]
 				entry["stage1_status"], entry["stage2_status"] = result.QualityStage1Status, result.QualityStage2Status
+				if details.Stage1 != nil {
+					settings.recordAnswer(entry, result.QualityAnswerOutcome, details.Stage1.Answer)
+				}
 				if result.QualityReasoningTokens != nil {
 					entry["reasoning_tokens"] = *result.QualityReasoningTokens
 				}
 			}
-			recordErr(writeQualityExtraErr(s.accountRepo, ctx, account.ID, updates))
+			// 计数仍由账号上的连续成功/失败字段持有。旧策略没有指纹时从零开始。
+			updates[domain.AccountQualityAnswerStreakExtraKey] = map[string]any{"policy_key": streakKey}
+			recordErr(s.saveQualityResult(ctx, &account, settings, updates, outcome, result))
 			notify("complete", true)
 		}(i, account)
 	}
@@ -403,19 +423,6 @@ func appendUniqueTurnState(values []string, value string) []string {
 		}
 	}
 	return append(values, value)
-}
-
-func writeQualityExtra(repo ports.AccountRepository, ctx context.Context, accountID int64, updates map[string]any) {
-	if writer, ok := repo.(accountQualityStateWriter); ok {
-		_ = writer.UpdateExtra(ctx, accountID, updates)
-	}
-}
-
-func writeQualityExtraErr(repo ports.AccountRepository, ctx context.Context, accountID int64, updates map[string]any) error {
-	if writer, ok := repo.(accountQualityStateWriter); ok {
-		return writer.UpdateExtra(ctx, accountID, updates)
-	}
-	return nil
 }
 
 func qualityExtraUpdate(extra map[string]any, status string, failures, passes int, checkedAt time.Time, outcome, errorMessage string) map[string]any {
@@ -449,30 +456,7 @@ func truncateQualityError(value string) string {
 	return value
 }
 
-func qualityProbeSupported(account *domain.Account) bool {
-	if account == nil || !account.IsActive() {
-		return false
-	}
-	// Other platforms use fixed connection probes and are not graded here.
-	supportedPlatform := account.Platform == domain.PlatformOpenAI || account.Platform == domain.PlatformGemini
-	// Quality probes use the OAuth conversational path only. API-key and
-	// service-account credentials are intentionally excluded from this monitor.
-	supportedType := account.Type == domain.AccountTypeOAuth
-	return supportedPlatform && supportedType
-}
-
-func qualityProbeEligible(account *domain.Account, sourceGroupID, degradedGroupID *int64) bool {
-	// Honor the operator-controlled scheduling switch without coupling quality
-	// recovery to transient rate-limit, overload, or cooldown state.
-	if !qualityProbeSupported(account) || !account.Schedulable {
-		return false
-	}
-	if sourceGroupID == nil || *sourceGroupID <= 0 {
-		return true
-	}
-	if accountHasGroup(account, *sourceGroupID) {
-		return true
-	}
+func inQualityRecoveryGroup(account *domain.Account, degradedGroupID *int64) bool {
 	// The configured degraded group is an explicit recovery queue. This also
 	// covers accounts placed there before quality-routing markers existed.
 	if degradedGroupID != nil && *degradedGroupID > 0 && accountHasGroup(account, *degradedGroupID) {
@@ -537,6 +521,12 @@ func qualityCounters(extra map[string]any) (failures, passes int, status string)
 	return
 }
 
+func qualityStreakKey(extra map[string]any) string {
+	raw, _ := extra[domain.AccountQualityAnswerStreakExtraKey].(map[string]any)
+	value, _ := raw["policy_key"].(string)
+	return value
+}
+
 func appendUniqueReason(reasons []string, reason string) []string {
 	for _, existing := range reasons {
 		if existing == reason {
@@ -546,33 +536,70 @@ func appendUniqueReason(reasons []string, reason string) []string {
 	return append(reasons, reason)
 }
 
+func (s *AccountQualityMonitoringService) applyQualityRouting(ctx context.Context, account *domain.Account, settings AccountQualitySettings, outcome string, result *appsettings.AccountInspectionAccountResult) error {
+	switchGroup := outcome == "wrong" && result.QualityConsecutiveFailures >= settings.FailureThreshold
+	restore := outcome == "passed" && result.QualityConsecutivePasses >= settings.RecoveryThreshold &&
+		(inQualityRecoveryGroup(account, settings.DegradedGroupID) || account.Extra[domain.AccountQualityRoutingGroupExtraKey] != nil)
+	if !switchGroup && !restore {
+		return nil
+	}
+	if current, err := s.qualityPolicyCurrent(ctx, settings); err != nil || !current {
+		return err
+	}
+	if switchGroup {
+		return s.switchQualityGroup(ctx, account, settings.DegradedGroupID, result)
+	}
+	return s.restoreQualityGroups(ctx, account, settings.SourceGroupID, settings.DegradedGroupID, result)
+}
+
+func qualityRoutingChanged(account *domain.Account) bool {
+	target, ok := gatewayprotocol.ResolveAccountExtraNumber(account.Extra, domain.AccountQualityRoutingGroupExtraKey)
+	return ok && target > 0 && !sameGroupIDs(account.GroupIDs, []int64{int64(target)})
+}
+
+func (s *AccountQualityMonitoringService) bindQualityGroups(ctx context.Context, account *domain.Account, ids []int64, markers map[string]any, result *appsettings.AccountInspectionAccountResult, action string) error {
+	changed, err := s.accountRepo.BindQualityGroups(ctx, account, ids, markers)
+	if err != nil {
+		result.QualityAction = "group_switch_failed"
+		return fmt.Errorf("update quality groups for account %d: %w", account.ID, err)
+	}
+	if !changed {
+		result.QualityAction = "manual_group_change_preserved"
+		return nil
+	}
+	result.QualityAction = action
+	return nil
+}
+
 func (s *AccountQualityMonitoringService) switchQualityGroup(ctx context.Context, account *domain.Account, targetID *int64, result *appsettings.AccountInspectionAccountResult) error {
 	if targetID == nil || *targetID <= 0 || s.groupRepo == nil {
 		result.QualityAction = "degraded"
 		return nil
 	}
-	target, err := s.groupRepo.GetByID(ctx, *targetID)
-	if err != nil || target == nil || target.Status != domain.StatusActive || target.Platform != account.Platform {
-		result.QualityAction, result.QualityError = "group_switch_failed", "degraded group is missing, inactive, or platform-mismatched"
+	if qualityRoutingChanged(account) {
+		result.QualityAction = "manual_group_change_preserved"
 		return nil
 	}
-	original := append([]int64(nil), account.GroupIDs...)
-	if len(original) == 1 && original[0] == *targetID {
+	target, err := s.groupRepo.GetByID(ctx, *targetID)
+	if err != nil || target == nil || target.Status != domain.StatusActive {
+		result.QualityAction, result.QualityError = "group_switch_failed", "degraded group is missing or inactive"
+		return nil
+	}
+	// 全部账号、OAuth 和指定 ID 都可能跨平台，其他平台保留答题结果但不迁移。
+	if target.Platform != account.Platform {
+		result.QualityAction = "group_platform_skipped"
+		return nil
+	}
+	if sameGroupIDs(account.GroupIDs, []int64{*targetID}) {
 		result.QualityAction = "degraded_group_already_active"
 		return nil
 	}
-	marker, exists := account.Extra[domain.AccountQualityOriginalGroupsExtraKey]
-	if !exists || marker == nil {
-		if err := writeQualityExtraErr(s.accountRepo, ctx, account.ID, map[string]any{domain.AccountQualityOriginalGroupsExtraKey: original, domain.AccountQualityRoutingGroupExtraKey: *targetID}); err != nil {
-			return err
-		}
+	// 调整降智组时只更新目的地。空数组表示原本未分组，不能序列化成 null。
+	markers := map[string]any{domain.AccountQualityRoutingGroupExtraKey: *targetID}
+	if account.Extra[domain.AccountQualityOriginalGroupsExtraKey] == nil {
+		markers[domain.AccountQualityOriginalGroupsExtraKey] = append([]int64{}, account.GroupIDs...)
 	}
-	if err := s.accountRepo.BindGroups(ctx, account.ID, []int64{*targetID}); err != nil {
-		writeQualityExtra(s.accountRepo, ctx, account.ID, map[string]any{domain.AccountQualityOriginalGroupsExtraKey: nil, domain.AccountQualityRoutingGroupExtraKey: nil})
-		return err
-	}
-	result.QualityAction = "switched_group"
-	return nil
+	return s.bindQualityGroups(ctx, account, []int64{*targetID}, markers, result, "switched_group")
 }
 
 func (s *AccountQualityMonitoringService) restoreQualityGroups(ctx context.Context, account *domain.Account, sourceGroupID, degradedGroupID *int64, result *appsettings.AccountInspectionAccountResult) error {
@@ -580,53 +607,34 @@ func (s *AccountQualityMonitoringService) restoreQualityGroups(ctx context.Conte
 		result.QualityAction = "healthy"
 		return nil
 	}
-	raw, hasOriginalGroups := account.Extra[domain.AccountQualityOriginalGroupsExtraKey]
-	if target, exists := account.Extra[domain.AccountQualityRoutingGroupExtraKey]; exists {
-		if targetID, ok := gatewayprotocol.ResolveAccountExtraNumber(map[string]any{"v": target}, "v"); ok && !sameGroupIDs(account.GroupIDs, []int64{int64(targetID)}) {
-			result.QualityAction = "manual_group_change_preserved"
-			return nil
-		}
-	}
-	if !hasOriginalGroups || raw == nil {
-		// Accounts already in the configured degraded group may predate routing
-		// markers or have been placed there manually. Restore only an exact
-		// degraded-group binding so unrelated manual group changes remain intact.
-		if sourceGroupID != nil && *sourceGroupID > 0 && degradedGroupID != nil && *degradedGroupID > 0 && sameGroupIDs(account.GroupIDs, []int64{*degradedGroupID}) {
-			if err := s.accountRepo.BindGroups(ctx, account.ID, []int64{*sourceGroupID}); err != nil {
-				return err
-			}
-			writeQualityExtra(s.accountRepo, ctx, account.ID, map[string]any{domain.AccountQualityOriginalGroupsExtraKey: nil, domain.AccountQualityRoutingGroupExtraKey: nil})
-			result.QualityAction = "restored_group"
-			return nil
-		}
-		result.QualityAction = "healthy"
+	if qualityRoutingChanged(account) {
+		result.QualityAction = "manual_group_change_preserved"
 		return nil
 	}
-	values, ok := raw.([]any)
-	if !ok {
-		if ids, typed := raw.([]int64); typed {
-			if err := s.accountRepo.BindGroups(ctx, account.ID, ids); err != nil {
-				return err
-			}
-			writeQualityExtra(s.accountRepo, ctx, account.ID, map[string]any{domain.AccountQualityOriginalGroupsExtraKey: nil, domain.AccountQualityRoutingGroupExtraKey: nil})
-			result.QualityAction = "restored_group"
+	var original []int64
+	switch values := account.Extra[domain.AccountQualityOriginalGroupsExtraKey].(type) {
+	case nil:
+		// 只有无历史标记且仅绑定当前降智组的旧账号，才回退到配置的源分组。
+		if sourceGroupID == nil || degradedGroupID == nil || !sameGroupIDs(account.GroupIDs, []int64{*degradedGroupID}) {
+			result.QualityAction = "healthy"
 			return nil
 		}
-		result.QualityAction = "healthy"
-		return nil
-	}
-	original := make([]int64, 0, len(values))
-	for _, value := range values {
-		if n, ok := gatewayprotocol.ResolveAccountExtraNumber(map[string]any{"v": value}, "v"); ok && n > 0 {
+		original = []int64{*sourceGroupID}
+	case []int64:
+		original = values
+	case []any:
+		original = make([]int64, 0, len(values))
+		for _, value := range values {
+			n, ok := gatewayprotocol.ResolveAccountExtraNumber(map[string]any{"v": value}, "v")
+			if !ok || n <= 0 || float64(int64(n)) != n {
+				return fmt.Errorf("invalid original quality group for account %d", account.ID)
+			}
 			original = append(original, int64(n))
 		}
+	default:
+		return fmt.Errorf("invalid original quality groups for account %d", account.ID)
 	}
-	if err := s.accountRepo.BindGroups(ctx, account.ID, original); err != nil {
-		return err
-	}
-	writeQualityExtra(s.accountRepo, ctx, account.ID, map[string]any{domain.AccountQualityOriginalGroupsExtraKey: nil, domain.AccountQualityRoutingGroupExtraKey: nil})
-	result.QualityAction = "restored_group"
-	return nil
+	return s.bindQualityGroups(ctx, account, original, nil, result, "restored_group")
 }
 
 func sameGroupIDs(left, right []int64) bool {

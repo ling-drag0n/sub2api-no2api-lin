@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"strings"
 
 	dbent "github.com/DR-lin-eng/sub2api-no2api/ent"
 	dbaccount "github.com/DR-lin-eng/sub2api-no2api/ent/account"
@@ -553,7 +554,12 @@ func lockAndMergeAccountProbeExtra(
 			extra -> 'upstream_model_metadata',
 			extra -> 'openai_location_persistent_offset',
 			extra -> 'openai_lenovo_attribution',
- extra -> 'codex_auto_reset_credit_state'
+			extra -> 'codex_auto_reset_credit_state',
+			schedulable,
+			(SELECT jsonb_object_agg(key, value)
+			 FROM jsonb_each(CASE WHEN jsonb_typeof(extra) = 'object' THEN extra ELSE '{}'::jsonb END)
+			 WHERE starts_with(key, 'account_quality_')
+				OR key IN ('account_auto_enable_source', 'account_auto_enable_at', 'account_scheduling_disabled_reason'))
 		FROM accounts
 		WHERE id = $1 AND deleted_at IS NULL
 		FOR NO KEY UPDATE
@@ -584,6 +590,8 @@ func lockAndMergeAccountProbeExtra(
 		currentLocationOffset        []byte
 		currentLenovoAttribution     []byte
 		currentAutoResetState        []byte
+		currentSchedulable           bool
+		currentQualityState          []byte
 	)
 	if err := rows.Scan(
 		&identityUnchanged,
@@ -600,6 +608,8 @@ func lockAndMergeAccountProbeExtra(
 		&currentLocationOffset,
 		&currentLenovoAttribution,
 		&currentAutoResetState,
+		&currentSchedulable,
+		&currentQualityState,
 	); err != nil {
 		return nil, err
 	}
@@ -608,6 +618,30 @@ func lockAndMergeAccountProbeExtra(
 	}
 
 	extra := copyJSONMap(normalizeJSONMap(account.Extra))
+	// 旧编辑表单既不能回滚探针历史/连续计数，也不能把手动停调重新标成探针停调。
+	var current map[string]any
+	if len(currentQualityState) > 0 {
+		if err := json.Unmarshal(currentQualityState, &current); err != nil {
+			return nil, err
+		}
+	}
+	if current[domain.AccountAutoEnableSourceExtraKey] == domain.AccountAutoEnableSourceQualityProbe ||
+		extra[domain.AccountAutoEnableSourceExtraKey] == domain.AccountAutoEnableSourceQualityProbe {
+		account.Schedulable = currentSchedulable
+	}
+	for key := range extra {
+		if strings.HasPrefix(key, "account_quality_") {
+			delete(extra, key)
+		}
+	}
+	delete(extra, domain.AccountAutoEnableSourceExtraKey)
+	delete(extra, domain.AccountAutoEnableAtExtraKey)
+	delete(extra, domain.AccountSchedulingDisabledReasonExtraKey)
+	maps.Copy(extra, current)
+	if account.Status != domain.StatusActive && extra[domain.AccountAutoEnableSourceExtraKey] == domain.AccountAutoEnableSourceQualityProbe {
+		delete(extra, domain.AccountAutoEnableSourceExtraKey)
+		delete(extra, domain.AccountSchedulingDisabledReasonExtraKey)
+	}
 	// A stale admin form or background update must not reset a location that
 	// another request has already fixed for this account.
 	delete(extra, gatewaycore.OpenAILocationPersistentOffsetExtraKey)

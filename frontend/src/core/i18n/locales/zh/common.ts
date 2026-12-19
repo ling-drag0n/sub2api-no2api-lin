@@ -165,6 +165,7 @@ export default {
       lastCheck: "最近检测",
       frequency: "每 {minutes} 分钟自动检测",
       effort: "思考强度",
+      effortDefault: "跟随模型默认值",
       timezone: "北京时间 UTC+8",
       conversations: "检测对话与作品",
       evidenceHint: "查看真实回答、对话 ID 与动画预览 · 最近 24 小时最多 200 条",

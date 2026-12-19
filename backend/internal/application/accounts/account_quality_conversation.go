@@ -127,10 +127,7 @@ func isQualityIDChar(r rune) bool {
 }
 
 func (s *AccountTestService) captureQualityResponseIdentity(c *gin.Context, data map[string]any) {
-	if c.Request == nil {
-		return
-	}
-	if collect, _ := c.Request.Context().Value(accountTestUsageContextKey{}).(bool); !collect {
+	if c.Request == nil || !isQualityProbeRequest(c.Request.Context()) {
 		return
 	}
 	conversationID, responseID := qualityResponseIdentity(data)

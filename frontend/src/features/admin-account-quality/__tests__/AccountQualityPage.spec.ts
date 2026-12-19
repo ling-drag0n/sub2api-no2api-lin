@@ -19,6 +19,33 @@ vi.mock('vue-i18n', async () => {
 })
 
 import AccountQualityPage from '../presentation/pages/AccountQualityPage.vue'
+import type { AccountQualityProbePlatform, AccountQualitySettings } from '../data/dtos/accountQualityDtos'
+
+function probeOverview(settings: Partial<AccountQualitySettings> = {}, platforms?: AccountQualityProbePlatform[]) {
+  return {
+    probe_platforms: platforms,
+    settings: {
+      enabled: true, stage1_enabled: true, stage1_prompt: 'Custom question', stage1_answer: 'A',
+      source_group_id: null, degraded_group_id: null, ...settings,
+    },
+    question_presets: [
+      { id: 'candy', prompt: 'Candy question', answer: '21' },
+      { id: 'tibo', prompt: 'Tibo question', answer: 'True' },
+    ],
+    run: { status: 'succeeded', summary: { inspected: 1 } },
+    results: { items: [{ account_id: 1, quality_action: 'auto_resumed', quality_answer_outcome: 'passed', quality_stage1_status: 'wrong' }], total: 1 },
+  }
+}
+
+async function mountProbePage(settings: Partial<AccountQualitySettings> = {}) {
+  getOverview.mockResolvedValueOnce(probeOverview(settings))
+  updateSettings.mockImplementation(async (payload) => payload)
+  const wrapper = mount(AccountQualityPage, {
+    global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true } },
+  })
+  await flushPromises()
+  return wrapper
+}
 
 describe('AccountQualityPage', () => {
   beforeEach(() => {
@@ -58,6 +85,66 @@ describe('AccountQualityPage', () => {
     expect(publicLink.attributes('target')).toBe('_blank')
   })
 
+  it('suggests scoped probe models, keeps custom IDs, and exposes model-default effort', async () => {
+    const overview = probeOverview({ model: '', effort: 'medium', account_scope: 'oauth' }, [
+      { platform: 'openai', models: ['gpt-5.4', 'shared-model'], oauth: true, supports_effort: true },
+      { platform: 'gemini', models: ['gemini-3-flash', 'shared-model'], oauth: true, supports_effort: true },
+      { platform: 'kimi', models: ['kimi-k3'], oauth: false, supports_effort: false },
+    ])
+    getOverview.mockResolvedValueOnce(overview)
+    updateSettings.mockImplementation(async payload => payload)
+    const wrapper = mount(AccountQualityPage, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true } } })
+    await flushPromises()
+    const model = wrapper.get<HTMLInputElement>('input[list="quality-model-suggestions"]')
+    expect(wrapper.findAll('datalist option').map(option => option.attributes('value'))).toEqual(['gpt-5.4', 'shared-model', 'gemini-3-flash'])
+    expect(wrapper.get('[data-testid="quality-effort"]').text()).toContain('common.accountQuality.effortDefault')
+    await model.setValue('  custom-alias  ')
+    await wrapper.get('[data-testid="quality-effort"]').setValue('xhigh')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({ model: 'custom-alias', effort: 'xhigh' }))
+    await model.setValue('   ')
+    await wrapper.get('[data-testid="quality-effort"]').setValue('default')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({ model: '', effort: 'default' }))
+    wrapper.unmount()
+  })
+
+  it('uses the advertised platform flags, keeps the draft when switching scope, and saves the displayed effort', async () => {
+    getAllGroups.mockResolvedValue([
+      { id: 7, status: 'active', platform: 'openai', name: 'OpenAI' },
+      { id: 8, status: 'active', platform: 'other', name: 'Other' },
+    ])
+    getOverview.mockResolvedValueOnce(probeOverview({ account_scope: 'oauth', effort: 'high' }, [
+      { platform: 'openai', models: ['chat'], oauth: true, supports_effort: true },
+      { platform: 'other', models: ['text-only'], oauth: false, supports_effort: false },
+    ]))
+    updateSettings.mockImplementation(async payload => payload)
+    const wrapper = mount(AccountQualityPage, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true } } })
+    await flushPromises()
+    const scope = wrapper.get('[data-testid="quality-account-scope"]')
+    const effort = wrapper.get<HTMLSelectElement>('[data-testid="quality-effort"]')
+    expect(wrapper.get('[data-testid="quality-source-group"]').text()).not.toContain('Other')
+    await scope.setValue('all')
+    expect(wrapper.text()).toContain('admin.accountQuality.effortMixedHint')
+    await scope.setValue('group')
+    const source = wrapper.get('[data-testid="quality-source-group"]')
+    await source.setValue('8')
+    expect(wrapper.findAll('datalist option').map(option => option.attributes('value'))).toEqual(['text-only'])
+    expect(effort.element.disabled).toBe(true)
+    expect(effort.element.value).toBe('default')
+    expect(wrapper.text()).toContain('admin.accountQuality.effortUnsupportedHint')
+    await source.setValue('7')
+    expect(effort.element.disabled).toBe(false)
+    expect(effort.element.value).toBe('high')
+    await source.setValue('8')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({ source_group_id: 8, effort: 'default' }))
+    wrapper.unmount()
+  })
+
   it('renders a failed quality probe as an error rather than healthy', async () => {
     getOverview.mockResolvedValueOnce({
       settings: {},
@@ -70,5 +157,128 @@ describe('AccountQualityPage', () => {
     expect(row.text()).toContain('admin.accountQuality.errors')
     expect(row.text()).not.toContain('healthy')
     expect(row.find('span.text-red-600').exists()).toBe(true)
+  })
+
+  it('prefills server presets, keeps them editable, and does not overwrite drafts while polling', async () => {
+    vi.useFakeTimers()
+    const wrapper = await mountProbePage()
+    try {
+      const preset = wrapper.get('[data-testid="quality-question-preset"]')
+      const prompt = wrapper.get<HTMLTextAreaElement>('[data-testid="quality-question-prompt"]')
+      const answer = wrapper.get<HTMLInputElement>('[data-testid="quality-question-answer"]')
+      await preset.setValue('candy')
+      expect(prompt.element.value).toBe('Candy question')
+      expect(answer.element.value).toBe('21')
+      await preset.setValue('custom')
+      expect(prompt.element.value).toBe('Custom question')
+      await preset.setValue('tibo')
+      expect(prompt.element.value).toBe('Tibo question')
+      expect(answer.element.value).toBe('True')
+      await prompt.setValue('Edited question')
+      await answer.setValue('False')
+      runQualityMonitoring.mockResolvedValueOnce({ ...probeOverview(), run: { status: 'running', summary: {} } })
+      getOverview.mockResolvedValueOnce(probeOverview())
+      await wrapper.get('header button.btn-primary').trigger('click')
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(getOverview).toHaveBeenCalledTimes(2)
+      expect(prompt.element.value).toBe('Edited question')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+        question_preset: 'tibo', stage1_prompt: 'Edited question', stage1_answer: 'False',
+      }))
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps legacy group switching, then enables text-only scheduling with explicit targets', async () => {
+    getAllGroups.mockResolvedValue([
+      { id: 1, status: 'active', platform: 'gemini', name: 'Source' },
+      { id: 2, status: 'active', platform: 'gemini', name: 'Degraded' },
+    ])
+    const wrapper = await mountProbePage({ source_group_id: 1, degraded_group_id: 2, stage1_enabled: false })
+    const action = wrapper.get<HTMLSelectElement>('[data-testid="quality-action-mode"]')
+    const scope = wrapper.get<HTMLSelectElement>('[data-testid="quality-account-scope"]')
+    expect(scope.element.value).toBe('oauth')
+    expect(action.element.value).toBe('switch_group')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+      account_scope: 'oauth', source_group_id: 1, action_mode: 'switch_group', degraded_group_id: 2,
+    }))
+    await action.setValue('auto_pause')
+    expect(wrapper.get('[data-testid="quality-stage1-switch"]').attributes('aria-checked')).toBe('true')
+    expect(wrapper.get('[data-testid="quality-stage1-switch"]').attributes('disabled')).toBeDefined()
+    await scope.setValue('accounts')
+    const ids = wrapper.get('[data-testid="quality-account-ids"]')
+    for (const invalid of ['', '-1, 3', '5.2, 6', '1e2', '9007199254740992', Array.from({ length: 1001 }, (_, i) => i + 1).join(',')]) {
+      await ids.setValue(invalid)
+      await wrapper.get('form').trigger('submit')
+    }
+    expect(updateSettings).toHaveBeenCalledTimes(1)
+    await ids.setValue('3, 4，4 7')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      account_scope: 'accounts', account_ids: [3, 4, 7], source_group_id: null,
+      action_mode: 'auto_pause', degraded_group_id: null, stage1_enabled: true,
+    }))
+    const row = wrapper.get('tbody tr')
+    expect(row.text()).toContain('admin.accountQuality.autoResumed')
+    expect(row.text()).toContain('admin.accountQuality.answerCorrect')
+    expect(row.text()).toContain('admin.accountQuality.stageWrong')
+    wrapper.unmount()
+  })
+
+  it('distinguishes cross-platform recording from a failed group update', async () => {
+    const overview = probeOverview({ account_scope: 'all', action_mode: 'switch_group', degraded_group_id: 2 })
+    overview.results.items[0].quality_action = 'group_platform_skipped'
+    getOverview.mockResolvedValueOnce(overview)
+    getAllGroups.mockResolvedValue([{ id: 2, status: 'active', platform: 'gemini', name: 'Degraded' }])
+    const wrapper = mount(AccountQualityPage, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true } },
+    })
+    await flushPromises()
+    expect(wrapper.get('form').text()).toContain('admin.accountQuality.switchGroupHint')
+    expect(wrapper.get('tbody tr').text()).toContain('admin.accountQuality.groupPlatformSkipped')
+    wrapper.unmount()
+  })
+
+  it('requires an active group for group scope and drops inactive filters on record-only saves', async () => {
+    getAllGroups.mockResolvedValue([
+      { id: 5, status: 'active', platform: 'antigravity', name: 'Other' },
+      { id: 6, status: 'active', platform: 'deepseek', name: 'CN group' },
+      { id: 7, status: 'active', platform: 'anthropic', name: 'Connection only' },
+      { id: 9, status: 'inactive', platform: 'openai', name: 'Inactive' },
+    ])
+    const wrapper = await mountProbePage({
+      account_scope: 'accounts', account_ids: [9], action_mode: 'auto_pause',
+    })
+    const scope = wrapper.get('[data-testid="quality-account-scope"]')
+    await scope.setValue('group')
+    const groups = wrapper.get('[data-testid="quality-source-group"]')
+    expect(groups.text()).toContain('Other')
+    expect(groups.text()).toContain('CN group')
+    expect(groups.text()).not.toContain('Connection only')
+    expect(groups.text()).not.toContain('Inactive')
+    await wrapper.get('form').trigger('submit')
+    expect(updateSettings).not.toHaveBeenCalled()
+    await groups.setValue('5')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+      account_scope: 'group', source_group_id: 5, account_ids: [],
+    }))
+    await scope.setValue('all')
+    await wrapper.get('[data-testid="quality-action-mode"]').setValue('record')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateSettings).toHaveBeenLastCalledWith(expect.objectContaining({
+      account_scope: 'all', source_group_id: null, account_ids: [], action_mode: 'record', degraded_group_id: null,
+    }))
+    wrapper.unmount()
   })
 })

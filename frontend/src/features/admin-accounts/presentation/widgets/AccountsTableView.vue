@@ -96,7 +96,7 @@
 
         <div
           :ref="bindAccountTableRef"
-          class="flex min-h-0 flex-1 flex-col overflow-hidden transition-opacity duration-150"
+          class="accounts-grid flex min-h-0 flex-1 flex-col overflow-hidden transition-opacity duration-150"
           :class="{ 'opacity-75': toolbar.loading.value && table.accounts.value.length > 0 }"
           :aria-busy="toolbar.loading.value"
         >
@@ -238,6 +238,10 @@
                   :class="[row.schedulable ? 'translate-x-4' : 'translate-x-0']"
                 />
               </button>
+              <span
+                v-if="row.quality_auto_paused && !row.schedulable"
+                class="mt-0.5 block text-xs font-medium text-amber-700 dark:text-amber-300"
+              >{{ t('admin.accounts.answerProbe.paused') }}</span>
             </template>
             <template #cell-today_stats="{ row }">
               <AccountTodayStatsCell
@@ -550,6 +554,16 @@ const handleRowClick = (row: Account) => {
 </script>
 
 <style scoped>
+/* 手机卡片中的用量窗口独占整行，给点阵和倒计时留出宽度。 */
+.accounts-grid :deep([data-field="usage"]) {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.375rem;
+}
+.accounts-grid :deep([data-field="usage"] > div) {
+  text-align: left;
+}
+
 @keyframes accounts-progress-slide {
   0% {
     transform: translateX(-100%);

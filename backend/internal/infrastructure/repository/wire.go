@@ -80,6 +80,7 @@ var ProviderSet = wire.NewSet(
 	NewCompositeModelRouteRepository,
 	NewAccountRepository,
 	NewAdminAccountRepository,
+	NewAccountQualityProbeRepository,
 	NewEgressStore,
 	NewHETunnelControlStore,
 	NewScheduledTestPlanRepository,   // 定时测试计划仓储

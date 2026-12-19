@@ -6,13 +6,88 @@ import (
 	"math"
 	"strings"
 
+	gatewaycore "github.com/DR-lin-eng/sub2api-no2api/internal/application/gateway"
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 )
 
-type accountTestUsageContextKey struct{}
+type qualityProbeContextKey struct{}
 
-func withAccountTestUsage(ctx context.Context) context.Context {
-	return context.WithValue(ctx, accountTestUsageContextKey{}, true)
+// 探针身份与是否指定强度是两件事。跟随模型默认值时仍需采集用量并检查流完整性。
+func withQualityProbe(ctx context.Context, effort string) context.Context {
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	if effort == "default" {
+		effort = ""
+	}
+	return context.WithValue(ctx, qualityProbeContextKey{}, effort)
+}
+
+func isQualityProbeRequest(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(qualityProbeContextKey{}) != nil
+}
+
+func accountTestEffort(ctx context.Context) string {
+	effort, _ := ctx.Value(qualityProbeContextKey{}).(string)
+	return effort
+}
+
+// 仅在确定最终出站模型后适配强度，避免把账号别名当成模型能力。
+func qualityOpenAIEffort(platform, model, effort string, chat bool) string {
+	if effort == "" || !qualitySupportsEffort(platform) {
+		return ""
+	}
+	name := strings.ToLower(domain.LastOpenAIModelSegment(model))
+	switch {
+	case strings.HasPrefix(name, "gpt-4"), strings.HasPrefix(name, "gpt-3.5"):
+		return ""
+	case platform == domain.PlatformDeepseek || strings.HasPrefix(name, "deepseek-"):
+		switch effort {
+		case "xhigh", "max":
+			return "max"
+		case "medium", "high":
+			return "high"
+		case "low":
+			return "low"
+		default:
+			return ""
+		}
+	case strings.HasPrefix(name, "glm-"):
+		// 其余档位由网关已有的 GLM 规则按模型归一化。
+		if effort == "minimal" {
+			return ""
+		}
+		return effort
+	case platform == domain.PlatformZhipu || gatewayprotocol.ResolveThinkingProtocol(name) == gatewayprotocol.ThinkingProtocolPassbackRequired:
+		return ""
+	}
+	if normalized := gatewayprotocol.NormalizeOpenAIReasoningEffortForModel(effort, name); normalized != "" || effort != "minimal" {
+		return normalized
+	}
+	// 对齐网关：普通 Responses 将 minimal 转为 none；Chat 保留原值。
+	// 纯推理模型已在上方按最终模型名转换为 low。
+	if chat {
+		return effort
+	}
+	return "none"
+}
+
+func marshalOpenAITestPayload(ctx context.Context, platform, model string, payload map[string]any, chat bool) []byte {
+	if chat && isQualityProbeRequest(ctx) {
+		payload["stream_options"] = map[string]any{"include_usage": true}
+	}
+	effort := qualityOpenAIEffort(platform, model, accountTestEffort(ctx), chat)
+	if effort != "" {
+		if chat {
+			payload["reasoning_effort"] = effort
+		} else {
+			payload["reasoning"] = map[string]any{"effort": effort}
+		}
+	}
+	body, _ := json.Marshal(payload)
+	if effort != "" {
+		body, _ = gatewaycore.NormalizeGLMOpenAIReasoningEffort(body, domain.LastOpenAIModelSegment(model))
+	}
+	return body
 }
 
 // reasoningTokensFromPayload accepts only explicit provider usage counters.

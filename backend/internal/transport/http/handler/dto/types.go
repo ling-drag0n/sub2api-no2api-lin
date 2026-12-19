@@ -253,6 +253,7 @@ type Account struct {
 	UpdatedAt               time.Time                        `json:"updated_at"`
 
 	Schedulable              bool   `json:"schedulable"`
+	QualityAutoPaused        bool   `json:"quality_auto_paused,omitempty"`
 	SchedulingDisabledReason string `json:"scheduling_disabled_reason,omitempty"`
 
 	RateLimitedAt    *time.Time `json:"rate_limited_at"`

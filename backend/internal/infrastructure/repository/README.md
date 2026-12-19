@@ -14,6 +14,7 @@
 `account_repo_lenovo_attribution.go` 保存账号归因安装身份、请求租约和结果的凭据/状态 CAS；普通编辑与通用 Extra 补丁保留其当前状态。
 `account_repo_location.go` 原子固定账号首次位置偏移；`gateway_cache_location.go` 按固定 TTL 共享按请求生成的坐标和精度。
 `account_repo_workspace_revocation.go` 按当前 OpenAI 工作区锁定 OAuth 凭据 owner，原子停用 owner/影子账号并写调度 outbox；返回实际变更的 ID，避免应用层旧列表误伤已切换工作区的账号。
+`NewAccountQualityProbeRepository` 用现有数据库连接池和调度缓存实现 `accounts.AccountQualityProbeRepository`，由 Wire 注入，不扩展通用账号接口。`account_repo_quality_probe.go` 以探针快照为条件保存答题历史、连续计数和自动停调状态；切组锁定账号及 `account_groups` 行，复核分组和优先级，在同一事务保存原绑定、切换分组并写 outbox。调度缓存仅在事务提交后刷新。
 `gateway_cache_codex_session.go` 原子创建并续期 Codex 虚拟会话身份，保持 UUIDv7 的首次生成时间和跨实例缓存亲和性。
 `gateway_cache_gemini_responses.go` 为 Gemini Responses 提供跨实例历史与 TTL；历史所有权由应用层校验。
 `user_repo_usage_sort.go` 在 SQL 分页前按全部匹配用户聚合排序，并用 ID 固定同值次序。

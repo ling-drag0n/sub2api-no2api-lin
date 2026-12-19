@@ -143,9 +143,14 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
   const updateSchedulableInList = (accountIds: number[], schedulable: boolean) => {
     if (accountIds.length === 0) return
     const idSet = new Set(accountIds)
-    options.accounts.value = options.accounts.value.map((account) =>
-      idSet.has(account.id) ? { ...account, schedulable } : account
-    )
+    options.accounts.value = options.accounts.value.map((account) => {
+      if (!idSet.has(account.id)) return account
+      // 单个或批量手动操作成功后，探针不再拥有恢复权。保留其他停调来源的提示。
+      if (account.quality_auto_paused) {
+        return { ...account, schedulable, quality_auto_paused: false, scheduling_disabled_reason: null }
+      }
+      return { ...account, schedulable }
+    })
   }
 
   const executeBulkDelete = async (accountIDs: number[]) => {

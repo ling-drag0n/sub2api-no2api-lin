@@ -54,6 +54,28 @@ function makeAccount(overrides: Partial<Account>): Account {
   }
 }
 
+function expectLocalWindow(
+  wrapper: ReturnType<typeof mount>,
+  label: '5h' | '7d',
+  requests: number,
+  tokens: string,
+  cost: string
+) {
+  expect(wrapper.get('[data-testid="openai-usage-details-toggle"]').attributes('aria-expanded')).toBe('false')
+  const row = wrapper.findAll('[data-testid^="openai-rate-limit-"], [data-testid^="openai-local-"]')
+    .filter(candidate => candidate.attributes('data-testid') !== 'openai-rate-limit-buckets')
+    .find(candidate => candidate.text().startsWith(`${label}|`))
+  if (!row) throw new Error(`missing UsageProgressBar stats for ${label}`)
+  const suffix = tokens.endsWith('M') ? 1_000_000 : tokens.endsWith('K') ? 1_000 : 1
+  const expectedTokens = Number.parseFloat(tokens) * suffix
+  const tokenMatch = row.text().match(new RegExp(`^${label}\\|\\d+(?:\\.\\d+)?\\|(\\d+)\\|\\d+\\|`))
+  expect(tokenMatch).not.toBeNull()
+  const actualTokens = Number(tokenMatch?.[1])
+  expect(row.text()).toContain(`${label}|`)
+  expect(Math.round((actualTokens / suffix) * 10) / 10).toBe(Math.round((expectedTokens / suffix) * 10) / 10)
+  expect(row.text()).toContain(`|${requests}|${Number(cost.slice(1))}`)
+}
+
 describe('AccountUsageCell', () => {
   beforeEach(() => {
     getUsage.mockReset()
@@ -342,7 +364,7 @@ describe('AccountUsageCell', () => {
         stubs: {
           UsageProgressBar: {
             props: ['label', 'utilization', 'resetsAt', 'windowStats', 'color'],
-            template: '<div class="usage-bar">{{ label }}|{{ utilization }}|{{ windowStats?.tokens }}</div>'
+            template: '<div class="usage-bar" :data-testid="`usage-bar-${label}`">{{ label }}|{{ utilization }}|{{ windowStats?.tokens }}|{{ windowStats?.requests }}|{{ windowStats?.cost }}</div>'
           },
           AccountQuotaInfo: true
         }
@@ -353,11 +375,12 @@ describe('AccountUsageCell', () => {
 
     expect(getUsage).toHaveBeenCalledWith(2000, 'passive')
     expect(wrapper.findAll('.usage-bar')).toHaveLength(2)
-    expect(wrapper.text()).toContain('5h|0|300')
-    expect(wrapper.text()).toContain('7d|0|300')
+    expect(wrapper.text()).toContain('5h|0')
+    expect(wrapper.text()).toContain('7d|0')
+    expectLocalWindow(wrapper, '5h', 3, '300', '$0.03')
+    expectLocalWindow(wrapper, '7d', 3, '300', '$0.03')
+    expect(wrapper.find('[data-test="estimated-total-cost"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('admin.accounts.usageWindow.passiveSampled')
-    expect(wrapper.text()).toContain('5h')
-    expect(wrapper.text()).toContain('7d')
   })
 
   it('OpenAI 主查询按钮会同时刷新本地用量和服务端额度', async () => {
@@ -422,7 +445,7 @@ describe('AccountUsageCell', () => {
         resets_at: '2099-03-07T12:00:00Z',
         remaining_seconds: 3600,
         window_stats: {
-          requests: 9,
+          requests: 17,
           tokens: 900,
           cost: 0.09,
           standard_cost: 0.09,
@@ -434,11 +457,11 @@ describe('AccountUsageCell', () => {
         resets_at: '2099-03-13T12:00:00Z',
         remaining_seconds: 3600,
         window_stats: {
-          requests: 9,
-          tokens: 900,
-          cost: 0.09,
-          standard_cost: 0.09,
-          user_cost: 0.09
+          requests: 42,
+          tokens: 3600,
+          cost: 0.34,
+          standard_cost: 0.34,
+          user_cost: 0.34
         }
       }
     })
@@ -462,7 +485,7 @@ describe('AccountUsageCell', () => {
         stubs: {
           UsageProgressBar: {
             props: ['label', 'utilization', 'resetsAt', 'windowStats', 'color'],
-            template: '<div class="usage-bar">{{ label }}|{{ utilization }}|{{ windowStats?.tokens }}</div>'
+            template: '<div class="usage-bar" :data-testid="`usage-bar-${label}`">{{ label }}|{{ utilization }}|{{ windowStats?.tokens }}|{{ windowStats?.requests }}|{{ windowStats?.cost }}</div>'
           },
           AccountQuotaInfo: true
         }
@@ -473,8 +496,10 @@ describe('AccountUsageCell', () => {
 
     expect(getUsage).toHaveBeenCalledWith(2001, 'passive')
     expect(wrapper.findAll('.usage-bar')).toHaveLength(2)
-    expect(wrapper.text()).toContain('5h|12|900')
-    expect(wrapper.text()).toContain('7d|34|900')
+    expect(wrapper.text()).toContain('5h|12')
+    expect(wrapper.text()).toContain('7d|34')
+    expectLocalWindow(wrapper, '5h', 17, '900', '$0.09')
+    expectLocalWindow(wrapper, '7d', 42, '3.6K', '$0.34')
   })
 
   it('OpenAI OAuth 有现成快照时，手动刷新信号会触发 usage 重拉', async () => {
@@ -526,7 +551,7 @@ describe('AccountUsageCell', () => {
         stubs: {
           UsageProgressBar: {
             props: ['label', 'utilization', 'resetsAt', 'windowStats', 'color'],
-            template: '<div class="usage-bar">{{ label }}|{{ utilization }}|{{ windowStats?.tokens }}</div>'
+            template: '<div class="usage-bar" :data-testid="`usage-bar-${label}`">{{ label }}|{{ utilization }}|{{ windowStats?.tokens }}|{{ windowStats?.requests }}|{{ windowStats?.cost }}</div>'
           },
           AccountQuotaInfo: true
         }
@@ -544,11 +569,13 @@ describe('AccountUsageCell', () => {
     expect(getUsage).toHaveBeenCalledTimes(2)
     expect(getUsage).toHaveBeenCalledWith(2010, 'passive')
     expect(wrapper.findAll('.usage-bar')).toHaveLength(2)
-    expect(wrapper.text()).toContain('5h|12|900')
-    expect(wrapper.text()).toContain('7d|34|900')
+    expect(wrapper.text()).toContain('5h|12')
+    expect(wrapper.text()).toContain('7d|34')
+    expectLocalWindow(wrapper, '5h', 9, '900', '$0.09')
+    expectLocalWindow(wrapper, '7d', 9, '900', '$0.09')
   })
 
-  it('OpenAI OAuth 在无 codex 快照时会回退显示 usage 接口窗口', async () => {
+  it('OpenAI OAuth 无上游额度桶时仍常驻本地窗口，不推算周费用', async () => {
 	getUsage.mockResolvedValue({
 	  five_hour: {
 	    utilization: 0,
@@ -589,7 +616,7 @@ describe('AccountUsageCell', () => {
 	    stubs: {
 	      UsageProgressBar: {
 	        props: ['label', 'utilization', 'resetsAt', 'windowStats', 'color'],
-	        template: '<div class="usage-bar">{{ label }}|{{ utilization }}|{{ windowStats?.tokens }}</div>'
+            template: '<div class="usage-bar" :data-testid="`usage-bar-${label}`">{{ label }}|{{ utilization }}|{{ windowStats?.tokens }}|{{ windowStats?.requests }}|{{ windowStats?.cost }}</div>'
 	      },
 	      AccountQuotaInfo: true
 	    }
@@ -599,8 +626,10 @@ describe('AccountUsageCell', () => {
 	await flushPromises()
 
 	expect(getUsage).toHaveBeenCalledWith(2002, 'passive')
-	expect(wrapper.findAll('.usage-bar')).toHaveLength(0)
-	expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.localStats')
+	expect(wrapper.findAll('.usage-bar')).toHaveLength(2)
+	expectLocalWindow(wrapper, '5h', 2, '27.7K', '$0.06')
+	expectLocalWindow(wrapper, '7d', 2, '27.7K', '$0.06')
+	expect(wrapper.find('[data-test="estimated-total-cost"]').exists()).toBe(false)
   })
 
   it('OpenAI OAuth 在行数据刷新但仍无 codex 快照时会重新拉取 usage', async () => {
@@ -650,7 +679,7 @@ describe('AccountUsageCell', () => {
 	    stubs: {
 	      UsageProgressBar: {
 	        props: ['label', 'utilization', 'resetsAt', 'windowStats', 'color'],
-	        template: '<div class="usage-bar">{{ label }}|{{ utilization }}|{{ windowStats?.tokens }}</div>'
+            template: '<div class="usage-bar" :data-testid="`usage-bar-${label}`">{{ label }}|{{ utilization }}|{{ windowStats?.tokens }}|{{ windowStats?.requests }}|{{ windowStats?.cost }}</div>'
 	      },
 	      AccountQuotaInfo: true
 	    }
@@ -658,8 +687,10 @@ describe('AccountUsageCell', () => {
 	})
 
 	await flushPromises()
-	expect(wrapper.findAll('.usage-bar')).toHaveLength(0)
+	expect(wrapper.findAll('.usage-bar')).toHaveLength(1)
 	expect(getUsage).toHaveBeenCalledTimes(1)
+	expectLocalWindow(wrapper, '5h', 1, '100', '$0.01')
+	expect(wrapper.find('[data-testid="openai-local-7d"]').exists()).toBe(false)
 
 	await wrapper.setProps({
 	  account: {
@@ -673,7 +704,9 @@ describe('AccountUsageCell', () => {
 
 	await flushPromises()
 	expect(getUsage).toHaveBeenCalledTimes(2)
-	expect(wrapper.findAll('.usage-bar')).toHaveLength(0)
+	expect(wrapper.findAll('.usage-bar')).toHaveLength(1)
+	expectLocalWindow(wrapper, '5h', 2, '200', '$0.02')
+	expect(wrapper.find('[data-testid="openai-local-7d"]').exists()).toBe(false)
   })
 
   it('OpenAI 重置响应更新账号行时不会额外拉取 usage', async () => {
@@ -795,7 +828,7 @@ describe('AccountUsageCell', () => {
 	    stubs: {
 	      UsageProgressBar: {
 	        props: ['label', 'utilization', 'resetsAt', 'windowStats', 'color'],
-	        template: '<div class="usage-bar">{{ label }}|{{ utilization }}|{{ windowStats?.tokens }}</div>'
+            template: '<div class="usage-bar" :data-testid="`usage-bar-${label}`">{{ label }}|{{ utilization }}|{{ windowStats?.tokens }}|{{ windowStats?.requests }}|{{ windowStats?.cost }}</div>'
 	      },
 	      AccountQuotaInfo: true
 	    }
@@ -806,8 +839,10 @@ describe('AccountUsageCell', () => {
 
   expect(getUsage).toHaveBeenCalledWith(2004, 'passive')
   expect(wrapper.findAll('.usage-bar')).toHaveLength(2)
-  expect(wrapper.text()).toContain('5h|0|106540000')
-  expect(wrapper.text()).toContain('7d|0|106540000')
+  expect(wrapper.text()).toContain('5h|0')
+  expect(wrapper.text()).toContain('7d|0')
+  expectLocalWindow(wrapper, '5h', 211, '106.5M', '$38.13')
+  expectLocalWindow(wrapper, '7d', 211, '106.5M', '$38.13')
   })
 
   it('Key 账号会展示 today stats 徽章并带 A/U 提示', async () => {

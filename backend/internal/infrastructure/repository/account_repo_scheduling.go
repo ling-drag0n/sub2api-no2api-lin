@@ -727,21 +727,14 @@ func (r *accountRepository) UpdateSessionWindowEnd(ctx context.Context, id int64
 }
 
 func (r *accountRepository) SetSchedulable(ctx context.Context, id int64, schedulable bool) error {
-	_, err := r.client.Account.Update().
-		Where(dbaccount.IDEQ(id)).
-		SetSchedulable(schedulable).
-		Save(ctx)
-	if err != nil {
-		return err
-	}
-	if err := enqueueSchedulerOutbox(ctx, r.sql, domain.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
-		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue schedulable change failed: account=%d err=%v", id, err)
-	}
-	if !schedulable {
-		r.syncSchedulerAccountSnapshot(ctx, id)
-	}
-	return nil
+	// 普通开关（包括余额不足停调）接管调度后，旧探针不再拥有恢复权。
+	return r.SetSchedulableWithReason(ctx, id, schedulable, "")
 }
+
+// 仅在其他停调接管探针时撤销其自动恢复权和说明，保留其他策略的元数据。
+const qualityPauseKeysToRevokeSQL = `(CASE WHEN extra ->> '` + domain.AccountAutoEnableSourceExtraKey + `' = '` + domain.AccountAutoEnableSourceQualityProbe + `'
+	THEN ARRAY['` + domain.AccountAutoEnableSourceExtraKey + `', '` + domain.AccountSchedulingDisabledReasonExtraKey + `']
+	ELSE ARRAY[]::text[] END)`
 
 // SetSchedulableWithReason atomically updates the scheduling flag, its
 // administrator-visible reason, and the scheduler outbox event.
@@ -751,6 +744,7 @@ func (r *accountRepository) SetSchedulableWithReason(ctx context.Context, id int
 
 // SetSchedulableWithReasonAndAutoEnable atomically updates the persistent
 // scheduling state and its optional OAuth quota recovery marker.
+// 人工或其他策略接管后只重置探针连续计数，历史点保留。
 func (r *accountRepository) SetSchedulableWithReasonAndAutoEnable(
 	ctx context.Context,
 	id int64,
@@ -777,6 +771,7 @@ func (r *accountRepository) SetSchedulableWithReasonAndAutoEnable(
 					END
 					- $4
 					- $5
+					- $10::text
 				)
 				|| CASE WHEN $6 = '' THEN '{}'::jsonb ELSE jsonb_build_object($4, $6) END
 				|| CASE WHEN $7 = 0 THEN '{}'::jsonb ELSE jsonb_build_object($5, $7) END,
@@ -797,6 +792,7 @@ func (r *accountRepository) SetSchedulableWithReasonAndAutoEnable(
 		autoEnableAtUnix,
 		id,
 		domain.SchedulerOutboxEventAccountChanged,
+		domain.AccountQualityAnswerStreakExtraKey,
 	)
 	if err != nil {
 		return err
@@ -810,6 +806,56 @@ func (r *accountRepository) SetSchedulableWithReasonAndAutoEnable(
 	}
 	r.syncSchedulerAccountSnapshotDetached(ctx, id)
 	return nil
+}
+
+// SetQualityProbePaused 仅变更探针持有的调度开关，不清除限流、过载或冷却。
+// 调度状态、来源与 outbox 在同一条语句中更新；手动停调清理来源后复测不再生效。
+func (r *accountRepository) SetQualityProbePaused(ctx context.Context, id int64, paused bool) (bool, error) {
+	if r == nil || r.sql == nil {
+		return false, fmt.Errorf("account repository SQL executor is unavailable")
+	}
+	result, err := r.sql.ExecContext(ctx, `
+		WITH updated AS (
+			UPDATE accounts AS a
+			SET schedulable = NOT $1::boolean,
+				extra = CASE WHEN $1 THEN
+					COALESCE(a.extra, '{}'::jsonb) || jsonb_build_object($2::text, $3::text, $4::text, $5::text)
+				ELSE
+					a.extra - $2::text - $4::text
+				END,
+				updated_at = NOW()
+			WHERE a.id = $6
+				AND a.deleted_at IS NULL
+				AND a.status = $7
+				AND (a.expires_at IS NULL OR a.expires_at > NOW())
+				AND a.schedulable = $1
+				AND a.extra ->> $8::text IS NULL
+				AND CASE WHEN $1 THEN COALESCE(a.extra ->> $2, '') = ''
+					ELSE a.extra ->> $2 = $3 END
+			RETURNING a.id
+		)
+		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
+		SELECT $9, updated.id, NULL, NULL FROM updated
+	`,
+		paused,
+		gatewayprotocol.AccountAutoEnableSourceExtraKey,
+		gatewayprotocol.AccountAutoEnableSourceQualityProbe,
+		domain.AccountSchedulingDisabledReasonExtraKey,
+		"质量探针：连续答错达到停调阈值",
+		id,
+		domain.StatusActive,
+		gatewayprotocol.AccountAutoEnableAtExtraKey,
+		domain.SchedulerOutboxEventAccountChanged,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil || affected == 0 {
+		return false, err
+	}
+	r.syncSchedulerAccountSnapshotDetached(ctx, id)
+	return true, nil
 }
 
 // AutoEnableOpenAIOAuthAccountIfMarked restores one account only while the

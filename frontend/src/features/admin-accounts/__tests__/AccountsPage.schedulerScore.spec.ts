@@ -6,12 +6,14 @@ import AccountsView from '@/features/admin-accounts/presentation/pages/AccountsP
 const {
   listAccounts,
   listWithEtag,
+  setSchedulable,
   getBatchTodayStats,
   getAllProxies,
   getAllGroups
 } = vi.hoisted(() => ({
   listAccounts: vi.fn(),
   listWithEtag: vi.fn(),
+  setSchedulable: vi.fn(),
   getBatchTodayStats: vi.fn(),
   getAllProxies: vi.fn(),
   getAllGroups: vi.fn()
@@ -33,6 +35,7 @@ vi.mock('@/features/admin-accounts/data/datasources/adminAccountQueries', async 
 
 vi.mock('@/features/admin-accounts/data/datasources/adminAccountActions', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/features/admin-accounts/data/datasources/adminAccountActions')>()),
+  setSchedulable,
   probeUpstreamBilling: vi.fn(),
   probeUpstreamBillingBatch: vi.fn().mockResolvedValue([]),
   queryUpstreamQuota: vi.fn()
@@ -79,6 +82,13 @@ const DataTableStub = {
       <div v-for="row in data" :key="'status-' + row.id" :data-test="'status-' + row.id">
         <slot name="cell-status" :row="row" />
       </div>
+      <div v-for="row in data" :key="'schedule-' + row.id" :data-test="'schedule-' + row.id">
+        <slot name="cell-name" :row="row" :value="row.name" />
+        <slot name="cell-schedulable" :row="row" />
+      </div>
+      <div v-for="row in data" :key="'usage-' + row.id" :data-test="'usage-' + row.id">
+        <slot name="cell-usage" :row="row" />
+      </div>
     </div>
   `
 }
@@ -116,7 +126,7 @@ function mountView() {
         AccountStatusIndicator: true,
         AccountTodayStatsCell: true,
         AccountGroupsCell: true,
-        AccountUsageCell: true,
+        AccountKeyUsageDetails: true,
         Icon: true
       }
     }
@@ -226,6 +236,35 @@ describe('admin AccountsView scheduler score column', () => {
     expect(columns.find(column => column.key === 'schedulable')?.class).toBe(
       'w-px whitespace-nowrap text-center'
     )
+  })
+
+  it('keeps the last answer but drops probe ownership after a manual schedule change', async () => {
+    const paused = {
+      ...baseAccount, id: 1, name: 'auto', schedulable: false, quality_auto_paused: true,
+      scheduling_disabled_reason: 'Probe paused',
+      extra: { account_quality_history: [{ answer_outcome: 'passed', outcome: 'wrong' }] },
+    }
+    const manual = {
+      ...baseAccount, id: 2, name: 'manual', schedulable: false, scheduling_disabled_reason: 'Maintenance',
+    }
+    listAccounts.mockResolvedValueOnce({ items: [paused, manual], total: 2, page: 1, page_size: 20, pages: 1 })
+    setSchedulable.mockResolvedValueOnce({ schedulable: true }).mockResolvedValueOnce({ schedulable: false })
+    const wrapper = mountView()
+    await flushPromises()
+    const cell = wrapper.get('[data-test="schedule-1"]')
+    expect(cell.text()).toContain('admin.accounts.answerProbe.paused')
+    expect(wrapper.get('[data-test="schedule-2"]').text()).not.toContain('admin.accounts.answerProbe.paused')
+    await cell.get('button').trigger('click')
+    await flushPromises()
+    await cell.get('button').trigger('click')
+    await flushPromises()
+    expect(cell.text()).not.toContain('admin.accounts.answerProbe.paused')
+    expect(cell.find('[role="listbox"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="usage-1"] [role="option"]').attributes('data-outcome')).toBe('passed')
+    const rows = wrapper.findComponent(DataTableStub).props('data')
+    expect(rows[0]).toMatchObject({ schedulable: false, quality_auto_paused: false, scheduling_disabled_reason: null })
+    expect(rows[1].scheduling_disabled_reason).toBe('Maintenance')
+    wrapper.unmount()
   })
 
   it('loads hourly usage only after the hidden column is enabled', async () => {

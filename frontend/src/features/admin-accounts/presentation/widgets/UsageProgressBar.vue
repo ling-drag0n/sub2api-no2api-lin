@@ -2,10 +2,17 @@
   <div>
     <!-- Window stats row (above progress bar) -->
     <div
-      v-if="windowStats && (windowStats.requests > 0 || windowStats.tokens > 0 || windowStats.cost > 0 || (windowStats.user_cost ?? 0) > 0)"
-      class="mb-0.5 flex items-center"
+      v-if="windowStats"
+      class="mb-1 flex min-w-0 flex-wrap items-center gap-1 text-[9px] text-gray-500 dark:text-gray-400"
+      :class="statsOnly ? 'mb-0' : ''"
     >
-      <div class="flex items-center gap-1.5 text-[9px] text-gray-500 dark:text-gray-400">
+      <span
+        v-if="statsOnly"
+        :class="['shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium', labelClass]"
+      >
+        {{ label }}
+      </span>
+      <div class="flex min-w-0 flex-wrap items-center gap-1">
         <span class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800">
           {{ formatRequests }} req
         </span>
@@ -34,16 +41,20 @@
     </div>
 
     <!-- Progress bar row -->
-    <div class="flex items-center gap-1">
+    <div v-if="!statsOnly" class="flex min-w-0 items-center" :class="stretch ? 'gap-2' : 'gap-1'">
       <!-- Label badge (fixed width for alignment) -->
       <span
-        :class="['min-w-[32px] shrink-0 whitespace-nowrap rounded px-1 text-center text-[10px] font-medium', labelClass]"
+        :class="['rounded px-1 text-center font-medium', labelClass,
+          stretch ? 'min-w-10 max-w-[45%] whitespace-normal break-all text-[11px] leading-4' : 'min-w-[32px] shrink-0 whitespace-nowrap text-[10px]']"
       >
         {{ label }}
       </span>
 
       <!-- Progress bar container -->
-      <div class="h-1.5 w-8 shrink-0 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700">
+      <div
+        class="h-1.5 overflow-hidden rounded-full bg-gray-200 dark:bg-gray-700"
+        :class="stretch ? 'min-w-5 flex-1' : 'w-8 shrink-0'"
+      >
         <div
           :class="['h-full transition-all duration-300', barClass]"
           :style="{ width: barWidth }"
@@ -51,13 +62,17 @@
       </div>
 
       <!-- Percentage -->
-      <span :class="['min-w-[32px] shrink-0 text-right text-[10px] font-medium tabular-nums', textClass]">
+      <span :class="['min-w-[32px] shrink-0 text-right font-medium tabular-nums', stretch ? 'text-[11px]' : 'text-[10px]', textClass]">
         {{ displayPercent }}
       </span>
 
       <!-- Reset time -->
-      <span v-if="shouldShowResetTime" class="shrink-0 text-[10px] text-gray-400">
-        {{ formatResetTime }}
+      <span
+        v-if="stretch || shouldShowResetTime"
+        class="shrink-0 tabular-nums"
+        :class="stretch ? 'min-w-[60px] text-right text-[11px] text-gray-500 dark:text-gray-400' : 'text-[10px] text-gray-400'"
+      >
+        {{ shouldShowResetTime ? formatResetTime : '—' }}
       </span>
     </div>
   </div>
@@ -77,9 +92,11 @@ const props = defineProps<{
   color: 'indigo' | 'emerald' | 'purple' | 'amber'
   windowStats?: WindowStats | null
   estimatedTotalCost?: number | null
+  statsOnly?: boolean
   showNowWhenIdle?: boolean
   remainingCapacity?: boolean
   precisePercent?: boolean
+  stretch?: boolean
 }>()
 
 const { t } = useI18n()

@@ -296,6 +296,7 @@ func AccountFromServiceShallow(a *domain.Account) *Account {
 		CreatedAt:               a.CreatedAt,
 		UpdatedAt:               a.UpdatedAt,
 		Schedulable:             a.Schedulable,
+		QualityAutoPaused:       a.QualityAutoPaused(),
 		RateLimitedAt:           a.RateLimitedAt,
 		RateLimitResetAt:        a.RateLimitResetAt,
 		OverloadUntil:           a.OverloadUntil,
@@ -451,6 +452,7 @@ func redactAccountManagedExtra(extra map[string]any) map[string]any {
 			appsettings.OllamaCloudUsageAutoRefreshExtraKey,
 			appsettings.OllamaCloudUsageSnapshotExtraKey,
 			domain.AccountSchedulingDisabledReasonExtraKey,
+			domain.AccountQualityAnswerStreakExtraKey,
 			gatewayprotocol.AccountAutoEnableSourceExtraKey,
 			gatewayprotocol.AccountAutoEnableAtExtraKey:
 			continue

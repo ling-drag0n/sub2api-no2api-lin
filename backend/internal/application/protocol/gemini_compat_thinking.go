@@ -76,20 +76,26 @@ func ParseClaudeThinkingIntent(claudeBody []byte) claudeThinkingIntent {
 		intent.Tier = "minimal"
 		return intent
 	}
-	switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(claudeBody, "output_config.effort").String())) {
-	case "none", "minimal":
-		intent.Tier = "minimal"
-	case "low":
-		intent.Tier = "low"
-	case "medium":
-		intent.Tier = "medium"
-	case "high", "xhigh", "max":
-		intent.Tier = "high"
-	}
+	intent.Tier = geminiEffortTier(gjson.GetBytes(claudeBody, "output_config.effort").String())
 	if intent.ThinkingType == "enabled" {
 		intent.budgetTokens = int(gjson.GetBytes(claudeBody, "thinking.budget_tokens").Int())
 	}
 	return intent
+}
+
+func geminiEffortTier(effort string) string {
+	switch strings.ToLower(strings.TrimSpace(effort)) {
+	case "none", "minimal":
+		return "minimal"
+	case "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high", "xhigh", "max":
+		return "high"
+	default:
+		return ""
+	}
 }
 
 func GeminiThinkingLevelFor(model string, intent claudeThinkingIntent) string {
@@ -147,14 +153,30 @@ func geminiThinkingBudgetFor(model string, intent claudeThinkingIntent) (budget 
 	return budget, true
 }
 
-// Build the small thinkingConfig once and patch the request once. Repeated
-// sjson writes would copy an entire multi-megabyte conversation per field.
+// ApplyGeminiThinkingEffort 供原生请求复用模型分档/预算规则，不请求思考正文。
+func ApplyGeminiThinkingEffort(geminiReq []byte, upstreamModel, effort string) []byte {
+	tier := geminiEffortTier(effort)
+	if tier == "" {
+		return geminiReq
+	}
+	param := geminiThinkingParamForModel(upstreamModel)
+	if param == geminiThinkingParamNone {
+		return geminiReq
+	}
+	return applyGeminiThinkingConfig(geminiReq, upstreamModel, param, claudeThinkingIntent{Tier: tier}, false)
+}
+
 func ApplyGeminiCompatThinkingConfig(geminiReq, claudeBody []byte, upstreamModel string, includeThoughts bool) []byte {
 	param := geminiThinkingParamForModel(upstreamModel)
 	if param == geminiThinkingParamNone {
 		return geminiReq
 	}
-	intent := ParseClaudeThinkingIntent(claudeBody)
+	return applyGeminiThinkingConfig(geminiReq, upstreamModel, param, ParseClaudeThinkingIntent(claudeBody), includeThoughts)
+}
+
+// Build the small thinkingConfig once and patch the request once. Repeated
+// sjson writes would copy an entire multi-megabyte conversation per field.
+func applyGeminiThinkingConfig(geminiReq []byte, upstreamModel string, param geminiThinkingParam, intent claudeThinkingIntent, includeThoughts bool) []byte {
 	thinking := make(map[string]any, 2)
 	if existing := gjson.GetBytes(geminiReq, "generationConfig.thinkingConfig"); existing.IsObject() {
 		if err := jsonx.Unmarshal([]byte(existing.Raw), &thinking); err != nil {

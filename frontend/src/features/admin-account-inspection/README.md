@@ -8,7 +8,7 @@
 - `presentation/widgets/QuotaUsageDistributionChart.vue`: 完整巡检快照的额度使用率分布。
 - `presentation/pages/AccountInspectionPage.vue`: 设置、摘要、筛选和结果表编排。
 
-质量监控设置位于独立的 `AccountQualitySettings`，通过 `/admin/account-quality` 管理。选择检测源分组后，只探测该分组账号；已经切入降智分组的账号仍会继续探测以支持恢复。探测提示词默认使用 SVG 鹈鹕骑自行车任务；结果只保存状态、计数、延迟、错误和最近 24 次探测历史，不保存探测回答。
+质量探针通过 `/admin/account-quality` 单独管理，支持文字题、绘图、范围选择及按结果自动处置。健康巡检的异常停调与答题停调分开，质量探针不会恢复由健康巡检关闭的账号。详见[账号质量巡检](../admin-account-quality/README.md)。
 
 巡检默认不启用自动 runner；手动执行遵循当前保存的自动停调开关。API Key 的缓存命中率与倍率阈值为 0 时只展示，不作为异常条件。
 

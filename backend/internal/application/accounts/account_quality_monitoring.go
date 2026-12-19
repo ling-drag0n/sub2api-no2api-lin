@@ -58,12 +58,16 @@ type AccountQualitySettings struct {
 	Effort               string  `json:"effort"`
 	Prompt               string  `json:"prompt,omitempty"` // Deprecated alias for stage2_prompt.
 	Stage1Enabled        bool    `json:"stage1_enabled"`
+	QuestionPreset       string  `json:"question_preset"`
 	Stage1Prompt         string  `json:"stage1_prompt"`
 	Stage1Answer         string  `json:"stage1_answer"`
 	Stage2Enabled        bool    `json:"stage2_enabled"`
 	Stage2Prompt         string  `json:"stage2_prompt"`
 	FailureThreshold     int     `json:"failure_threshold"`
 	RecoveryThreshold    int     `json:"recovery_threshold"`
+	ActionMode           string  `json:"action_mode"`
+	AccountScope         string  `json:"account_scope"`
+	AccountIDs           []int64 `json:"account_ids,omitempty"`
 	DegradedGroupID      *int64  `json:"degraded_group_id"`
 	SourceGroupID        *int64  `json:"source_group_id"`
 	MaxConcurrent        int     `json:"max_concurrent"`
@@ -81,6 +85,9 @@ func DefaultAccountQualitySettings() AccountQualitySettings {
 		TimeoutSeconds:       accountQualityDefaultProbeTimeoutSec,
 		Effort:               "medium",
 		Stage1Enabled:        true,
+		QuestionPreset:       "candy",
+		ActionMode:           qualityActionRecord,
+		AccountScope:         "oauth",
 		Stage1Prompt:         accountQualityDefaultStage1Prompt,
 		Stage1Answer:         accountQualityDefaultStage1Answer,
 		Stage2Enabled:        true,
@@ -114,12 +121,7 @@ func (s *AccountQualitySettings) normalize() {
 	if s.RecoveryThreshold < 1 {
 		s.RecoveryThreshold = accountQualityDefaultRecoveryThreshold
 	}
-	if strings.TrimSpace(s.Stage1Prompt) == "" {
-		s.Stage1Prompt = accountQualityDefaultStage1Prompt
-	}
-	if strings.TrimSpace(s.Stage1Answer) == "" {
-		s.Stage1Answer = accountQualityDefaultStage1Answer
-	}
+	s.normalizeProbeSettings()
 	if strings.TrimSpace(s.Stage2Prompt) == "" {
 		s.Stage2Prompt = strings.TrimSpace(s.Prompt)
 		if s.Stage2Prompt == "" {
@@ -130,9 +132,10 @@ func (s *AccountQualitySettings) normalize() {
 	if s.MinReasoningTokens < 0 {
 		s.MinReasoningTokens = 0
 	}
+	s.Model = strings.TrimSpace(s.Model)
 	s.Effort = strings.ToLower(strings.TrimSpace(s.Effort))
 	switch s.Effort {
-	case "minimal", "low", "medium", "high", "xhigh", "max":
+	case "default", "minimal", "low", "medium", "high", "xhigh", "max":
 	default:
 		s.Effort = "medium"
 	}
@@ -151,6 +154,9 @@ func (s *AccountQualitySettings) normalize() {
 }
 
 func (s AccountQualitySettings) validate() error {
+	if err := s.validateProbeSettings(); err != nil {
+		return err
+	}
 	if math.IsNaN(s.CodeMatchThreshold) || math.IsInf(s.CodeMatchThreshold, 0) || s.CodeMatchThreshold < 1 || s.CodeMatchThreshold > 100 {
 		return infraerrors.BadRequest("INVALID_ACCOUNT_QUALITY_CODE_THRESHOLD", "code_match_threshold must be between 1 and 100")
 	}
@@ -179,9 +185,11 @@ func (s AccountQualitySettings) validate() error {
 }
 
 type AccountQualityOverview struct {
-	Settings AccountQualitySettings `json:"settings"`
-	Run      AccountQualityRunView  `json:"run"`
-	Results  AccountInspectionPage  `json:"results"`
+	QuestionPresets []QualityQuestionPreset `json:"question_presets"`
+	ProbePlatforms  []QualityProbePlatform  `json:"probe_platforms"`
+	Settings        AccountQualitySettings  `json:"settings"`
+	Run             AccountQualityRunView   `json:"run"`
+	Results         AccountInspectionPage   `json:"results"`
 }
 
 type AccountQualityRunView struct {
@@ -206,7 +214,7 @@ func qualityRunView(state *appsettings.AccountQualityRunState) AccountQualityRun
 }
 
 type AccountQualityMonitoringService struct {
-	accountRepo      ports.AccountRepository
+	accountRepo      AccountQualityProbeRepository
 	settingRepo      ports.SettingRepository
 	accountTestSvc   AccountQualityProbeRunner
 	qualityProcessor AccountQualityArtifactProcessor
@@ -230,7 +238,7 @@ type AccountQualityMonitoringService struct {
 	stopping       bool
 }
 
-func NewAccountQualityMonitoringService(accountRepo ports.AccountRepository, settingRepo ports.SettingRepository, probe AccountQualityProbeRunner, processor AccountQualityArtifactProcessor, artifacts ports.AccountQualityArtifactRepository, groups ports.GroupRepository) *AccountQualityMonitoringService {
+func NewAccountQualityMonitoringService(accountRepo AccountQualityProbeRepository, settingRepo ports.SettingRepository, probe AccountQualityProbeRunner, processor AccountQualityArtifactProcessor, artifacts ports.AccountQualityArtifactRepository, groups ports.GroupRepository) *AccountQualityMonitoringService {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &AccountQualityMonitoringService{accountRepo: accountRepo, settingRepo: settingRepo, accountTestSvc: probe, qualityProcessor: processor, qualityArtifacts: artifacts, groupRepo: groups, instanceID: uuid.NewString(), parentCtx: ctx, parentCancel: cancel}
 }
@@ -363,6 +371,8 @@ func (s *AccountQualityMonitoringService) GetSettings(ctx context.Context) (Acco
 		return defaults, nil
 	}
 	settings := defaults
+	// 旧设置没有预置名和处置模式，必须从实际题目及目标分组推断。
+	settings.QuestionPreset, settings.ActionMode = "", ""
 	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
 		return defaults, fmt.Errorf("parse account quality settings: %w", err)
 	}
@@ -426,7 +436,13 @@ func (s *AccountQualityMonitoringService) GetOverview(ctx context.Context, filte
 	page, _ := paginateInspectionResults(filtered, filter)
 	view := qualityRunView(state)
 	view.Progress.PendingRuns = s.pendingQualityRuns()
-	return &AccountQualityOverview{Settings: settings, Run: view, Results: page}, nil
+	return &AccountQualityOverview{
+		QuestionPresets: qualityQuestionPresets(),
+		ProbePlatforms:  qualityProbePlatforms(),
+		Settings:        settings,
+		Run:             view,
+		Results:         page,
+	}, nil
 }
 
 func (s *AccountQualityMonitoringService) RunNow(ctx context.Context, trigger string) (*appsettings.AccountQualityRunState, error) {
@@ -553,7 +569,7 @@ func (s *AccountQualityMonitoringService) executeRun(ctx context.Context, trigge
 	}
 	eligible := make([]domain.Account, 0, len(accounts))
 	for i := range accounts {
-		if qualityProbeEligible(&accounts[i], settings.SourceGroupID, settings.DegradedGroupID) {
+		if settings.probeEligible(&accounts[i]) {
 			eligible = append(eligible, accounts[i])
 		}
 	}

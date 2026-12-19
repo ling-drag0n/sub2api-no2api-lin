@@ -60,6 +60,7 @@ type AccountInspectionAccountResult struct {
 	QuotaUsageDimension        string                   `json:"quota_usage_dimension,omitempty"`
 	ObservedAt                 time.Time                `json:"observed_at"`
 	QualityStatus              string                   `json:"quality_status,omitempty"`
+	QualityAnswerOutcome       string                   `json:"quality_answer_outcome,omitempty"`
 	QualityConsecutiveFailures int                      `json:"quality_consecutive_failures,omitempty"`
 	QualityConsecutivePasses   int                      `json:"quality_consecutive_passes,omitempty"`
 	QualityAction              string                   `json:"quality_action,omitempty"`

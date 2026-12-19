@@ -165,6 +165,7 @@ export default {
       lastCheck: "Last check",
       frequency: "Every {minutes} minutes",
       effort: "Reasoning effort",
+      effortDefault: "Use model default",
       timezone: "Beijing time · UTC+8",
       conversations: "Conversations & artwork",
       evidenceHint: "Actual answers, conversation IDs and previews · up to 200 records from the last 24 hours",

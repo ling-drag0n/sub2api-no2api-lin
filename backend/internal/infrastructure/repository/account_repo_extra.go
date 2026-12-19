@@ -407,6 +407,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	}
 	clearSchedulingDisabledReason := updates.Schedulable != nil && *updates.Schedulable
 	clearAutoEnableMetadata := updates.Schedulable != nil
+	revokeQualityPause := (updates.Schedulable != nil && !*updates.Schedulable) || (updates.Status != nil && *updates.Status != domain.StatusActive)
 	if updates.ProbeEnabled != nil {
 		if updates.Extra == nil {
 			updates.Extra = make(map[string]any)
@@ -455,7 +456,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	_, changesBaseURL := updates.Credentials["base_url"]
 	_, explicitServiceTierSetting := updates.Extra[domain.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]
 	resetServiceTierSetting := changesBaseURL && !explicitServiceTierSetting
-	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || clearAutoEnableMetadata || resetServiceTierSetting {
+	if len(updates.Extra) > 0 || len(ollamaGroupIdentityChanges) > 0 || ollamaProxyIdentityChanged != "" || clearAutoEnableMetadata || resetServiceTierSetting || revokeQualityPause {
 		extraExpression := "COALESCE(extra, '{}'::jsonb)"
 		if len(updates.Extra) > 0 {
 			payload, err := json.Marshal(updates.Extra)
@@ -475,11 +476,14 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 		if clearSchedulingDisabledReason {
 			extraExpression = "(" + extraExpression + ") - '" + domain.AccountSchedulingDisabledReasonExtraKey + "'"
+		} else if revokeQualityPause {
+			extraExpression = "(" + extraExpression + ") - " + qualityPauseKeysToRevokeSQL
 		}
 		if clearAutoEnableMetadata {
 			extraExpression = "(" + extraExpression + ")" +
 				" - '" + gatewayprotocol.AccountAutoEnableSourceExtraKey + "'" +
-				" - '" + gatewayprotocol.AccountAutoEnableAtExtraKey + "'"
+				" - '" + gatewayprotocol.AccountAutoEnableAtExtraKey + "'" +
+				" - '" + domain.AccountQualityAnswerStreakExtraKey + "'"
 		}
 		eligibleAccount := "platform IN (" + ollamaCloudUsagePlatformsSQL + ") AND type = 'apikey'"
 		groupIdentityChanged := ""

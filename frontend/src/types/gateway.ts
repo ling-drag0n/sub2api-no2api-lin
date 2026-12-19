@@ -452,6 +452,7 @@ export interface Account {
 
   // Rate limit & scheduling fields
   schedulable: boolean
+  quality_auto_paused?: boolean
   scheduling_disabled_reason?: string | null
   rate_limited_at: string | null
   rate_limit_reset_at: string | null

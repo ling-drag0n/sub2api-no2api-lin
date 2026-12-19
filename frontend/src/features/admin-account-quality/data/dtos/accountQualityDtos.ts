@@ -11,8 +11,18 @@ export interface AccountQualityCodeMatch {
   missing_signals: string[]
 }
 
+export interface AccountQualityQuestion {
+  id: 'candy' | 'tibo'
+  prompt: string
+  answer: string
+}
+
 export interface AccountQualitySettings {
   enabled: boolean
+  question_preset?: AccountQualityQuestion['id'] | 'custom'
+  action_mode?: 'record' | 'switch_group' | 'auto_pause'
+  account_scope?: 'oauth' | 'all' | 'group' | 'accounts'
+  account_ids?: number[] | null
   interval_minutes: number
   timeout_seconds: number
   model: string
@@ -36,6 +46,13 @@ export interface AccountQualitySettings {
   public_enabled: boolean
 }
 
+export interface AccountQualityProbePlatform {
+  platform: string
+  models: string[]
+  oauth: boolean
+  supports_effort: boolean
+}
+
 export interface AccountQualityResult {
   account_id: number
   name: string
@@ -45,6 +62,7 @@ export interface AccountQualityResult {
   quality_started_at?: string | null
   quality_completed_at?: string | null
   quality_status?: string
+  quality_answer_outcome?: string
   quality_stage1_status?: string
   quality_stage2_status?: string
   quality_reasoning_tokens?: number | null
@@ -101,6 +119,8 @@ export interface AccountQualityRun {
 
 export interface AccountQualityOverview {
   settings: AccountQualitySettings
+  question_presets?: AccountQualityQuestion[]
+  probe_platforms?: AccountQualityProbePlatform[]
   run: AccountQualityRun
   results: {
     items: AccountQualityResult[]

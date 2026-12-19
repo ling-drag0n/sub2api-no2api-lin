@@ -144,15 +144,19 @@ OAuth2 token 的认证域与站内 JWT、Admin API Key、模型网关 API Key �
 
 ### 账号级质量监控与降智分组切换
 
-管理员在独立的 `/admin/account-quality` 保存质量策略并启用质量巡检，可指定 `source_group_id` 作为检测源；后台只筛选状态启用且已启用调度（`schedulable=true`）的 OpenAI/Gemini OAuth 账号，API Key、service account 和关闭调度的账号不会进入检测队列；后台复用账号测试的真实上游传输路径，按
-`interval_minutes` 对账号执行两个可独立开关的阶段：`stage1_enabled` 开启糖果形状/口味保证题（默认 `stage1_answer=21`），`stage2_enabled` 开启 SVG 鹈鹕骑自行车画图题并进行代码匹配和预览渲染。管理员可编辑 `stage1_prompt`、`stage1_answer` 和 `stage2_prompt`。只运行启用的阶段；全开时先文字题再画图。答案必须匹配配置答案且代码匹配规则通过才算通过。答错、代码匹配未通过或第一阶段 reasoning token 低于阈值显示为 `degraded`；`failure_threshold` 决定连续失败几轮后自动切组，恢复遵循 `recovery_threshold`。请求或分类错误不递增失败计数。选择检测源分组后探测范围为源分组和配置的降智分组；由旧配置迁出的账号也会继续探测，以支持恢复。未配置检测源时扫描全部符合上述条件的账号。账号健康巡检在 `/admin/account-inspection` 使用独立设置、状态和调度器，两个入口互不触发。
+管理员在 `/admin/account-quality` 保存设置，手动运行或按 `interval_minutes` 定时巡检。`account_scope` 默认保留 OpenAI/Gemini OAuth 范围（可指定 `source_group_id`），也可选全部支持答题的账号、指定分组或指定账号 ID。后台复用账号测试通道，只探测启用、未过期且能发送自定义题目并确认响应完整的账号。手动或其他策略停调的账号不会进入队列；`auto_pause` 自己暂停的账号会保留在恢复复测队列。`/admin/account-inspection` 的健康巡检仍使用独立设置、状态和调度器。
 
-配置 `degraded_group_id` 后，首次进入降智状态会先把原 `account_groups` 列表写入账号
-`extra.account_quality_original_group_ids`，再通过现有 `BindGroups` 事务绑定目标分组并写 scheduler
-outbox。目标分组必须存在、启用且与账号平台一致；切换失败不会静默修改原分组。连续通过达到
-`recovery_threshold` 时，仅当账号仍停留在记录的降智分组，系统才恢复原分组；降智分组中没有历史
-迁移标记的账号仅在当前绑定恰好等于该降智分组时回到配置的源分组。管理员在此期间手动改到其他
-分组或增加绑定时保留手动结果。未配置目标分组时质量状态仍可观测，但不改变调度资格。
+文字题和 SVG 共用一组 `model` 和 `effort`，只作用于质量巡检。概览的 `probe_platforms` 按平台提供内置模型建议、OAuth 范围和强度能力，不是账号授权清单。`model` 可手填模型或别名，留空按账号测试通道选默认值；Antigravity 仅支持显式 `gemini-*` 的 API Key 通道。执行时按账号映射和模型限制复核，不把不适用的模型计作答错。
+
+旧设置缺少 `effort` 时沿用 `medium`。显式选择 `default` 时不发送强度参数，仍校验流完整性并采集上游实际用量。其他档位 `minimal/low/medium/high/xhigh/max` 按映射后的模型适配：OpenAI Responses 使用 `reasoning.effort`，Chat 使用 `reasoning_effort`；DeepSeek、GLM 按各自档位转换。Gemini 原生通道按版本使用 `thinkingLevel` 或 `thinkingBudget`，已有档位后缀时不重复指定。Kimi、MiniMax、Ollama Cloud 等未支持独立档位的通道省略该参数。公开页展示保存的配置档位，不代表上游实际消耗。
+
+`stage1_enabled` 开启文字题，`question_preset` 可选糖果题（默认答案 `21`）、Tibo 或自定义。`stage1_prompt` 和 `stage1_answer` 均可编辑。Tibo 的 True/False 支持中英文布尔短答，模糊结果待确认；其他答案去掉首尾空白后精确匹配。`stage2_enabled` 独立开启 SVG 画图题（`stage2_prompt`），全开时先答题再画图。账号列表的「用量窗口」从 `extra.account_quality_history` 最近 24 轮的 `answer_outcome` 读取答题点：答对绿、答错红、异常或待确认灰。旧综合结果不推算为答题对错，查看答题点不触发新检测。
+
+`action_mode` 三选一。新配置默认 `record`（仅记录）；旧配置保留自定义题，已配置降智分组时沿用 `switch_group`。`auto_pause` 要求开启文字题，只按明确的答题结果计数，与绘图、推理用量和综合状态无关。连续答错达到 `failure_threshold` 时停调，之后继续复测，连续答对达到 `recovery_threshold` 时恢复；两项默认均为 2。异常和待确认不累计也不中断计数。恢复时仓储复核 `account_auto_enable_source=account_quality`，不覆盖人工接管，也不清除独立限流和冷却；结果写入与停调/恢复使用同一条件事务，管理员在探针请求期间接管时只保留历史点，不带回旧计数。关闭定时巡检、切换处置或缩小范围后，不再复测的停调账号需手动恢复。
+
+`switch_group` 按启用阶段的综合结果执行，答错、绘图不匹配或推理用量低于阈值会判为 `degraded`。只想按答题切组时，关闭绘图并将最低推理 token 设为 `0`。指定检测源后，降智分组及之前由该策略迁出的账号也继续复测。范围含多个平台时，只有与目标组同平台的账号可切入，其他平台保留答题记录，达到切组阈值时标记为 `group_platform_skipped`。
+
+连续失败达到阈值时，`BindQualityGroups` 在同一事务中保存原分组 ID 和各组优先级、绑定目标分组并写调度 outbox。原本未分组的账号保存空数组；后续修改目标分组不会覆盖首次保存的绑定。目标分组必须存在、启用且与账号平台一致。连续通过达到 `recovery_threshold` 后，仍在记录的降智分组才恢复原绑定和优先级。旧迁移没有优先级快照时按原 ID 顺序恢复；没有迁移标记且仅绑定当前降智组时，才回到配置的源分组。探测过程中管理员改组、重排或只改优先级时，保留人工修改。调度开关和分组快照均在事务提交后刷新，回滚不发布。
 
 质量监控默认并发 4 个探测，管理员可在质量策略中设置 1–200 的 `max_concurrent`（上限 200）。若检测间隔短于上一轮耗时，新的定时/手动轮次进入单槽待开始队列并合并重复请求，当前轮次不取消；上一轮完成后立即启动排队轮次。第一阶段使用 `timeout_seconds`（默认 120 秒，可由管理员设置为 30–300 秒）；第二阶段的该值只限制“尚未收到任何流式内容”的等待时间。OpenAI 画图探测使用 Responses 流式请求，收到首个内容/图片事件后不再触发这项短超时，继续等待上游完成；整个质量运行仍受外层运行预算约束。传输、鉴权或无输出超时错误显示为本次 `error`，但不递增质量失败计数，也不触发降智分组切换。第一阶段从上游实际 usage 提取 reasoning token：OpenAI Responses 的 `response.usage.output_tokens_details.reasoning_tokens`、Chat Completions 的 `usage.completion_tokens_details.reasoning_tokens`，Gemini 的 `usageMetadata.thoughtsTokenCount`。缺失用量显示未知；启用阈值时该次结果为待确认，不按 0 判降智。`min_reasoning_tokens` 默认 0（仅展示），管理员可设置 0–1000000；严格小于阈值判为降智，等于阈值通过。摘要提供 0–49、50–99、100–249、250–499、500–999、1000+ 六个区间、均值、已测和未知数量；汇总在分页和截断前完成。状态、连续计数和最近 24 次阶段摘要存入 `accounts.extra`，探测不写入用量日志；公开页仅展示下文列出的最终回答，不展示推理正文。
 
@@ -916,6 +920,8 @@ MCP requests pass fail-closed network rate limits, a fresh joined credential/gra
 - `gateway.upstream_tcp_dead_peer`（默认关闭）开启后，网关上游 HTTP 与账号 IPv6 出口 dialer 使用 TCP keepalive 探针和 Linux `TCP_USER_TIMEOUT`；默认连接参数不变。
 
 ## OpenAI 自动重置卡
+
+账号列表「用量窗口」的快捷开关仅对普通 OpenAI OAuth 账号显示。开启前展示已配置的触发条件并确认；保存时以单个 `account_ids` 调用 `POST /api/v1/admin/accounts/bulk-update`，仅合并 `extra.auto_reset_credit_enabled`。展开详情只读已有结果；手动用卡另行确认后调用 `POST /api/v1/admin/openai/accounts/:id/reset-quota`，与探针停调和恢复分开处理。
 
 账号级 `auto_reset_credit_enabled` 缺省关闭。启用后，当前 scheduler 只按快照判断独立 5h/7d 触发窗口并通知 upstream/openai worker；quota 显式查询成功也发送轻量信号。worker 以有界队列和已启用账号 ID 游标补偿扫描，账号租约与现有 PostgreSQL 幂等记录保护定向兑换。兑换后复用账号状态恢复及本地额度快照。真实卡 ID 只留在调用内，公开 DTO 与持久运行态只保留脱敏投影。启用前全节点升级、回退前关闭并排空；详见[冻结审查与升级边界](reviews/upstream-sync-20261212/README.md)。
 

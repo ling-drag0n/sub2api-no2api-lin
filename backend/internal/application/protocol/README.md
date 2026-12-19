@@ -4,4 +4,6 @@
 
 `upstream_response_limit.go` 用 `shared/httpbody` 限制解压后的非流式读取，计数接口保留各自的错误信封。SSE 行读取和流式文件下载使用专用限制。
 
+`gemini_compat_thinking.go` 共用 Gemini 模型分档、预算和后缀规则。原生请求可用 `ApplyGeminiThinkingEffort` 传入最终模型和档位，不需要构造 Claude 请求，也不请求思考正文。
+
 不反向依赖 service、渠道实现或有状态调度服务。

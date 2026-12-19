@@ -30,7 +30,8 @@ func (r *accountRepository) RevokeOpenAIWorkspaceAccounts(ctx context.Context, w
 			ORDER BY id FOR UPDATE
 		), updated AS (
 			UPDATE accounts AS a
-			SET status = $1, error_message = $2, schedulable = FALSE, updated_at = NOW()
+			SET status = $1, error_message = $2, schedulable = FALSE, updated_at = NOW(),
+				extra = extra - `+qualityPauseKeysToRevokeSQL+`
 			WHERE a.deleted_at IS NULL AND a.platform = $4
 				AND (a.id IN (SELECT id FROM workspace_owners)
 					OR a.parent_account_id IN (SELECT id FROM workspace_owners))

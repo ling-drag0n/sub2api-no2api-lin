@@ -12,7 +12,7 @@ import (
 // monitoring runner. Its settings, lock and persisted state are isolated from
 // the account health inspection runner.
 func ProvideAccountQualityMonitoringService(
-	accountRepo ports.AccountRepository,
+	accountRepo AccountQualityProbeRepository,
 	settingRepo ports.SettingRepository,
 	lockCache leaderlock.LeaderLockCache,
 	db *sql.DB,
