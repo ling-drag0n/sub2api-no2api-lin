@@ -76,7 +76,10 @@ Nginx drops headers containing underscores by default (e.g. `session_id`), which
 
 ## Deployment
 
-### Method 1: Script Installation (Recommended)
+> **Use Docker Compose (method 2) for this fork.** After checks pass on `main`, GitHub Actions publishes `ghcr.io/ling-drag0n/sub2api-no2api-lin:latest`. To pin a build, set `SUB2API_IMAGE` in `.env` to the full image reference with a `sha-` tag or digest.
+> Binary installation and in-place updates require a [signed release from this fork](https://github.com/ling-drag0n/sub2api-no2api-lin/releases).
+
+### Method 1: Script Installation
 
 One-click installation script that downloads pre-built binaries from GitHub Releases.
 
@@ -90,7 +93,7 @@ One-click installation script that downloads pre-built binaries from GitHub Rele
 #### Installation Steps
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DR-lin-eng/sub2api-no2api/main/deploy/install.sh -o sub2api-install.sh && chmod 700 sub2api-install.sh
+curl -fsSL https://raw.githubusercontent.com/ling-drag0n/sub2api-no2api-lin/main/deploy/install.sh -o sub2api-install.sh && chmod 700 sub2api-install.sh
 # Review the downloaded installer before granting root access.
 sudo bash ./sub2api-install.sh
 ```
@@ -142,7 +145,7 @@ sudo journalctl -u sub2api -f
 sudo systemctl restart sub2api
 
 # Uninstall
-curl -fsSL https://raw.githubusercontent.com/DR-lin-eng/sub2api-no2api/main/deploy/install.sh -o sub2api-install.sh && chmod 700 sub2api-install.sh
+curl -fsSL https://raw.githubusercontent.com/ling-drag0n/sub2api-no2api-lin/main/deploy/install.sh -o sub2api-install.sh && chmod 700 sub2api-install.sh
 # Review the downloaded installer before granting root access.
 sudo bash ./sub2api-install.sh uninstall -y
 ```
@@ -167,7 +170,7 @@ Use the automated deployment script for easy setup:
 mkdir -p sub2api-deploy && cd sub2api-deploy
 
 # Download and run deployment preparation script
-curl -fsSL https://raw.githubusercontent.com/DR-lin-eng/sub2api-no2api/main/deploy/docker-deploy.sh -o docker-deploy.sh && chmod 700 docker-deploy.sh
+curl -fsSL https://raw.githubusercontent.com/ling-drag0n/sub2api-no2api-lin/main/deploy/docker-deploy.sh -o docker-deploy.sh && chmod 700 docker-deploy.sh
 # Review the downloaded preparation script before running it.
 bash ./docker-deploy.sh
 
@@ -191,7 +194,7 @@ If you prefer manual setup:
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/DR-lin-eng/sub2api-no2api.git sub2api
+git clone https://github.com/ling-drag0n/sub2api-no2api-lin.git sub2api
 cd sub2api/deploy
 
 # 2. Copy environment configuration
@@ -275,9 +278,9 @@ docker compose -f docker-compose.local.yml logs sub2api | grep "Generated admin"
 #### Upgrade
 
 ```bash
-# Pull latest image and recreate container
-docker compose -f docker-compose.local.yml pull
-docker compose -f docker-compose.local.yml up -d
+# Use the same Compose file as before. Omit -f docker-compose.local.yml for one-click installs.
+docker compose -f docker-compose.local.yml pull sub2api
+docker compose -f docker-compose.local.yml up -d --no-deps sub2api
 ```
 
 #### Easy Migration (Local Directory Version)
@@ -323,7 +326,7 @@ rm -rf data/ postgres_data/
 Apple-silicon Macs running macOS 26 can run the full Sub2API, PostgreSQL, and Redis stack with Apple `container` 1.1.0 or newer:
 
 ```bash
-git clone https://github.com/DR-lin-eng/sub2api-no2api.git sub2api
+git clone https://github.com/ling-drag0n/sub2api-no2api-lin.git sub2api
 cd sub2api/deploy
 ./apple-container.sh init
 ./apple-container.sh up
@@ -349,7 +352,7 @@ Build and run from source code for development or customization.
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/DR-lin-eng/sub2api-no2api.git sub2api
+git clone https://github.com/ling-drag0n/sub2api-no2api-lin.git sub2api
 cd sub2api
 
 # 2. Install pnpm (if not already installed)

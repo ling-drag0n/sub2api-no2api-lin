@@ -78,7 +78,10 @@ Nginx 默认会丢弃名称中含下划线的请求头（如 `session_id`），�
 
 ## 部署方式
 
-### 方式一：脚本安装（推荐）
+> **本 Fork 推荐使用方式二 Docker Compose。** `main` 分支检查通过后，GitHub Actions 会自动发布 `ghcr.io/ling-drag0n/sub2api-no2api-lin:latest`。如需固定版本，在 `.env` 中将 `SUB2API_IMAGE` 设为带 `sha-` 标签或摘要的完整镜像地址。
+> 二进制安装和后台在线升级需要[本 Fork 发布的签名版本](https://github.com/ling-drag0n/sub2api-no2api-lin/releases)。
+
+### 方式一：脚本安装
 
 一键安装脚本，自动从 GitHub Releases 下载预编译的二进制文件。
 
@@ -92,7 +95,7 @@ Nginx 默认会丢弃名称中含下划线的请求头（如 `session_id`），�
 #### 安装步骤
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DR-lin-eng/sub2api-no2api/main/deploy/install.sh -o sub2api-install.sh && chmod 700 sub2api-install.sh
+curl -fsSL https://raw.githubusercontent.com/ling-drag0n/sub2api-no2api-lin/main/deploy/install.sh -o sub2api-install.sh && chmod 700 sub2api-install.sh
 # 请先检查下载的安装脚本，再授予 root 权限。
 sudo bash ./sub2api-install.sh
 ```
@@ -144,7 +147,7 @@ sudo journalctl -u sub2api -f
 sudo systemctl restart sub2api
 
 # 卸载
-curl -fsSL https://raw.githubusercontent.com/DR-lin-eng/sub2api-no2api/main/deploy/install.sh -o sub2api-install.sh && chmod 700 sub2api-install.sh
+curl -fsSL https://raw.githubusercontent.com/ling-drag0n/sub2api-no2api-lin/main/deploy/install.sh -o sub2api-install.sh && chmod 700 sub2api-install.sh
 # 请先检查下载的安装脚本，再授予 root 权限。
 sudo bash ./sub2api-install.sh uninstall -y
 ```
@@ -169,7 +172,7 @@ sudo bash ./sub2api-install.sh uninstall -y
 mkdir -p sub2api-deploy && cd sub2api-deploy
 
 # 下载并运行部署准备脚本
-curl -fsSL https://raw.githubusercontent.com/DR-lin-eng/sub2api-no2api/main/deploy/docker-deploy.sh -o docker-deploy.sh && chmod 700 docker-deploy.sh
+curl -fsSL https://raw.githubusercontent.com/ling-drag0n/sub2api-no2api-lin/main/deploy/docker-deploy.sh -o docker-deploy.sh && chmod 700 docker-deploy.sh
 # 请先检查下载的准备脚本，再运行它。
 bash ./docker-deploy.sh
 
@@ -193,7 +196,7 @@ docker compose logs -f sub2api
 
 ```bash
 # 1. 克隆仓库
-git clone https://github.com/DR-lin-eng/sub2api-no2api.git sub2api
+git clone https://github.com/ling-drag0n/sub2api-no2api-lin.git sub2api
 cd sub2api/deploy
 
 # 2. 复制环境配置文件
@@ -289,9 +292,9 @@ docker compose -f docker-compose.local.yml logs sub2api | grep "Generated admin"
 #### 升级
 
 ```bash
-# 拉取最新镜像并重建容器
-docker compose -f docker-compose.local.yml pull
-docker compose -f docker-compose.local.yml up -d
+# 沿用首次部署的 Compose 文件。一键部署时省略 -f docker-compose.local.yml。
+docker compose -f docker-compose.local.yml pull sub2api
+docker compose -f docker-compose.local.yml up -d --no-deps sub2api
 ```
 
 #### 轻松迁移（本地目录版）
@@ -337,7 +340,7 @@ rm -rf data/ postgres_data/
 Apple 芯片 Mac 在 macOS 26 上可使用 Apple `container` 1.1.0 或更高版本运行完整的 Sub2API、PostgreSQL 和 Redis：
 
 ```bash
-git clone https://github.com/DR-lin-eng/sub2api-no2api.git sub2api
+git clone https://github.com/ling-drag0n/sub2api-no2api-lin.git sub2api
 cd sub2api/deploy
 ./apple-container.sh init
 ./apple-container.sh up
@@ -363,7 +366,7 @@ cd sub2api/deploy
 
 ```bash
 # 1. 克隆仓库
-git clone https://github.com/DR-lin-eng/sub2api-no2api.git sub2api
+git clone https://github.com/ling-drag0n/sub2api-no2api-lin.git sub2api
 cd sub2api
 
 # 2. 安装 pnpm（如果还没有安装）

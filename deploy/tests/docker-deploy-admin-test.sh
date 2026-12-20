@@ -3,6 +3,11 @@
 set -eu
 
 repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+for file in docker-compose.yml docker-compose.local.yml docker-compose.standalone.yml; do
+    grep -Fq 'image: ${SUB2API_IMAGE:-ghcr.io/ling-drag0n/sub2api-no2api-lin:latest}' "$repo_root/deploy/$file" ||
+        { echo "Unexpected application image in $file"; exit 1; }
+done
+
 test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT HUP INT TERM
 mkdir -p "$test_dir/bin"
@@ -10,9 +15,10 @@ mkdir -p "$test_dir/bin"
 cat > "$test_dir/bin/curl" <<'SH'
 #!/bin/sh
 set -eu
+base=https://raw.githubusercontent.com/ling-drag0n/sub2api-no2api-lin/main/deploy
 case "$2" in
-    */docker-compose.local.yml) source=docker-compose.local.yml ;;
-    */.env.example) source=.env.example ;;
+    "$base/docker-compose.local.yml") source=docker-compose.local.yml ;;
+    "$base/.env.example") source=.env.example ;;
     *) exit 1 ;;
 esac
 cp "$DEPLOY_TEST_FIXTURE_ROOT/$source" "$4"

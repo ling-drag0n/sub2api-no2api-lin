@@ -5,50 +5,33 @@ Sub2API is an AI API Gateway Platform for distributing and managing AI product s
 ## Quick Start
 
 ```bash
-docker run -d \
-  --name sub2api \
-  -p 8080:8080 \
-  -e DATABASE_URL="postgres://user:pass@host:5432/sub2api" \
-  -e REDIS_URL="redis://host:6379" \
-  ghcr.io/dr-lin-eng/sub2api-no2api:latest
+docker run --rm ghcr.io/ling-drag0n/sub2api-no2api-lin:latest --version
 ```
 
 ## Docker Compose
 
-```yaml
-version: '3.8'
+For a **new installation**, run these commands in an empty deployment directory.
+The preparation script downloads this fork's Compose template as `docker-compose.yml`
+and generates `.env` with fresh credentials. Keep this file for future updates.
 
-services:
-  sub2api:
-    image: ghcr.io/dr-lin-eng/sub2api-no2api:latest
-    ports:
-      - "8080:8080"
-    environment:
-      - DATABASE_URL=postgres://postgres:postgres@db:5432/sub2api?sslmode=disable
-      - REDIS_URL=redis://redis:6379
-    depends_on:
-      - db
-      - redis
-
-  db:
-    image: postgres:15-alpine
-    environment:
-      - POSTGRES_USER=postgres
-      - POSTGRES_PASSWORD=postgres
-      - POSTGRES_DB=sub2api
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-
-  redis:
-    image: redis:7-alpine
-    mem_limit: 2g
-    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "1536mb", "--maxmemory-policy", "allkeys-lru"]
-
-volumes:
-  postgres_data:
+```bash
+curl -fsSL https://raw.githubusercontent.com/ling-drag0n/sub2api-no2api-lin/main/deploy/docker-deploy.sh -o docker-deploy.sh
+# Review the script before running it.
+bash ./docker-deploy.sh
+docker compose config --images
+docker compose up -d
+docker compose logs -f sub2api
 ```
 
-The example uses the small-machine Redis preset. See [Redis Tuning](./REDIS_TUNING.md) for memory sizing and the `50k+ RPM` preset.
+For **updates**, use the same directory and existing `.env`. Do not rerun the
+preparation script. With the database and Redis running, update just the app:
+
+```bash
+docker compose pull sub2api
+docker compose up -d --no-deps sub2api
+```
+
+See [Redis Tuning](./REDIS_TUNING.md) for memory sizing and the `50k+ RPM` preset.
 
 ## Startup and Database Recovery
 
@@ -62,15 +45,6 @@ The full Compose health check verifies both `pg_isready` and a simple SQL query.
 `depends_on: condition: service_healthy` orders a fresh Compose start, while the
 application-level retry also covers restored containers after a daemon restart.
 
-## Environment Variables
-
-| Variable | Description | Required | Default |
-|----------|-------------|----------|---------|
-| `DATABASE_URL` | PostgreSQL connection string | Yes | - |
-| `REDIS_URL` | Redis connection string | Yes | - |
-| `PORT` | Server port | No | `8080` |
-| `GIN_MODE` | Gin framework mode (`debug`/`release`) | No | `release` |
-
 ## Supported Architectures
 
 - `linux/amd64`
@@ -78,12 +52,14 @@ application-level retry also covers restored containers after a daemon restart.
 
 ## Tags
 
-- `latest` - Latest stable release
-- `x.y.z` - Specific version
-- `x.y` - Latest patch of minor version
-- `x` - Latest minor of major version
+- `latest` and `main` - Latest published build of the `main` branch
+- `sha-<short-commit>` - Build for a specific commit
+
+For a reproducible deployment, set `SUB2API_IMAGE` in `.env` to the full
+image name with its `@sha256:` digest from GHCR.
 
 ## Links
 
-- [GitHub Repository](https://github.com/DR-lin-eng/sub2api-no2api)
-- [Documentation](https://github.com/DR-lin-eng/sub2api-no2api#readme)
+- [GitHub Repository](https://github.com/ling-drag0n/sub2api-no2api-lin)
+- [Deployment Guide](https://github.com/ling-drag0n/sub2api-no2api-lin/blob/main/deploy/README.md)
+- [Upstream Project](https://github.com/DR-lin-eng/sub2api-no2api)

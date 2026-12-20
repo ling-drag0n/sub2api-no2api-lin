@@ -24,7 +24,7 @@ services:
   # Sub2API Application
   # ===========================================================================
   sub2api:
-    image: ghcr.io/dr-lin-eng/sub2api-no2api:latest
+    image: ${SUB2API_IMAGE:-ghcr.io/ling-drag0n/sub2api-no2api-lin:latest}
     container_name: sub2api
     restart: unless-stopped
     security_opt:

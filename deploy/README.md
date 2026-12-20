@@ -16,6 +16,7 @@ This directory contains files for deploying Sub2API on Linux servers and Apple-s
 |------|-------------|
 | `docker-compose.yml` | Docker Compose configuration (named volumes) |
 | `docker-compose.local.yml` | Docker Compose configuration (local directories, easy migration) |
+| `docker-compose.standalone.yml` | Application only, with external PostgreSQL and Redis |
 | `docker-compose.ipv6-egress.yml` | Linux override for account-scoped IPv6 egress |
 | `ipv6-egress-host.sh` | Host route and forwarding preflight for the IPv6 pool |
 | `docker-compose.ipv6-egress-he.yml` | Container-only Hurricane Electric 6in4 sidecar override |
@@ -65,24 +66,34 @@ See [APPLE_CONTAINER.md](./APPLE_CONTAINER.md) for configuration, upgrades, pers
 
 ## Docker Deployment (Recommended)
 
+All three production Compose files default to `ghcr.io/ling-drag0n/sub2api-no2api-lin:latest`.
+Set `SUB2API_IMAGE` in your deployment `.env` to pin a full image reference (for example,
+`ghcr.io/ling-drag0n/sub2api-no2api-lin:sha-3c75943` or a digest from GHCR).
+For a local build from `./build_image.sh`, use `SUB2API_IMAGE=sub2api:latest`.
+`docker-compose.dev.yml` still builds from source.
+
+Existing deployments with a hard-coded `image:` must update that line to match
+[the template](./docker-compose.local.yml) before `.env` overrides take effect.
+Keep your existing volumes, credentials and Compose project name.
+
 ### Method 1: One-Click Deployment (Recommended)
 
 Use the automated preparation script for the easiest setup:
 
 ```bash
 # Download and run the preparation script
-curl -fsSL https://raw.githubusercontent.com/DR-lin-eng/sub2api-no2api/main/deploy/docker-deploy.sh -o docker-deploy.sh && chmod 700 docker-deploy.sh
+curl -fsSL https://raw.githubusercontent.com/ling-drag0n/sub2api-no2api-lin/main/deploy/docker-deploy.sh -o docker-deploy.sh && chmod 700 docker-deploy.sh
 # Review the downloaded preparation script before running it.
 bash ./docker-deploy.sh
 
 # Or download first, then run
-curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/DR-lin-eng/sub2api-no2api/main/deploy/docker-deploy.sh -o docker-deploy.sh
+curl -fsSL --proto '=https' --tlsv1.2 https://raw.githubusercontent.com/ling-drag0n/sub2api-no2api-lin/main/deploy/docker-deploy.sh -o docker-deploy.sh
 chmod +x docker-deploy.sh
 ./docker-deploy.sh
 ```
 
 **What the script does:**
-- Downloads `docker-compose.local.yml` and `.env.example`
+- Downloads `docker-compose.local.yml` (saved as `docker-compose.yml`) and `.env.example`
 - Automatically generates secure secrets (JWT_SECRET, TOTP_ENCRYPTION_KEY, POSTGRES_PASSWORD)
 - Generates a random admin login email (ADMIN_EMAIL)
 - Creates `.env` file with generated secrets
@@ -91,14 +102,15 @@ chmod +x docker-deploy.sh
 
 **After running the script:**
 ```bash
-# Start services
-docker compose -f docker-compose.local.yml up -d
+# Check image names and start services in the preparation directory
+docker compose config --images
+docker compose up -d
 
 # View logs
-docker compose -f docker-compose.local.yml logs -f sub2api
+docker compose logs -f sub2api
 
 # If admin email/password were auto-generated, find them in logs:
-docker compose -f docker-compose.local.yml logs sub2api | grep "Generated admin"
+docker compose logs sub2api | grep "Generated admin"
 
 # Access Web UI
 # http://localhost:8080
@@ -110,7 +122,7 @@ If you prefer manual control:
 
 ```bash
 # Clone repository
-git clone https://github.com/DR-lin-eng/sub2api-no2api.git sub2api
+git clone https://github.com/ling-drag0n/sub2api-no2api-lin.git sub2api
 cd sub2api/deploy
 
 # Configure environment
@@ -224,6 +236,11 @@ SELECT
 
 ### Commands
 
+For a script-prepared deployment, omit `-f docker-compose.local.yml` in the
+commands below. Update Docker deployments by pulling the image and recreating
+the app container, not by replacing its binary. For a pinned image, edit
+`SUB2API_IMAGE` first. For a local build, rebuild instead of pulling.
+
 For **local directory version** (docker-compose.local.yml):
 
 ```bash
@@ -239,9 +256,9 @@ docker compose -f docker-compose.local.yml logs -f sub2api
 # Restart Sub2API only
 docker compose -f docker-compose.local.yml restart sub2api
 
-# Update to latest version
-docker compose -f docker-compose.local.yml pull
-docker compose -f docker-compose.local.yml up -d
+# Update the app only
+docker compose -f docker-compose.local.yml pull sub2api
+docker compose -f docker-compose.local.yml up -d --no-deps sub2api
 
 # Remove all data (caution!)
 docker compose -f docker-compose.local.yml down
@@ -263,9 +280,9 @@ docker compose logs -f sub2api
 # Restart Sub2API only
 docker compose restart sub2api
 
-# Update to latest version
-docker compose pull
-docker compose up -d
+# Update the app only
+docker compose pull sub2api
+docker compose up -d --no-deps sub2api
 
 # Remove all data (caution!)
 docker compose down -v
@@ -275,6 +292,7 @@ docker compose down -v
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
+| `SUB2API_IMAGE` | No | `ghcr.io/ling-drag0n/sub2api-no2api-lin:latest` | Full image name, tag or digest used by production Docker Compose templates |
 | `POSTGRES_PASSWORD` | **Yes** | - | PostgreSQL password |
 | `JWT_SECRET` | **Recommended** | *(auto-generated)* | JWT secret (fixed for persistent sessions) |
 | `TOTP_ENCRYPTION_KEY` | **Recommended** | *(auto-generated)* | TOTP encryption key (fixed for persistent 2FA) |
@@ -567,19 +585,21 @@ GEMINI_OAUTH_CLIENT_SECRET=GOCSPX-your-client-secret
 
 ## Binary Installation
 
-For production servers using systemd.
+For systemd deployments only, after this fork has published a signed binary
+[release](https://github.com/ling-drag0n/sub2api-no2api-lin/releases). The
+automatic `main` image build does not create a binary release.
 
 ### One-Line Installation
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DR-lin-eng/sub2api-no2api/main/deploy/install.sh -o sub2api-install.sh && chmod 700 sub2api-install.sh
+curl -fsSL https://raw.githubusercontent.com/ling-drag0n/sub2api-no2api-lin/main/deploy/install.sh -o sub2api-install.sh && chmod 700 sub2api-install.sh
 # Review the downloaded installer before granting root access.
 sudo bash ./sub2api-install.sh
 ```
 
 ### Manual Installation
 
-1. Download the latest release from [GitHub Releases](https://github.com/DR-lin-eng/sub2api-no2api/releases)
+1. Download and verify the signed binary for your platform from [GitHub Releases](https://github.com/ling-drag0n/sub2api-no2api-lin/releases).
 2. Extract and copy the binary to `/opt/sub2api/`
 3. Copy `sub2api.service` to `/etc/systemd/system/`
 4. Run:

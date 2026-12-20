@@ -75,7 +75,10 @@ Nginx はデフォルトでアンダースコアを含むヘッダー（例: `se
 
 ## デプロイ
 
-### 方法1: スクリプトによるインストール（推奨）
+> **このフォークでは方法2の Docker Compose を推奨します。** `main` のチェックに合格すると、GitHub Actions が `ghcr.io/ling-drag0n/sub2api-no2api-lin:latest` を自動公開します。バージョンを固定するには、`.env` の `SUB2API_IMAGE` に `sha-` タグまたはダイジェストを含む完全なイメージ名を指定してください。
+> バイナリのインストールと管理画面からの更新には、[このフォークの署名付きリリース](https://github.com/ling-drag0n/sub2api-no2api-lin/releases)が必要です。
+
+### 方法1: スクリプトによるインストール
 
 GitHub Releases からビルド済みバイナリをダウンロードするワンクリックインストールスクリプトです。
 
@@ -89,7 +92,7 @@ GitHub Releases からビルド済みバイナリをダウンロードするワ�
 #### インストール手順
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DR-lin-eng/sub2api-no2api/main/deploy/install.sh -o sub2api-install.sh && chmod 700 sub2api-install.sh
+curl -fsSL https://raw.githubusercontent.com/ling-drag0n/sub2api-no2api-lin/main/deploy/install.sh -o sub2api-install.sh && chmod 700 sub2api-install.sh
 # ダウンロードしたインストーラーを確認してから root 権限で実行してください。
 sudo bash ./sub2api-install.sh
 ```
@@ -141,7 +144,7 @@ sudo journalctl -u sub2api -f
 sudo systemctl restart sub2api
 
 # アンインストール
-curl -fsSL https://raw.githubusercontent.com/DR-lin-eng/sub2api-no2api/main/deploy/install.sh -o sub2api-install.sh && chmod 700 sub2api-install.sh
+curl -fsSL https://raw.githubusercontent.com/ling-drag0n/sub2api-no2api-lin/main/deploy/install.sh -o sub2api-install.sh && chmod 700 sub2api-install.sh
 # ダウンロードしたインストーラーを確認してから root 権限で実行してください。
 sudo bash ./sub2api-install.sh uninstall -y
 ```
@@ -166,7 +169,7 @@ PostgreSQL と Redis のコンテナを含む Docker Compose でデプロイし�
 mkdir -p sub2api-deploy && cd sub2api-deploy
 
 # デプロイ準備スクリプトをダウンロードして実行
-curl -fsSL https://raw.githubusercontent.com/DR-lin-eng/sub2api-no2api/main/deploy/docker-deploy.sh -o docker-deploy.sh && chmod 700 docker-deploy.sh
+curl -fsSL https://raw.githubusercontent.com/ling-drag0n/sub2api-no2api-lin/main/deploy/docker-deploy.sh -o docker-deploy.sh && chmod 700 docker-deploy.sh
 # ダウンロードした準備スクリプトを確認してから実行してください。
 bash ./docker-deploy.sh
 
@@ -190,7 +193,7 @@ docker compose logs -f sub2api
 
 ```bash
 # 1. リポジトリをクローン
-git clone https://github.com/DR-lin-eng/sub2api-no2api.git sub2api
+git clone https://github.com/ling-drag0n/sub2api-no2api-lin.git sub2api
 cd sub2api/deploy
 
 # 2. 環境設定ファイルをコピー
@@ -274,9 +277,9 @@ docker compose -f docker-compose.local.yml logs sub2api | grep "Generated admin"
 #### アップグレード
 
 ```bash
-# 最新イメージをプルしてコンテナを再作成
-docker compose -f docker-compose.local.yml pull
-docker compose -f docker-compose.local.yml up -d
+# 初回と同じ Compose ファイルを使います。ワンクリックの場合は -f docker-compose.local.yml を省略します。
+docker compose -f docker-compose.local.yml pull sub2api
+docker compose -f docker-compose.local.yml up -d --no-deps sub2api
 ```
 
 #### 簡単な移行（ローカルディレクトリバージョン）
@@ -322,7 +325,7 @@ rm -rf data/ postgres_data/
 Apple シリコン搭載 Mac と macOS 26 では、Apple `container` 1.1.0 以降を使用して Sub2API、PostgreSQL、Redis の完全なスタックを実行できます:
 
 ```bash
-git clone https://github.com/DR-lin-eng/sub2api-no2api.git sub2api
+git clone https://github.com/ling-drag0n/sub2api-no2api-lin.git sub2api
 cd sub2api/deploy
 ./apple-container.sh init
 ./apple-container.sh up
@@ -348,7 +351,7 @@ cd sub2api/deploy
 
 ```bash
 # 1. リポジトリをクローン
-git clone https://github.com/DR-lin-eng/sub2api-no2api.git sub2api
+git clone https://github.com/ling-drag0n/sub2api-no2api-lin.git sub2api
 cd sub2api
 
 # 2. pnpm をインストール（未インストールの場合）
