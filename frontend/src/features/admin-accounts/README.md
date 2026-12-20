@@ -27,7 +27,8 @@ OpenAI OAuth 授权步骤可选择 Sign in with ChatGPT（SIWC）。完整回调
 - `presentation/openAIServiceTierBilling.ts` 与 `presentation/widgets/BulkEditServiceTierOption.vue` 控制自定义 OpenAI API Key 中转的档位选项。服务端按生效地址再次校验。单个账号换址后需重新选择，批量编辑可保持原值、启用或关闭。
 - `presentation/pages/`: 列表查询、筛选、刷新和对话框编排。
 - `presentation/widgets/AccountPriorityCell.vue`: 优先级快捷调整、450ms 合并保存与卸载清理；直接调用账号 Action，成功后由列表 owner 合并返回账号。
-- `presentation/widgets/AccountProbeHistory.vue` 与 `AccountUsageProbeSection.vue`: 用量窗口首行展示 `extra.account_quality_history` 最近 24 轮中的文字答题点，最新在右。只读取 `answer_outcome`，不从综合结果或旧版记录推断答案。悬停、点按或左右键可查看每次的题目、预期答案、实际回答和时间；`AccountUsageProbeSection` 只负责把探针展示接入用量窗口的紧凑态/详情态。复用列表刷新，不逐行请求。各平台保留原有用量展示，调度列仅在 `quality_auto_paused` 且调度关闭时标记「探针停调」。
+- `presentation/widgets/AccountProbeHistory.vue` 与 `AccountUsageProbeSection.vue` 在用量窗口首行展示 `extra.account_quality_history` 最近 24 轮中的文字答题点，最新在右。只读取 `answer_outcome`，不从综合结果或旧版记录推断答案。悬停、点按或左右键可查看每次的题目、预期答案、实际回答和时间。复用列表刷新，不逐行请求。
+- `presentation/widgets/AccountProbeSchedule.vue` 在调度开关下展示最近的探针动作。点开或悬停可查看 `extra.account_quality_paused_at` 和 `extra.account_quality_resumed_at` 的本地时间。只在 `quality_auto_paused` 且调度关闭时标记当前「探针停调」。旧记录没有动作时间时，不用答题时间代替。
 - `presentation/widgets/AccountUsageWindowPanel.vue` 与 `usageWindowDisplay.ts`: 负责官方额度窗口、本地请求/Token/账号费用/用户扣费和 7d 预估费用的展示选择；未知官方桶继续由用量详情区保留，窗口判定和费用估算不进入账号请求生命周期。
 - `presentation/widgets/create/`: 创建表单的领域字段。
 - `presentation/widgets/edit/`: 编辑表单的领域字段。

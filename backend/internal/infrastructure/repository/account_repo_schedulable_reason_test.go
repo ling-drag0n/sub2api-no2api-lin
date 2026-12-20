@@ -11,10 +11,11 @@ import (
 )
 
 func TestAccountRepositorySetQualityProbePaused(t *testing.T) {
+	account := &domain.Account{ID: 42}
 	for _, paused := range []bool{true, false} {
 		exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
 		repo := newAccountRepositoryWithSQL(nil, exec, nil)
-		changed, err := repo.SetQualityProbePaused(context.Background(), 42, paused)
+		changed, err := repo.setQualityProbePaused(context.Background(), account, paused)
 		require.NoError(t, err)
 		require.True(t, changed)
 		require.Len(t, exec.execQueries, 1)
@@ -28,11 +29,11 @@ func TestAccountRepositorySetQualityProbePaused(t *testing.T) {
 		require.Equal(t, domain.AccountAutoEnableSourceQualityProbe, exec.execArgs[0][2])
 
 		exec.result = rowsAffectedResult(0)
-		changed, err = repo.SetQualityProbePaused(context.Background(), 42, paused)
+		changed, err = repo.setQualityProbePaused(context.Background(), account, paused)
 		require.NoError(t, err)
 		require.False(t, changed, "手动接管后应跳过，而非报告切换成功")
 		exec.err = context.Canceled
-		changed, err = repo.SetQualityProbePaused(context.Background(), 42, paused)
+		changed, err = repo.setQualityProbePaused(context.Background(), account, paused)
 		require.ErrorIs(t, err, context.Canceled)
 		require.False(t, changed)
 	}
@@ -145,7 +146,7 @@ func TestAccountRepositoryBulkEnableClearsSchedulingDisabledReason(t *testing.T)
 	require.Contains(t, normalizeSQLWhitespace(exec.execQueries[0]), "- '"+service.AccountAutoEnableAtExtraKey+"'")
 }
 
-func TestAccountRepositoryBulkManualDisableClearsAutoEnableMarker(t *testing.T) {
+func TestAccountRepositoryBulkSystemDisableClearsAutoEnableMarker(t *testing.T) {
 	exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
 	repo := newAccountRepositoryWithSQL(nil, exec, nil)
 	disabled := false
@@ -156,5 +157,5 @@ func TestAccountRepositoryBulkManualDisableClearsAutoEnableMarker(t *testing.T) 
 	normalized := normalizeSQLWhitespace(exec.execQueries[0])
 	require.Contains(t, normalized, "- '"+service.AccountAutoEnableSourceExtraKey+"'")
 	require.Contains(t, normalized, "- '"+service.AccountAutoEnableAtExtraKey+"'")
-	require.NotContains(t, normalized, "- '"+service.AccountSchedulingDisabledReasonExtraKey+"'", "manual disable keeps the existing reason visible")
+	require.NotContains(t, normalized, "- '"+service.AccountSchedulingDisabledReasonExtraKey+"'", "system disable keeps the existing non-probe reason visible")
 }

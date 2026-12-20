@@ -227,6 +227,9 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	bindAccountTestPlatform(c, account)
 	// 排队后账号配置可能改变，按本次实际读取的通道与模型复核，避免发送固定题或生图。
 	if isQualityProbeRequest(ctx) {
+		if !qualityProbeAccountActive(account, time.Now()) {
+			return s.sendErrorAndEnd(c, "Quality probe requires an active, unexpired account")
+		}
 		requested, _, ok := qualityTextProbeModel(account, modelID)
 		if !ok {
 			return s.sendErrorAndEnd(c, "Quality probe requires a supported text model and account")

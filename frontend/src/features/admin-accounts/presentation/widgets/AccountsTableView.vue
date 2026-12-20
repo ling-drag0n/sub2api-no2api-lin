@@ -238,10 +238,7 @@
                   :class="[row.schedulable ? 'translate-x-4' : 'translate-x-0']"
                 />
               </button>
-              <span
-                v-if="row.quality_auto_paused && !row.schedulable"
-                class="mt-0.5 block text-xs font-medium text-amber-700 dark:text-amber-300"
-              >{{ t('admin.accounts.answerProbe.paused') }}</span>
+              <AccountProbeSchedule :account="row" />
             </template>
             <template #cell-today_stats="{ row }">
               <AccountTodayStatsCell
@@ -498,6 +495,7 @@ import AccountViewSettingsPopover from '@/features/admin-accounts/presentation/w
 import AccountToolsMenu from '@/features/admin-accounts/presentation/widgets/AccountToolsMenu.vue'
 import AccountBulkActionsBar from '@/features/admin-accounts/presentation/widgets/AccountBulkActionsBar.vue'
 import AccountStatusIndicator from '@/features/admin-accounts/presentation/widgets/AccountStatusIndicator.vue'
+import AccountProbeSchedule from '@/features/admin-accounts/presentation/widgets/AccountProbeSchedule.vue'
 import AccountUsageCell from '@/features/admin-accounts/presentation/widgets/AccountUsageCell.vue'
 import AccountTodayStatsCell from '@/features/admin-accounts/presentation/widgets/AccountTodayStatsCell.vue'
 import AccountHourlyUsageCell from '@/features/admin-accounts/presentation/widgets/AccountHourlyUsageCell.vue'

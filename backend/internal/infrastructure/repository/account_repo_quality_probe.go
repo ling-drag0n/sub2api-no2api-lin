@@ -12,6 +12,7 @@ import (
 	dbent "github.com/DR-lin-eng/sub2api-no2api/ent"
 	dbaccount "github.com/DR-lin-eng/sub2api-no2api/ent/account"
 	dbaccountgroup "github.com/DR-lin-eng/sub2api-no2api/ent/accountgroup"
+	appaccounts "github.com/DR-lin-eng/sub2api-no2api/internal/application/accounts"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 )
 
@@ -42,13 +43,13 @@ func (r *accountRepository) syncQualitySnapshotAfterCommit(ctx context.Context, 
 
 // SaveQualityProbeResult 只接受发起探测时的调度归属和计数版本。
 // 普通观测只需一次条件更新。需要停调或恢复时，结果与调度 outbox 在同一事务提交。
-func (r *accountRepository) SaveQualityProbeResult(ctx context.Context, observed *domain.Account, updates map[string]any, pause *bool) (bool, error) {
+func (r *accountRepository) SaveQualityProbeResult(ctx context.Context, observed *domain.Account, updates map[string]any, pause *bool) (appaccounts.QualityProbeSaveResult, error) {
 	if observed == nil {
-		return false, domain.ErrAccountNilInput
+		return appaccounts.QualityProbeSkipped, domain.ErrAccountNilInput
 	}
 	payload, err := json.Marshal(updates)
 	if err != nil {
-		return false, err
+		return appaccounts.QualityProbeSkipped, err
 	}
 	expected, err := json.Marshal(map[string]any{
 		"owner":   observed.Extra[domain.AccountAutoEnableSourceExtraKey],
@@ -57,14 +58,14 @@ func (r *accountRepository) SaveQualityProbeResult(ctx context.Context, observed
 		"mapping": observed.Credentials["model_mapping"],
 	})
 	if err != nil {
-		return false, err
+		return appaccounts.QualityProbeSkipped, err
 	}
 	client := clientFromContext(ctx, r.client)
 	var tx *dbent.Tx
 	if pause != nil && dbent.TxFromContext(ctx) == nil {
 		tx, err = client.Tx(ctx)
 		if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
-			return false, err
+			return appaccounts.QualityProbeSkipped, err
 		}
 		if tx != nil {
 			defer func() { _ = tx.Rollback() }()
@@ -85,14 +86,15 @@ func (r *accountRepository) SaveQualityProbeResult(ctx context.Context, observed
 			) = $7::jsonb
 	`, string(payload), observed.ID, domain.StatusActive, observed.Schedulable, observed.Platform, observed.Type, string(expected))
 	if err != nil {
-		return false, err
+		return appaccounts.QualityProbeSkipped, err
 	}
 	affected, err := result.RowsAffected()
 	if err != nil {
-		return false, err
+		return appaccounts.QualityProbeSkipped, err
 	}
-	saved := affected != 0
-	if !saved {
+	saved := appaccounts.QualityProbeSaved
+	if affected == 0 {
+		saved = appaccounts.QualityProbeSkipped
 		// 人工接管保留本次答题点，但不带回旧计数。已有更新的探测结果时整条跳过。
 		_, err = client.ExecContext(ctx, `
 			UPDATE accounts SET extra = COALESCE(extra, '{}'::jsonb) ||
@@ -105,18 +107,74 @@ func (r *accountRepository) SaveQualityProbeResult(ctx context.Context, observed
 	} else if pause != nil {
 		// 使用当前事务的连接，不在提交前对外发布缓存快照。
 		scoped := newAccountRepositoryWithSQL(client, client, nil)
-		saved, err = scoped.SetQualityProbePaused(ctx, observed.ID, *pause)
+		saved, err = scoped.applyQualityPause(ctx, observed, *pause)
 	}
 	if err != nil {
-		return false, err
+		return appaccounts.QualityProbeSkipped, err
 	}
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
-			return false, err
+			return appaccounts.QualityProbeSkipped, err
 		}
 	}
 	r.syncQualitySnapshotAfterCommit(ctx, observed.ID)
 	return saved, nil
+}
+
+func (r *accountRepository) applyQualityPause(ctx context.Context, observed *domain.Account, pause bool) (appaccounts.QualityProbeSaveResult, error) {
+	if pause {
+		// 先按固定顺序锁定当前绑定的分组，再用新语句读取余量。
+		// 同组并发停调时，等待者必须看到前一个事务已提交的结果。
+		groups, err := queryLockedAccountIDs(ctx, r.client, `
+			SELECT g.id FROM groups g
+			JOIN account_groups ag ON ag.group_id = g.id
+			WHERE ag.account_id = $1 AND g.deleted_at IS NULL AND g.status = $2
+			ORDER BY g.id FOR NO KEY UPDATE OF g
+		`, observed.ID, domain.StatusActive)
+		if err != nil {
+			return appaccounts.QualityProbeSkipped, err
+		}
+		for _, groupID := range groups {
+			available, err := r.qualityGroupHasBackup(ctx, groupID, observed)
+			if err != nil {
+				return appaccounts.QualityProbeSkipped, err
+			}
+			if !available {
+				return appaccounts.QualityProbeKeptLastAccount, nil
+			}
+		}
+	}
+	changed, err := r.setQualityProbePaused(ctx, observed, pause)
+	if err != nil || !changed {
+		return appaccounts.QualityProbeSkipped, err
+	}
+	return appaccounts.QualityProbeSaved, nil
+}
+
+func (r *accountRepository) qualityGroupHasBackup(ctx context.Context, groupID int64, observed *domain.Account) (bool, error) {
+	// 复用调度筛选，额度周期交给领域规则判断。只读必要字段，不加载整组凭据。
+	const batch = 16
+	query := r.schedulableAccountsQuery(ctx, time.Now()).Where(
+		dbaccount.IDNEQ(observed.ID),
+		dbaccount.PlatformEQ(observed.Platform),
+		dbaccount.ParentAccountIDIsNil(),
+		dbaccount.HasAccountGroupsWith(dbaccountgroup.GroupIDEQ(groupID)),
+	).Order(dbent.Asc(dbaccount.FieldID)).Select(dbaccount.FieldType, dbaccount.FieldExtra)
+	for offset := 0; ; offset += batch {
+		candidates, err := query.Clone().Offset(offset).Limit(batch).All(ctx)
+		if err != nil {
+			return false, err
+		}
+		for _, candidate := range candidates {
+			a := domain.Account{Type: candidate.Type, Extra: candidate.Extra}
+			if !a.SupportsAccountQuota() || !a.IsQuotaExceeded() {
+				return true, nil
+			}
+		}
+		if len(candidates) < batch {
+			return false, nil
+		}
+	}
 }
 
 // BindQualityGroups replaces the quality-routing bindings only while the

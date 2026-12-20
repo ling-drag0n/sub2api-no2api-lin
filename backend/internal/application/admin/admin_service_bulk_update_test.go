@@ -7,6 +7,7 @@ import (
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/accounts"
 	gatewaycore "github.com/DR-lin-eng/sub2api-no2api/internal/application/gateway"
@@ -78,6 +79,39 @@ func (s *accountRepoStubForBulkUpdate) BulkUpdate(_ context.Context, ids []int64
 		return 0, s.bulkUpdateErr
 	}
 	return int64(len(ids)), nil
+}
+
+type adminSchedulingRepo struct {
+	accountRepoStubForBulkUpdate
+	source string
+}
+
+func (r *adminSchedulingRepo) SetSchedulableWithReasonAndAutoEnable(_ context.Context, _ int64, _ bool, _ string, source string, _ *time.Time) error {
+	r.source = source
+	return nil
+}
+
+func TestAdminSchedulingRecordsExplicitManualPause(t *testing.T) {
+	repo := &adminSchedulingRepo{}
+	repo.getByIDAccounts = map[int64]*domain.Account{1: {ID: 1}}
+	svc := &adminServiceImpl{accountRepo: repo}
+	for _, enabled := range []bool{false, true} {
+		_, err := svc.SetAccountSchedulable(t.Context(), 1, enabled)
+		require.NoError(t, err)
+		if enabled {
+			require.Empty(t, repo.source)
+		} else {
+			require.Equal(t, domain.AccountAutoEnableSourceManual, repo.source)
+		}
+		_, err = svc.BulkUpdateAccounts(t.Context(), &gatewaycore.BulkUpdateAccountsInput{
+			AccountIDs: []int64{1}, Schedulable: &enabled,
+			Extra: map[string]any{domain.AccountAutoEnableSourceExtraKey: "forged", domain.AccountQualityPausedAtExtraKey: "forged"},
+		})
+		require.NoError(t, err)
+		require.Equal(t, !enabled, repo.bulkUpdate.ManualPause)
+		require.NotContains(t, repo.bulkUpdate.Extra, domain.AccountAutoEnableSourceExtraKey)
+		require.NotContains(t, repo.bulkUpdate.Extra, domain.AccountQualityPausedAtExtraKey)
+	}
 }
 
 func TestAdminServiceBulkUpdateAccountsPreservesLoadFactorClearIntent(t *testing.T) {

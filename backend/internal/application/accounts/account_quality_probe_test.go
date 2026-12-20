@@ -116,14 +116,16 @@ func TestQualityProbeScopesAndPauseOwnership(t *testing.T) {
 	group = 8
 	a.Schedulable = false
 	a.Extra = map[string]any{domain.AccountAutoEnableSourceExtraKey: domain.AccountAutoEnableSourceQualityProbe}
-	require.False(t, s.probeEligible(&a))
+	require.True(t, s.probeEligible(&a))
 	s.ActionMode = "auto_pause"
 	require.True(t, s.probeEligible(&a))
 	a.Extra[domain.AccountAutoEnableSourceExtraKey] = domain.AccountAutoEnableSourceOpenAIOAuthFailure
-	require.False(t, s.probeEligible(&a))
+	require.True(t, s.probeEligible(&a))
 	delete(a.Extra, domain.AccountAutoEnableSourceExtraKey)
+	require.True(t, s.probeEligible(&a))
+	a.Status = domain.StatusError
 	require.False(t, s.probeEligible(&a))
-	a.Schedulable = true
+	a.Status = domain.StatusActive
 	past := time.Now().Add(-time.Hour)
 	a.ExpiresAt = &past
 	require.False(t, s.probeEligible(&a))
@@ -135,19 +137,19 @@ type qualityPauseRepoStub struct {
 	err     error
 }
 
-func (r *qualityPauseRepoStub) SaveQualityProbeResult(ctx context.Context, observed *domain.Account, updates map[string]any, pause *bool) (bool, error) {
+func (r *qualityPauseRepoStub) SaveQualityProbeResult(ctx context.Context, observed *domain.Account, updates map[string]any, pause *bool) (QualityProbeSaveResult, error) {
 	if r.err != nil {
-		return false, r.err
+		return QualityProbeSkipped, r.err
 	}
 	a := &r.accounts[0]
-	if a.ID != observed.ID || a.Schedulable != observed.Schedulable || a.QualityAutoPaused() != observed.QualityAutoPaused() {
-		return false, nil
+	if a.ID != observed.ID || a.Schedulable != observed.Schedulable || a.Extra[domain.AccountAutoEnableSourceExtraKey] != observed.Extra[domain.AccountAutoEnableSourceExtraKey] {
+		return QualityProbeSkipped, nil
 	}
 	if err := r.UpdateExtra(ctx, a.ID, updates); err != nil {
-		return false, err
+		return QualityProbeSkipped, err
 	}
 	if pause == nil {
-		return true, nil
+		return QualityProbeSaved, nil
 	}
 	r.actions = append(r.actions, *pause)
 	a.Schedulable = !*pause
@@ -156,7 +158,7 @@ func (r *qualityPauseRepoStub) SaveQualityProbeResult(ctx context.Context, obser
 	} else {
 		delete(a.Extra, domain.AccountAutoEnableSourceExtraKey)
 	}
-	return true, nil
+	return QualityProbeSaved, nil
 }
 
 func newProbeFixture() (*AccountQualityMonitoringService, *qualityPauseRepoStub, *qualityStageProbeStub, AccountQualitySettings) {
@@ -169,6 +171,152 @@ func newProbeFixture() (*AccountQualityMonitoringService, *qualityPauseRepoStub,
 	s := DefaultAccountQualitySettings()
 	s.ActionMode, s.Stage2Enabled = "auto_pause", false
 	return svc, repo, probe, s
+}
+
+func TestQualityProbePausedAccountsOnlyRecord(t *testing.T) {
+	source, target := int64(10), int64(20)
+	for _, tc := range []struct {
+		name, mode, owner, answer, outcome string
+		group                              int64
+	}{
+		{"record", qualityActionRecord, domain.AccountAutoEnableSourceQualityProbe, "21", "passed", source},
+		{"no takeover", qualityActionPause, "", "20", "wrong", source},
+		{"manual pause", qualityActionPause, "", "21", "passed", source},
+		{"other policy", qualityActionPause, domain.AccountAutoEnableSourceOpenAIOAuthFailure, "21", "passed", source},
+		{"no switch", qualityActionGroup, "", "20", "wrong", source},
+		{"no restore", qualityActionGroup, "", "21", "passed", target},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, repo, probe, settings := newProbeFixture()
+			a := &repo.accounts[0]
+			a.Schedulable, a.GroupIDs = false, []int64{tc.group}
+			if tc.owner != "" {
+				a.Extra[domain.AccountAutoEnableSourceExtraKey] = tc.owner
+			}
+			settings.ActionMode = tc.mode
+			settings.FailureThreshold, settings.RecoveryThreshold = 2, 2
+			if tc.mode == qualityActionGroup {
+				settings.SourceGroupID, settings.DegradedGroupID = &source, &target
+				svc.groupRepo = qualityGroupRepoStub{group: &domain.Group{ID: target, Platform: domain.PlatformOpenAI, Status: domain.StatusActive}}
+			}
+			probe.responses = []string{tc.answer, tc.answer}
+			for i := range 2 {
+				state, err := svc.executeRun(t.Context(), "manual", nil, nil, &settings)
+				require.NoError(t, err)
+				require.Len(t, state.Results, 1)
+				row := state.Results[0]
+				require.Equal(t, tc.outcome, row.QualityAnswerOutcome)
+				if tc.outcome == "passed" {
+					require.Equal(t, i+1, row.QualityConsecutivePasses)
+				} else {
+					require.Equal(t, i+1, row.QualityConsecutiveFailures)
+				}
+				require.False(t, row.Schedulable)
+				require.Empty(t, row.QualityAction)
+			}
+			require.Len(t, repo.extra[a.ID][accountQualityHistoryExtraKey], 2)
+			require.False(t, a.Schedulable)
+			owner, _ := a.Extra[domain.AccountAutoEnableSourceExtraKey].(string)
+			require.Equal(t, tc.owner, owner)
+			require.Empty(t, repo.actions)
+			require.Empty(t, repo.groups)
+		})
+	}
+}
+
+func TestQualityProbeManualResumeRequiresOptInAndOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, source string
+		optIn, want  bool
+	}{
+		{"default off", domain.AccountAutoEnableSourceManual, false, false},
+		{"manual opt-in", domain.AccountAutoEnableSourceManual, true, true},
+		{"unknown legacy pause", "", true, false},
+		{"other policy", domain.AccountAutoEnableSourceOpenAIOAuthFailure, true, false},
+		{"probe still recovers", domain.AccountAutoEnableSourceQualityProbe, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, repo, probe, settings := newProbeFixture()
+			a := &repo.accounts[0]
+			a.Schedulable = false
+			if tc.source != "" {
+				a.Extra[domain.AccountAutoEnableSourceExtraKey] = tc.source
+			}
+			settings.AutoResumeManual = tc.optIn
+			settings.RecoveryThreshold = 2
+			probe.responses = []string{"21", "20", "21", "21"}
+			for i := range 4 {
+				state, err := svc.executeRun(t.Context(), "scheduled", nil, nil, &settings)
+				require.NoError(t, err)
+				require.Len(t, state.Results, 1)
+				resumed := tc.want && i == 3
+				require.Equal(t, resumed, a.Schedulable)
+				require.Equal(t, resumed, state.Results[0].QualityAction == "auto_resumed")
+			}
+		})
+	}
+}
+
+func TestQualityProbeManualResumeSettingOnlyAppliesToAutoPause(t *testing.T) {
+	svc, _, _, settings := newProbeFixture()
+	svc.settingRepo = &inspectionSettingRepoStub{values: map[string]string{}}
+	require.False(t, settings.AutoResumeManual)
+	for _, mode := range []string{qualityActionPause, qualityActionRecord} {
+		settings.ActionMode, settings.AutoResumeManual = mode, true
+		_, err := svc.UpdateSettings(t.Context(), &settings)
+		require.NoError(t, err)
+		saved, err := svc.GetSettings(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, mode == qualityActionPause, saved.AutoResumeManual)
+	}
+}
+
+func TestQualityProbeOptInStartsFreshOnlyForManualPause(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		svc, repo, probe, settings := newProbeFixture()
+		a := &repo.accounts[0]
+		if manual {
+			a.Schedulable = false
+			a.Extra[domain.AccountAutoEnableSourceExtraKey] = domain.AccountAutoEnableSourceManual
+		}
+		probe.responses = []string{"21", "21", "21"}
+		for i := range 3 {
+			settings.AutoResumeManual = i > 0
+			state, err := svc.executeRun(t.Context(), "scheduled", nil, nil, &settings)
+			require.NoError(t, err)
+			require.Len(t, state.Results, 1)
+			row := state.Results[0]
+			if manual {
+				require.Equal(t, []int{1, 1, 2}[i], row.QualityConsecutivePasses)
+				require.Equal(t, i == 2, a.Schedulable)
+			} else {
+				require.Equal(t, i+1, row.QualityConsecutivePasses)
+				require.True(t, a.Schedulable)
+			}
+		}
+	}
+}
+
+func TestQualityProbeScheduledRunRetestsManualPause(t *testing.T) {
+	svc, repo, probe, settings := newProbeFixture()
+	svc.settingRepo = &inspectionSettingRepoStub{values: map[string]string{}}
+	repo.accounts[0].Schedulable = false
+	settings.Enabled, settings.AccountScope = true, "all"
+	settings.QuestionPreset, settings.Stage1Prompt, settings.Stage1Answer = "tibo", qualityTiboPrompt, "True"
+	probe.responses = []string{"True"}
+	_, err := svc.UpdateSettings(t.Context(), &settings)
+	require.NoError(t, err)
+
+	svc.runDue()
+	svc.runDue() // 同一周期内的下次 tick 不应重复发题。
+	state, err := svc.loadState(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, "scheduled", state.Trigger)
+	require.Equal(t, []string{qualityTiboPrompt}, probe.prompts)
+	require.Len(t, state.Results, 1)
+	require.Equal(t, "passed", state.Results[0].QualityAnswerOutcome)
+	require.False(t, state.Results[0].Schedulable)
+	require.Empty(t, repo.actions)
 }
 
 func TestQualityProbePauseAndRecoverAcrossRounds(t *testing.T) {
@@ -377,7 +525,7 @@ func TestQualityProbeQueueKeepsAccountOrderAndModelMapping(t *testing.T) {
 		runtime := store.runs[i].Details.Runtime
 		require.Equal(t, settings.Model, runtime.RequestedModel)
 		require.Equal(t, want.mapped, runtime.MappedModel)
-		require.Equal(t, settings.streakKey(want.mapped), qualityStreakKey(repo.extra[want.id]))
+		require.Equal(t, settings.streakKey(&qualityProbeTarget{mappedModel: want.mapped}), qualityStreakKey(repo.extra[want.id]))
 	}
 }
 

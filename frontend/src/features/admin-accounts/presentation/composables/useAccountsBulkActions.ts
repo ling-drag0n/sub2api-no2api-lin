@@ -165,11 +165,8 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
     const idSet = new Set(accountIds)
     options.accounts.value = options.accounts.value.map((account) => {
       if (!idSet.has(account.id)) return account
-      // 单个或批量手动操作成功后，探针不再拥有恢复权。保留其他停调来源的提示。
-      if (account.quality_auto_paused) {
-        return { ...account, schedulable, quality_auto_paused: false, scheduling_disabled_reason: null }
-      }
-      return { ...account, schedulable }
+      // 手动操作清除旧的停调原因，保留探针历史和实际动作时间。
+      return { ...account, schedulable, quality_auto_paused: false, scheduling_disabled_reason: null }
     })
   }
 

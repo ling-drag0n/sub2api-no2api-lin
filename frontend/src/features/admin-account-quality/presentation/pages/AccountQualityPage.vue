@@ -118,6 +118,7 @@ function actionLabel(action?: string): string {
   switch (action) {
     case 'auto_paused': return t('admin.accountQuality.autoPaused')
     case 'auto_resumed': return t('admin.accountQuality.autoResumed')
+    case 'kept_last_account': return t('admin.accountQuality.keptLastAccount')
     case 'auto_pause_failed': return t('admin.accountQuality.autoPauseFailed')
     case 'switched_group': return t('admin.accountInspection.quality.switched')
     case 'degraded_group_already_active': return t('admin.accountInspection.quality.alreadyDegraded')

@@ -44,6 +44,9 @@ func (s *AccountQualitySettings) normalizeProbeSettings() {
 	if s.ActionMode != qualityActionGroup {
 		s.DegradedGroupID = nil
 	}
+	if s.ActionMode != qualityActionPause {
+		s.AutoResumeManual = false
+	}
 	if s.AccountScope == "" {
 		s.AccountScope = "oauth"
 	}
@@ -151,11 +154,13 @@ func (s AccountQualitySettings) probeQueue(accounts []domain.Account, now time.T
 	return queue
 }
 
+// 入队和每次发题前都检查账号状态。停调只限制自动处置，不影响复测。
+func qualityProbeAccountActive(a *domain.Account, now time.Time) bool {
+	return a != nil && a.IsActive() && (a.ExpiresAt == nil || a.ExpiresAt.After(now))
+}
+
 func (s AccountQualitySettings) probeInScope(a *domain.Account, now time.Time) bool {
-	if a == nil || !a.IsActive() || (a.ExpiresAt != nil && !a.ExpiresAt.After(now)) {
-		return false
-	}
-	if !a.Schedulable && (s.ActionMode != qualityActionPause || !a.QualityAutoPaused()) {
+	if !qualityProbeAccountActive(a, now) {
 		return false
 	}
 	switch s.AccountScope {
@@ -235,8 +240,12 @@ func qualityPreviewText(text string, limit int) string {
 }
 
 // 仅把参与当前判定的设置纳入计数。自动停调只看答题，不因调整绘图配置而重新计数。
-func (s AccountQualitySettings) streakKey(mappedModel string) string {
-	fields := []string{s.ActionMode, s.Model, mappedModel, s.Effort}
+func (s AccountQualitySettings) streakKey(target *qualityProbeTarget) string {
+	fields := []string{s.ActionMode, s.Model, target.mappedModel, s.Effort}
+	// 手动停调的账号从允许恢复后重新计数，不影响正常账号的停调阈值。
+	if s.AutoResumeManual && target.account.ManuallyPaused() {
+		fields = append(fields, "resume_manual")
+	}
 	if s.Stage1Enabled {
 		fields = append(fields, "text", s.QuestionPreset, s.Stage1Prompt, s.Stage1Answer)
 		if s.ActionMode != qualityActionPause {
@@ -264,11 +273,20 @@ func (s *AccountQualityMonitoringService) qualityPolicyCurrent(ctx context.Conte
 	return reflect.DeepEqual(current, settings), nil
 }
 
+// QualityProbeSaveResult 区分人工接管、正常保存和保留分组最后一个可用账号。
+type QualityProbeSaveResult uint8
+
+const (
+	QualityProbeSkipped QualityProbeSaveResult = iota
+	QualityProbeSaved
+	QualityProbeKeptLastAccount
+)
+
 // AccountQualityProbeRepository 只暴露质量巡检需要的读写能力，不扩大通用账号仓储的契约。
 type AccountQualityProbeRepository interface {
 	ListAllWithFilters(ctx context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]domain.Account, error)
-	// pause 为 nil 时只写结果。账号已被接管时仅保留历史，返回 false。
-	SaveQualityProbeResult(ctx context.Context, observed *domain.Account, updates map[string]any, pause *bool) (bool, error)
+	// pause 为 nil 时只写结果。账号已被接管时仅保留历史，不覆盖调度和计数。
+	SaveQualityProbeResult(ctx context.Context, observed *domain.Account, updates map[string]any, pause *bool) (QualityProbeSaveResult, error)
 	// 分组或优先级已被人工修改时不覆盖，返回 false。
 	BindQualityGroups(ctx context.Context, observed *domain.Account, groupIDs []int64, markers map[string]any) (bool, error)
 }
@@ -277,7 +295,8 @@ func (s *AccountQualityMonitoringService) saveQualityResult(ctx context.Context,
 	var pause *bool
 	if settings.ActionMode == qualityActionPause {
 		stop := a.Schedulable && outcome == "wrong" && result.QualityConsecutiveFailures >= settings.FailureThreshold
-		resume := a.QualityAutoPaused() && outcome == "passed" && result.QualityConsecutivePasses >= settings.RecoveryThreshold
+		canResume := a.QualityAutoPaused() || (settings.AutoResumeManual && a.ManuallyPaused())
+		resume := canResume && outcome == "passed" && result.QualityConsecutivePasses >= settings.RecoveryThreshold
 		if stop || resume {
 			current, err := s.qualityPolicyCurrent(ctx, settings)
 			if err != nil {
@@ -295,10 +314,14 @@ func (s *AccountQualityMonitoringService) saveQualityResult(ctx context.Context,
 		}
 		return fmt.Errorf("save quality result for account %d: %w", a.ID, err)
 	}
-	if !saved {
+	switch saved {
+	case QualityProbeSkipped:
+		return nil
+	case QualityProbeKeptLastAccount:
+		result.QualityAction = "kept_last_account"
 		return nil
 	}
-	if settings.ActionMode == qualityActionGroup {
+	if settings.ActionMode == qualityActionGroup && a.Schedulable {
 		return s.applyQualityRouting(ctx, a, settings, outcome, result)
 	}
 	if pause != nil {

@@ -21,6 +21,7 @@ export interface AccountQualitySettings {
   enabled: boolean
   question_preset?: AccountQualityQuestion['id'] | 'custom'
   action_mode?: 'record' | 'switch_group' | 'auto_pause'
+  auto_resume_manual?: boolean
   account_scope?: 'oauth' | 'all' | 'group' | 'accounts'
   account_ids?: number[] | null
   interval_minutes: number

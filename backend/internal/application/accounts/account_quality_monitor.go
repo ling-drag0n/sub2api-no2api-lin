@@ -242,7 +242,7 @@ func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Conte
 				}
 			}
 			failures, passes, status := qualityCounters(account.Extra)
-			streakKey := settings.streakKey(target.mappedModel)
+			streakKey := settings.streakKey(target)
 			oldKey := qualityStreakKey(account.Extra)
 			if oldKey != streakKey {
 				failures, passes = 0, 0

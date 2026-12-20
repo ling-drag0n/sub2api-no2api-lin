@@ -57,6 +57,7 @@ func (s *AccountRepoSuite) TestQualityProbeRoundsPersistAcrossServiceRestarts() 
 	svc := appaccounts.NewAccountQualityMonitoringService(s.repo, store, probe, nil, nil, nil)
 	_, err := svc.UpdateSettings(s.ctx, &settings)
 	s.Require().NoError(err)
+	var pausedAt time.Time
 	for i, answer := range []string{"False", "No", "true.", "是"} {
 		probe.text = answer
 		// 重新加载设置与账号，验证停调后仍进入复测队列，且不依赖进程内计数。
@@ -69,10 +70,282 @@ func (s *AccountRepoSuite) TestQualityProbeRoundsPersistAcrossServiceRestarts() 
 		got, err := s.repo.GetByID(s.ctx, a.ID)
 		s.Require().NoError(err)
 		s.Require().Equal(i == 1 || i == 2, got.QualityAutoPaused())
+		if i == 0 {
+			s.Require().NotContains(got.Extra, domain.AccountQualityPausedAtExtraKey)
+		} else {
+			stamp, err := time.Parse(time.RFC3339Nano, got.Extra[domain.AccountQualityPausedAtExtraKey].(string))
+			s.Require().NoError(err)
+			if i == 1 {
+				pausedAt = stamp
+			}
+			s.Require().Equal(pausedAt, stamp, "复测和恢复都应保留实际停调时间")
+		}
+		if i < 3 {
+			s.Require().NotContains(got.Extra, domain.AccountQualityResumedAtExtraKey)
+		} else {
+			resumedAt, err := time.Parse(time.RFC3339Nano, got.Extra[domain.AccountQualityResumedAtExtraKey].(string))
+			s.Require().NoError(err)
+			s.Require().True(resumedAt.After(pausedAt))
+		}
 		history := got.Extra[domain.AccountQualityHistoryExtraKey].([]any)
 		s.Require().Len(history, i+1)
 		s.Require().Equal(answer, history[i].(map[string]any)["actual_answer"])
 	}
+}
+
+func (s *AccountRepoSuite) TestQualityProbeManualResumeUsesExplicitSource() {
+	a := mustCreateAccount(s.T(), s.client, &domain.Account{Name: "manual-recovery", Platform: domain.PlatformOpenAI})
+	svc, probe := s.newQualityProbeForAccount(a.ID, "auto_pause", nil)
+	settings, err := svc.GetSettings(s.ctx)
+	s.Require().NoError(err)
+	settings.AutoResumeManual = true
+	_, err = svc.UpdateSettings(s.ctx, &settings)
+	s.Require().NoError(err)
+	probe.text = "4"
+	disable := false
+	bulkPause := func(manual bool) error {
+		_, err := s.repo.BulkUpdate(s.ctx, []int64{a.ID}, domain.AccountBulkUpdate{Schedulable: &disable, ManualPause: manual})
+		return err
+	}
+	for _, manual := range []bool{true, false} {
+		if manual {
+			s.Require().NoError(appaccounts.SetAccountSchedulableManually(s.ctx, s.repo, a.ID, false))
+		} else {
+			// 旧版停调没有来源。先复测两次，再直接批量停调，不需要短暂开启调度。
+			s.Require().NoError(bulkPause(false))
+			for range 2 {
+				state, err := svc.RunNow(s.ctx, "manual")
+				s.Require().NoError(err)
+				s.Require().Len(state.Results, 1)
+				s.Require().False(state.Results[0].Schedulable)
+				s.Require().Empty(state.Results[0].QualityAction)
+			}
+			s.Require().NoError(bulkPause(true))
+		}
+		got, err := s.repo.GetByID(s.ctx, a.ID)
+		s.Require().NoError(err)
+		s.Require().True(got.ManuallyPaused())
+		s.Require().False(got.QualityAutoPaused())
+		for i := range 2 {
+			state, err := svc.RunNow(s.ctx, "manual")
+			s.Require().NoError(err)
+			s.Require().Len(state.Results, 1)
+			s.Require().Equal(i == 1, state.Results[0].Schedulable)
+			s.Require().Equal(i == 1, state.Results[0].QualityAction == "auto_resumed")
+		}
+		got, err = s.repo.GetByID(s.ctx, a.ID)
+		s.Require().NoError(err)
+		s.Require().True(got.Schedulable)
+		s.Require().NotContains(got.Extra, domain.AccountAutoEnableSourceExtraKey)
+		s.Require().NotContains(got.Extra, domain.AccountQualityPausedAtExtraKey)
+		s.Require().Contains(got.Extra, domain.AccountQualityResumedAtExtraKey)
+	}
+
+	// 健康巡检和余额停调共用普通写入口，不得继承人工恢复权。
+	for _, override := range []func() error{
+		func() error { return bulkPause(false) },
+		func() error { return s.repo.SetSchedulable(s.ctx, a.ID, false) },
+		func() error {
+			if err := s.repo.SetError(s.ctx, a.ID, "blocked"); err != nil {
+				return err
+			}
+			return s.repo.ClearError(s.ctx, a.ID)
+		},
+	} {
+		s.Require().NoError(bulkPause(true))
+		s.Require().NoError(override())
+		for range 2 {
+			state, err := svc.RunNow(s.ctx, "manual")
+			s.Require().NoError(err)
+			s.Require().Len(state.Results, 1)
+			s.Require().False(state.Results[0].Schedulable)
+			s.Require().Empty(state.Results[0].QualityAction)
+		}
+	}
+}
+
+func (s *AccountRepoSuite) TestQualityProbeBulkManualPauseUsesResultingStatus() {
+	a := mustCreateAccount(s.T(), s.client, &domain.Account{Name: "manual-bulk-status", Platform: domain.PlatformOpenAI})
+	disabled := false
+	for _, status := range []string{domain.StatusError, domain.StatusActive} {
+		_, err := s.repo.BulkUpdate(s.ctx, []int64{a.ID}, domain.AccountBulkUpdate{
+			Status: &status, Schedulable: &disabled, ManualPause: true,
+		})
+		s.Require().NoError(err)
+		got, err := s.repo.GetByID(s.ctx, a.ID)
+		s.Require().NoError(err)
+		s.Require().False(got.Schedulable)
+		s.Require().Equal(status == domain.StatusActive, got.ManuallyPaused(), "status=%s", status)
+	}
+}
+
+func (s *AccountRepoSuite) TestQualityProbeManualRecoveryOptOutDuringRetest() {
+	a := mustCreateAccount(s.T(), s.client, &domain.Account{Name: "manual-opt-out", Platform: domain.PlatformOpenAI})
+	svc, probe := s.newQualityProbeForAccount(a.ID, "auto_pause", nil)
+	settings, err := svc.GetSettings(s.ctx)
+	s.Require().NoError(err)
+	settings.AutoResumeManual, settings.RecoveryThreshold = true, 1
+	_, err = svc.UpdateSettings(s.ctx, &settings)
+	s.Require().NoError(err)
+	s.Require().NoError(appaccounts.SetAccountSchedulableManually(s.ctx, s.repo, a.ID, false))
+	probe.text = "4"
+	probe.beforeAnswer = func() error {
+		settings.AutoResumeManual = false
+		_, err := svc.UpdateSettings(s.ctx, &settings)
+		return err
+	}
+	state, err := svc.RunNow(s.ctx, "manual")
+	s.Require().NoError(err)
+	s.Require().Nil(probe.beforeAnswer)
+	s.Require().NoError(probe.hookErr)
+	s.Require().Len(state.Results, 1)
+	s.Require().Equal("passed", state.Results[0].QualityAnswerOutcome)
+	s.Require().Empty(state.Results[0].QualityAction)
+	got, err := s.repo.GetByID(s.ctx, a.ID)
+	s.Require().NoError(err)
+	s.Require().True(got.ManuallyPaused())
+	s.Require().NotContains(got.Extra, domain.AccountQualityResumedAtExtraKey)
+}
+
+func (s *AccountRepoSuite) TestQualityProbeManualPauseDuringFirstRetestWins() {
+	a := mustCreateAccount(s.T(), s.client, &domain.Account{Name: "manual-in-flight", Platform: domain.PlatformOpenAI})
+	svc, probe := s.newQualityProbeForAccount(a.ID, "auto_pause", nil)
+	settings, err := svc.GetSettings(s.ctx)
+	s.Require().NoError(err)
+	settings.AutoResumeManual, settings.RecoveryThreshold = true, 1
+	_, err = svc.UpdateSettings(s.ctx, &settings)
+	s.Require().NoError(err)
+	pause := func() error { return appaccounts.SetAccountSchedulableManually(s.ctx, s.repo, a.ID, false) }
+	s.Require().NoError(pause())
+	probe.text, probe.beforeAnswer = "4", pause
+	state, err := svc.RunNow(s.ctx, "manual")
+	s.Require().NoError(err)
+	s.Require().NoError(probe.hookErr)
+	s.Require().Len(state.Results, 1)
+	s.Require().Empty(state.Results[0].QualityAction)
+	got, err := s.repo.GetByID(s.ctx, a.ID)
+	s.Require().NoError(err)
+	s.Require().True(got.ManuallyPaused())
+	s.Require().NotContains(got.Extra, domain.AccountQualityResumedAtExtraKey)
+	s.Require().Len(got.Extra[domain.AccountQualityHistoryExtraKey], 1)
+}
+
+func (s *AccountRepoSuite) TestQualityProbeManualPauseRecordsRecoveryWithoutEnabling() {
+	a := mustCreateAccount(s.T(), s.client, &domain.Account{Name: "manual-pause", Platform: domain.PlatformOpenAI})
+	s.Require().NoError(s.repo.SetSchedulableWithReason(s.ctx, a.ID, false, "maintenance"))
+	svc, probe := s.newQualityProbeForAccount(a.ID, "auto_pause", nil)
+	for i, answer := range []string{"3", "3", "4", "4"} {
+		probe.text = answer
+		state, err := svc.RunNow(s.ctx, "manual")
+		s.Require().NoError(err)
+		s.Require().Len(state.Results, 1)
+		row := state.Results[0]
+		s.Require().False(row.Schedulable)
+		s.Require().Empty(row.QualityAction)
+		s.Require().Equal([]string{"degraded", "degraded", "degraded", "healthy"}[i], row.QualityStatus)
+	}
+	got, err := s.repo.GetByID(s.ctx, a.ID)
+	s.Require().NoError(err)
+	s.Require().Len(got.Extra[domain.AccountQualityHistoryExtraKey], 4)
+	s.Require().False(got.Schedulable)
+	s.Require().False(got.QualityAutoPaused())
+	s.Require().Equal("maintenance", got.SchedulingDisabledReason())
+}
+
+func (s *AccountRepoSuite) TestQualityProbeKeepsLastAvailableAccountInEachGroup() {
+	first := mustCreateGroup(s.T(), s.client, &domain.Group{Name: "quality-shared", Platform: domain.PlatformOpenAI})
+	second := mustCreateGroup(s.T(), s.client, &domain.Group{Name: "quality-last", Platform: domain.PlatformOpenAI})
+	add := func(name string, groups ...int64) *domain.Account {
+		a := mustCreateAccount(s.T(), s.client, &domain.Account{Name: name, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey})
+		s.Require().NoError(s.repo.BindGroups(s.ctx, a.ID, groups))
+		return a
+	}
+	a := add("shared", first.ID, second.ID)
+	add("first-backup", first.ID)
+	s.Require().NoError(s.client.Account.UpdateOneID(add("error", second.ID).ID).SetStatus(domain.StatusError).Exec(s.ctx))
+	s.Require().NoError(s.client.Account.UpdateOneID(add("cooling", second.ID).ID).SetRateLimitResetAt(time.Now().Add(time.Hour)).Exec(s.ctx))
+	s.Require().NoError(s.client.Account.UpdateOneID(add("other-platform", second.ID).ID).SetPlatform(domain.PlatformGemini).Exec(s.ctx))
+	s.Require().NoError(s.client.Account.UpdateOneID(add("deleted", second.ID).ID).SetDeletedAt(time.Now()).Exec(s.ctx))
+	s.Require().NoError(s.client.Account.UpdateOneID(add("expired", second.ID).ID).SetExpiresAt(time.Now().Add(-time.Hour)).SetAutoPauseOnExpired(true).Exec(s.ctx))
+	// 第一批候选的配额均耗尽，下一批才有可恢复的替补。
+	for range 16 {
+		exhausted := add("exhausted", second.ID)
+		s.Require().NoError(s.client.Account.UpdateOneID(exhausted.ID).SetExtra(map[string]any{"quota_limit": 1, "quota_used": 1}).Exec(s.ctx))
+	}
+	backup := add("second-backup", second.ID)
+	s.Require().NoError(s.repo.SetSchedulable(s.ctx, backup.ID, false))
+
+	svc, _ := s.newQualityProbeForAccount(a.ID, "auto_pause", nil)
+	for i, action := range []string{"", "kept_last_account", "auto_paused"} {
+		if i == 2 {
+			s.Require().NoError(s.repo.SetSchedulable(s.ctx, backup.ID, true))
+		}
+		state, err := svc.RunNow(s.ctx, "manual")
+		s.Require().NoError(err)
+		s.Require().Len(state.Results, 1)
+		row := state.Results[0]
+		s.Require().Equal(action, row.QualityAction)
+		s.Require().Equal(i+1, row.QualityConsecutiveFailures)
+		got, err := s.repo.GetByID(s.ctx, a.ID)
+		s.Require().NoError(err)
+		s.Require().Len(got.Extra[domain.AccountQualityHistoryExtraKey], i+1)
+		s.Require().Equal(i != 2, got.Schedulable)
+		s.Require().Equal(got.Schedulable, row.Schedulable)
+		s.Require().Equal(i == 2, got.QualityAutoPaused())
+		var events int
+		s.Require().NoError(scanSingleRow(s.ctx, s.repo.sql,
+			"SELECT COUNT(*) FROM scheduler_outbox WHERE account_id = $1 AND event_type = $2",
+			[]any{a.ID, domain.SchedulerOutboxEventAccountChanged}, &events))
+		s.Require().Equal([]int{0, 0, 1}[i], events)
+	}
+}
+
+func (s *AccountRepoSuite) TestQualityProbeConcurrentPausesKeepOneAccount() {
+	// 两条独立连接都要读到初始绑定，不能使用套件中尚未提交的测试数据。
+	client := testEntClient(s.T())
+	group := mustCreateGroup(s.T(), client, &domain.Group{Name: "quality-concurrent", Platform: domain.PlatformOpenAI})
+	first := mustCreateAccount(s.T(), client, &domain.Account{Name: "first", Platform: group.Platform})
+	second := mustCreateAccount(s.T(), client, &domain.Account{Name: "second", Platform: group.Platform})
+	s.T().Cleanup(func() {
+		ctx := context.Background()
+		_, _ = integrationDB.ExecContext(ctx, "DELETE FROM scheduler_outbox WHERE account_id IN ($1, $2)", first.ID, second.ID)
+		_, _ = integrationDB.ExecContext(ctx, "DELETE FROM account_groups WHERE group_id = $1", group.ID)
+		_, _ = integrationDB.ExecContext(ctx, "DELETE FROM accounts WHERE id IN ($1, $2)", first.ID, second.ID)
+		_, _ = integrationDB.ExecContext(ctx, "DELETE FROM groups WHERE id = $1", group.ID)
+	})
+	repo := newAccountRepositoryWithSQL(client, integrationDB, nil)
+	ctx, cancel := context.WithTimeout(s.ctx, 10*time.Second)
+	defer cancel()
+	s.Require().NoError(repo.AddToGroup(ctx, first.ID, group.ID, 1))
+	s.Require().NoError(repo.AddToGroup(ctx, second.ID, group.ID, 2))
+
+	// 第一笔停调已写入但还没提交，第二笔必须等到提交后再判断分组余量。
+	tx := testEntTx(s.T())
+	var pid int
+	s.Require().NoError(scanSingleRow(ctx, tx, "SELECT pg_backend_pid()", nil, &pid))
+	pause := true
+	updates := map[string]any{"account_quality_status": "degraded"}
+	saved, err := repo.SaveQualityProbeResult(dbent.NewTxContext(ctx, tx), first, updates, &pause)
+	s.Require().NoError(err)
+	s.Require().Equal(appaccounts.QualityProbeSaved, saved)
+	done := make(chan struct{})
+	var secondResult appaccounts.QualityProbeSaveResult
+	var secondErr error
+	go func() {
+		defer close(done)
+		secondResult, secondErr = repo.SaveQualityProbeResult(ctx, second, updates, &pause)
+	}()
+	blocked := waitForBlockingPID(ctx, integrationDB, pid)
+	s.Require().NoError(tx.Commit())
+	<-done
+	s.Require().NoError(blocked)
+	s.Require().NoError(secondErr)
+	s.Require().Equal(appaccounts.QualityProbeKeptLastAccount, secondResult)
+	remaining, err := repo.ListSchedulableByGroupID(ctx, group.ID)
+	s.Require().NoError(err)
+	s.Require().Len(remaining, 1)
+	s.Require().Equal(second.ID, remaining[0].ID)
+	s.Require().Equal("degraded", remaining[0].Extra["account_quality_status"])
 }
 
 func (s *AccountRepoSuite) TestQualityProbePauseAndResume() {
@@ -89,10 +362,10 @@ func (s *AccountRepoSuite) TestQualityProbePauseAndResume() {
 	s.repo.schedulerCache = cache
 
 	for _, paused := range []bool{true, false} {
-		changed, err := s.repo.SetQualityProbePaused(s.ctx, account.ID, paused)
+		changed, err := s.repo.setQualityProbePaused(s.ctx, account, paused)
 		s.Require().NoError(err)
 		s.Require().True(changed)
-		changed, err = s.repo.SetQualityProbePaused(s.ctx, account.ID, paused)
+		changed, err = s.repo.setQualityProbePaused(s.ctx, account, paused)
 		s.Require().NoError(err)
 		s.Require().False(changed)
 		got, err := s.repo.GetByID(s.ctx, account.ID)
@@ -129,7 +402,7 @@ func (s *AccountRepoSuite) TestQualityProbeSnapshotFollowsOuterTransaction() {
 		updates := map[string]any{"account_quality_status": "degraded"}
 		saved, err := repo.SaveQualityProbeResult(ctx, a, updates, &pause)
 		s.Require().NoError(err)
-		s.Require().True(saved)
+		s.Require().Equal(appaccounts.QualityProbeSaved, saved)
 		s.Require().Empty(cache.setAccounts, "提交前不能发布停调快照")
 		if !commit {
 			s.Require().NoError(tx.Rollback())
@@ -379,12 +652,12 @@ func (s *AccountRepoSuite) TestQualityProbePauseHonorsOtherOwners() {
 	} {
 		s.Run(name, func() {
 			account := mustCreateAccount(s.T(), s.client, &domain.Account{Name: "quality-" + name, Platform: domain.PlatformOpenAI})
-			changed, err := s.repo.SetQualityProbePaused(s.ctx, account.ID, true)
+			changed, err := s.repo.setQualityProbePaused(s.ctx, account, true)
 			s.Require().NoError(err)
 			s.Require().True(changed)
 			s.Require().NoError(takeover(account.ID))
 			for _, paused := range []bool{false, true} {
-				changed, err = s.repo.SetQualityProbePaused(s.ctx, account.ID, paused)
+				changed, err = s.repo.setQualityProbePaused(s.ctx, account, paused)
 				s.Require().NoError(err)
 				s.Require().False(changed)
 			}
@@ -403,7 +676,7 @@ func (s *AccountRepoSuite) TestQualityProbePauseHonorsOtherOwners() {
 
 func (s *AccountRepoSuite) TestQualityProbeStaleEditPreservesOwnershipAndResults() {
 	stale := mustCreateAccount(s.T(), s.client, &domain.Account{Name: "quality-edit", Platform: domain.PlatformOpenAI})
-	changed, err := s.repo.SetQualityProbePaused(s.ctx, stale.ID, true)
+	changed, err := s.repo.setQualityProbePaused(s.ctx, stale, true)
 	s.Require().NoError(err)
 	s.Require().True(changed)
 	s.Require().NoError(s.repo.UpdateExtra(s.ctx, stale.ID, map[string]any{
@@ -421,7 +694,7 @@ func (s *AccountRepoSuite) TestQualityProbeStaleEditPreservesOwnershipAndResults
 	s.Require().NoError(s.repo.SetSchedulableWithReason(s.ctx, stale.ID, false, "manual"))
 	paused.Name = "after-manual-override"
 	s.Require().NoError(s.repo.Update(s.ctx, paused))
-	changed, err = s.repo.SetQualityProbePaused(s.ctx, stale.ID, false)
+	changed, err = s.repo.setQualityProbePaused(s.ctx, stale, false)
 	s.Require().NoError(err)
 	s.Require().False(changed)
 	final, err := s.repo.GetByID(s.ctx, stale.ID)

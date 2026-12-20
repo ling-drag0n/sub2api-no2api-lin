@@ -172,6 +172,7 @@ data: {"type":"response.completed","response":{"usage":{"output_tokens_details":
 		ID:          91,
 		Platform:    domain.PlatformOpenAI,
 		Type:        domain.AccountTypeOAuth,
+		Status:      domain.StatusActive,
 		Concurrency: 1,
 		Credentials: map[string]any{"access_token": "test-token"},
 	}
@@ -193,10 +194,34 @@ data: {"type":"response.completed","response":{"usage":{"output_tokens_details":
 	require.Equal(t, strings.TrimSpace(gatewaycore.DefaultCodexSynthInstructions("gpt-5.4")), strings.TrimSpace(gjson.GetBytes(upstream.bodies[0], "instructions").String()))
 }
 
+func TestQualityProbeRechecksAccountBeforeDispatch(t *testing.T) {
+	expired := time.Now().Add(-time.Minute)
+	for _, tc := range []struct {
+		status    string
+		expiresAt *time.Time
+	}{
+		{domain.StatusError, nil},
+		{domain.StatusDisabled, nil},
+		{domain.StatusActive, &expired},
+	} {
+		account := &domain.Account{
+			ID: 91, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+			Status: tc.status, ExpiresAt: tc.expiresAt, Credentials: map[string]any{"access_token": "test-token"},
+		}
+		repo := &openAIAccountTestRepo{MockAccountRepoForGemini: testutil.MockAccountRepoForGemini{AccountsByID: map[int64]*domain.Account{account.ID: account}}}
+		upstream := &queuedHTTPUpstream{}
+		svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream}
+		result, err := svc.RunQualityTestBackground(t.Context(), account.ID, "gpt-5.4", "question", "default")
+		require.NoError(t, err)
+		require.Equal(t, "failed", result.Status)
+		require.Empty(t, upstream.requests, "status=%s", tc.status)
+	}
+}
+
 func TestQualityProbeDefaultEffortPreservesUsageWithoutChangingScheduledTests(t *testing.T) {
 	const stream = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"21\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens_details\":{\"reasoning_tokens\":123}}}}\n\n"
 	account := &domain.Account{
-		ID: 91, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+		ID: 91, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive,
 		Credentials: map[string]any{"access_token": "test-token"},
 	}
 	repo := &openAIAccountTestRepo{MockAccountRepoForGemini: testutil.MockAccountRepoForGemini{AccountsByID: map[int64]*domain.Account{account.ID: account}}}

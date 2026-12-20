@@ -65,6 +65,7 @@ type AccountQualitySettings struct {
 	Stage2Prompt         string  `json:"stage2_prompt"`
 	FailureThreshold     int     `json:"failure_threshold"`
 	RecoveryThreshold    int     `json:"recovery_threshold"`
+	AutoResumeManual     bool    `json:"auto_resume_manual"`
 	ActionMode           string  `json:"action_mode"`
 	AccountScope         string  `json:"account_scope"`
 	AccountIDs           []int64 `json:"account_ids,omitempty"`

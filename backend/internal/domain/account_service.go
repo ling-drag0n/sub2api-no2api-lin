@@ -15,6 +15,7 @@ type AccountBulkUpdate struct {
 	LoadFactor             *int
 	Status                 *string
 	Schedulable            *bool
+	ManualPause            bool // 仅管理端明确关闭调度时设置，健康巡检等系统操作不设置。
 	Credentials            map[string]any
 	CredentialKeysToDelete []string
 	Extra                  map[string]any

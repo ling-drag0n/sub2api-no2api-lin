@@ -15,12 +15,16 @@ func TestAccountFromServiceShallow_QualityProbePauseIsReadOnly(t *testing.T) {
 		domain.AccountAutoEnableSourceExtraKey:    domain.AccountAutoEnableSourceQualityProbe,
 		domain.AccountQualityAnswerStreakExtraKey: map[string]any{"passes": 1},
 		domain.AccountQualityHistoryExtraKey:      []any{map[string]any{"answer_outcome": "passed"}},
+		domain.AccountQualityPausedAtExtraKey:     "2026-12-20T10:30:00Z",
+		domain.AccountQualityResumedAtExtraKey:    "2026-12-19T08:15:00Z",
 	}}
 	got := AccountFromServiceShallow(src)
 	require.True(t, got.QualityAutoPaused)
 	require.NotContains(t, got.Extra, domain.AccountAutoEnableSourceExtraKey)
 	require.NotContains(t, got.Extra, domain.AccountQualityAnswerStreakExtraKey)
 	require.Contains(t, got.Extra, domain.AccountQualityHistoryExtraKey)
+	require.Equal(t, "2026-12-20T10:30:00Z", got.Extra[domain.AccountQualityPausedAtExtraKey])
+	require.Equal(t, "2026-12-19T08:15:00Z", got.Extra[domain.AccountQualityResumedAtExtraKey])
 	src.Schedulable = true
 	require.False(t, AccountFromServiceShallow(src).QualityAutoPaused)
 	src.Schedulable = false

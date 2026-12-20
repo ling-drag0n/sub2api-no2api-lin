@@ -59,11 +59,11 @@ func (r *qualityRepoStub) UpdateExtra(_ context.Context, accountID int64, update
 	return nil
 }
 
-func (r *qualityRepoStub) SaveQualityProbeResult(ctx context.Context, observed *domain.Account, updates map[string]any, pause *bool) (bool, error) {
+func (r *qualityRepoStub) SaveQualityProbeResult(ctx context.Context, observed *domain.Account, updates map[string]any, pause *bool) (QualityProbeSaveResult, error) {
 	if pause != nil {
-		return false, fmt.Errorf("unexpected scheduling change")
+		return QualityProbeSkipped, fmt.Errorf("unexpected scheduling change")
 	}
-	return true, r.UpdateExtra(ctx, observed.ID, updates)
+	return QualityProbeSaved, r.UpdateExtra(ctx, observed.ID, updates)
 }
 
 type qualityGroupRepoStub struct {
@@ -279,12 +279,12 @@ func TestQualityProbeDefaultOnlyIncludesOAuthAccounts(t *testing.T) {
 	}
 }
 
-func TestQualityProbeOnlyIncludesAccountsWithSchedulingEnabled(t *testing.T) {
+func TestQualityProbeIncludesPausedButNotDisabledAccounts(t *testing.T) {
 	account := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: false}
-	require.False(t, DefaultAccountQualitySettings().probeEligible(account))
-
-	account.Schedulable = true
 	require.True(t, DefaultAccountQualitySettings().probeEligible(account))
+
+	account.Status = domain.StatusDisabled
+	require.False(t, DefaultAccountQualitySettings().probeEligible(account))
 }
 
 type qualityStageProbeStub struct {

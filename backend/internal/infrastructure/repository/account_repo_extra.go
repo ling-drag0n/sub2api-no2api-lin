@@ -405,7 +405,16 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		args = append(args, *updates.Schedulable)
 		idx++
 	}
-	clearSchedulingDisabledReason := updates.Schedulable != nil && *updates.Schedulable
+	// 同一条 UPDATE 里的 status 仍是旧值。显式更新状态时按新状态标记手动停调。
+	pauseExtra := ""
+	if updates.ManualPause && updates.Schedulable != nil && !*updates.Schedulable {
+		if updates.Status == nil {
+			pauseExtra = manualPauseIfActiveSQL
+		} else if *updates.Status == domain.StatusActive {
+			pauseExtra = manualPauseExtraSQL
+		}
+	}
+	clearSchedulingDisabledReason := updates.Schedulable != nil && (*updates.Schedulable || pauseExtra != "")
 	clearAutoEnableMetadata := updates.Schedulable != nil
 	revokeQualityPause := (updates.Schedulable != nil && !*updates.Schedulable) || (updates.Status != nil && *updates.Status != domain.StatusActive)
 	if updates.ProbeEnabled != nil {
@@ -484,6 +493,9 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 				" - '" + gatewayprotocol.AccountAutoEnableSourceExtraKey + "'" +
 				" - '" + gatewayprotocol.AccountAutoEnableAtExtraKey + "'" +
 				" - '" + domain.AccountQualityAnswerStreakExtraKey + "'"
+			if pauseExtra != "" {
+				extraExpression = "(" + extraExpression + ") || " + pauseExtra
+			}
 		}
 		eligibleAccount := "platform IN (" + ollamaCloudUsagePlatformsSQL + ") AND type = 'apikey'"
 		groupIdentityChanged := ""

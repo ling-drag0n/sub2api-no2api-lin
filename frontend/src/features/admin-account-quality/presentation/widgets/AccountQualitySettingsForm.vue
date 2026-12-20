@@ -80,7 +80,7 @@
         </label>
       </div>
       <div class="grid gap-4 md:grid-cols-2 xl:col-span-2">
-        <label class="field-group" :class="{ 'md:col-span-2': !switchGroup }">
+        <label class="field-group" :class="{ 'md:col-span-2': settings.action_mode === 'record' }">
           <span class="field-label">{{ t('admin.accountQuality.actionMode') }}</span>
           <select v-model="settings.action_mode" class="input" data-testid="quality-action-mode" @change="enableRequiredStage">
             <option value="record">{{ t('admin.accountQuality.recordOnly') }}</option>
@@ -95,6 +95,10 @@
             <option v-for="group in targetGroups" :key="group.id" :value="group.id">{{ group.name }} · {{ group.platform }} (#{{ group.id }})</option>
           </select>
         </label>
+        <label v-else-if="autoPause" class="toggle-field md:mt-5">
+          <span>{{ t('admin.accountQuality.autoResumeManual') }}</span>
+          <Toggle v-model="settings.auto_resume_manual" data-testid="quality-auto-resume-manual" />
+        </label>
       </div>
       <template v-if="settings.action_mode !== 'record'">
         <label class="field-group">
@@ -107,6 +111,7 @@
         </label>
         <p class="self-center text-xs leading-5 text-gray-500 dark:text-dark-400 xl:col-span-2">
           {{ autoPause ? t('admin.accountQuality.autoPauseHint') : t('admin.accountQuality.switchGroupHint') }}
+          <span v-if="autoPause && settings.auto_resume_manual">{{ t('admin.accountQuality.autoResumeManualHint') }}</span>
         </p>
       </template>
       <p v-if="autoPause || saved.action_mode === 'auto_pause'" class="col-span-full text-xs text-amber-700 dark:text-amber-300">
@@ -195,6 +200,7 @@ function draft() {
     effort: saved.effort?.trim() || 'medium',
     stage1_enabled: saved.action_mode === 'auto_pause' || (saved.stage1_enabled ?? false),
     stage2_enabled: saved.stage2_enabled ?? true,
+    auto_resume_manual: saved.auto_resume_manual ?? false,
     public_enabled: saved.public_enabled ?? false,
     inject_turn_state: saved.inject_turn_state ?? false,
     question_preset: saved.question_preset ?? 'custom',
@@ -306,6 +312,7 @@ function submit() {
     ...config,
     model: config.model.trim(),
     effort: effectiveEffort.value,
+    auto_resume_manual: autoPause.value && config.auto_resume_manual,
     source_group_id: needsSource.value ? config.source_group_id : null,
     account_ids: config.account_scope === 'accounts' ? parsedIds.value ?? [] : [],
     degraded_group_id: switchGroup.value ? config.degraded_group_id : null,

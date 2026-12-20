@@ -1625,6 +1625,8 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *gatewa
 	repoUpdates := domain.AccountBulkUpdate{
 		Credentials:     input.Credentials,
 		Extra:           input.Extra,
+		Schedulable:     input.Schedulable,
+		ManualPause:     input.Schedulable != nil && !*input.Schedulable,
 		ProbeEnabled:    input.ProbeEnabled,
 		ExcelBPSEnabled: input.ExcelBPSEnabled,
 	}
@@ -1669,9 +1671,6 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *gatewa
 	}
 	if input.Status != "" {
 		repoUpdates.Status = &input.Status
-	}
-	if input.Schedulable != nil {
-		repoUpdates.Schedulable = input.Schedulable
 	}
 	defer s.invalidateVideoOptIn()
 	_, updatesCPAMode := input.Credentials[appscheduler.CPAModeCredentialKey]
@@ -2046,7 +2045,7 @@ func (s *adminServiceImpl) SetAccountError(ctx context.Context, id int64, errorM
 }
 
 func (s *adminServiceImpl) SetAccountSchedulable(ctx context.Context, id int64, schedulable bool) (*domain.Account, error) {
-	if err := appaccounts.SetAccountSchedulableWithReason(ctx, s.accountRepo, id, schedulable, ""); err != nil {
+	if err := appaccounts.SetAccountSchedulableManually(ctx, s.accountRepo, id, schedulable); err != nil {
 		return nil, err
 	}
 	if schedulable && s.runtimeStateCleaner != nil {

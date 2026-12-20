@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 
+import { formatDateTime } from '@/core/utils/format'
 import AccountsView from '@/features/admin-accounts/presentation/pages/AccountsPage.vue'
 
 const {
@@ -264,6 +265,73 @@ describe('admin AccountsView scheduler score column', () => {
     const rows = wrapper.findComponent(DataTableStub).props('data')
     expect(rows[0]).toMatchObject({ schedulable: false, quality_auto_paused: false, scheduling_disabled_reason: null })
     expect(rows[1].scheduling_disabled_reason).toBe('Maintenance')
+    setSchedulable.mockResolvedValueOnce({ schedulable: true })
+    await wrapper.get('[data-test="schedule-2"] button').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent(DataTableStub).props('data')[1]).toMatchObject({
+      schedulable: true, scheduling_disabled_reason: null,
+    })
+    wrapper.unmount()
+  })
+
+  it('shows the latest probe scheduling action and lets admins inspect both local timestamps', async () => {
+    const paused = '2026-12-20T23:25:02+08:00'
+    const resumed = '2026-12-20T15:30:09Z'
+    const extra = {
+      account_quality_paused_at: paused,
+      account_quality_resumed_at: resumed,
+      account_quality_last_checked_at: '2026-12-21T10:00:00Z',
+    }
+    listAccounts.mockResolvedValueOnce({
+      items: [
+        { ...baseAccount, id: 1, name: 'recovered', extra },
+        { ...baseAccount, id: 2, name: 'manual', schedulable: false, extra: { account_quality_paused_at: paused } },
+        { ...baseAccount, id: 3, name: 'probe', schedulable: false, quality_auto_paused: true, extra: { account_quality_paused_at: paused } },
+        { ...baseAccount, id: 4, name: 'checked', extra: { account_quality_last_checked_at: extra.account_quality_last_checked_at } },
+        { ...baseAccount, id: 5, name: 'manual-recovered', extra: { account_quality_resumed_at: resumed } },
+      ],
+      total: 5, page: 1, page_size: 20, pages: 1,
+    })
+    const wrapper = mountView()
+    await flushPromises()
+
+    const recovered = wrapper.get('[data-test="schedule-1"]')
+    const summary = recovered.get('summary')
+    expect(summary.text()).toContain('admin.accounts.answerProbe.lastResumed')
+    expect(summary.get('time').attributes('datetime')).toBe(resumed)
+    expect(summary.attributes('title')).toContain(formatDateTime(paused))
+    expect(summary.attributes('title')).toContain(formatDateTime(resumed))
+    expect(summary.text()).toContain(formatDateTime(resumed, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }))
+    await summary.trigger('click')
+    expect(recovered.get('details').element.open).toBe(true)
+    expect(recovered.text()).toContain(formatDateTime(paused))
+    expect(recovered.text()).toContain(formatDateTime(resumed))
+    expect(recovered.text()).not.toContain(formatDateTime(extra.account_quality_last_checked_at))
+    expect(wrapper.get('[data-test="schedule-2"] summary').text()).toContain('admin.accounts.answerProbe.lastPaused')
+    expect(wrapper.get('[data-test="schedule-3"] summary').text()).toContain('admin.accounts.answerProbe.paused')
+    expect(wrapper.get('[data-test="schedule-4"]').find('details').exists()).toBe(false)
+    expect(wrapper.get('[data-test="schedule-5"] summary time').attributes('datetime')).toBe(resumed)
+    wrapper.unmount()
+  })
+
+  it('marks the current probe pause as historical after manual takeover without inventing a recovery time', async () => {
+    const paused = '2026-12-20T23:25:02+08:00'
+    listAccounts.mockResolvedValueOnce({
+      items: [{
+        ...baseAccount, id: 1, name: 'probe', schedulable: false, quality_auto_paused: true,
+        extra: { account_quality_paused_at: paused, account_quality_resumed_at: '2026-12-20T10:00:09Z' },
+      }],
+      total: 1, page: 1, page_size: 20, pages: 1,
+    })
+    setSchedulable.mockResolvedValueOnce({ schedulable: true })
+    const wrapper = mountView()
+    await flushPromises()
+    const cell = wrapper.get('[data-test="schedule-1"]')
+    expect(cell.get('summary').text()).toContain('admin.accounts.answerProbe.paused')
+    await cell.get('button').trigger('click')
+    await flushPromises()
+    expect(cell.get('summary').text()).toContain('admin.accounts.answerProbe.lastPaused')
+    expect(cell.get('summary time').attributes('datetime')).toBe(paused)
     wrapper.unmount()
   })
 

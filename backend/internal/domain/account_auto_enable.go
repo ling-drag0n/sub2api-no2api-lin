@@ -9,12 +9,19 @@ const (
 	AccountAutoEnableAtExtraKey = "account_auto_enable_at"
 	// AccountAutoEnableSourceOpenAIOAuthFailure identifies the OAuth failure circuit.
 	AccountAutoEnableSourceOpenAIOAuthFailure = "openai_oauth_failure_circuit"
-	// 质量探针只恢复自己暂停的账号，不使用额度熔断的定时恢复时间。
+	// 旧版无来源的停调也可能来自余额或健康巡检，不能按人工操作处理。
+	AccountAutoEnableSourceManual       = "manual"
 	AccountAutoEnableSourceQualityProbe = "account_quality"
 	AccountQualityAnswerStreakExtraKey  = "account_quality_answer_streak"
 	AccountQualityHistoryExtraKey       = "account_quality_history"
+	AccountQualityPausedAtExtraKey      = "account_quality_paused_at"
+	AccountQualityResumedAtExtraKey     = "account_quality_resumed_at"
 )
 
 func (a *Account) QualityAutoPaused() bool {
 	return a != nil && !a.Schedulable && a.Extra[AccountAutoEnableSourceExtraKey] == AccountAutoEnableSourceQualityProbe
+}
+
+func (a *Account) ManuallyPaused() bool {
+	return a != nil && !a.Schedulable && a.Extra[AccountAutoEnableSourceExtraKey] == AccountAutoEnableSourceManual
 }

@@ -167,17 +167,23 @@ OAuth2 token 的认证域与站内 JWT、Admin API Key、模型网关 API Key �
 
 ### 账号级质量监控与降智分组切换
 
-管理员在 `/admin/account-quality` 保存设置，手动运行或按 `interval_minutes` 定时巡检。`account_scope` 默认保留 OpenAI/Gemini OAuth 范围（可指定 `source_group_id`），也可选全部支持答题的账号、指定分组或指定账号 ID。后台复用账号测试通道，只探测启用、未过期且能发送自定义题目并确认响应完整的账号。手动或其他策略停调的账号不会进入队列；`auto_pause` 自己暂停的账号会保留在恢复复测队列。`/admin/account-inspection` 的健康巡检仍使用独立设置、状态和调度器。
+管理员在 `/admin/account-quality` 保存设置，手动运行或按 `interval_minutes` 定时巡检。`account_scope` 默认保留 OpenAI/Gemini OAuth 范围（可指定 `source_group_id`），也可选全部支持答题的账号、指定分组或指定账号 ID。后台复用账号测试通道，只探测 `active`、未过期且能发送自定义题目并确认响应完整的账号。关闭账号调度不影响入队，停调期间继续记录答题结果和连续次数。禁用、异常和过期账号不入队。`/admin/account-inspection` 的健康巡检仍使用独立设置、状态和调度器。
 
-文字题和 SVG 共用一组 `model` 和 `effort`，只作用于质量巡检。概览的 `probe_platforms` 按平台提供内置模型建议、OAuth 范围和强度能力，不是账号授权清单。`model` 可手填模型或别名，留空按账号测试通道选默认值；Antigravity 仅支持显式 `gemini-*` 的 API Key 通道。入队时一次筛选账号并解析模型，运行快照和连续答题计数共用同一映射。发请求前按重新读取的账号复核模型限制，不把不适用的模型计作答错。
+文字题和 SVG 共用一组 `model` 和 `effort`，只作用于质量巡检。概览的 `probe_platforms` 按平台提供内置模型建议、OAuth 范围和强度能力，实际权限以账号为准。`model` 可手填模型或别名，留空按账号测试通道选默认值。Antigravity 仅支持显式 `gemini-*` 的 API Key 通道。入队时一次筛选账号并解析模型，运行快照和连续答题计数共用同一映射。每次发题前重新读取账号，复核状态、有效期和模型限制。复核未通过时不向上游发请求，也不计作答错。
 
 旧设置缺少 `effort` 时沿用 `medium`。显式选择 `default` 时不发送强度参数，仍校验流完整性并采集上游实际用量。其他档位 `minimal/low/medium/high/xhigh/max` 按映射后的模型适配：OpenAI Responses 使用 `reasoning.effort`，Chat 使用 `reasoning_effort`；DeepSeek、GLM 按各自档位转换。Gemini 原生通道按版本使用 `thinkingLevel` 或 `thinkingBudget`，已有档位后缀时不重复指定。Kimi、MiniMax、Ollama Cloud 等未支持独立档位的通道省略该参数。公开页展示保存的配置档位，不代表上游实际消耗。
 
 `stage1_enabled` 开启文字题，`question_preset` 可选糖果题（默认答案 `21`）、Tibo 或自定义。`stage1_prompt` 和 `stage1_answer` 均可编辑。Tibo 的 True/False 支持中英文布尔短答，模糊结果待确认；其他答案去掉首尾空白后精确匹配。`stage2_enabled` 独立开启 SVG 画图题（`stage2_prompt`），全开时先答题再画图。账号列表的「用量窗口」从 `extra.account_quality_history` 最近 24 轮的 `answer_outcome` 读取答题点：答对绿、答错红、异常或待确认灰。旧综合结果不推算为答题对错，查看答题点不触发新检测。
 
-`action_mode` 三选一。新配置默认 `record`（仅记录）；旧配置保留自定义题，已配置降智分组时沿用 `switch_group`。`auto_pause` 要求开启文字题，只按明确的答题结果计数，与绘图、推理用量和综合状态无关。连续答错达到 `failure_threshold` 时停调，之后继续复测，连续答对达到 `recovery_threshold` 时恢复；两项默认均为 2。异常和待确认不累计也不中断计数。恢复时仓储复核 `account_auto_enable_source=account_quality`，不覆盖人工接管，也不清除独立限流和冷却；结果写入与停调/恢复使用同一条件事务，管理员在探针请求期间接管时只保留历史点，不带回旧计数。关闭定时巡检、切换处置或缩小范围后，不再复测的停调账号需手动恢复。
+`action_mode` 三选一。新配置默认 `record`（仅记录），旧配置保留自定义题，已配置降智分组时沿用 `switch_group`。`auto_pause` 要求开启文字题，只按明确的答题结果计数，与绘图、推理用量和综合状态无关。连续答错达到 `failure_threshold` 时尝试停调，连续答对达到 `recovery_threshold` 时按停调来源恢复。两项阈值默认均为 2。异常和待确认不累计也不中断计数。
 
-`switch_group` 按启用阶段的综合结果执行，答错、绘图不匹配或推理用量低于阈值会判为 `degraded`。只想按答题切组时，关闭绘图并将最低推理 token 设为 `0`。指定检测源后，降智分组及之前由该策略迁出的账号也继续复测。范围含多个平台时，只有与目标组同平台的账号可切入，其他平台保留答题记录，达到切组阈值时标记为 `group_platform_skipped`。
+默认只恢复探针停调的账号（`account_auto_enable_source=account_quality`）。在 `auto_pause` 下打开 `auto_resume_manual`，管理端单个或批量手动停调的账号（`manual`）也按同一阈值恢复，从开启后的巡检重新计数。旧版未标明来源的停调、健康巡检、余额和 OAuth 熔断均不自动纳入。要纳入旧版手动停调的账号，选中这些账号再点一次「批量停止调度」，无需先打开调度。
+
+自动停调前，仓储在保存结果的事务内按 ID 顺序锁定账号当前所属的启用分组，再逐组查找同平台、可调度且未耗尽账号配额的其他独立账号。任一组没有替补时保留本次答题与计数，返回 `kept_last_account`，不改调度或写调度事件。下次明确答错时重新判断。无启用分组的账号仍按原阈值停调。该保护只用于 `auto_pause`，不保证特定请求的模型权限、并发槽位或上游可用性。
+
+恢复时仓储复核发题时的停调来源与计数版本，保留独立限流和冷却。管理员在探针请求期间接管时只保留历史点，不带回旧计数。探针实际改变调度的同一条 SQL 会记录最近一次 `account_quality_paused_at` 或 `account_quality_resumed_at`，普通复测和手动操作都不会改写这两个时间。账号管理的「调度」列显示最近动作，点开可看两项时间。改用其他处置方式后，范围内的停调账号仍会复测，但不会自动恢复。关闭定时巡检或将账号移出范围后，如需恢复调度可手动开启。
+
+`switch_group` 按启用阶段的综合结果执行，答错、绘图不匹配或推理用量低于阈值会判为 `degraded`。只想按答题切组时，关闭绘图并将最低推理 token 设为 `0`。指定检测源后，降智分组及之前由该策略迁出的账号也继续复测。停调期间既不迁入降智分组，也不自动恢复原绑定。范围含多个平台时，只有与目标组同平台的账号可切入，其他平台保留答题记录，达到切组阈值时标记为 `group_platform_skipped`。
 
 连续失败达到阈值时，`BindQualityGroups` 在同一事务中保存原分组 ID 和各组优先级、绑定目标分组并写调度 outbox。原本未分组的账号保存空数组；后续修改目标分组不会覆盖首次保存的绑定。目标分组必须存在、启用且与账号平台一致。连续通过达到 `recovery_threshold` 后，仍在记录的降智分组才恢复原绑定和优先级。旧迁移没有优先级快照时按原 ID 顺序恢复；没有迁移标记且仅绑定当前降智组时，才回到配置的源分组。探测过程中管理员改组、重排或只改优先级时，保留人工修改。调度开关和分组快照均在事务提交后刷新，回滚不发布。
 

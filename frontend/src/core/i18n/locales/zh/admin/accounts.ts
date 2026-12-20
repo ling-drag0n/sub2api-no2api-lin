@@ -33,6 +33,8 @@ export default {
       answerProbe: {
         history: '最近答题结果，最新在右。使用左右方向键查看详情',
         paused: '探针停调',
+        lastPaused: '上次探针停调',
+        lastResumed: '上次探针恢复',
         candy: '糖果题',
         candyShort: '糖果题',
         tibo: 'Tibo',

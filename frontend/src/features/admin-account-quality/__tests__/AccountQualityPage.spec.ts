@@ -233,6 +233,51 @@ describe('AccountQualityPage', () => {
     wrapper.unmount()
   })
 
+  it('opts in to resuming manual pauses with the existing recovery threshold', async () => {
+    const wrapper = await mountProbePage({ action_mode: 'auto_pause', recovery_threshold: 3 })
+    const toggle = wrapper.get('[data-testid="quality-auto-resume-manual"]')
+    expect(toggle.attributes('aria-checked')).toBe('false')
+    expect(wrapper.get('form').text()).not.toContain('admin.accountQuality.autoResumeManualHint')
+    await toggle.trigger('click')
+    expect(wrapper.get('form').text()).toContain('admin.accountQuality.autoResumeManualHint')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({
+      action_mode: 'auto_pause', auto_resume_manual: true, recovery_threshold: 3,
+    }))
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    wrapper.unmount()
+  })
+
+  it.each(['record', 'switch_group'])('disables manual recovery when switching to %s', async mode => {
+    getAllGroups.mockResolvedValue([{ id: 5, status: 'active', platform: 'openai', name: 'Degraded' }])
+    const wrapper = await mountProbePage({ action_mode: 'auto_pause', auto_resume_manual: true })
+    const selector = '[data-testid="quality-auto-resume-manual"]'
+    expect(wrapper.get(selector).attributes('aria-checked')).toBe('true')
+    await wrapper.get('[data-testid="quality-action-mode"]').setValue(mode)
+    expect(wrapper.find(selector).exists()).toBe(false)
+    if (mode === 'switch_group') await wrapper.get('[data-testid="quality-degraded-group"]').setValue('5')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({ action_mode: mode, auto_resume_manual: false }))
+    wrapper.unmount()
+  })
+
+  it('shows a wrong answer and why the last available account stayed in rotation', async () => {
+    const overview = probeOverview({ action_mode: 'auto_pause' })
+    overview.results.items[0].quality_action = 'kept_last_account'
+    overview.results.items[0].quality_answer_outcome = 'wrong'
+    getOverview.mockResolvedValueOnce(overview)
+    const wrapper = mount(AccountQualityPage, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true } },
+    })
+    await flushPromises()
+    const row = wrapper.get('tbody tr')
+    expect(row.text()).toContain('admin.accountQuality.answerWrong')
+    expect(row.text()).toContain('admin.accountQuality.keptLastAccount')
+    wrapper.unmount()
+  })
+
   it('distinguishes cross-platform recording from a failed group update', async () => {
     const overview = probeOverview({ account_scope: 'all', action_mode: 'switch_group', degraded_group_id: 2 })
     overview.results.items[0].quality_action = 'group_platform_skipped'

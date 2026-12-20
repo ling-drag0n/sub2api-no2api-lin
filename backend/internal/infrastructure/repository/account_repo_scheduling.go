@@ -731,10 +731,23 @@ func (r *accountRepository) SetSchedulable(ctx context.Context, id int64, schedu
 	return r.SetSchedulableWithReason(ctx, id, schedulable, "")
 }
 
-// 仅在其他停调接管探针时撤销其自动恢复权和说明，保留其他策略的元数据。
-const qualityPauseKeysToRevokeSQL = `(CASE WHEN extra ->> '` + domain.AccountAutoEnableSourceExtraKey + `' = '` + domain.AccountAutoEnableSourceQualityProbe + `'
+func qualityManagedPause(extra map[string]any) bool {
+	source := extra[domain.AccountAutoEnableSourceExtraKey]
+	return source == domain.AccountAutoEnableSourceQualityProbe || source == domain.AccountAutoEnableSourceManual
+}
+
+// 其他策略接管时撤销探针恢复权，保留独立的额度熔断标记。
+const qualityPauseKeysToRevokeSQL = `(CASE WHEN extra ->> '` + domain.AccountAutoEnableSourceExtraKey + `' IN ('` + domain.AccountAutoEnableSourceQualityProbe + `', '` + domain.AccountAutoEnableSourceManual + `')
 	THEN ARRAY['` + domain.AccountAutoEnableSourceExtraKey + `', '` + domain.AccountSchedulingDisabledReasonExtraKey + `']
 	ELSE ARRAY[]::text[] END)`
+
+// 手动停调时不沿用旧计数。即使还没完成首次复测，再次关闭也能让在途结果失效。
+const manualPauseExtraSQL = `jsonb_build_object(
+	'` + domain.AccountAutoEnableSourceExtraKey + `', '` + domain.AccountAutoEnableSourceManual + `',
+	'` + domain.AccountQualityAnswerStreakExtraKey + `', jsonb_build_object('reset_at', clock_timestamp())
+)`
+
+const manualPauseIfActiveSQL = `(CASE WHEN status = '` + domain.StatusActive + `' THEN ` + manualPauseExtraSQL + ` ELSE '{}'::jsonb END)`
 
 // SetSchedulableWithReason atomically updates the scheduling flag, its
 // administrator-visible reason, and the scheduler outbox event.
@@ -773,7 +786,9 @@ func (r *accountRepository) SetSchedulableWithReasonAndAutoEnable(
 					- $5
 					- $10::text
 				)
-				|| CASE WHEN $6 = '' THEN '{}'::jsonb ELSE jsonb_build_object($4, $6) END
+				|| CASE WHEN $6 = '' THEN '{}'::jsonb
+					WHEN $6 = '`+domain.AccountAutoEnableSourceManual+`' THEN `+manualPauseIfActiveSQL+`
+					ELSE jsonb_build_object($4, $6) END
 				|| CASE WHEN $7 = 0 THEN '{}'::jsonb ELSE jsonb_build_object($5, $7) END,
 				updated_at = NOW()
 			WHERE a.id = $8
@@ -808,20 +823,23 @@ func (r *accountRepository) SetSchedulableWithReasonAndAutoEnable(
 	return nil
 }
 
-// SetQualityProbePaused 仅变更探针持有的调度开关，不清除限流、过载或冷却。
-// 调度状态、来源与 outbox 在同一条语句中更新；手动停调清理来源后复测不再生效。
-func (r *accountRepository) SetQualityProbePaused(ctx context.Context, id int64, paused bool) (bool, error) {
+// 同一条语句保存调度变化、实际发生时间和 outbox。恢复时必须匹配发题时的来源。
+func (r *accountRepository) setQualityProbePaused(ctx context.Context, observed *domain.Account, paused bool) (bool, error) {
 	if r == nil || r.sql == nil {
 		return false, fmt.Errorf("account repository SQL executor is unavailable")
+	}
+	source := domain.AccountAutoEnableSourceQualityProbe
+	if !paused && observed.ManuallyPaused() {
+		source = domain.AccountAutoEnableSourceManual
 	}
 	result, err := r.sql.ExecContext(ctx, `
 		WITH updated AS (
 			UPDATE accounts AS a
 			SET schedulable = NOT $1::boolean,
 				extra = CASE WHEN $1 THEN
-					COALESCE(a.extra, '{}'::jsonb) || jsonb_build_object($2::text, $3::text, $4::text, $5::text)
+					COALESCE(a.extra, '{}'::jsonb) || jsonb_build_object($2::text, $3::text, $4::text, $5::text, $10::text, clock_timestamp())
 				ELSE
-					a.extra - $2::text - $4::text
+					(a.extra - $2::text - $4::text) || jsonb_build_object($11::text, clock_timestamp())
 				END,
 				updated_at = NOW()
 			WHERE a.id = $6
@@ -839,13 +857,15 @@ func (r *accountRepository) SetQualityProbePaused(ctx context.Context, id int64,
 	`,
 		paused,
 		gatewayprotocol.AccountAutoEnableSourceExtraKey,
-		gatewayprotocol.AccountAutoEnableSourceQualityProbe,
+		source,
 		domain.AccountSchedulingDisabledReasonExtraKey,
 		"质量探针：连续答错达到停调阈值",
-		id,
+		observed.ID,
 		domain.StatusActive,
 		gatewayprotocol.AccountAutoEnableAtExtraKey,
 		domain.SchedulerOutboxEventAccountChanged,
+		domain.AccountQualityPausedAtExtraKey,
+		domain.AccountQualityResumedAtExtraKey,
 	)
 	if err != nil {
 		return false, err
@@ -854,7 +874,7 @@ func (r *accountRepository) SetQualityProbePaused(ctx context.Context, id int64,
 	if err != nil || affected == 0 {
 		return false, err
 	}
-	r.syncSchedulerAccountSnapshotDetached(ctx, id)
+	r.syncSchedulerAccountSnapshotDetached(ctx, observed.ID)
 	return true, nil
 }
 

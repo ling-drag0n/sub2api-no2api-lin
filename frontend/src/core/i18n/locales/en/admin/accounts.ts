@@ -33,6 +33,8 @@ export default {
       answerProbe: {
         history: 'Recent answers, newest on the right. Use the left and right arrows for details',
         paused: 'Paused by probe',
+        lastPaused: 'Last probe pause',
+        lastResumed: 'Last probe resume',
         candy: 'Candy question',
         candyShort: 'Candy',
         tibo: 'Tibo',

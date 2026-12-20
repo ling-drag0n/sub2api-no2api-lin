@@ -676,8 +676,7 @@ func lockAndMergeAccountProbeExtra(
 			return nil, err
 		}
 	}
-	if current[domain.AccountAutoEnableSourceExtraKey] == domain.AccountAutoEnableSourceQualityProbe ||
-		extra[domain.AccountAutoEnableSourceExtraKey] == domain.AccountAutoEnableSourceQualityProbe {
+	if qualityManagedPause(current) || qualityManagedPause(extra) {
 		account.Schedulable = currentSchedulable
 	}
 	for key := range extra {
@@ -689,7 +688,7 @@ func lockAndMergeAccountProbeExtra(
 	delete(extra, domain.AccountAutoEnableAtExtraKey)
 	delete(extra, domain.AccountSchedulingDisabledReasonExtraKey)
 	maps.Copy(extra, current)
-	if account.Status != domain.StatusActive && extra[domain.AccountAutoEnableSourceExtraKey] == domain.AccountAutoEnableSourceQualityProbe {
+	if account.Status != domain.StatusActive && qualityManagedPause(extra) {
 		delete(extra, domain.AccountAutoEnableSourceExtraKey)
 		delete(extra, domain.AccountSchedulingDisabledReasonExtraKey)
 	}
