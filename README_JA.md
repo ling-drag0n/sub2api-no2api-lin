@@ -75,9 +75,6 @@ Nginx はデフォルトでアンダースコアを含むヘッダー（例: `se
 
 ## デプロイ
 
-> **このフォークでは方法2の Docker Compose を推奨します。** `main` のチェックに合格すると、GitHub Actions が `ghcr.io/ling-drag0n/sub2api-no2api-lin:latest` を自動公開します。バージョンを固定するには、`.env` の `SUB2API_IMAGE` に `sha-` タグまたはダイジェストを含む完全なイメージ名を指定してください。
-> バイナリのインストールと管理画面からの更新には、[このフォークの署名付きリリース](https://github.com/ling-drag0n/sub2api-no2api-lin/releases)が必要です。
-
 ### 方法1: スクリプトによるインストール
 
 GitHub Releases からビルド済みバイナリをダウンロードするワンクリックインストールスクリプトです。

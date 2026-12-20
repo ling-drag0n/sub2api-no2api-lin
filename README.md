@@ -76,9 +76,6 @@ Nginx drops headers containing underscores by default (e.g. `session_id`), which
 
 ## Deployment
 
-> **Use Docker Compose (method 2) for this fork.** After checks pass on `main`, GitHub Actions publishes `ghcr.io/ling-drag0n/sub2api-no2api-lin:latest`. To pin a build, set `SUB2API_IMAGE` in `.env` to the full image reference with a `sha-` tag or digest.
-> Binary installation and in-place updates require a [signed release from this fork](https://github.com/ling-drag0n/sub2api-no2api-lin/releases).
-
 ### Method 1: Script Installation
 
 One-click installation script that downloads pre-built binaries from GitHub Releases.

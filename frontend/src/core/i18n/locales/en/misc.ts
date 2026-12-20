@@ -24,7 +24,6 @@ export default {
     currentVersion: 'Current Version',
     latestVersion: 'Latest Version',
     upToDate: "You're running the latest version.",
-    releaseUnknown: 'Release information unavailable',
     updateAvailable: 'A new version is available!',
     releaseNotes: 'Release Notes',
     noReleaseNotes: 'No release notes',
@@ -61,12 +60,8 @@ export default {
     rollbackSourceHint: 'Online rollback is not available for source builds',
     deployScript: 'Script',
     deployDocker: 'Docker',
-    dockerManaged: 'Managed by Docker images',
-    dockerUpdateHint: 'Use your existing Compose file to pull the image and recreate the sub2api service.',
-    dockerRollbackHint: 'To roll back, set SUB2API_IMAGE in .env to the full image reference with an earlier sha- tag or digest, then repeat those steps.',
-    viewDockerImages: 'View images on GHCR',
-    dockerEditCompose: 'Also set SUB2API_IMAGE in the deployment .env file to the value below',
-    dockerRecreate: 'Recreate the service with your existing Compose file (keep any -f options)'
+    dockerEditCompose: 'Set SUB2API_IMAGE in .env',
+    dockerRecreate: 'Recreate the container'
   },
 
   // Recharge / Subscription Page

@@ -28,7 +28,7 @@ This directory contains files for deploying Sub2API on Linux servers and Apple-s
 | `apple-container.sh` | Native Apple `container` lifecycle script |
 | `APPLE_CONTAINER.md` | Apple `container` deployment and operations guide |
 | `.env.example` | Container environment variables template |
-| `DOCKER.md` | Docker Hub documentation |
+| `DOCKER.md` | GHCR image tags, Docker Compose deployment and updates |
 | `REDIS_TUNING.md` | Redis memory sizing and 50k+ RPM preset |
 | `MULTI_INSTANCE.md` | Multi-instance secrets, workers, admin metrics reference, WebSocket, and capacity guidance |
 | `install.sh` | One-click binary installation script |
@@ -65,16 +65,6 @@ See [APPLE_CONTAINER.md](./APPLE_CONTAINER.md) for configuration, upgrades, pers
 管理端的前端加速默认关闭。两个文档站均可同时托管应用文件，主站保留内嵌资源。额外静态来源由 `SERVER_FRONTEND_ASSET_ORIGINS` 指定，本地哈希下载可通过 `SERVER_LOCAL_ASSET_KIB_PER_SECOND` 和 `SERVER_LOCAL_ASSET_MAX_INFLIGHT` 设置单实例预算。参见[发布和验收指南](../docs/FRONTEND_STATIC_ACCELERATION_PLAN.md)。
 
 ## Docker Deployment (Recommended)
-
-All three production Compose files default to `ghcr.io/ling-drag0n/sub2api-no2api-lin:latest`.
-Set `SUB2API_IMAGE` in your deployment `.env` to pin a full image reference (for example,
-`ghcr.io/ling-drag0n/sub2api-no2api-lin:sha-3c75943` or a digest from GHCR).
-For a local build from `./build_image.sh`, use `SUB2API_IMAGE=sub2api:latest`.
-`docker-compose.dev.yml` still builds from source.
-
-Existing deployments with a hard-coded `image:` must update that line to match
-[the template](./docker-compose.local.yml) before `.env` overrides take effect.
-Keep your existing volumes, credentials and Compose project name.
 
 ### Method 1: One-Click Deployment (Recommended)
 
@@ -236,10 +226,7 @@ SELECT
 
 ### Commands
 
-For a script-prepared deployment, omit `-f docker-compose.local.yml` in the
-commands below. Update Docker deployments by pulling the image and recreating
-the app container, not by replacing its binary. For a pinned image, edit
-`SUB2API_IMAGE` first. For a local build, rebuild instead of pulling.
+For one-click deployments, omit `-f docker-compose.local.yml` below.
 
 For **local directory version** (docker-compose.local.yml):
 
@@ -585,9 +572,7 @@ GEMINI_OAUTH_CLIENT_SECRET=GOCSPX-your-client-secret
 
 ## Binary Installation
 
-For systemd deployments only, after this fork has published a signed binary
-[release](https://github.com/ling-drag0n/sub2api-no2api-lin/releases). The
-automatic `main` image build does not create a binary release.
+For production servers using systemd.
 
 ### One-Line Installation
 

@@ -1,7 +1,6 @@
 <template>
   <div class="relative">
-    <!-- Admin: Full version badge with dropdown -->
-    <template v-if="isAdmin">
+    <template v-if="isAdmin && appStore.buildType !== 'docker'">
       <button
         @click="toggleDropdown"
         class="flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs transition-colors"
@@ -10,7 +9,7 @@
             ? 'bg-amber-100 text-amber-700 hover:bg-amber-200 dark:bg-amber-900/30 dark:text-amber-400 dark:hover:bg-amber-900/50'
             : 'bg-gray-100 text-gray-600 hover:bg-gray-200 dark:bg-dark-800 dark:text-dark-400 dark:hover:bg-dark-700'
         ]"
-        :title="versionStatus"
+        :title="latestVersion ? (hasUpdate ? t('version.updateAvailable') : t('version.upToDate')) : undefined"
       >
         <span v-if="currentVersion" class="font-medium">v{{ currentVersion }}</span>
         <span
@@ -42,7 +41,6 @@
               t('version.currentVersion')
             }}</span>
             <button
-              v-if="!isDockerBuild"
               @click="refreshVersion(true)"
               class="rounded-lg p-1.5 text-gray-400 transition-colors hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-dark-700 dark:hover:text-dark-200"
               :disabled="loading"
@@ -90,7 +88,7 @@
                   <span v-else class="text-2xl font-bold text-gray-400 dark:text-dark-500">--</span>
                   <!-- Show check mark when up to date -->
                   <span
-                    v-if="!isDockerBuild && latestVersion && !hasUpdate"
+                    v-if="latestVersion && !hasUpdate"
                     class="flex h-5 w-5 items-center justify-center rounded-full bg-green-100 dark:bg-green-900/30"
                   >
                     <svg
@@ -106,32 +104,17 @@
                     </svg>
                   </span>
                 </div>
-                <p class="mt-1 text-xs text-gray-500 dark:text-dark-400">
+                <p v-if="latestVersion" class="mt-1 text-xs text-gray-500 dark:text-dark-400">
                   {{
                     hasUpdate
                       ? t('version.latestVersion') + ': v' + latestVersion
-                      : versionStatus
+                      : t('version.upToDate')
                   }}
                 </p>
               </div>
 
-              <!-- 容器由部署端切换镜像，不进入二进制更新或集群发布流程。 -->
-              <div v-if="isDockerBuild" class="space-y-3 text-xs leading-5 text-gray-600 dark:text-dark-300">
-                <p>{{ t('version.dockerUpdateHint') }}</p>
-                <p class="[overflow-wrap:anywhere]">{{ t('version.dockerRollbackHint') }}</p>
-                <a
-                  :href="GHCR_PACKAGE_URL"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  class="flex items-center justify-center gap-1 rounded-lg bg-primary-50 px-3 py-2 font-medium text-primary-700 hover:bg-primary-100 dark:bg-primary-900/30 dark:text-primary-300 dark:hover:bg-primary-900/50"
-                >
-                  {{ t('version.viewDockerImages') }}
-                  <Icon name="externalLink" size="xs" />
-                </a>
-              </div>
-
               <!-- Priority 1: Update error (must check before hasUpdate) -->
-              <div v-else-if="updateError" class="space-y-2">
+              <div v-if="updateError" class="space-y-2">
                 <div
                   class="flex items-center gap-3 rounded-lg border border-red-200 bg-red-50 p-3 dark:border-red-800/50 dark:bg-red-900/20"
                 >
@@ -667,9 +650,8 @@
       </transition>
     </template>
 
-    <!-- Non-admin: Simple static version text -->
-    <span v-else-if="version" class="text-xs text-gray-500 dark:text-dark-400">
-      v{{ version }}
+    <span v-else-if="currentVersion" class="text-xs text-gray-500 dark:text-dark-400">
+      v{{ currentVersion }}
     </span>
   </div>
 </template>
@@ -679,7 +661,7 @@ import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '@/features/auth'
-import { DOCKER_IMAGE, GHCR_PACKAGE_URL, GITHUB_REPO } from '@/core/constants/repository'
+import { DOCKER_IMAGE, GITHUB_REPO } from '@/core/constants/repository'
 import { useAppStore } from '@/core/stores/appStore'
 import {
   performUpdate,
@@ -710,15 +692,9 @@ const dropdownRef = ref<HTMLElement | null>(null)
 const loading = computed(() => appStore.versionLoading)
 const currentVersion = computed(() => appStore.currentVersion || props.version || '')
 const latestVersion = computed(() => appStore.latestVersion)
-const isDockerBuild = computed(() => appStore.buildType === 'docker')
 const isReleaseBuild = computed(() => appStore.buildType === 'release')
-const hasUpdate = computed(() => !isDockerBuild.value && appStore.hasUpdate)
+const hasUpdate = computed(() => appStore.hasUpdate)
 const releaseInfo = computed(() => appStore.releaseInfo)
-const versionStatus = computed(() => {
-  if (isDockerBuild.value) return t('version.dockerManaged')
-  if (!latestVersion.value) return t('version.releaseUnknown')
-  return hasUpdate.value ? t('version.updateAvailable') : t('version.upToDate')
-})
 
 // Update process states (local to this component)
 const updating = ref(false)

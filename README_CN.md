@@ -78,9 +78,6 @@ Nginx 默认会丢弃名称中含下划线的请求头（如 `session_id`），�
 
 ## 部署方式
 
-> **本 Fork 推荐使用方式二 Docker Compose。** `main` 分支检查通过后，GitHub Actions 会自动发布 `ghcr.io/ling-drag0n/sub2api-no2api-lin:latest`。如需固定版本，在 `.env` 中将 `SUB2API_IMAGE` 设为带 `sha-` 标签或摘要的完整镜像地址。
-> 二进制安装和后台在线升级需要[本 Fork 发布的签名版本](https://github.com/ling-drag0n/sub2api-no2api-lin/releases)。
-
 ### 方式一：脚本安装
 
 一键安装脚本，自动从 GitHub Releases 下载预编译的二进制文件。

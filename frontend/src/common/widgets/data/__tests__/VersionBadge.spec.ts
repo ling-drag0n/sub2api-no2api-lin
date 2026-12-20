@@ -23,34 +23,39 @@ vi.mock('vue-router', () => ({ useRouter: () => ({}) }))
 
 enableAutoUnmount(afterEach)
 
-async function openBadge(buildType: string, latestVersion = '', deploymentMode = 'standalone') {
+function mountBadge(buildType: string, latestVersion = '', deploymentMode = 'standalone') {
   Object.assign(appStore, {
     buildType, latestVersion, deploymentMode,
     hasUpdate: latestVersion === '1.2.4'
   })
-  const wrapper = mount(VersionBadge, { global: { stubs: { Icon: true } } })
+  return mount(VersionBadge, { props: { version: '1.2.3' }, global: { stubs: { Icon: true } } })
+}
+
+async function openBadge(buildType: string, latestVersion = '') {
+  const wrapper = mountBadge(buildType, latestVersion)
   await wrapper.get('button').trigger('click')
   return wrapper
 }
 
 describe('VersionBadge deployment actions', () => {
-  it.each(['standalone', 'multi_instance'])('uses only the image channel for Docker (%s)', async mode => {
-    const wrapper = await openBadge('docker', '', mode)
-    expect(wrapper.get('button').attributes('title')).toBe('version.dockerManaged')
-    expect(wrapper.get('a').attributes('href')).toBe(
-      'https://github.com/ling-drag0n/sub2api-no2api-lin/pkgs/container/sub2api-no2api-lin'
-    )
-    expect(wrapper.text()).toContain('version.dockerUpdateHint')
-    expect(wrapper.text()).toContain('version.dockerRollbackHint')
-    expect(wrapper.text()).not.toContain('version.upToDate')
-    expect(wrapper.text()).not.toContain('version.sourceModeHint')
-    expect(wrapper.findAll('button')).toHaveLength(1)
+  it.each([
+    ['standalone', ''],
+    ['multi_instance', ''],
+    ['standalone', '1.2.4'],
+    ['multi_instance', '1.2.4']
+  ])('shows only plain version text for Docker (%s, cached release: %s)', (mode, latestVersion) => {
+    const wrapper = mountBadge('docker', latestVersion, mode)
+    expect(wrapper.text()).toBe('v1.2.3')
+    expect(wrapper.find('button, a, [title], [role="button"], [role="dialog"], .absolute').exists()).toBe(false)
   })
 
-  it('does not claim the current version is up to date without a release', async () => {
-    const wrapper = await openBadge('release')
-    expect(wrapper.get('button').attributes('title')).toBe('version.releaseUnknown')
+  it.each(['source', 'release'])('allows refresh without claiming a release status for %s', async buildType => {
+    const wrapper = await openBadge(buildType)
+    expect(wrapper.get('button').attributes('title')).toBeUndefined()
     expect(wrapper.text()).not.toContain('version.upToDate')
+    appStore.fetchVersion.mockClear()
+    await wrapper.get('button[title="version.refresh"]').trigger('click')
+    expect(appStore.fetchVersion).toHaveBeenCalledWith(true)
   })
 
   it.each([
@@ -59,7 +64,6 @@ describe('VersionBadge deployment actions', () => {
   ])('keeps the %s update path for a newer release', async (buildType, action) => {
     const wrapper = await openBadge(buildType, '1.2.4')
     expect(wrapper.text()).toContain(action)
-    expect(wrapper.text()).not.toContain('version.dockerUpdateHint')
   })
 
   it('uses this fork in both rollback instructions for binary releases', async () => {
