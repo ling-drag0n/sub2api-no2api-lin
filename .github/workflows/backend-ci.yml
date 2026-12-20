@@ -1,8 +1,13 @@
 name: CI
 
 on:
+  workflow_call:
+  # main 和版本标签由发布工作流调用同一套检查，避免重复运行。
   push:
+    branches-ignore: [main]
+    tags-ignore: ['v*']
   pull_request:
+    branches-ignore: [main]
 
 permissions:
   contents: read

@@ -11,19 +11,35 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.run_attempt == 1 }}
 
 jobs:
+  ci:
+    uses: ./.github/workflows/backend-ci.yml
+
+  security:
+    uses: ./.github/workflows/security-scan.yml
+
   build:
     name: Build and publish image
+    needs: [ci, security]
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+
+      - name: Reject stale main reruns before publishing
+        if: github.event_name != 'pull_request'
+        run: |
+          head=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+          test "$head" = "$GITHUB_SHA" || { echo "main has moved; skipping stale image" >&2; exit 1; }
 
       - name: Normalize GHCR image name
         id: image

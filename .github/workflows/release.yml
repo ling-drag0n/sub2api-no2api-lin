@@ -17,7 +17,15 @@ permissions:
   contents: read
 
 jobs:
+  ci:
+    uses: ./.github/workflows/backend-ci.yml
+
+  security:
+    uses: ./.github/workflows/security-scan.yml
+
   prepare-release:
+    needs: [ci, security]
+    if: (github.event_name == 'push' && !github.event.deleted) || github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -28,11 +36,17 @@ jobs:
       build_date: ${{ steps.version.outputs.build_date }}
       targets: ${{ steps.version.outputs.targets }}
     steps:
+      - name: Require signing configuration before creating a binary release
+        if: env.SIMPLE_RELEASE != 'true'
+        env:
+          HAS_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_PRIVATE_KEY != '' }}
+        run: test "$HAS_SIGNING_KEY" = true || { echo "UPDATE_SIGNING_PRIVATE_KEY is not configured" >&2; exit 1; }
+
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           fetch-depth: 1
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.repository.default_branch || github.ref }}
+          ref: ${{ github.sha }}
 
       - name: Resolve default version and tag
         id: version
@@ -93,13 +107,11 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    env:
-      RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.prepare-release.outputs.commit }}
 
       - name: Setup pnpm
         uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271
@@ -153,7 +165,6 @@ jobs:
       matrix:
         target: ${{ fromJson(needs.prepare-release.outputs.targets) }}
     env:
-      RELEASE_TAG: ${{ needs.prepare-release.outputs.tag }}
       RELEASE_VERSION: ${{ needs.prepare-release.outputs.version }}
       RELEASE_COMMIT: ${{ needs.prepare-release.outputs.commit }}
       RELEASE_DATE: ${{ needs.prepare-release.outputs.build_date }}
@@ -161,7 +172,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ env.RELEASE_COMMIT }}
 
       - name: Write VERSION file
         run: echo "$RELEASE_VERSION" > backend/cmd/server/VERSION
@@ -228,7 +239,10 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           fetch-depth: 0
-          ref: ${{ env.RELEASE_TAG }}
+          ref: ${{ needs.prepare-release.outputs.commit }}
+
+      - name: Verify tag still points to the tested commit
+        run: test "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" = "$(git rev-parse HEAD)"
 
       - name: Download prebuilt binaries
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c

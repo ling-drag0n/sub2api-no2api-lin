@@ -1,8 +1,12 @@
 name: Security Scan
 
 on:
+  workflow_call:
   push:
+    branches-ignore: [main]
+    tags-ignore: ['v*']
   pull_request:
+    branches-ignore: [main]
   schedule:
     - cron: '0 3 * * 1'
 
