@@ -84,7 +84,7 @@ func loadProxyBalance(ctx context.Context, exec sqlExecutor, accountIDs, proxyID
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	snapshot := &appadmin.ProxyBalanceSnapshot{}
 	for rows.Next() {
 		var target appadmin.ProxyBalanceTarget
@@ -152,7 +152,7 @@ func readBalanceLoads(ctx context.Context, exec sqlExecutor, proxyIDs []int64) (
 	if err != nil {
 		return nil, err
 	}
-	defer counts.Close()
+	defer func() { _ = counts.Close() }()
 	loads := make([]domain.ProxyBalanceLoad, 0, len(proxyIDs))
 	for counts.Next() {
 		var load domain.ProxyBalanceLoad
@@ -188,7 +188,7 @@ func loadBalanceAccounts(ctx context.Context, exec sqlExecutor, ids []int64, loc
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	accounts := make([]domain.ProxyBalanceAccount, 0, len(ids))
 	for rows.Next() {
 		var a domain.ProxyBalanceAccount
@@ -221,7 +221,7 @@ func loadBalanceBindings(ctx context.Context, exec sqlExecutor, ids []int64, acc
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	index := 0
 	for rows.Next() {
 		var accountID, id, version int64
@@ -262,7 +262,7 @@ func writeProxyBalance(ctx context.Context, exec sqlExecutor, proxyIDs []int64, 
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	changed := make([]int64, 0, len(changes))
 	parents := 0
 	for rows.Next() {

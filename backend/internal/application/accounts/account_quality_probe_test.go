@@ -211,9 +211,11 @@ func TestQualityProbePauseAndRecoverAcrossRounds(t *testing.T) {
 		var extra map[string]any
 		require.NoError(t, json.Unmarshal(raw, &extra))
 		repo.extra[7], repo.accounts[0].Extra = extra, extra
-		history := extra[accountQualityHistoryExtraKey].([]any)
+		history, ok := extra[accountQualityHistoryExtraKey].([]any)
+		require.True(t, ok)
 		require.Len(t, history, i+1)
-		last := history[i].(map[string]any)
+		last, ok := history[i].(map[string]any)
+		require.True(t, ok)
 		require.Equal(t, tc.outcome, last["answer_outcome"])
 		if i == 3 {
 			require.Equal(t, "wrong", last["stage1_status"])
@@ -241,7 +243,10 @@ func TestQualityProbeQuestionChangeAndSVGDoNotCauseFalsePause(t *testing.T) {
 	require.Equal(t, "passed", row.QualityAnswerOutcome)
 	require.Equal(t, 0, row.QualityConsecutiveFailures)
 	require.Empty(t, repo.actions)
-	last := repo.extra[7][accountQualityHistoryExtraKey].([]map[string]any)[2]
+	history, ok := repo.extra[7][accountQualityHistoryExtraKey].([]map[string]any)
+	require.True(t, ok)
+	require.Len(t, history, 3)
+	last := history[2]
 	require.Equal(t, "test", last["question"])
 	require.Equal(t, "ok", last["actual_answer"])
 }

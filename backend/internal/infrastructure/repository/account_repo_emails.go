@@ -30,7 +30,7 @@ func (r *accountRepository) ListAccountEmailCandidates(ctx context.Context, ids 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	result := make([]appadmin.AccountEmailCandidates, 0, len(ids))
 	for rows.Next() {
 		var row appadmin.AccountEmailCandidates

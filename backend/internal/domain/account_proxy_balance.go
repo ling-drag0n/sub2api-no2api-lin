@@ -174,7 +174,14 @@ func (h proxyBalanceHeap) Less(i, j int) bool {
 	return a.ProxyID < b.ProxyID
 }
 
-func (h *proxyBalanceHeap) Push(x any) { *h = append(*h, x.(*proxyBalanceSlot)) }
+func (h *proxyBalanceHeap) Push(x any) {
+	slot, ok := x.(*proxyBalanceSlot)
+	if !ok {
+		panic("proxyBalanceHeap: invalid element type")
+	}
+	*h = append(*h, slot)
+}
+
 func (h *proxyBalanceHeap) Pop() any {
 	last := len(*h) - 1
 	slot := (*h)[last]

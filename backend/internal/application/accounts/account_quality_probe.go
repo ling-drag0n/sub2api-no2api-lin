@@ -155,7 +155,7 @@ func (s AccountQualitySettings) probeInScope(a *domain.Account, now time.Time) b
 	if a == nil || !a.IsActive() || (a.ExpiresAt != nil && !a.ExpiresAt.After(now)) {
 		return false
 	}
-	if !a.Schedulable && !(s.ActionMode == qualityActionPause && a.QualityAutoPaused()) {
+	if !a.Schedulable && (s.ActionMode != qualityActionPause || !a.QualityAutoPaused()) {
 		return false
 	}
 	switch s.AccountScope {

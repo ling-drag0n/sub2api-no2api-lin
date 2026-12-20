@@ -90,7 +90,7 @@ func qualityTextProbeModel(account *domain.Account, model string) (requested, ma
 		}
 		mapped = geminiConnectionTestModel(account, requested)
 	default:
-		if account.Type != domain.AccountTypeAPIKey && !(account.IsOpenAI() && account.IsOAuth()) {
+		if account.Type != domain.AccountTypeAPIKey && (!account.IsOpenAI() || !account.IsOAuth()) {
 			return "", "", false
 		}
 		if requested == "" && account.IsCNProvider() {
