@@ -61,6 +61,13 @@ OpenAI 原生与兼容转换在终止事件保留上游实际 `service_tier`。�
 
 GPT-6.3 Astra 先执行分组推理上限，再按账号协议构造请求。API Key 账号的 Responses 普通转发、透传和 WS 每轮使用[公开持续模式参数](GPT6_MODELS.md#持续模式)。WS 转 HTTP 时，网关在既有历史容量限制内按顺序保留截止时间、时钟事件、加密推理和工具调用。历史超限时拒绝依赖缺失历史的增量续接。OAuth 保留 Codex 协议。
 
+OpenAI OAuth 通过 `/backend-api/codex/responses` 或其 `compact` 端点发送请求时，
+[缓存参数兼容处理](../backend/internal/application/gateway/openai_codex_prompt_cache.go)
+会移除请求、输入项、消息内容块和结构化工具结果块上的 `prompt_cache_breakpoint`，
+并在移除断点时取消配套的显式缓存模式。HTTP、SSE 和 WS 各轮都保留原有的
+`prompt_cache_key` 处理规则。API Key、SIWC 和其他路径沿用各自的协议。
+此处理仅作用于当前账号的出站副本，不增加重试或覆盖换号所用的原始请求。
+
 GPT-6.2 的请求参数与推理强度在最终账号模型映射后规范化；Ultrafast 优惠按计费时间自动切换，
 并保留动态/渠道基础价及既有长上下文规则。价卡和协议边界见 [GPT-6 模型说明](GPT6_MODELS.md)。
 

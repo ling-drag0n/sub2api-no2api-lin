@@ -97,6 +97,10 @@ func (r *openAIWSIngressRelay) sendRequest() error {
 	if err != nil {
 		return openaiws.WrapOpenAIWSIngressTurnError("normalize_input", err, false)
 	}
+	upstreamPayload, err = normalizeCodexPromptCache(upstreamPayload, r.account, r.url)
+	if err != nil {
+		return openaiws.WrapOpenAIWSIngressTurnError("normalize_prompt_cache", err, false)
+	}
 	if err := checkOpenAIDispatch(r.ctx); err != nil {
 		return err
 	}

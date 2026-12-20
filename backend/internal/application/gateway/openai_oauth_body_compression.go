@@ -42,6 +42,12 @@ func newOpenAIHTTPUpstreamRequest(
 		if err != nil {
 			return nil, err
 		}
+	} else {
+		var err error
+		body, err = normalizeCodexPromptCache(body, account, targetURL)
+		if err != nil {
+			return nil, err
+		}
 	}
 	upstreamBody, compressed, err := compressOpenAIOAuthCodexRequestBody(account, body)
 	if err != nil {

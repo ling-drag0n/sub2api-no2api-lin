@@ -209,7 +209,19 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 	forceNewConn := forceNewConnByPolicy && storeDisabled && previousResponseID == "" && sessionHash != "" && preferredConnID == ""
 	// All payload mutations above are complete. Share one immutable snapshot
 	// throughout header projection instead of encoding the full input per reader.
-	headerPayload := a.resolvePayloadJSON()
+	// 使用本次实际 WS 出口和已有的 JSON 快照。只有移除了断点才重建独立的
+	// 发送副本，确保预热和正式帧都已兼容，且不修改换号/重连共用的嵌套数据。
+	headerPayload, err := normalizeCodexPromptCache(a.resolvePayloadJSON(), a.account, wsURL)
+	if err != nil {
+		return fmt.Errorf("normalize ws prompt cache: %w", err)
+	}
+	if len(headerPayload) != len(a.payloadJSON) {
+		var normalized map[string]any
+		if err := decodeOpenAIJSONUseNumber(headerPayload, &normalized); err != nil {
+			return fmt.Errorf("decode normalized ws request: %w", err)
+		}
+		a.payload, a.payloadJSON = normalized, headerPayload
+	}
 	syncOpenAIResponsesInstructionsEcho(a.c, headerPayload)
 	stageCodexOutboundSessionBody(a.c, headerPayload)
 	wsHeaders, sessionResolution, buildHdrErr := a.service.buildOpenAIWSHeaders(

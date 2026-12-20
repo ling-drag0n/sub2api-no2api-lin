@@ -206,6 +206,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if err != nil {
 		return fmt.Errorf("build ws url: %w", err)
 	}
+	firstClientMessage, err = normalizeCodexPromptCache(firstClientMessage, account, wsURL)
+	if err != nil {
+		return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", err)
+	}
 	wsHost := "-"
 	wsPath := "-"
 	if parsedURL, parseErr := url.Parse(wsURL); parseErr == nil && parsedURL != nil {
@@ -627,6 +631,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			if policyErr == nil && blocked == nil && isResponseCreate {
 				if prepared, compressionResult := s.prepareOpenAIWSImagePayloadForAccount(account, out); compressionResult.Changed {
 					out = prepared
+				}
+				out, policyErr = normalizeCodexPromptCache(out, account, wsURL)
+				if policyErr != nil {
+					return payload, nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", policyErr)
 				}
 				responseTurnState.Store(nil)
 				usageMeta.updateFromResponseCreate(out, model, requestModelForThisFrame, frameRequestedReasoningEffort)
