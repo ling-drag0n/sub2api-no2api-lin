@@ -26,7 +26,8 @@ import (
 )
 
 const (
-	updateCacheTTL = 1200 // 20 minutes
+	releaseRepository = "ling-drag0n/sub2api-no2api-lin"
+	updateCacheTTL    = 1200 // 20 minutes
 
 	// UpdateSigningPublicKey is the repository release key committed in
 	// deploy/update-signing-public-key.txt. The private key only exists in the
@@ -162,7 +163,7 @@ func (s *UpdateService) InstallVersion(ctx context.Context, version string) erro
 }
 
 func (s *UpdateService) findStableRelease(ctx context.Context, target string) (*domain.GitHubRelease, error) {
-	releases, err := s.githubClient.FetchRecentReleases(ctx, domain.ReleaseRepository, 100)
+	releases, err := s.githubClient.FetchRecentReleases(ctx, releaseRepository, 100)
 	if err != nil {
 		return nil, err
 	}
@@ -403,7 +404,7 @@ func (s *UpdateService) RollbackToVersion(ctx context.Context, version string) e
 // fetchRollbackCandidates fetches recent releases and keeps the newest
 // maxRollbackVersions entries strictly older than the current version.
 func (s *UpdateService) fetchRollbackCandidates(ctx context.Context) ([]*domain.GitHubRelease, error) {
-	releases, err := s.githubClient.FetchRecentReleases(ctx, domain.ReleaseRepository, rollbackFetchPageSize)
+	releases, err := s.githubClient.FetchRecentReleases(ctx, releaseRepository, rollbackFetchPageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -440,7 +441,7 @@ func (s *UpdateService) fetchRollbackCandidates(ctx context.Context) ([]*domain.
 }
 
 func (s *UpdateService) fetchLatestRelease(ctx context.Context) (*domain.UpdateInfo, error) {
-	release, err := s.githubClient.FetchLatestRelease(ctx, domain.ReleaseRepository)
+	release, err := s.githubClient.FetchLatestRelease(ctx, releaseRepository)
 	if err != nil {
 		return nil, err
 	}
@@ -649,7 +650,7 @@ func (s *UpdateService) extractBinary(archivePath, destPath string) error {
 }
 
 func (s *UpdateService) getFromCache(ctx context.Context) (*domain.UpdateInfo, error) {
-	data, err := s.cache.GetUpdateInfo(ctx)
+	data, err := s.cache.GetUpdateInfo(ctx, releaseRepository)
 	if err != nil {
 		return nil, err
 	}
@@ -689,7 +690,7 @@ func (s *UpdateService) saveToCache(ctx context.Context, info *domain.UpdateInfo
 	}
 
 	data, _ := json.Marshal(cacheData)
-	_ = s.cache.SetUpdateInfo(ctx, string(data), time.Duration(updateCacheTTL)*time.Second)
+	_ = s.cache.SetUpdateInfo(ctx, releaseRepository, string(data), time.Duration(updateCacheTTL)*time.Second)
 }
 
 // compareVersions compares two semantic versions

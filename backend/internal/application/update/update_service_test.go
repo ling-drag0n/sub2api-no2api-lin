@@ -17,17 +17,19 @@ import (
 )
 
 type updateServiceCacheStub struct {
+	repo string
 	data string
 }
 
-func (s *updateServiceCacheStub) GetUpdateInfo(context.Context) (string, error) {
-	if s.data == "" {
+func (s *updateServiceCacheStub) GetUpdateInfo(_ context.Context, repo string) (string, error) {
+	if s.data == "" || repo != s.repo {
 		return "", errors.New("cache miss")
 	}
 	return s.data, nil
 }
 
-func (s *updateServiceCacheStub) SetUpdateInfo(_ context.Context, data string, _ time.Duration) error {
+func (s *updateServiceCacheStub) SetUpdateInfo(_ context.Context, repo, data string, _ time.Duration) error {
+	s.repo = repo
 	s.data = data
 	return nil
 }
@@ -129,6 +131,26 @@ func TestUpdateServiceWithoutReleaseDoesNotClaimLatest(t *testing.T) {
 	require.Empty(t, info.LatestVersion)
 	require.False(t, info.HasUpdate)
 	require.NotEmpty(t, info.Warning)
+}
+
+func TestUpdateServiceCachesByReleaseRepository(t *testing.T) {
+	cache := &updateServiceCacheStub{}
+	client := &updateServiceGitHubClientStub{release: &domain.GitHubRelease{TagName: "v1.2.4"}}
+	svc := NewUpdateService(cache, client, "1.2.3", "release")
+	ctx := context.Background()
+
+	info, err := svc.CheckUpdate(ctx, false)
+	require.NoError(t, err)
+	require.False(t, info.Cached)
+	require.Equal(t, "ling-drag0n/sub2api-no2api-lin", cache.repo)
+	require.Equal(t, client.latestRepo, cache.repo)
+
+	client.latestRepo = ""
+	info, err = svc.CheckUpdate(ctx, false)
+	require.NoError(t, err)
+	require.True(t, info.Cached)
+	require.Equal(t, "1.2.4", info.LatestVersion)
+	require.Empty(t, client.latestRepo)
 }
 
 func TestUpdateServiceResolveReleaseVersionFreezesStableTarget(t *testing.T) {

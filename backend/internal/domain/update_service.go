@@ -4,10 +4,7 @@ import (
 	infraerrors "github.com/DR-lin-eng/sub2api-no2api/internal/shared/errors"
 )
 
-const (
-	ReleaseRepository = "ling-drag0n/sub2api-no2api-lin"
-	BuildTypeDocker   = "docker"
-)
+const BuildTypeDocker = "docker"
 
 var (
 	ErrImageManaged              = infraerrors.Conflict("IMAGE_MANAGED", "update or roll back the container image instead of replacing its binary")

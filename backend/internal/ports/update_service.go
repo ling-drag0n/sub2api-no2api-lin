@@ -9,8 +9,8 @@ import (
 
 // UpdateCache defines cache operations for update service
 type UpdateCache interface {
-	GetUpdateInfo(ctx context.Context) (string, error)
-	SetUpdateInfo(ctx context.Context, data string, ttl time.Duration) error
+	GetUpdateInfo(ctx context.Context, repo string) (string, error)
+	SetUpdateInfo(ctx context.Context, repo, data string, ttl time.Duration) error
 }
 
 // GitHubReleaseClient 获取 GitHub release 信息的接口
