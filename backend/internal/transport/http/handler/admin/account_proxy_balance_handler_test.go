@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	appadmin "github.com/DR-lin-eng/sub2api-no2api/internal/application/admin"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/idempotency"
@@ -41,6 +42,26 @@ func TestAccountProxyBalancePickerOmitsCredentials(t *testing.T) {
 			"status": "active", "health_status": "healthy", "expires_at": nil,
 		}, res.Data[0])
 	}
+}
+
+func TestAccountProxyBalancePickerFiltersByServerTimeAndHealth(t *testing.T) {
+	past, future := time.Now().Add(-time.Hour), time.Now().Add(time.Hour)
+	h := NewProxyHandler(&stubAdminService{proxies: []domain.Proxy{
+		{ID: 1, Status: domain.StatusActive, HealthStatus: domain.ProxyHealthHealthy, ExpiresAt: &past},
+		{ID: 2, Status: domain.StatusActive, HealthStatus: domain.ProxyHealthUnknown, ExpiresAt: &future},
+		{ID: 3, Status: domain.StatusActive, HealthStatus: domain.ProxyHealthDegraded},
+		{ID: 4, Status: domain.StatusActive, HealthStatus: domain.ProxyHealthUnhealthy},
+		{ID: 5, Status: domain.ProxyStatusInactive, HealthStatus: domain.ProxyHealthHealthy},
+	}})
+	router := gin.New()
+	router.GET("/all", h.GetAll)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/all?view=assignment", nil))
+	require.Equal(t, http.StatusOK, rec.Code)
+	var res struct{ Data []struct{ ID int64 } }
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &res))
+	require.Len(t, res.Data, 1)
+	require.EqualValues(t, 2, res.Data[0].ID)
 }
 
 func (r *balanceHandlerRepo) ReadProxyBalance(_ context.Context, _, _ []int64) (*appadmin.ProxyBalanceSnapshot, error) {

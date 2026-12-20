@@ -130,8 +130,25 @@ func (s AccountQualitySettings) supportsGroup(platform string) bool {
 	return qualityTextProbePlatformSupported(platform)
 }
 
-func (s AccountQualitySettings) probeEligible(a *domain.Account) bool {
-	return s.probeInScope(a, time.Now()) && qualityTextProbeSupported(a, s.Model)
+type qualityProbeTarget struct {
+	account                     domain.Account
+	requestedModel, mappedModel string
+}
+
+// 同一轮按同一时刻筛选，快照和连续计数共用入队时解析的模型。
+func (s AccountQualitySettings) probeQueue(accounts []domain.Account, now time.Time) []qualityProbeTarget {
+	queue := make([]qualityProbeTarget, 0, len(accounts))
+	for i := range accounts {
+		account := &accounts[i]
+		if !s.probeInScope(account, now) {
+			continue
+		}
+		requested, mapped, ok := qualityTextProbeModel(account, s.Model)
+		if ok {
+			queue = append(queue, qualityProbeTarget{account: *account, requestedModel: requested, mappedModel: mapped})
+		}
+	}
+	return queue
 }
 
 func (s AccountQualitySettings) probeInScope(a *domain.Account, now time.Time) bool {

@@ -54,6 +54,11 @@ func TestQualityProbeModelOptionsAndDefaultEffort(t *testing.T) {
 	require.NotContains(t, platforms, domain.PlatformGrok)
 }
 
+func qualityTextProbeSupported(account *domain.Account, model string) bool {
+	_, _, ok := qualityTextProbeModel(account, model)
+	return ok
+}
+
 func TestQualityTextProbeSupported(t *testing.T) {
 	require.False(t, qualityTextProbeSupported(nil, ""))
 	for _, tc := range []struct {

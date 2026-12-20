@@ -4,11 +4,17 @@ import (
 	"cmp"
 	"container/heap"
 	"errors"
-	"math"
 	"slices"
+	"time"
 
 	platformegress "github.com/DR-lin-eng/sub2api-no2api/internal/platform/egress"
 )
+
+// IsBalanceCandidate 用服务端时间筛选候选；预览和提交时仍按数据库中的最新状态判断。
+func (p *Proxy) IsBalanceCandidate(now time.Time) bool {
+	return p.IsActive() && !p.IsExpired(now) &&
+		(p.HealthStatus == ProxyHealthHealthy || p.HealthStatus == ProxyHealthUnknown)
+}
 
 // ProxyBalanceAccount 仅保留规划所需的绑定关系；关联 ID 为 0 表示未设置。
 type ProxyBalanceAccount struct {
@@ -112,9 +118,6 @@ func PlanProxyBalance(accounts []ProxyBalanceAccount, loads []ProxyBalanceLoad, 
 	vacancies := make([]int64, 0, len(eligible))
 	for range eligible {
 		next := queue[0]
-		if next.After == math.MaxInt64 {
-			return ProxyBalancePlan{}, errors.New("proxy load overflow")
-		}
 		if next.After < next.Before {
 			next.keep++
 		} else {

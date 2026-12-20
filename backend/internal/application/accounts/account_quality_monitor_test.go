@@ -13,6 +13,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// 阶段测试只给定账号与待更新的结果行；入队逻辑和正式巡检共用。
+func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Context, accounts []domain.Account, results []appsettings.AccountInspectionAccountResult, previous *appsettings.AccountQualityRunState, settings AccountQualitySettings, now time.Time) error {
+	return s.runQualityProbeQueue(ctx, settings.probeQueue(accounts, now), results, previous, settings, nil)
+}
+
+func (s AccountQualitySettings) probeEligible(account *domain.Account) bool {
+	return len(s.probeQueue([]domain.Account{*account}, time.Now())) != 0
+}
+
 type qualityRepoStub struct {
 	groups   map[int64][]int64
 	extra    map[int64]map[string]any
@@ -483,7 +492,8 @@ func TestQualityProgressCallbackTracksAccountStageAndCompletion(t *testing.T) {
 	progress := func(index int, stage string, done bool) {
 		events = append(events, fmt.Sprintf("%d:%s:%t", index, stage, done))
 	}
-	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, results, nil, settings, time.Now().UTC(), progress))
+	queue := settings.probeQueue([]domain.Account{account}, time.Now())
+	require.NoError(t, svc.runQualityProbeQueue(t.Context(), queue, results, nil, settings, progress))
 	require.Equal(t, []string{"0:stage1:false", "0:stage2:false", "0:saving:false", "0:complete:true"}, events)
 }
 

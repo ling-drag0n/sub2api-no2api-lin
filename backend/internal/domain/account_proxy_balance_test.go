@@ -3,7 +3,6 @@
 package domain
 
 import (
-	"math"
 	"slices"
 	"testing"
 
@@ -173,6 +172,14 @@ func TestProxyBalanceMatchesExhaustiveMinimum(t *testing.T) {
 			for _, change := range plan.Changes {
 				actual[change.AccountID-1] = change.ProxyID
 			}
+			// 预览负载必须等于未选账号底数加上计划执行后的实际绑定。
+			finalLoads := fixed
+			for _, id := range actual {
+				finalLoads[id-1]++
+			}
+			for _, load := range plan.Loads {
+				require.Equal(t, finalLoads[load.ProxyID-1], load.After)
+			}
 			score := func(targets [3]int64) (int64, int) {
 				final, moves := fixed, 0
 				for i, id := range targets {
@@ -212,7 +219,6 @@ func TestProxyBalanceRejectsInvalidSnapshots(t *testing.T) {
 		{"negative binding", []ProxyBalanceAccount{{ID: 3, ProxyID: -1}}, loads},
 		{"negative count", accounts, []ProxyBalanceLoad{{ProxyID: 1, Before: -1}}},
 		{"inconsistent count", []ProxyBalanceAccount{{ID: 3, ProxyID: 1}}, loads},
-		{"overflow", accounts, []ProxyBalanceLoad{{ProxyID: 1, Before: math.MaxInt64}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			plan, err := PlanProxyBalance(tc.accounts, tc.loads, true)

@@ -8,7 +8,7 @@ const props = defineProps<{ accountIds: number[] }>()
 const emit = defineEmits<{ close: []; applied: [changed: number, submittedIds: number[]] }>()
 const { t } = useI18n()
 const {
-  poolState, proxies, selected, mode, notice, plan, previewing, applying,
+  poolState, proxies, proxyById, selected, mode, notice, plan, previewing, applying,
   accountLimit, proxyLimit, validAccounts, validSelection,
   loadPool, resetPreview, preview, apply
 } = useAccountProxyBalance(toRef(props, 'accountIds'), (changed, submittedIds) => emit('applied', changed, submittedIds))
@@ -40,7 +40,6 @@ const matches = computed(() => {
   if (!term) return proxies.value
   return proxies.value.filter(p => `#${p.id} ${p.name} ${p.address}`.toLowerCase().includes(term))
 })
-const proxyById = computed(() => new Map(proxies.value.map(p => [p.id, p])))
 const pageSize = 50
 const page = ref(1)
 const pageCount = computed(() => Math.ceil((plan.value?.loads.length ?? matches.value.length) / pageSize))

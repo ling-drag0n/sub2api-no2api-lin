@@ -567,15 +567,11 @@ func (s *AccountQualityMonitoringService) executeRun(ctx context.Context, trigge
 	if err != nil {
 		return s.failState(ctx, state, err)
 	}
-	eligible := make([]domain.Account, 0, len(accounts))
-	for i := range accounts {
-		if settings.probeEligible(&accounts[i]) {
-			eligible = append(eligible, accounts[i])
-		}
-	}
-	results := make([]appsettings.AccountInspectionAccountResult, len(eligible))
-	for i := range eligible {
-		results[i] = neutralAccountInspectionResult(&eligible[i], now)
+	queuedAt := time.Now().UTC()
+	queue := settings.probeQueue(accounts, queuedAt)
+	results := make([]appsettings.AccountInspectionAccountResult, len(queue))
+	for i := range queue {
+		results[i] = neutralAccountInspectionResult(&queue[i].account, queuedAt)
 		results[i].QualityPhase, results[i].QualityStatus = "queued", "queued"
 		results[i].QualityStage1Status, results[i].QualityStage2Status = "disabled", "disabled"
 		if settings.Stage1Enabled {
@@ -598,7 +594,7 @@ func (s *AccountQualityMonitoringService) executeRun(ctx context.Context, trigge
 		state.Results[index].QualityTurnStates = append([]string(nil), results[index].QualityTurnStates...)
 		state.Results[index].QualityInjectedTurnStates = append([]string(nil), results[index].QualityInjectedTurnStates...)
 		updateQualityProgress(state)
-		state.Progress.CurrentAccountID, state.Progress.CurrentAccount, state.Progress.CurrentStage = eligible[index].ID, eligible[index].Name, stage
+		state.Progress.CurrentAccountID, state.Progress.CurrentAccount, state.Progress.CurrentStage = results[index].AccountID, results[index].Name, stage
 		if err := s.saveProgress(ctx, state); err != nil && progressErr == nil {
 			progressErr = err
 		}
@@ -607,7 +603,7 @@ func (s *AccountQualityMonitoringService) executeRun(ctx context.Context, trigge
 	if err := s.saveProgress(ctx, state); err != nil {
 		return s.failState(ctx, state, err)
 	}
-	runErr := s.runQualityMonitoring(ctx, eligible, results, previous, settings, now, progress)
+	runErr := s.runQualityProbeQueue(ctx, queue, results, previous, settings, progress)
 	state.Results = results
 	if ctx.Err() != nil {
 		for i := range state.Results {

@@ -2,9 +2,9 @@
 
 管理账号 feature 负责账号列表、创建/编辑、批量更新、授权和用量展示。
 
-勾选后，`AccountBulkActionsBar.vue` 显示「复制邮箱」和「代理均分」。`useAccountEmailCopy.ts` 按跨页勾选顺序取邮箱，`accountEmailsDatasource.ts` 每次请求至多 500 个 ID；全部成功后才按行复制，忽略大小写去重，跳过空值或无效值。选择改变、离开页面或请求失败时不写剪贴板。
+勾选后，`AccountBulkActionsBar.vue` 显示「复制邮箱」和「代理均分」。`useAccountEmailCopy.ts` 按跨页勾选顺序取邮箱，`accountEmailsDatasource.ts` 每次请求至多 500 个 ID。邮箱格式由服务端判定，前端跳过空值和多行值，忽略大小写去重，全部成功后才按行复制。选择改变、离开页面或请求失败时不写剪贴板。
 
-`AccountProxyBalanceDialog.vue` 与 `useAccountProxyBalance.ts` 管理候选代理、搜索选择、分配预览和确认。默认保留明确出口与回退，重新均衡会提示将覆盖的出口和清除的回退。预览核对 `targets`、分类计数和负载；选择变化作废旧预览，刷新代理只保留原选择与可用池的交集。结果未知、仍在执行或退避时用同一幂等键重试。成功后刷新列表，仅在勾选仍与提交一致时清空，取消时保留。详见[勾选账号批量操作](../../../../docs/REQUEST_LIFECYCLES.md#勾选账号复制邮箱和代理均分)。
+`AccountProxyBalanceDialog.vue` 与 `useAccountProxyBalance.ts` 展示服务端筛选的候选代理，负责搜索、选择和确认。默认保留明确出口与回退，重新均衡会提示将覆盖的出口和清除的回退。预览按 ID 核对节点和负载行，分配计算由服务端负责。选择变化作废旧预览，刷新代理只保留原选择与可用池的交集。结果未知、仍在执行或退避时用同一幂等键重试。成功后刷新列表，仅在勾选仍与提交一致时清空，取消时保留。详见[勾选账号批量操作](../../../../docs/REQUEST_LIFECYCLES.md#勾选账号复制邮箱和代理均分)。
 
 编辑弹窗打开后保留账号初始快照，后台刷新不覆盖草稿。`accountEditUpdatePayload.ts` 只在明确改绑时发送 `proxy_id`，清除发送 `0`，影子账号不单独编辑代理。
 

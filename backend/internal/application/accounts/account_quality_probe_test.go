@@ -337,6 +337,45 @@ func TestQualityProbeRemappedModelStartsFreshStreak(t *testing.T) {
 	}
 }
 
+func TestQualityProbeQueueKeepsAccountOrderAndModelMapping(t *testing.T) {
+	settings := DefaultAccountQualitySettings()
+	settings.AccountScope, settings.Model = "all", "gemini-2.5-flash"
+	settings.MaxConcurrent, settings.Stage2Enabled = 1, false
+	account := func(id int64, kind, mapped string) domain.Account {
+		return domain.Account{
+			ID: id, Platform: domain.PlatformGemini, Type: kind, Status: domain.StatusActive, Schedulable: true,
+			Credentials: map[string]any{"model_mapping": map[string]any{settings.Model: mapped}},
+		}
+	}
+	repo := &qualityRepoStub{extra: map[int64]map[string]any{}, accounts: []domain.Account{
+		{ID: 1, Status: domain.StatusDisabled},
+		account(8, domain.AccountTypeAPIKey, "gemini-2.5-pro"),
+		account(3, domain.AccountTypeAPIKey, "gemini-3-pro-image-preview"),
+		account(2, domain.AccountTypeOAuth, "ignored-by-gemini-oauth"),
+	}}
+	probe := &qualityStageProbeStub{responses: []string{"21", "20"}}
+	store := &qualityConversationStore{}
+	svc := NewAccountQualityMonitoringService(repo, nil, probe, nil, store, nil)
+	state, err := svc.executeRun(t.Context(), "manual", nil, nil, &settings)
+	require.NoError(t, err)
+	require.Len(t, probe.prompts, 2)
+	require.Len(t, store.runs, 2)
+	require.Len(t, state.Results, 2)
+	require.Equal(t, 2, state.Progress.Total)
+	require.Equal(t, 2, state.Progress.Completed)
+	for i, want := range []struct {
+		id     int64
+		mapped string
+	}{{8, "gemini-2.5-pro"}, {2, settings.Model}} {
+		require.Equal(t, want.id, state.Results[i].AccountID)
+		require.Equal(t, want.id, store.runs[i].AccountID)
+		runtime := store.runs[i].Details.Runtime
+		require.Equal(t, settings.Model, runtime.RequestedModel)
+		require.Equal(t, want.mapped, runtime.MappedModel)
+		require.Equal(t, settings.streakKey(want.mapped), qualityStreakKey(repo.extra[want.id]))
+	}
+}
+
 func TestQualityProbeManualOverrideAndWriteFailure(t *testing.T) {
 	svc, repo, probe, s := newProbeFixture()
 	s.RecoveryThreshold, s.FailureThreshold = 1, 1

@@ -11,8 +11,6 @@ import (
 	gatewaycore "github.com/DR-lin-eng/sub2api-no2api/internal/application/gateway"
 	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
 	domain "github.com/DR-lin-eng/sub2api-no2api/internal/domain"
-	geminicli "github.com/DR-lin-eng/sub2api-no2api/internal/shared/geminicli"
-	openai "github.com/DR-lin-eng/sub2api-no2api/internal/shared/openai"
 )
 
 type accountQualityRuntimeConfig struct {
@@ -54,27 +52,19 @@ func (s *AccountQualityMonitoringService) loadQualityRuntimeConfig(ctx context.C
 	return config
 }
 
-func qualityRuntimeSnapshot(account domain.Account, model string, config accountQualityRuntimeConfig) *domain.AccountQualityRuntimeSnapshot {
-	requestedModel := strings.TrimSpace(model)
-	if requestedModel == "" {
-		switch account.Platform {
-		case domain.PlatformOpenAI:
-			requestedModel = openai.DefaultTestModel
-		case domain.PlatformGemini:
-			requestedModel = geminicli.DefaultTestModel
-		}
-	}
-	mappedModel := strings.TrimSpace(account.GetMappedModel(requestedModel))
+func qualityRuntimeSnapshot(target *qualityProbeTarget, config accountQualityRuntimeConfig) *domain.AccountQualityRuntimeSnapshot {
+	account := &target.account
+	mappedModel := strings.TrimSpace(target.mappedModel)
 	upstreamModel := mappedModel
 	if account.IsOpenAIOAuth() {
-		upstreamModel = domain.NormalizeOpenAIModelForUpstream(&account, mappedModel)
+		upstreamModel = domain.NormalizeOpenAIModelForUpstream(account, mappedModel)
 	}
 	codexAccount := account.IsOpenAIOAuth()
 	fullSimulationActive := codexAccount && account.GetCodexFingerprintMode() == domain.CodexFingerprintFull && config.simulation.FullSimulationEnabled
 	cLevelActive := codexAccount && config.simulation.CLevelSimulationEnabled
 	accountLimitActive := codexAccount && config.accountRateLimitEnabled
 	snapshot := &domain.AccountQualityRuntimeSnapshot{
-		RequestedModel:                 requestedModel,
+		RequestedModel:                 strings.TrimSpace(target.requestedModel),
 		MappedModel:                    mappedModel,
 		UpstreamModel:                  upstreamModel,
 		ProbeTransport:                 "http_sse",
@@ -99,7 +89,7 @@ func qualityRuntimeSnapshot(account domain.Account, model string, config account
 		snapshot.CodexContinuationMode = string(config.simulation.InternalContinuationMode())
 	}
 	if accountLimitActive {
-		snapshot.AccountRateLimitBucketID = gatewaycore.OpenAIOAuthGatewayRateLimitAccountID(&account)
+		snapshot.AccountRateLimitBucketID = gatewaycore.OpenAIOAuthGatewayRateLimitAccountID(account)
 		snapshot.AccountRateLimitRPM = config.accountRateLimitRPM
 		snapshot.AccountRateLimitBurst = config.accountRateLimitBurst
 	}

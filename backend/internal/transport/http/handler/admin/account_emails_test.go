@@ -55,13 +55,14 @@ func TestAccountHandlerGetBatchEmailsProjectsOnlySelectedIDAndEmail(t *testing.T
 			Name: "Account <name@example.org>", EmailAddress: "a@example.org\nb@example.org",
 			ExtraEmail: "user@local", CredentialEmail: "one@example.com,two@example.com",
 		}},
+		{ID: 9, Self: appadmin.AccountEmailFields{EmailAddress: "two@@example.org", ExtraEmail: "a..b@example.org"}},
 		{ID: 15, Self: parent},
 	}}
 
-	recorder := requestBatchEmails(t, repo, []int64{5, 1, 3, 2, 1, 7, 8, 6, 404, 4})
+	recorder := requestBatchEmails(t, repo, []int64{5, 1, 3, 2, 1, 7, 8, 9, 6, 404, 4})
 	require.Equal(t, http.StatusOK, recorder.Code)
 	require.Equal(t, "no-store", recorder.Header().Get("Cache-Control"))
-	require.Equal(t, [][]int64{{5, 1, 3, 2, 7, 8, 6, 404, 4}}, repo.calls)
+	require.Equal(t, [][]int64{{5, 1, 3, 2, 7, 8, 9, 6, 404, 4}}, repo.calls)
 	var result struct{ Data json.RawMessage }
 	require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &result))
 	require.JSONEq(t, `{"items":[
@@ -71,6 +72,7 @@ func TestAccountHandlerGetBatchEmailsProjectsOnlySelectedIDAndEmail(t *testing.T
 		{"id":2,"email":"second@example.org"},
 		{"id":7,"email":"four@example.org"},
 		{"id":8,"email":""},
+		{"id":9,"email":""},
 		{"id":6,"email":"parent@example.org"},
 		{"id":4,"email":"four@example.org"}
 	]}`, string(result.Data))

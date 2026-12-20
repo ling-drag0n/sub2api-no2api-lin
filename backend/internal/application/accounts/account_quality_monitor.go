@@ -190,9 +190,9 @@ func (s *AccountQualityMonitoringService) runQualityStage(ctx context.Context, a
 	return outcome
 }
 
-// runQualityMonitoring performs enabled stages in order; disabling either
+// runQualityProbeQueue performs enabled stages in order; disabling either
 // stage skips its upstream request.
-func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Context, accounts []domain.Account, results []appsettings.AccountInspectionAccountResult, previous *appsettings.AccountQualityRunState, settings AccountQualitySettings, now time.Time, progress ...func(int, string, bool)) error {
+func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Context, queue []qualityProbeTarget, results []appsettings.AccountInspectionAccountResult, previous *appsettings.AccountQualityRunState, settings AccountQualitySettings, progress func(int, string, bool)) error {
 	runtimeConfig := s.loadQualityRuntimeConfig(ctx)
 	previousByID := make(map[int64]appsettings.AccountInspectionAccountResult)
 	if previous != nil {
@@ -217,15 +217,7 @@ func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Conte
 			errMu.Unlock()
 		}
 	}
-	for i := range accounts {
-		account := accounts[i]
-		if !settings.probeInScope(&account, now) {
-			continue
-		}
-		requestedModel, mappedModel, supported := qualityTextProbeModel(&account, settings.Model)
-		if !supported {
-			continue
-		}
+	for i := range queue {
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
@@ -233,9 +225,11 @@ func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Conte
 			continue
 		}
 		wg.Add(1)
-		go func(index int, account domain.Account) {
+		go func(index int) {
 			defer wg.Done()
 			defer func() { <-sem }()
+			target := &queue[index]
+			account := &target.account
 			result := &results[index]
 			notify := func(stage string, done bool) {
 				result.QualityPhase = stage
@@ -243,19 +237,17 @@ func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Conte
 					finished := time.Now().UTC()
 					result.QualityCompletedAt = &finished
 				}
-				for _, callback := range progress {
-					if callback != nil {
-						callback(index, stage, done)
-					}
+				if progress != nil {
+					progress(index, stage, done)
 				}
 			}
 			failures, passes, status := qualityCounters(account.Extra)
-			streakKey := settings.streakKey(mappedModel)
+			streakKey := settings.streakKey(target.mappedModel)
 			oldKey := qualityStreakKey(account.Extra)
 			if oldKey != streakKey {
 				failures, passes = 0, 0
 			}
-			if account.QualityAutoPaused() || (settings.ActionMode == qualityActionGroup && inQualityRecoveryGroup(&account, settings.DegradedGroupID)) {
+			if account.QualityAutoPaused() || (settings.ActionMode == qualityActionGroup && inQualityRecoveryGroup(account, settings.DegradedGroupID)) {
 				status = "degraded"
 			} else if oldKey != "" && oldKey != streakKey {
 				status = "healthy"
@@ -271,7 +263,7 @@ func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Conte
 			started := time.Now().UTC()
 			result.QualityStartedAt = &started
 			result.QualityStatus = "running"
-			details := domain.AccountQualityProbeDetails{Runtime: qualityRuntimeSnapshot(account, requestedModel, runtimeConfig)}
+			details := domain.AccountQualityProbeDetails{Runtime: qualityRuntimeSnapshot(target, runtimeConfig)}
 			var artifact *QualityArtifact
 			var stageErrors []string
 			wrong, operational, uncertain, interrupted := false, false, false, false
@@ -312,7 +304,7 @@ func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Conte
 			if settings.Stage1Enabled {
 				result.QualityStage1Status = "running"
 				notify("stage1", false)
-				stage := s.runQualityStage(ctx, account, settings, "stage1", settings.Stage1Prompt, stageTurnState())
+				stage := s.runQualityStage(ctx, *account, settings, "stage1", settings.Stage1Prompt, stageTurnState())
 				result.QualityStage1Status, result.QualityReasoningTokens = stage.status, stage.reasoningTokens
 				result.QualityAnswerOutcome = stage.answerOutcome
 				if result.QualityAnswerOutcome == "" {
@@ -325,7 +317,7 @@ func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Conte
 			if settings.Stage2Enabled {
 				result.QualityStage2Status = "running"
 				notify("stage2", false)
-				stage := s.runQualityStage(ctx, account, settings, "stage2", settings.Stage2Prompt, stageTurnState(), func() { notify("rendering", false) })
+				stage := s.runQualityStage(ctx, *account, settings, "stage2", settings.Stage2Prompt, stageTurnState(), func() { notify("rendering", false) })
 				result.QualityStage2Status = stage.status
 				result.QualityCodeMatch = stage.detail.CodeMatch
 				details.Stage2, artifact = &stage.detail, stage.artifact
@@ -404,9 +396,9 @@ func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Conte
 			}
 			// 计数仍由账号上的连续成功/失败字段持有。旧策略没有指纹时从零开始。
 			updates[domain.AccountQualityAnswerStreakExtraKey] = map[string]any{"policy_key": streakKey}
-			recordErr(s.saveQualityResult(ctx, &account, settings, updates, outcome, result))
+			recordErr(s.saveQualityResult(ctx, account, settings, updates, outcome, result))
 			notify("complete", true)
-		}(i, account)
+		}(i)
 	}
 	wg.Wait()
 	return firstErr

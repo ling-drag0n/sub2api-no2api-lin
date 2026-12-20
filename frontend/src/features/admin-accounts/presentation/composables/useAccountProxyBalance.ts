@@ -18,9 +18,7 @@ type PoolState = 'loading' | 'ready' | 'forced' | 'loadFailed' | 'forbidden' | '
 type Notice = 'stale' | 'previewStale' | 'targetChanged' | 'previewFailed' | 'applyFailed' | 'applyInProgress' | 'applyRetryBackoff'
 
 function proxyOption(proxy: ProxyAssignmentOption) {
-  const expiresAt = proxy.expires_at ? Date.parse(proxy.expires_at) : Infinity
-  if (!Number.isSafeInteger(proxy.id) || proxy.id <= 0 || proxy.status !== 'active' || !(expiresAt > Date.now())) return []
-  if (!['healthy', 'unknown'].includes(proxy.health_status)) return []
+  if (!Number.isSafeInteger(proxy.id) || proxy.id <= 0) return []
   const host = proxy.host.includes(':') && !proxy.host.startsWith('[')
     ? `[${proxy.host}]`
     : proxy.host
@@ -31,8 +29,7 @@ function proxyOption(proxy: ProxyAssignmentOption) {
     host: proxy.host,
     port: proxy.port,
     address: `${proxy.protocol}://${host}:${proxy.port}`,
-    healthy: proxy.health_status === 'healthy',
-    expiresAt
+    healthy: proxy.health_status === 'healthy'
   }]
 }
 
@@ -41,53 +38,13 @@ function permissionDenied(error: unknown) {
   return status === 401 || status === 403
 }
 
-function completePreview(
-  plan: ProxyBalancePreview,
-  input: ProxyBalanceInput
-) {
-  const count = (n: number) => Number.isSafeInteger(n) && n >= 0
-  const ids = new Set(input.proxy_ids)
-  if (!(typeof plan?.plan_token === 'string' && !!plan.plan_token &&
-    [plan.changed, plan.unchanged, plan.skipped_bound, plan.skipped_shadows, plan.cleared_fallbacks, plan.overridden_egress].every(count) &&
-    plan.changed + plan.unchanged + plan.skipped_bound + plan.skipped_shadows === new Set(input.account_ids).size &&
-    plan.cleared_fallbacks <= plan.changed && plan.overridden_egress <= plan.changed &&
-    (input.mode === 'unbound' ? plan.unchanged === 0 : plan.skipped_bound === 0) &&
-    (input.mode === 'rebalance' || (!plan.cleared_fallbacks && !plan.overridden_egress)) &&
-    Array.isArray(plan.loads) && plan.loads.length === ids.size &&
-    plan.loads.every(row => count(row?.before) && count(row.after) && ids.delete(row.proxy_id)))) {
-    return false
-  }
-  if (!Array.isArray(plan.targets) || plan.targets.length !== input.proxy_ids.length) return false
-  const targetIds = new Set(input.proxy_ids)
-  if (!plan.targets.every(target => {
-    if (!Number.isSafeInteger(target?.id) || target.id <= 0 ||
-      typeof target.name !== 'string' || typeof target.protocol !== 'string' ||
-      typeof target.host !== 'string' || !Number.isSafeInteger(target.port) || target.port <= 0) {
-      return false
-    }
-    return targetIds.delete(target.id)
-  }) || targetIds.size !== 0) {
-    return false
-  }
-  let increase = 0
-  let decrease = 0
-  for (const row of plan.loads) {
-    if (row.after >= row.before) increase += row.after - row.before
-    else decrease += row.before - row.after
-  }
-  if (!Number.isSafeInteger(increase) || !Number.isSafeInteger(decrease)) return false
-  if (input.mode === 'unbound') {
-    return decrease === 0 && increase === plan.changed
-  }
-  return increase >= decrease && increase <= plan.changed && decrease <= plan.changed
-}
-
 export function useAccountProxyBalance(
   accountIds: Readonly<Ref<number[]>>,
   applied: (count: number, submittedIds: number[]) => void
 ) {
   const poolState = ref<PoolState>('loading')
   const proxies = shallowRef<ReturnType<typeof proxyOption>>([])
+  const proxyById = computed(() => new Map(proxies.value.map(p => [p.id, p])))
   const selected = ref(new Set<number>())
   const mode = ref<ProxyBalanceInput['mode']>('unbound')
   const notice = ref<Notice>()
@@ -102,7 +59,7 @@ export function useAccountProxyBalance(
   const validAccounts = computed(() => accountIds.value.length > 0 && accountIds.value.length <= accountLimit)
   const validSelection = computed(() => validAccounts.value && selected.value.size > 0 && selected.value.size <= proxyLimit)
   let pending: AbortController | undefined
-  let poolLoading: Promise<void> | undefined
+  let poolLoading = false
   let disposed = false
   let initialSelection = true
 
@@ -123,32 +80,27 @@ export function useAccountProxyBalance(
   })
 
   async function loadPool() {
-    if (poolLoading) return poolLoading
+    if (poolLoading) return
+    poolLoading = true
     poolState.value = 'loading'
     notice.value = undefined
-    const run = (async () => {
-      try {
-        const [settings, list] = await Promise.all([getAutoAssignmentSettings(), getAssignmentOptions()])
-        if (disposed) return
-        if (settings?.enabled !== false) {
-          poolState.value = settings?.enabled === true ? 'forced' : 'loadFailed'
-          return
-        }
-        const options = list.flatMap(proxyOption).sort((a, b) => a.id - b.id)
-        // 代理失效后刷新只取原选择的交集，不把新代理偷偷加入目标范围。
-        selected.value = new Set(options.filter(p => initialSelection || selected.value.has(p.id)).map(p => p.id))
-        if (options.length) initialSelection = false
-        proxies.value = options
-        poolState.value = options.length ? 'ready' : 'empty'
-      } catch (error) {
-        if (!disposed) poolState.value = permissionDenied(error) ? 'forbidden' : 'loadFailed'
-      }
-    })()
-    poolLoading = run
     try {
-      await run
+      const [settings, list] = await Promise.all([getAutoAssignmentSettings(), getAssignmentOptions()])
+      if (disposed) return
+      if (settings?.enabled !== false) {
+        poolState.value = settings?.enabled === true ? 'forced' : 'loadFailed'
+        return
+      }
+      const options = list.flatMap(proxyOption).sort((a, b) => a.id - b.id)
+      // 代理失效后刷新只取原选择的交集，不把新代理偷偷加入目标范围。
+      selected.value = new Set(options.filter(p => initialSelection || selected.value.has(p.id)).map(p => p.id))
+      if (options.length) initialSelection = false
+      proxies.value = options
+      poolState.value = options.length ? 'ready' : 'empty'
+    } catch (error) {
+      if (!disposed) poolState.value = permissionDenied(error) ? 'forbidden' : 'loadFailed'
     } finally {
-      if (poolLoading === run) poolLoading = undefined
+      poolLoading = false
     }
   }
   onMounted(loadPool)
@@ -173,12 +125,34 @@ export function useAccountProxyBalance(
     snapshot.value = undefined
   }
 
+  // 确认页只核对摘要、风险提示和勾选的节点，分配及负载计算由服务端负责。
+  function previewIssue(plan: ProxyBalancePreview, input: ProxyBalanceInput) {
+    if (typeof plan?.plan_token !== 'string' || !plan.plan_token) return 'previewFailed'
+    const count = (n: number) => Number.isSafeInteger(n) && n >= 0
+    const summary = [plan.changed, plan.unchanged, plan.skipped_bound, plan.skipped_shadows]
+    if (![...summary, plan.cleared_fallbacks, plan.overridden_egress].every(count) ||
+      summary.reduce((sum, n) => sum + n, 0) !== input.account_ids.length ||
+      (input.mode === 'unbound' && (plan.cleared_fallbacks || plan.overridden_egress))) return 'previewFailed'
+
+    const size = input.proxy_ids.length
+    if (!Array.isArray(plan.loads) || plan.loads.length !== size ||
+      !Array.isArray(plan.targets) || plan.targets.length !== size) return 'previewFailed'
+    const loads = new Map(plan.loads.map(row => [row?.proxy_id, row]))
+    const targets = new Map(plan.targets.map(target => [target?.id, target]))
+    for (const id of input.proxy_ids) {
+      const load = loads.get(id)
+      const target = targets.get(id)
+      if (!load || !count(load.before) || !count(load.after) || !target || !Number.isSafeInteger(target.port)) {
+        return 'previewFailed'
+      }
+      const proxy = proxyById.value.get(id)
+      if (!proxy || proxy.name !== target.name || proxy.protocol !== target.protocol ||
+        proxy.host !== target.host || proxy.port !== target.port) return 'targetChanged'
+    }
+  }
+
   async function preview() {
     if (poolState.value !== 'ready' || !validSelection.value || previewing.value || applying.value || snapshot.value) return
-    if (proxies.value.some(p => selected.value.has(p.id) && p.expiresAt <= Date.now())) {
-      poolState.value = 'unavailable'
-      return
-    }
     const input = {
       account_ids: [...accountIds.value],
       proxy_ids: [...selected.value].sort((a, b) => a - b),
@@ -191,20 +165,9 @@ export function useAccountProxyBalance(
     try {
       const plan = await previewProxyBalance(input, controller.signal)
       if (controller.signal.aborted) return
-      if (!completePreview(plan, input)) {
-        notice.value = 'previewFailed'
-        return
-      }
-      const current = new Map(proxies.value.map(proxy => [proxy.id, proxy]))
-      if (!plan.targets.every(target => {
-        const proxy = current.get(target.id)
-        return !!proxy &&
-          proxy.name === target.name &&
-          proxy.protocol === target.protocol &&
-          proxy.host === target.host &&
-          proxy.port === target.port
-      })) {
-        notice.value = 'targetChanged'
+      const issue = previewIssue(plan, input)
+      if (issue) {
+        notice.value = issue
         return
       }
       const id = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -242,7 +205,7 @@ export function useAccountProxyBalance(
   }
 
   return {
-    poolState, proxies, selected, mode, notice, plan, previewing, applying,
+    poolState, proxies, proxyById, selected, mode, notice, plan, previewing, applying,
     accountLimit, proxyLimit, validAccounts, validSelection,
     loadPool, resetPreview, preview, apply
   }

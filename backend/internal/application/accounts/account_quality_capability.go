@@ -68,11 +68,6 @@ func qualityTextProbePlatformSupported(platform string) bool {
 	}
 }
 
-func qualityTextProbeSupported(account *domain.Account, model string) bool {
-	_, _, ok := qualityTextProbeModel(account, model)
-	return ok
-}
-
 // 只纳入会发送所选题目、能区分正文和思考内容并能确认完整结束的测试通道。
 // 返回请求模型和实际映射模型，发起测试时仍传前者，避免重复映射。
 func qualityTextProbeModel(account *domain.Account, model string) (requested, mapped string, ok bool) {

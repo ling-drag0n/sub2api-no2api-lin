@@ -25,12 +25,12 @@ describe('selected account email copy', () => {
     copy.mockReset().mockResolvedValue(true)
   })
 
-  it('keeps selection order, removes duplicates and skips invalid or missing addresses', async () => {
+  it('keeps selection order, removes duplicates and skips empty, multiline or missing addresses', async () => {
     const state = setup([5, 1, 4, 3, 2, 6, 7])
     post.mockResolvedValueOnce({ data: { items: [
       { id: 1, email: 'second@example.com' },
       { id: 2, email: 'first+Work@example.com' },
-      { id: 3, email: 'invalid' },
+      { id: 3, email: '' },
       { id: 4, email: ' ' },
       { id: 5, email: ' First+Work@Example.com ' },
       { id: 6, email: 'foo@example.org\nbar@example.org' },
@@ -62,14 +62,17 @@ describe('selected account email copy', () => {
     expect(state.copyingEmails.value).toBe(false)
   })
 
-  it('does not replace the clipboard for an empty selection or when all addresses are invalid', async () => {
+  it('does not replace the clipboard for an empty selection or when no single-line value remains', async () => {
     const state = setup([])
     await state.handleCopyEmails()
     expect(post).not.toHaveBeenCalled()
     state.selected.value = [1, 2, 3, 4, 5]
     post.mockResolvedValueOnce({ data: { items: [
-      { id: 1, email: '' }, { id: 2, email: 'bad@domain' }, { id: 3, email: 'two@@example.org' },
-      { id: 4, email: 'a..b@example.org' }, { id: 5, email: 'Name <a@example.org>' }
+      { id: 1, email: '' },
+      { id: 2, email: 'a@example.org\rb@example.org' },
+      { id: 3, email: 'a@example.org\r\nb@example.org' },
+      { id: 4, email: 'a@example.org\u2028b@example.org' },
+      { id: 5, email: 'a@example.org\u2029b@example.org' }
     ] } })
     await state.handleCopyEmails()
     expect(copy).not.toHaveBeenCalled()

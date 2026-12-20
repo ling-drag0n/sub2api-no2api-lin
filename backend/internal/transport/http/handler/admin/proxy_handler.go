@@ -181,9 +181,13 @@ func (h *ProxyHandler) GetAll(c *gin.Context) {
 
 	if assignment {
 		// 批量分配只展示节点，不把代理用户名、密码或探活错误带到选择器。
+		now := time.Now()
 		out := make([]gin.H, 0, len(proxies))
 		for i := range proxies {
 			p := &proxies[i]
+			if !p.IsBalanceCandidate(now) {
+				continue
+			}
 			out = append(out, gin.H{
 				"id": p.ID, "name": p.Name, "protocol": p.Protocol, "host": p.Host, "port": p.Port,
 				"status": p.Status, "health_status": p.HealthStatus, "expires_at": p.ExpiresAt,
