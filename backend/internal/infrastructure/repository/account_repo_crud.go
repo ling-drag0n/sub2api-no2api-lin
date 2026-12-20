@@ -116,6 +116,19 @@ func createAccountRecord(ctx context.Context, client *dbent.Client, account *dom
 	return nil
 }
 
+// 创建和更新影子均先锁母账号。旧传播即使晚于均分到达，也只继承锁定时的真实出口。
+func inheritShadowProxy(ctx context.Context, client *dbent.Client, account *domain.Account) error {
+	parent, err := client.Account.Query().
+		Where(dbaccount.IDEQ(*account.ParentAccountID), dbaccount.DeletedAtIsNil(), dbaccount.ParentAccountIDIsNil()).
+		ForShare().Select(dbaccount.FieldProxyID).Only(ctx)
+	if err != nil {
+		return translatePersistenceError(err, domain.ErrAccountNotFound, nil)
+	}
+	account.ProxyID = parent.ProxyID
+	account.Proxy = nil
+	return nil
+}
+
 // CreateWithAccountGroups atomically persists an account, its exact per-group priorities,
 // and the scheduler outbox event used to publish the new routing snapshot.
 func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account *domain.Account, groups []domain.AccountGroup) error {
@@ -141,13 +154,9 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 	}
 
 	if account.IsShadow() {
-		parent, err := txClient.Account.Query().
-			Where(dbaccount.IDEQ(*account.ParentAccountID), dbaccount.DeletedAtIsNil(), dbaccount.ParentAccountIDIsNil()).
-			ForShare().Select(dbaccount.FieldProxyID).Only(ctx)
-		if err != nil {
-			return translatePersistenceError(err, domain.ErrAccountNotFound, nil)
+		if err := inheritShadowProxy(ctx, txClient, account); err != nil {
+			return err
 		}
-		account.ProxyID = parent.ProxyID
 	}
 
 	if err := createAccountRecord(ctx, txClient, account); err != nil {
@@ -364,11 +373,25 @@ func (r *accountRepository) ListCRSAccountIDs(ctx context.Context) (map[string]i
 }
 
 func (r *accountRepository) Update(ctx context.Context, account *domain.Account) error {
-	return r.updateAccount(ctx, account, domain.AccountBillingSettingsUpdate{RateMultiplier: account.RateMultiplier})
+	if account == nil {
+		return nil
+	}
+	// 通用整实体更新保留原语义；管理端部分编辑走下方显式字段路径。
+	return r.updateAccount(ctx, account, domain.AccountBillingSettingsUpdate{
+		RateMultiplier: account.RateMultiplier,
+		ProxyID:        explicitProxyBinding(account.ProxyID),
+	})
 }
 
-// UpdateWithAccountBillingSettings preserves a concurrently synchronized rate
-// unless the administrative request explicitly edits the rate itself.
+func explicitProxyBinding(id *int64) *int64 {
+	if id == nil {
+		return new(int64)
+	}
+	return id
+}
+
+// UpdateWithAccountBillingSettings preserves concurrently changed rates and proxy
+// assignments unless the administrative request explicitly edits those fields.
 func (r *accountRepository) UpdateWithAccountBillingSettings(
 	ctx context.Context,
 	account *domain.Account,
@@ -424,6 +447,10 @@ func (r *accountRepository) updateAccount(
 	}
 
 	account.UpdatedAt = updated.UpdatedAt
+	account.ProxyID = updated.ProxyID
+	if account.Proxy != nil && (updated.ProxyID == nil || account.Proxy.ID != *updated.ProxyID) {
+		account.Proxy = nil
+	}
 	// 普通账号编辑（如 model_mapping / credentials）也需要立即刷新单账号快照，
 	// 否则网关在 outbox worker 延迟或异常时仍可能读到旧配置。
 	if contextTx == nil {
@@ -439,7 +466,13 @@ func (r *accountRepository) updateLockedAccount(
 	settings domain.AccountBillingSettingsUpdate,
 ) (*dbent.Account, error) {
 	explicitRateMultiplier := settings.RateMultiplier
-	extra, err := lockAndMergeAccountProbeExtra(ctx, client, account, settings.ProbeEnabled, settings.RateSyncEnabled, settings.GroupSyncEnabled)
+	if account.IsShadow() {
+		if err := inheritShadowProxy(ctx, client, account); err != nil {
+			return nil, err
+		}
+		settings.ProxyID = explicitProxyBinding(account.ProxyID)
+	}
+	extra, err := lockAndMergeAccountProbeExtra(ctx, client, account, settings)
 	if err != nil {
 		return nil, err
 	}
@@ -474,10 +507,12 @@ func (r *accountRepository) updateLockedAccount(
 		builder.ClearLoadFactor()
 	}
 
-	if account.ProxyID != nil {
-		builder.SetProxyID(*account.ProxyID)
-	} else {
-		builder.ClearProxyID()
+	if settings.ProxyID != nil {
+		if *settings.ProxyID == 0 {
+			builder.ClearProxyID()
+		} else {
+			builder.SetProxyID(*settings.ProxyID)
+		}
 	}
 	if account.LastUsedAt != nil {
 		builder.SetLastUsedAt(*account.LastUsedAt)
@@ -533,24 +568,22 @@ func lockAndMergeAccountProbeExtra(
 	ctx context.Context,
 	client *dbent.Client,
 	account *domain.Account,
-	explicitProbeEnabled *bool,
-	explicitRateSyncEnabled *bool,
-	explicitGroupSyncEnabled *bool,
+	settings domain.AccountBillingSettingsUpdate,
 ) (map[string]any, error) {
 	credentials, err := json.Marshal(normalizeJSONMap(account.Credentials))
 	if err != nil {
 		return nil, err
 	}
-	var proxyID any
-	if account.ProxyID != nil {
-		proxyID = *account.ProxyID
-	}
+	explicitProbeEnabled := settings.ProbeEnabled
+	explicitRateSyncEnabled := settings.RateSyncEnabled
+	explicitGroupSyncEnabled := settings.GroupSyncEnabled
+	// 未提交代理字段时，同一行上的新出口及已刷新的计费/用量快照均应保留。
 	rows, err := client.QueryContext(ctx, `
 		SELECT
 			platform = $2
 			AND type = $3
 			AND credentials = $4::jsonb
-			AND proxy_id IS NOT DISTINCT FROM $5,
+			AND ($5::bigint IS NULL OR COALESCE(proxy_id, 0) = $5),
 			COALESCE(
 				platform IN (`+ollamaCloudUsagePlatformsSQL+`)
 					AND $2 IN (`+ollamaCloudUsagePlatformsSQL+`)
@@ -561,7 +594,7 @@ func lockAndMergeAccountProbeExtra(
 					AND `+ollamaCloudBaseURLMatchesSQL("$4::jsonb ->> 'base_url'")+`,
 				false
 			),
-			proxy_id IS NOT DISTINCT FROM $5,
+			$5::bigint IS NULL OR COALESCE(proxy_id, 0) = $5,
 			extra -> 'upstream_billing_probe_enabled',
 			extra -> 'upstream_billing_rate_sync_enabled',
 			extra -> 'upstream_billing_group_sync_enabled',
@@ -581,7 +614,7 @@ func lockAndMergeAccountProbeExtra(
 		FROM accounts
 		WHERE id = $1 AND deleted_at IS NULL
 		FOR NO KEY UPDATE
-	`, account.ID, account.Platform, account.Type, string(credentials), proxyID)
+	`, account.ID, account.Platform, account.Type, string(credentials), settings.ProxyID)
 	if err != nil {
 		return nil, err
 	}
@@ -902,6 +935,10 @@ func (r *accountRepository) Delete(ctx context.Context, id int64) error {
 		txClient = r.client
 	}
 
+	// 与均分和出口绑定路径保持一致：先锁账号，再修改其下的分组和 IPv6 绑定。
+	if _, err := queryLockedAccountIDs(ctx, txClient, `SELECT id FROM accounts WHERE id = $1 AND deleted_at IS NULL FOR UPDATE`, id); err != nil {
+		return err
+	}
 	if _, err := txClient.AccountGroup.Delete().Where(dbaccountgroup.AccountIDEQ(id)).Exec(ctx); err != nil {
 		return err
 	}

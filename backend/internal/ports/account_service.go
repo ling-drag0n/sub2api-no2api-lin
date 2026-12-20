@@ -161,8 +161,8 @@ type AccountDuplicateRepository interface {
 	CreateWithAccountGroups(ctx context.Context, account *domain.Account, groups []domain.AccountGroup) error
 }
 
-// AccountBillingSettingsRepository applies an admin edit without overwriting
-// a rate synchronized after the edit form was loaded.
+// AccountBillingSettingsRepository applies a partial edit without overwriting
+// a rate or proxy assignment changed after the account was loaded.
 type AccountBillingSettingsRepository interface {
 	UpdateWithAccountBillingSettings(ctx context.Context, account *domain.Account, settings domain.AccountBillingSettingsUpdate) error
 }

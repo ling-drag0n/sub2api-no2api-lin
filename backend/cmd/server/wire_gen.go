@@ -289,7 +289,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	accountEmailService := admin2.NewAccountEmailService(accountEmailRepository)
 	accountEmailHandler := admin.NewAccountEmailHandler(accountEmailService)
 	accountProxyBalanceRepository := repository.NewAccountProxyBalanceRepository(client, db)
-	accountProxyBalanceService := admin2.NewAccountProxyBalanceService(accountProxyBalanceRepository)
+	accountProxyBalanceService := admin2.NewAccountProxyBalanceService(accountProxyBalanceRepository, configConfig)
 	accountProxyBalanceHandler := admin.NewAccountProxyBalanceHandler(accountProxyBalanceService)
 	accountInspectionService := accounts.ProvideAccountInspectionService(accountRepository, accountUsageService, v, leaderLockCache, db, configConfig)
 	accountInspectionHandler := admin.NewAccountInspectionHandler(accountInspectionService)

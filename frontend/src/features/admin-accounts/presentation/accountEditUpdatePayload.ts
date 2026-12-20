@@ -180,6 +180,18 @@ export interface EditAccountUpdatePayloadContext extends EditorFields {
   writeQuotaNotifyToExtra: ReturnType<typeof useQuotaNotifyState>['writeToExtra']
 }
 
+function applyProxyUpdateIntent(
+  payload: UpdatePayload,
+  account: Account,
+  context: EditAccountUpdatePayloadContext,
+): void {
+  delete payload.proxy_id
+  // 未编辑代理时不提交旧值，避免覆盖打开表单后发生的均分。
+  const nextProxyID = context.form.proxy_id
+  if (context.isSparkShadow.value || nextProxyID === undefined) return
+  if ((nextProxyID ?? 0) !== (account.proxy_id ?? 0)) payload.proxy_id = nextProxyID ?? 0
+}
+
 function applyPoolModeCredentials(
   credentials: UpdatePayload,
   context: EditAccountUpdatePayloadContext,
@@ -1160,7 +1172,7 @@ export function buildEditAccountUpdatePayload(
   context: EditAccountUpdatePayloadContext,
 ): UpdatePayload | null {
   const payload: UpdatePayload = { ...context.form }
-  if (payload.proxy_id === null) payload.proxy_id = 0
+  applyProxyUpdateIntent(payload, account, context)
   if (context.form.expires_at === null) payload.expires_at = 0
   const loadFactor = context.form.load_factor
   if (loadFactor == null || Number.isNaN(loadFactor) || loadFactor <= 0) {

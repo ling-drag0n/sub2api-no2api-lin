@@ -189,6 +189,14 @@ func (r *proxyRepository) rebalanceActiveProxyAccountsOnExec(ctx context.Context
 			FROM accounts AS child
 			JOIN parent_assignments AS parent ON parent.account_id = child.parent_account_id
 			WHERE child.deleted_at IS NULL
+		), locked_targets AS MATERIALIZED (
+			-- UNION ALL 的输出顺序不等于 UPDATE 的加锁顺序。只预锁实际变更行，和影子继承一样先母后子。
+			SELECT a.id AS account_id, t.proxy_id
+			FROM target_assignments AS t JOIN accounts AS a ON a.id = t.account_id
+			WHERE a.deleted_at IS NULL
+				AND (a.proxy_id IS DISTINCT FROM t.proxy_id OR a.proxy_fallback_origin_id IS NOT NULL)
+			ORDER BY (a.parent_account_id IS NOT NULL), a.id
+			FOR NO KEY UPDATE OF a
 		)
 		UPDATE accounts AS account
 		SET proxy_id = target.proxy_id,
@@ -197,12 +205,8 @@ func (r *proxyRepository) rebalanceActiveProxyAccountsOnExec(ctx context.Context
 				- 'upstream_billing_probe'
 				- 'ollama_cloud_usage_snapshot',
 			updated_at = NOW()
-		FROM target_assignments AS target
+		FROM locked_targets AS target
 		WHERE account.id = target.account_id
-			AND (
-				account.proxy_id IS DISTINCT FROM target.proxy_id
-				OR account.proxy_fallback_origin_id IS NOT NULL
-			)
 		RETURNING account.id
 	`, domain.StatusActive, now.UTC())
 	if err != nil {
@@ -224,7 +228,7 @@ func (r *proxyRepository) rebalanceActiveProxyAccountsOnExec(ctx context.Context
 	if err := rows.Close(); err != nil {
 		return 0, err
 	}
-	if err := enqueueProxyProbeAccountChanges(ctx, exec, changedAccountIDs); err != nil {
+	if err := enqueueProxyAccountChanges(ctx, exec, changedAccountIDs); err != nil {
 		return 0, err
 	}
 	var parentCount int64
@@ -361,11 +365,11 @@ func (r *proxyRepository) recordProxyHealthCheckOnExec(ctx context.Context, exec
 	if !deactivated {
 		return false, nil
 	}
-	accountIDs, err := invalidateProxyProbeSnapshots(ctx, exec, proxyID)
+	accountIDs, err := invalidateProxySnapshotsAndListBoundAccounts(ctx, exec, proxyID)
 	if err != nil {
 		return false, err
 	}
-	if err := enqueueProxyProbeAccountChanges(ctx, exec, accountIDs); err != nil {
+	if err := enqueueProxyAccountChanges(ctx, exec, accountIDs); err != nil {
 		return false, err
 	}
 	return true, nil

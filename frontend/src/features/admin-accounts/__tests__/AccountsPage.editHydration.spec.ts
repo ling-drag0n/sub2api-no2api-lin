@@ -1,6 +1,7 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { ref } from 'vue'
 import { useAccountsRowActions } from '@/features/admin-accounts/presentation/composables/useAccountsRowActions'
+import { useAccountsDialogs } from '@/features/admin-accounts/presentation/composables/useAccountsDialogs'
 import { hydrateCNAccountEditor } from '@/features/admin-accounts/presentation/hydrateCNAccountEditor'
 import type { Account } from '@/types'
 
@@ -140,5 +141,45 @@ describe('Edit account hydration fixes', () => {
       },
     })
     expect(hydrated?.baseURL).toBe('https://custom-kimi-anthropic.example.com/v1')
+  })
+
+  it('keeps the active edit snapshot during same-account refresh and syncs it after close', () => {
+    const dialogs = useAccountsDialogs()
+    const editSnapshot = { id: 42, name: 'draft name', proxy_id: 7 } as unknown as Account
+    const refreshed = { id: 42, name: 'server name', proxy_id: 11 } as unknown as Account
+
+    dialogs.edAcc.value = editSnapshot
+    dialogs.showEdit.value = true
+    const activeEditSnapshot = dialogs.edAcc.value
+    dialogs.syncAccountRefs(refreshed)
+
+    expect(dialogs.edAcc.value).toBe(activeEditSnapshot)
+    expect(dialogs.edAcc.value?.proxy_id).toBe(7)
+
+    dialogs.showEdit.value = false
+    dialogs.syncAccountRefs(refreshed)
+
+    expect(dialogs.edAcc.value).not.toBe(activeEditSnapshot)
+    expect(dialogs.edAcc.value?.proxy_id).toBe(11)
+  })
+
+  it('continues syncing other same-account references while edit stays open', () => {
+    const dialogs = useAccountsDialogs()
+    const editSnapshot = { id: 42, name: 'draft name' } as unknown as Account
+    const refreshed = { id: 42, name: 'server name' } as unknown as Account
+
+    dialogs.edAcc.value = editSnapshot
+    dialogs.showEdit.value = true
+    const activeEditSnapshot = dialogs.edAcc.value
+    dialogs.reAuthAcc.value = editSnapshot
+    dialogs.tempUnschedAcc.value = editSnapshot
+    dialogs.menu.acc = editSnapshot
+
+    dialogs.syncAccountRefs(refreshed)
+
+    expect(dialogs.edAcc.value).toBe(activeEditSnapshot)
+    expect(dialogs.reAuthAcc.value?.name).toBe('server name')
+    expect(dialogs.tempUnschedAcc.value?.name).toBe('server name')
+    expect(dialogs.menu.acc?.name).toBe('server name')
   })
 })

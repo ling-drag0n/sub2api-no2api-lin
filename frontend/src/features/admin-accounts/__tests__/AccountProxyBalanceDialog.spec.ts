@@ -23,9 +23,14 @@ const proxy = (id: number) => ({
   id, name: `Proxy ${id}`, protocol: 'https', host: `edge-${id}.test`, port: 443,
   status: 'active', health_status: 'healthy', expires_at: null, username: 'private-user', password: 'private-key'
 })
+const target = (id: number) => {
+  const item = proxy(id)
+  return { id: item.id, name: item.name, protocol: item.protocol, host: item.host, port: item.port }
+}
 const plan: ProxyBalancePreview = {
-  plan_token: 'plan-A', changed: 2, unchanged: 1, skipped_bound: 1, skipped_shadows: 1, cleared_fallbacks: 0, overridden_egress: 0,
-  loads: [{ proxy_id: 1, before: 5, after: 5 }, { proxy_id: 3, before: 1, after: 3 }]
+  plan_token: 'plan-A', changed: 2, unchanged: 0, skipped_bound: 2, skipped_shadows: 1, cleared_fallbacks: 0, overridden_egress: 0,
+  loads: [{ proxy_id: 1, before: 5, after: 5 }, { proxy_id: 3, before: 1, after: 3 }],
+  targets: [target(1), target(3)]
 }
 const preview = '[data-test="balance-preview"]'
 const apply = '[data-test="balance-apply"]'
@@ -75,12 +80,34 @@ describe('AccountProxyBalanceDialog', () => {
     expect(applyProxyBalance).not.toHaveBeenCalled()
     expect(wrapper.findAll('tbody tr').map(row => row.findAll('td').map(cell => cell.text()))).toEqual([['5', '5'], ['1', '3']])
     expect(wrapper.text()).toContain('将更新 2 个主账号')
-    expect(wrapper.text()).toContain('保留原绑定 1')
+    expect(wrapper.text()).toContain('保留原绑定 0')
     expect(wrapper.text()).toContain('跳过影子账号 1')
     await wrapper.get(apply).trigger('click')
     await flushPromises()
     expect(applyProxyBalance).toHaveBeenCalledWith(input, 'plan-A', expect.stringMatching(/^account-proxy-balance-/))
-    expect(wrapper.emitted('applied')).toEqual([[2]])
+    expect(wrapper.emitted('applied')).toEqual([[2, [10, 9, 8, 7, 6]]])
+  })
+
+  it('formats IPv6 proxy addresses with brackets', async () => {
+    getAll.mockResolvedValueOnce([{ ...proxy(1), host: '2001:db8::1' }])
+    const wrapper = await render()
+    expect(wrapper.text()).toContain('https://[2001:db8::1]:443')
+  })
+
+  it('rejects a preview whose target details no longer match the public proxy pool', async () => {
+    previewProxyBalance.mockResolvedValueOnce({
+      ...plan,
+      targets: [{ ...target(1), host: 'changed.example' }, target(3)]
+    })
+    const wrapper = await render()
+    await wrapper.get(preview).trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain(zhBalance.targetChanged)
+    expect(wrapper.find(apply).exists()).toBe(false)
+    expect(wrapper.get('[data-test="balance-target-refresh"]').exists()).toBe(true)
+    await wrapper.get('[data-test="balance-target-refresh"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
   })
 
   it('searches by ID, name and address, and explicitly replaces the selection with matches', async () => {
@@ -96,7 +123,15 @@ describe('AccountProxyBalanceDialog', () => {
     await search.setValue('')
     expect(wrapper.findAll<HTMLInputElement>(checkboxes).map(row => row.element.checked)).toEqual([false, true])
     await wrapper.get('input[value="rebalance"]').setValue()
-    previewProxyBalance.mockResolvedValueOnce({ ...plan, loads: [plan.loads[1]], cleared_fallbacks: 1, overridden_egress: 2 })
+    previewProxyBalance.mockResolvedValueOnce({
+      ...plan,
+      unchanged: 2,
+      skipped_bound: 0,
+      loads: [plan.loads[1]],
+      targets: [target(3)],
+      cleared_fallbacks: 1,
+      overridden_egress: 2
+    })
     await wrapper.get(preview).trigger('click')
     await flushPromises()
     expect(previewProxyBalance.mock.calls[0][0]).toMatchObject({ proxy_ids: [3], mode: 'rebalance' })
@@ -115,6 +150,7 @@ describe('AccountProxyBalanceDialog', () => {
     expect(wrapper.get(preview).attributes('disabled')).toBeDefined()
     await wrapper.get('input[value="rebalance"]').setValue()
     expect(previewProxyBalance.mock.calls[0][1].aborted).toBe(true)
+    previewProxyBalance.mockResolvedValueOnce({ ...plan, unchanged: 2, skipped_bound: 0 })
     await wrapper.get(preview).trigger('click')
     await flushPromises()
     resolve({ ...plan, changed: 4, plan_token: 'old' })
@@ -143,7 +179,26 @@ describe('AccountProxyBalanceDialog', () => {
     await wrapper.get(apply).trigger('click')
     await flushPromises()
     expect(applyProxyBalance.mock.calls[1]).toEqual(applyProxyBalance.mock.calls[0])
-    expect(wrapper.emitted('applied')).toEqual([[2]])
+    expect(wrapper.emitted('applied')).toEqual([[2, [10, 9, 8, 7, 6]]])
+  })
+
+  it.each([
+    ['IDEMPOTENCY_IN_PROGRESS', 'applyInProgress'],
+    ['IDEMPOTENCY_RETRY_BACKOFF', 'applyRetryBackoff']
+  ] as const)('keeps the same plan and key for %s', async (reason, message) => {
+    applyProxyBalance.mockRejectedValueOnce({ reason })
+    const wrapper = await render()
+    await wrapper.get(preview).trigger('click')
+    await flushPromises()
+    await wrapper.get(apply).trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toBe(zhBalance[message])
+    expect(wrapper.find(apply).exists()).toBe(true)
+    applyProxyBalance.mockResolvedValueOnce({ changed: 2 })
+    await wrapper.get(apply).trigger('click')
+    await flushPromises()
+    expect(applyProxyBalance.mock.calls[1][2]).toBe(applyProxyBalance.mock.calls[0][2])
+    expect(wrapper.emitted('applied')).toEqual([[2, [10, 9, 8, 7, 6]]])
   })
 
   it('requires another preview after a conflict and gives it a new key', async () => {
@@ -164,6 +219,15 @@ describe('AccountProxyBalanceDialog', () => {
     expect(applyProxyBalance.mock.calls[1][2]).not.toBe(applyProxyBalance.mock.calls[0][2])
   })
 
+  it('uses a close-and-refresh message when the preview account scope is stale', async () => {
+    previewProxyBalance.mockRejectedValueOnce({ reason: 'PROXY_BALANCE_STALE' })
+    const wrapper = await render()
+    await wrapper.get(preview).trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toBe(zhBalance.previewStale)
+    expect(wrapper.find(apply).exists()).toBe(false)
+  })
+
   it('retains the confirmed plan and idempotency key until the changed count is confirmed', async () => {
     const wrapper = await render()
     await wrapper.get(preview).trigger('click')
@@ -178,23 +242,51 @@ describe('AccountProxyBalanceDialog', () => {
     await wrapper.get(apply).trigger('click')
     await flushPromises()
     expect(new Set(applyProxyBalance.mock.calls.map(call => call[2])).size).toBe(1)
-    expect(wrapper.emitted('applied')).toEqual([[2]])
+    expect(wrapper.emitted('applied')).toEqual([[2, [10, 9, 8, 7, 6]]])
   })
 
   it('does not confirm incomplete, invalid or unexpectedly destructive unbound previews', async () => {
-    const wrapper = await render()
     for (const fields of [
       { skipped_bound: 0 }, { changed: -1 }, { overridden_egress: undefined },
       { overridden_egress: 1 }, { cleared_fallbacks: 1 },
-      { loads: [{ ...plan.loads[0], before: -1 }, plan.loads[1]] }
+      { loads: [{ ...plan.loads[0], before: -1 }, plan.loads[1]] },
+      { loads: [{ ...plan.loads[0], before: 6, after: 5 }, plan.loads[1]] },
+      { loads: [{ ...plan.loads[0], before: 5, after: 6 }, plan.loads[1]] },
+      { targets: 'invalid' as never },
+      { targets: undefined as never },
+      { targets: [target(1), target(1)] },
+      { targets: [target(1), target(2)] },
+      { targets: [{ ...target(1), port: 'bad' as never }, target(3)] }
     ]) {
       previewProxyBalance.mockResolvedValueOnce({ ...plan, ...fields })
+      const wrapper = await render()
       await wrapper.get(preview).trigger('click')
       await flushPromises()
       expect(wrapper.get('[role="alert"]').text()).toBe(zhBalance.previewFailed)
       expect(wrapper.find(apply).exists()).toBe(false)
     }
     expect(applyProxyBalance).not.toHaveBeenCalled()
+  })
+
+  it('rejects rebalance rows whose increase or decrease exceeds changed', async () => {
+    const wrapper = await render()
+    await wrapper.get('input[value="rebalance"]').setValue()
+    for (const loads of [
+      [{ ...plan.loads[0], before: 5, after: 8 }, plan.loads[1]],
+      [{ ...plan.loads[0], before: 8, after: 5 }, plan.loads[1]],
+      [{ ...plan.loads[0], before: 7, after: 5 }, { ...plan.loads[1], before: 1, after: 2 }]
+    ]) {
+      previewProxyBalance.mockResolvedValueOnce({
+        ...plan,
+        unchanged: 2,
+        skipped_bound: 0,
+        loads
+      })
+      await wrapper.get(preview).trigger('click')
+      await flushPromises()
+      expect(wrapper.get('[role="alert"]').text()).toBe(zhBalance.previewFailed)
+      expect(wrapper.find(apply).exists()).toBe(false)
+    }
   })
 
   it('requires refresh after proxy loss and never silently adds newly available proxies', async () => {
@@ -207,6 +299,32 @@ describe('AccountProxyBalanceDialog', () => {
     await wrapper.get(reload).trigger('click')
     await flushPromises()
     expect(wrapper.findAll<HTMLInputElement>(checkboxes).map(row => row.element.checked)).toEqual([true, false])
+  })
+
+  it('deduplicates concurrent pool reloads', async () => {
+    const wrapper = await render()
+    previewProxyBalance.mockResolvedValueOnce({
+      ...plan,
+      targets: [{ ...target(1), host: 'changed.example' }, target(3)]
+    })
+    await wrapper.get(preview).trigger('click')
+    await flushPromises()
+    const settingsResolvers: Array<(value: { enabled: boolean }) => void> = []
+    const listResolvers: Array<(value: ReturnType<typeof proxy>[]) => void> = []
+    getAutoAssignmentSettings.mockImplementation(() => new Promise(resolve => settingsResolvers.push(resolve)))
+    getAll.mockImplementation(() => new Promise(resolve => listResolvers.push(resolve)))
+    const button = wrapper.get('[data-test="balance-target-refresh"]')
+    const first = button.trigger('click')
+    const second = button.trigger('click')
+    await Promise.resolve()
+    expect(getAutoAssignmentSettings).toHaveBeenCalledTimes(2)
+    expect(getAll).toHaveBeenCalledTimes(2)
+    settingsResolvers.forEach(resolve => resolve({ enabled: false }))
+    listResolvers.forEach(resolve => resolve([proxy(1)]))
+    await Promise.all([first, second])
+    await flushPromises()
+    expect(wrapper.find(reload).exists()).toBe(false)
+    expect(wrapper.findAll(checkboxes)).toHaveLength(1)
   })
 
   it('fails closed on settings errors, enforced global mode, and an empty pool', async () => {
@@ -258,7 +376,12 @@ describe('AccountProxyBalanceDialog', () => {
 
   it('prevents applying an empty plan or an oversized scope, and bounds the number of rows', async () => {
     const wrapper = await render()
-    previewProxyBalance.mockResolvedValueOnce({ ...plan, changed: 0, skipped_bound: 3 })
+    previewProxyBalance.mockResolvedValueOnce({
+      ...plan,
+      changed: 0,
+      skipped_bound: 4,
+      loads: plan.loads.map(row => ({ ...row, after: row.before }))
+    })
     await wrapper.get(preview).trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain(zhBalance.noChanges)

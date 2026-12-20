@@ -187,7 +187,7 @@ export function useAccountsDialogs() {
   })
 
   const syncAccountRefs = (nextAccount: Account) => {
-    if (edAcc.value?.id === nextAccount.id) edAcc.value = nextAccount
+    if (edAcc.value?.id === nextAccount.id && !showEdit.value) edAcc.value = nextAccount
     if (reAuthAcc.value?.id === nextAccount.id) reAuthAcc.value = nextAccount
     if (tempUnschedAcc.value?.id === nextAccount.id) tempUnschedAcc.value = nextAccount
     if (deletingAcc.value?.id === nextAccount.id) deletingAcc.value = nextAccount

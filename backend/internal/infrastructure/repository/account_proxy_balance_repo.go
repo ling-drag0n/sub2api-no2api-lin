@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -27,17 +28,17 @@ func (r *proxyRepository) ReadProxyBalance(ctx context.Context, accountIDs, prox
 	return snapshot, err
 }
 
-func (r *proxyRepository) ApplyProxyBalance(ctx context.Context, accountIDs, proxyIDs []int64, decide func(*appadmin.ProxyBalanceSnapshot) ([]domain.ProxyBalanceChange, error)) error {
+func (r *proxyRepository) ApplyProxyBalance(ctx context.Context, accountIDs, proxyIDs []int64, decide appadmin.ProxyBalanceDecision) error {
 	return r.withBalanceTx(ctx, false, func(exec sqlExecutor) error {
 		snapshot, err := loadProxyBalance(ctx, exec, accountIDs, proxyIDs, true)
 		if err != nil {
 			return err
 		}
-		changes, err := decide(snapshot)
-		if err != nil || len(changes) == 0 {
+		plan, err := decide(snapshot)
+		if err != nil || len(plan.Changes) == 0 {
 			return err
 		}
-		return writeProxyBalance(ctx, exec, proxyIDs, changes)
+		return writeProxyBalance(ctx, exec, proxyIDs, plan)
 	})
 }
 
@@ -65,11 +66,12 @@ func (r *proxyRepository) withBalanceTx(ctx context.Context, readOnly bool, fn f
 }
 
 func loadProxyBalance(ctx context.Context, exec sqlExecutor, accountIDs, proxyIDs []int64, lock bool) (*appadmin.ProxyBalanceSnapshot, error) {
-	// 与全局自动分配使用同一锁顺序：先代理、再账号，各自按 ID 排序。
+	// 与全局自动分配使用同一锁顺序：先代理、再账号，母账号先于影子。
 	// 等待其它分配提交后，再独立统计主账号数，避免沿用等待前的旧负载。
 	// 健康轮询也会刷新 updated_at。只比较节点身份，避免大型代理池确认时不断过期。
 	proxyQuery := `
-		SELECT id, encode(sha256(convert_to(jsonb_build_array(name, protocol, host, port, username)::text, 'UTF8')), 'hex')
+		SELECT id, name, protocol, host, port,
+		       encode(sha256(convert_to(jsonb_build_array(COALESCE(username, ''), COALESCE(password, ''))::text, 'UTF8')), 'hex')
 		FROM proxies
 		WHERE id = ANY($1::bigint[]) AND deleted_at IS NULL AND status = $2
 		  AND (expires_at IS NULL OR expires_at > statement_timestamp())
@@ -85,18 +87,18 @@ func loadProxyBalance(ctx context.Context, exec sqlExecutor, accountIDs, proxyID
 	defer rows.Close()
 	snapshot := &appadmin.ProxyBalanceSnapshot{}
 	for rows.Next() {
-		var load domain.ProxyBalanceLoad
+		var target appadmin.ProxyBalanceTarget
 		var version string
-		if err := rows.Scan(&load.ProxyID, &version); err != nil {
+		if err := rows.Scan(&target.ID, &target.Name, &target.Protocol, &target.Host, &target.Port, &version); err != nil {
 			return nil, err
 		}
-		snapshot.Loads = append(snapshot.Loads, load)
+		snapshot.Targets = append(snapshot.Targets, target)
 		snapshot.ProxyVersions = append(snapshot.ProxyVersions, version)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if len(snapshot.Loads) != len(proxyIDs) {
+	if len(snapshot.Targets) != len(proxyIDs) {
 		return nil, appadmin.ErrProxyBalancePool
 	}
 	snapshot.Accounts, err = loadBalanceAccounts(ctx, exec, accountIDs, lock)
@@ -109,23 +111,38 @@ func loadProxyBalance(ctx context.Context, exec sqlExecutor, accountIDs, proxyID
 	if err := loadBalanceBindings(ctx, exec, accountIDs, snapshot.Accounts, lock); err != nil {
 		return nil, err
 	}
-	// 先等待账号和出口锁，再复查全局开关（首次启用时设置行原本可能不存在）。
+	if err := checkBalancePolicy(ctx, exec, lock); err != nil {
+		return nil, err
+	}
+	snapshot.Loads, err = readBalanceLoads(ctx, exec, proxyIDs)
+	if err != nil {
+		return nil, err
+	}
+	return snapshot, nil
+}
+
+// 先等待账号和出口锁，再复查全局开关（首次启用时设置行原本可能不存在）。
+func checkBalancePolicy(ctx context.Context, exec sqlExecutor, lock bool) error {
 	settingsQuery := `SELECT value FROM settings WHERE key = $1`
 	if lock {
 		settingsQuery += " FOR SHARE"
 	}
 	var raw string
-	err = scanSingleRow(ctx, exec, settingsQuery, []any{domain.SettingKeyProxyAutoAssignmentSettings}, &raw)
+	err := scanSingleRow(ctx, exec, settingsQuery, []any{domain.SettingKeyProxyAutoAssignmentSettings}, &raw)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
+		return err
 	}
 	settings, err := appsettings.ParseProxyAutoAssignmentSettings(raw)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if settings.Enabled {
-		return nil, appadmin.ErrProxyBalanceForced
+		return appadmin.ErrProxyBalanceForced
 	}
+	return nil
+}
+
+func readBalanceLoads(ctx context.Context, exec sqlExecutor, proxyIDs []int64) ([]domain.ProxyBalanceLoad, error) {
 	// 等待账号锁时有效期仍会流逝，不能只依据第一条语句的时间。
 	counts, err := exec.QueryContext(ctx, `
 		SELECT p.id, COUNT(a.id) FROM proxies p
@@ -136,25 +153,24 @@ func loadProxyBalance(ctx context.Context, exec sqlExecutor, accountIDs, proxyID
 		return nil, err
 	}
 	defer counts.Close()
-	var n int
+	loads := make([]domain.ProxyBalanceLoad, 0, len(proxyIDs))
 	for counts.Next() {
-		var id, count int64
-		if err := counts.Scan(&id, &count); err != nil {
+		var load domain.ProxyBalanceLoad
+		if err := counts.Scan(&load.ProxyID, &load.Before); err != nil {
 			return nil, err
 		}
-		if n >= len(snapshot.Loads) || snapshot.Loads[n].ProxyID != id {
+		if len(loads) >= len(proxyIDs) || proxyIDs[len(loads)] != load.ProxyID {
 			return nil, appadmin.ErrProxyBalancePool
 		}
-		snapshot.Loads[n].Before = count
-		n++
+		loads = append(loads, load)
 	}
 	if err := counts.Err(); err != nil {
 		return nil, err
 	}
-	if n != len(snapshot.Loads) {
+	if len(loads) != len(proxyIDs) {
 		return nil, appadmin.ErrProxyBalancePool
 	}
-	return snapshot, nil
+	return loads, nil
 }
 
 func loadBalanceAccounts(ctx context.Context, exec sqlExecutor, ids []int64, lock bool) ([]domain.ProxyBalanceAccount, error) {
@@ -163,8 +179,8 @@ func loadBalanceAccounts(ctx context.Context, exec sqlExecutor, ids []int64, loc
 		       egress_mode
 		FROM accounts WHERE deleted_at IS NULL AND (id = ANY($1::bigint[])`
 	if lock {
-		// 影子随母账号写入，统一排序加锁，但未勾选的影子不进入主账号规划。
-		query += ` OR parent_account_id = ANY($1::bigint[])) ORDER BY id FOR UPDATE`
+		// 与影子创建和更新一致。不能假定历史数据中母账号的 ID 总比影子小。
+		query += ` OR parent_account_id = ANY($1::bigint[])) ORDER BY (parent_account_id IS NOT NULL), id FOR UPDATE`
 	} else {
 		query += `) ORDER BY id`
 	}
@@ -186,6 +202,10 @@ func loadBalanceAccounts(ctx context.Context, exec sqlExecutor, ids []int64, loc
 			}
 		}
 		accounts = append(accounts, a)
+	}
+	if lock {
+		// 锁顺序与预览顺序不同，恢复 ID 顺序供绑定归并和版本校验使用。
+		slices.SortFunc(accounts, func(a, b domain.ProxyBalanceAccount) int { return cmp.Compare(a.ID, b.ID) })
 	}
 	return accounts, rows.Err()
 }
@@ -219,7 +239,8 @@ func loadBalanceBindings(ctx context.Context, exec sqlExecutor, ids []int64, acc
 	return rows.Err()
 }
 
-func writeProxyBalance(ctx context.Context, exec sqlExecutor, proxyIDs []int64, changes []domain.ProxyBalanceChange) error {
+func writeProxyBalance(ctx context.Context, exec sqlExecutor, proxyIDs []int64, plan domain.ProxyBalancePlan) error {
+	changes := plan.Changes
 	ids, proxies := make([]int64, len(changes)), make([]int64, len(changes))
 	for i, change := range changes {
 		ids[i], proxies[i] = change.AccountID, change.ProxyID
@@ -261,5 +282,25 @@ func writeProxyBalance(ctx context.Context, exec sqlExecutor, proxyIDs []int64, 
 	if parents != len(changes) {
 		return appadmin.ErrProxyBalanceStale
 	}
-	return enqueueProxyProbeAccountChanges(ctx, exec, changed)
+	if err := enqueueProxyAccountChanges(ctx, exec, changed); err != nil {
+		return err
+	}
+	// 不锁住整池未选账号。复核写入期间已提交的普通改绑、新建/删除及首次启用的全局策略；
+	// 在事件全部入库后、提交前核对，若与确认方案不同则连同调度事件整批回滚。
+	if err := checkBalancePolicy(ctx, exec, true); err != nil {
+		return err
+	}
+	actual, err := readBalanceLoads(ctx, exec, proxyIDs)
+	if err != nil {
+		return err
+	}
+	if len(actual) != len(plan.Loads) {
+		return appadmin.ErrProxyBalanceStale
+	}
+	for i, load := range actual {
+		if load.ProxyID != plan.Loads[i].ProxyID || load.Before != plan.Loads[i].After {
+			return appadmin.ErrProxyBalanceStale
+		}
+	}
+	return nil
 }

@@ -15,16 +15,22 @@ import {
 const accountLimit = 20000
 const proxyLimit = 2000
 type PoolState = 'loading' | 'ready' | 'forced' | 'loadFailed' | 'forbidden' | 'empty' | 'unavailable'
-type Notice = 'stale' | 'previewFailed' | 'applyFailed'
+type Notice = 'stale' | 'previewStale' | 'targetChanged' | 'previewFailed' | 'applyFailed' | 'applyInProgress' | 'applyRetryBackoff'
 
 function proxyOption(proxy: ProxyAssignmentOption) {
   const expiresAt = proxy.expires_at ? Date.parse(proxy.expires_at) : Infinity
   if (!Number.isSafeInteger(proxy.id) || proxy.id <= 0 || proxy.status !== 'active' || !(expiresAt > Date.now())) return []
   if (!['healthy', 'unknown'].includes(proxy.health_status)) return []
+  const host = proxy.host.includes(':') && !proxy.host.startsWith('[')
+    ? `[${proxy.host}]`
+    : proxy.host
   return [{
     id: proxy.id,
     name: proxy.name,
-    address: `${proxy.protocol}://${proxy.host}:${proxy.port}`,
+    protocol: proxy.protocol,
+    host: proxy.host,
+    port: proxy.port,
+    address: `${proxy.protocol}://${host}:${proxy.port}`,
     healthy: proxy.health_status === 'healthy',
     expiresAt
   }]
@@ -35,19 +41,51 @@ function permissionDenied(error: unknown) {
   return status === 401 || status === 403
 }
 
-function completePreview(plan: ProxyBalancePreview, input: ProxyBalanceInput) {
+function completePreview(
+  plan: ProxyBalancePreview,
+  input: ProxyBalanceInput
+) {
   const count = (n: number) => Number.isSafeInteger(n) && n >= 0
   const ids = new Set(input.proxy_ids)
-  return typeof plan?.plan_token === 'string' && !!plan.plan_token &&
+  if (!(typeof plan?.plan_token === 'string' && !!plan.plan_token &&
     [plan.changed, plan.unchanged, plan.skipped_bound, plan.skipped_shadows, plan.cleared_fallbacks, plan.overridden_egress].every(count) &&
     plan.changed + plan.unchanged + plan.skipped_bound + plan.skipped_shadows === new Set(input.account_ids).size &&
     plan.cleared_fallbacks <= plan.changed && plan.overridden_egress <= plan.changed &&
+    (input.mode === 'unbound' ? plan.unchanged === 0 : plan.skipped_bound === 0) &&
     (input.mode === 'rebalance' || (!plan.cleared_fallbacks && !plan.overridden_egress)) &&
     Array.isArray(plan.loads) && plan.loads.length === ids.size &&
-    plan.loads.every(row => count(row?.before) && count(row.after) && ids.delete(row.proxy_id))
+    plan.loads.every(row => count(row?.before) && count(row.after) && ids.delete(row.proxy_id)))) {
+    return false
+  }
+  if (!Array.isArray(plan.targets) || plan.targets.length !== input.proxy_ids.length) return false
+  const targetIds = new Set(input.proxy_ids)
+  if (!plan.targets.every(target => {
+    if (!Number.isSafeInteger(target?.id) || target.id <= 0 ||
+      typeof target.name !== 'string' || typeof target.protocol !== 'string' ||
+      typeof target.host !== 'string' || !Number.isSafeInteger(target.port) || target.port <= 0) {
+      return false
+    }
+    return targetIds.delete(target.id)
+  }) || targetIds.size !== 0) {
+    return false
+  }
+  let increase = 0
+  let decrease = 0
+  for (const row of plan.loads) {
+    if (row.after >= row.before) increase += row.after - row.before
+    else decrease += row.before - row.after
+  }
+  if (!Number.isSafeInteger(increase) || !Number.isSafeInteger(decrease)) return false
+  if (input.mode === 'unbound') {
+    return decrease === 0 && increase === plan.changed
+  }
+  return increase >= decrease && increase <= plan.changed && decrease <= plan.changed
 }
 
-export function useAccountProxyBalance(accountIds: Readonly<Ref<number[]>>, applied: (count: number) => void) {
+export function useAccountProxyBalance(
+  accountIds: Readonly<Ref<number[]>>,
+  applied: (count: number, submittedIds: number[]) => void
+) {
   const poolState = ref<PoolState>('loading')
   const proxies = shallowRef<ReturnType<typeof proxyOption>>([])
   const selected = ref(new Set<number>())
@@ -64,6 +102,7 @@ export function useAccountProxyBalance(accountIds: Readonly<Ref<number[]>>, appl
   const validAccounts = computed(() => accountIds.value.length > 0 && accountIds.value.length <= accountLimit)
   const validSelection = computed(() => validAccounts.value && selected.value.size > 0 && selected.value.size <= proxyLimit)
   let pending: AbortController | undefined
+  let poolLoading: Promise<void> | undefined
   let disposed = false
   let initialSelection = true
 
@@ -84,34 +123,49 @@ export function useAccountProxyBalance(accountIds: Readonly<Ref<number[]>>, appl
   })
 
   async function loadPool() {
+    if (poolLoading) return poolLoading
     poolState.value = 'loading'
     notice.value = undefined
-    try {
-      const [settings, list] = await Promise.all([getAutoAssignmentSettings(), getAssignmentOptions()])
-      if (disposed) return
-      if (settings?.enabled !== false) {
-        poolState.value = settings?.enabled === true ? 'forced' : 'loadFailed'
-        return
+    const run = (async () => {
+      try {
+        const [settings, list] = await Promise.all([getAutoAssignmentSettings(), getAssignmentOptions()])
+        if (disposed) return
+        if (settings?.enabled !== false) {
+          poolState.value = settings?.enabled === true ? 'forced' : 'loadFailed'
+          return
+        }
+        const options = list.flatMap(proxyOption).sort((a, b) => a.id - b.id)
+        // 代理失效后刷新只取原选择的交集，不把新代理偷偷加入目标范围。
+        selected.value = new Set(options.filter(p => initialSelection || selected.value.has(p.id)).map(p => p.id))
+        if (options.length) initialSelection = false
+        proxies.value = options
+        poolState.value = options.length ? 'ready' : 'empty'
+      } catch (error) {
+        if (!disposed) poolState.value = permissionDenied(error) ? 'forbidden' : 'loadFailed'
       }
-      const options = list.flatMap(proxyOption).sort((a, b) => a.id - b.id)
-      // 代理失效后刷新只取原选择的交集，不把新代理偷偷加入目标范围。
-      selected.value = new Set(options.filter(p => initialSelection || selected.value.has(p.id)).map(p => p.id))
-      if (options.length) initialSelection = false
-      proxies.value = options
-      poolState.value = options.length ? 'ready' : 'empty'
-    } catch (error) {
-      if (!disposed) poolState.value = permissionDenied(error) ? 'forbidden' : 'loadFailed'
+    })()
+    poolLoading = run
+    try {
+      await run
+    } finally {
+      if (poolLoading === run) poolLoading = undefined
     }
   }
   onMounted(loadPool)
 
-  function handleFailure(error: unknown, fallback: Notice) {
+  function handleFailure(error: unknown, fallback: Notice, phase: 'preview' | 'apply') {
     const code = extractApiErrorCode(error)
     if (permissionDenied(error)) poolState.value = 'forbidden'
     else if (code === 'PROXY_BALANCE_FORCED') poolState.value = 'forced'
     else if (code === 'PROXY_BALANCE_PROXY_UNAVAILABLE') poolState.value = 'unavailable'
-    else if (code === 'PROXY_BALANCE_STALE') notice.value = 'stale'
-    else {
+    else if (code === 'PROXY_BALANCE_STALE') notice.value = phase === 'preview' ? 'previewStale' : 'stale'
+    else if (code === 'IDEMPOTENCY_IN_PROGRESS') {
+      notice.value = 'applyInProgress'
+      return
+    } else if (code === 'IDEMPOTENCY_RETRY_BACKOFF') {
+      notice.value = 'applyRetryBackoff'
+      return
+    } else {
       // 网络超时时执行结果未知，保留同一份请求和幂等键供重试。
       notice.value = fallback
       return
@@ -141,10 +195,22 @@ export function useAccountProxyBalance(accountIds: Readonly<Ref<number[]>>, appl
         notice.value = 'previewFailed'
         return
       }
+      const current = new Map(proxies.value.map(proxy => [proxy.id, proxy]))
+      if (!plan.targets.every(target => {
+        const proxy = current.get(target.id)
+        return !!proxy &&
+          proxy.name === target.name &&
+          proxy.protocol === target.protocol &&
+          proxy.host === target.host &&
+          proxy.port === target.port
+      })) {
+        notice.value = 'targetChanged'
+        return
+      }
       const id = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(36).slice(2)}`
       snapshot.value = { input, plan, key: `account-proxy-balance-${id}` }
     } catch (error) {
-      if (!controller.signal.aborted) handleFailure(error, 'previewFailed')
+      if (!controller.signal.aborted) handleFailure(error, 'previewFailed', 'preview')
     } finally {
       if (pending === controller) {
         previewing.value = false
@@ -167,9 +233,9 @@ export function useAccountProxyBalance(accountIds: Readonly<Ref<number[]>>, appl
         return
       }
       snapshot.value = undefined
-      applied(result.changed)
+      applied(result.changed, current.input.account_ids)
     } catch (error) {
-      if (!disposed && current === snapshot.value) handleFailure(error, 'applyFailed')
+      if (!disposed && current === snapshot.value) handleFailure(error, 'applyFailed', 'apply')
     } finally {
       applying.value = false
     }

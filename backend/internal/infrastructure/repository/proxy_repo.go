@@ -25,7 +25,7 @@ type proxyRepository struct {
 	sql    sqlExecutor
 }
 
-const proxyProbeOutboxAccountChunkSize = 500
+const proxyOutboxAccountChunkSize = 500
 
 func NewProxyRepository(client *dbent.Client, sqlDB *sql.DB) ports.ProxyRepository {
 	return newProxyRepositoryWithSQL(client, sqlDB)
@@ -214,11 +214,11 @@ func updateProxyAndInvalidateProbeSnapshots(ctx context.Context, client *dbent.C
 	if currentIdentity == proxyProbeIdentityFromService(proxyIn) {
 		return updated, nil
 	}
-	accountIDs, err := invalidateProxyProbeSnapshots(ctx, client, proxyIn.ID)
+	accountIDs, err := invalidateProxySnapshotsAndListBoundAccounts(ctx, client, proxyIn.ID)
 	if err != nil {
 		return nil, err
 	}
-	if err := enqueueProxyProbeAccountChanges(ctx, client, accountIDs); err != nil {
+	if err := enqueueProxyAccountChanges(ctx, client, accountIDs); err != nil {
 		return nil, err
 	}
 	return updated, nil
@@ -248,25 +248,33 @@ func lockProxyProbeIdentity(ctx context.Context, client *dbent.Client, proxyID i
 	return identity, rows.Err()
 }
 
-func invalidateProxyProbeSnapshots(ctx context.Context, exec sqlExecutor, proxyID int64) ([]int64, error) {
+// 仅实际持有探测快照的账号需要改写 extra，但全部绑定账号的调度快照都内嵌了代理。
+// 编辑源代理和向另一代理均分时，两边不会锁同一条代理记录，必须按同一顺序锁账号。
+func invalidateProxySnapshotsAndListBoundAccounts(ctx context.Context, exec sqlExecutor, proxyID int64) ([]int64, error) {
 	rows, err := exec.QueryContext(ctx, `
-		UPDATE accounts
-		SET extra = COALESCE(extra, '{}'::jsonb)
-				- 'upstream_billing_probe'
-				- 'ollama_cloud_usage_snapshot',
-			updated_at = NOW()
-		WHERE proxy_id = $1
-			AND type = 'apikey'
-			AND (
-				(platform IN ('openai', 'anthropic', 'gemini', 'antigravity', 'grok')
-					AND extra ? 'upstream_billing_probe'
-					AND extra -> 'upstream_billing_probe' <> 'null'::jsonb)
-				OR (platform IN (`+ollamaCloudUsagePlatformsSQL+`)
-					AND extra ? 'ollama_cloud_usage_snapshot'
-					AND extra -> 'ollama_cloud_usage_snapshot' <> 'null'::jsonb)
-			)
-			AND deleted_at IS NULL
-		RETURNING id
+		WITH locked_snapshots AS MATERIALIZED (
+			SELECT id FROM accounts
+			WHERE proxy_id = $1
+				AND type = 'apikey'
+				AND (
+					(platform IN ('openai', 'anthropic', 'gemini', 'antigravity', 'grok')
+						AND extra ? 'upstream_billing_probe'
+						AND extra -> 'upstream_billing_probe' <> 'null'::jsonb)
+					OR (platform IN (`+ollamaCloudUsagePlatformsSQL+`)
+						AND extra ? 'ollama_cloud_usage_snapshot'
+						AND extra -> 'ollama_cloud_usage_snapshot' <> 'null'::jsonb)
+				)
+				AND deleted_at IS NULL
+			ORDER BY (parent_account_id IS NOT NULL), id
+			FOR NO KEY UPDATE
+		), invalidated AS (
+			UPDATE accounts AS a
+			SET extra = a.extra - 'upstream_billing_probe' - 'ollama_cloud_usage_snapshot',
+				updated_at = NOW()
+			FROM locked_snapshots AS s
+			WHERE a.id = s.id
+		)
+		SELECT id FROM accounts WHERE proxy_id = $1 AND deleted_at IS NULL
 	`, proxyID)
 	if err != nil {
 		return nil, err
@@ -286,15 +294,19 @@ func invalidateProxyProbeSnapshots(ctx context.Context, exec sqlExecutor, proxyI
 	return accountIDs, nil
 }
 
-func enqueueProxyProbeAccountChanges(ctx context.Context, exec sqlExecutor, accountIDs []int64) error {
+// 调用方必须传入绑定变更所在的事务，确保全部分片和绑定一起提交。
+func enqueueProxyAccountChanges(ctx context.Context, tx sqlExecutor, accountIDs []int64) error {
+	if len(accountIDs) == 0 {
+		return nil
+	}
 	accountIDs = sortedUniqueAccountIDs(accountIDs)
-	for start := 0; start < len(accountIDs); start += proxyProbeOutboxAccountChunkSize {
-		end := start + proxyProbeOutboxAccountChunkSize
-		if end > len(accountIDs) {
-			end = len(accountIDs)
-		}
+	if err := protectSchedulerOutboxBatch(ctx, tx); err != nil {
+		return err
+	}
+	for start := 0; start < len(accountIDs); start += proxyOutboxAccountChunkSize {
+		end := min(start+proxyOutboxAccountChunkSize, len(accountIDs))
 		payload := map[string]any{"account_ids": accountIDs[start:end]}
-		if err := enqueueSchedulerOutbox(ctx, exec, domain.SchedulerOutboxEventAccountBulkChanged, nil, nil, payload); err != nil {
+		if err := enqueueSchedulerOutbox(ctx, tx, domain.SchedulerOutboxEventAccountBulkChanged, nil, nil, payload); err != nil {
 			return err
 		}
 	}
@@ -786,39 +798,32 @@ func (r *proxyRepository) sweepOneExpiredProxyOnExec(ctx context.Context, exec s
 		return nil, nil
 	}
 	if !change {
-		accountIDs, err := invalidateProxyProbeSnapshots(ctx, exec, proxyID)
+		accountIDs, err := invalidateProxySnapshotsAndListBoundAccounts(ctx, exec, proxyID)
 		if err != nil {
 			return nil, err
 		}
-		if err := enqueueProxyProbeAccountChanges(ctx, exec, accountIDs); err != nil {
+		if err := enqueueProxyAccountChanges(ctx, exec, accountIDs); err != nil {
 			return nil, err
 		}
 		return nil, nil
 	}
-	var rows *sql.Rows
-	if target == nil {
-		rows, err = exec.QueryContext(ctx, `
-			UPDATE accounts SET proxy_id=NULL, proxy_fallback_origin_id=COALESCE(proxy_fallback_origin_id,$1),
-				extra=CASE
-					WHEN platform IN ('openai', 'anthropic', 'gemini', 'antigravity', 'grok') AND type='apikey' AND extra ? 'upstream_billing_probe'
-					THEN extra - 'upstream_billing_probe'
-					ELSE extra
-				END,
-				updated_at=NOW()
-			WHERE proxy_id=$1 AND deleted_at IS NULL
-			RETURNING id`, proxyID)
-	} else {
-		rows, err = exec.QueryContext(ctx, `
-			UPDATE accounts SET proxy_id=$2, proxy_fallback_origin_id=COALESCE(proxy_fallback_origin_id,$1),
-				extra=CASE
-					WHEN platform IN ('openai', 'anthropic', 'gemini', 'antigravity', 'grok') AND type='apikey' AND extra ? 'upstream_billing_probe'
-					THEN extra - 'upstream_billing_probe'
-					ELSE extra
-				END,
-				updated_at=NOW()
-			WHERE proxy_id=$1 AND deleted_at IS NULL
-			RETURNING id`, proxyID, *target)
-	}
+	// 直连回退和备份改投共用同一锁序，避免与母账号改绑和影子继承交叉等待。
+	rows, err := exec.QueryContext(ctx, `
+		WITH locked_targets AS MATERIALIZED (
+			SELECT id FROM accounts WHERE proxy_id=$1 AND deleted_at IS NULL
+			ORDER BY (parent_account_id IS NOT NULL), id
+			FOR NO KEY UPDATE
+		)
+		UPDATE accounts AS a SET proxy_id=$2::bigint, proxy_fallback_origin_id=COALESCE(proxy_fallback_origin_id,$1),
+			extra=CASE
+				WHEN platform IN ('openai', 'anthropic', 'gemini', 'antigravity', 'grok') AND type='apikey' AND extra ? 'upstream_billing_probe'
+				THEN extra - 'upstream_billing_probe'
+				ELSE extra
+			END,
+			updated_at=NOW()
+		FROM locked_targets AS target
+		WHERE a.id=target.id
+		RETURNING a.id`, proxyID, target)
 	if err != nil {
 		return nil, err
 	}

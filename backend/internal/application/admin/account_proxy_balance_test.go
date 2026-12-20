@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -22,13 +23,13 @@ func (s *balanceStoreStub) ReadProxyBalance(_ context.Context, _, _ []int64) (*P
 	return &s.snapshot, nil
 }
 
-func (s *balanceStoreStub) ApplyProxyBalance(_ context.Context, _, _ []int64, decide func(*ProxyBalanceSnapshot) ([]domain.ProxyBalanceChange, error)) error {
-	changes, err := decide(&s.snapshot)
+func (s *balanceStoreStub) ApplyProxyBalance(_ context.Context, _, _ []int64, decide ProxyBalanceDecision) error {
+	plan, err := decide(&s.snapshot)
 	if err != nil {
 		return err
 	}
 	if s.commit == nil {
-		s.writes = changes
+		s.writes = plan.Changes
 	}
 	return s.commit
 }
@@ -40,13 +41,17 @@ func newBalanceTestInput() (*balanceStoreStub, ProxyBalanceInput) {
 			{ProxyID: 10, Before: 1},
 			{ProxyID: 20, Before: 0},
 		},
+		Targets: []ProxyBalanceTarget{
+			{ID: 10, Name: "first", Protocol: "http", Host: "127.0.0.1", Port: 8000},
+			{ID: 20, Name: "second", Protocol: "http", Host: "127.0.0.1", Port: 8001},
+		},
 		ProxyVersions: []string{"route-a", "route-b"},
 	}}, ProxyBalanceInput{AccountIDs: []int64{3, 1, 2, 2}, ProxyIDs: []int64{20, 10}, Mode: "unbound"}
 }
 
 func TestAccountProxyBalanceOnlyWritesAConfirmedPlan(t *testing.T) {
 	store, in := newBalanceTestInput()
-	svc := NewAccountProxyBalanceService(store)
+	svc := NewAccountProxyBalanceService(store, nil)
 	p, err := svc.Preview(t.Context(), in)
 	require.NoError(t, err)
 	require.Len(t, p.PlanToken, 64)
@@ -70,6 +75,22 @@ func TestAccountProxyBalanceOnlyWritesAConfirmedPlan(t *testing.T) {
 	require.Equal(t, 1, store.reads)
 }
 
+func TestAccountProxyBalancePreviewKeyIsSharedOnlyWithinDeployment(t *testing.T) {
+	store, in := newBalanceTestInput()
+	cfg := &config.Config{}
+	cfg.JWT.Secret = "test-deployment-a"
+	preview, err := NewAccountProxyBalanceService(store, cfg).Preview(t.Context(), in)
+	require.NoError(t, err)
+	other := &config.Config{}
+	other.JWT.Secret = "test-deployment-b"
+	_, err = NewAccountProxyBalanceService(store, other).Apply(t.Context(), in, preview.PlanToken)
+	require.ErrorIs(t, err, ErrProxyBalanceStale)
+	require.Empty(t, store.writes)
+	changed, err := NewAccountProxyBalanceService(store, cfg).Apply(t.Context(), in, preview.PlanToken)
+	require.NoError(t, err)
+	require.Equal(t, 1, changed)
+}
+
 func TestAccountProxyBalanceRejectsStaleSelectionAndProxyChanges(t *testing.T) {
 	for name, change := range map[string]func(*ProxyBalanceSnapshot, *ProxyBalanceInput){
 		"mode":     func(_ *ProxyBalanceSnapshot, in *ProxyBalanceInput) { in.Mode = "rebalance" },
@@ -79,10 +100,11 @@ func TestAccountProxyBalanceRejectsStaleSelectionAndProxyChanges(t *testing.T) {
 		"load":     func(s *ProxyBalanceSnapshot, _ *ProxyBalanceInput) { s.Loads[0].Before++ },
 		"fallback": func(s *ProxyBalanceSnapshot, _ *ProxyBalanceInput) { s.Accounts[0].FallbackOriginID = 9 },
 		"missing":  func(s *ProxyBalanceSnapshot, _ *ProxyBalanceInput) { s.Accounts = s.Accounts[:2] },
+		"wrong-id": func(s *ProxyBalanceSnapshot, _ *ProxyBalanceInput) { s.Accounts[2].ID = 4 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			store, in := newBalanceTestInput()
-			svc := NewAccountProxyBalanceService(store)
+			svc := NewAccountProxyBalanceService(store, nil)
 			p, err := svc.Preview(t.Context(), in)
 			require.NoError(t, err)
 			change(&store.snapshot, &in)
@@ -94,9 +116,32 @@ func TestAccountProxyBalanceRejectsStaleSelectionAndProxyChanges(t *testing.T) {
 	}
 }
 
+func TestAccountProxyBalanceRequiresMatchingTargetsAndVersions(t *testing.T) {
+	for name, change := range map[string]func(*ProxyBalanceSnapshot){
+		"missing-targets": func(s *ProxyBalanceSnapshot) { s.Targets = nil },
+		"wrong-target":    func(s *ProxyBalanceSnapshot) { s.Targets[1].ID = 10 },
+		"wrong-load":      func(s *ProxyBalanceSnapshot) { s.Loads[1].ProxyID = 30 },
+		"missing-version": func(s *ProxyBalanceSnapshot) { s.ProxyVersions = nil },
+		"empty-version":   func(s *ProxyBalanceSnapshot) { s.ProxyVersions[0] = "" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			store, in := newBalanceTestInput()
+			svc := NewAccountProxyBalanceService(store, nil)
+			preview, err := svc.Preview(t.Context(), in)
+			require.NoError(t, err)
+			change(&store.snapshot)
+			_, err = svc.Preview(t.Context(), in)
+			require.ErrorIs(t, err, ErrProxyBalancePool)
+			_, err = svc.Apply(t.Context(), in, preview.PlanToken)
+			require.ErrorIs(t, err, ErrProxyBalancePool)
+			require.Empty(t, store.writes)
+		})
+	}
+}
+
 func TestAccountProxyBalanceValidatesBeforeQuery(t *testing.T) {
 	store, in := newBalanceTestInput()
-	svc := NewAccountProxyBalanceService(store)
+	svc := NewAccountProxyBalanceService(store, nil)
 	for _, bad := range []ProxyBalanceInput{
 		{nil, in.ProxyIDs, in.Mode},
 		{in.AccountIDs, []int64{0}, in.Mode},

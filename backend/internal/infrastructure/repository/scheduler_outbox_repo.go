@@ -24,6 +24,16 @@ type schedulerOutboxCleanupLease struct {
 
 const schedulerOutboxDefaultCleanSize = 5000
 
+// PG 序列按插入而非提交排序。需要保护的批次在分配首个事件 ID 前取共享锁，
+// 直到提交；读者取独占锁后再获取新的语句快照，避免越过尚未提交的低 ID。
+// 只覆盖显式参与的批次，不把普通事件写入或 Redis 刷新串行化。
+const schedulerOutboxBatchGateID int64 = 73622804170502
+
+func protectSchedulerOutboxBatch(ctx context.Context, tx sqlExecutor) error {
+	_, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, schedulerOutboxBatchGateID)
+	return err
+}
+
 func NewSchedulerOutboxRepository(db *sql.DB) ports.SchedulerOutboxRepository {
 	return &schedulerOutboxRepository{db: db}
 }
@@ -32,7 +42,20 @@ func (r *schedulerOutboxRepository) ListAfterAndReleaseDedup(ctx context.Context
 	if limit <= 0 {
 		limit = 100
 	}
-	rows, err := r.db.QueryContext(ctx, `
+	tx, err := r.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	// 不能把锁放入下面的 CTE：该语句的快照会早于锁的获取。批次未提交就留到下一轮。
+	var ready bool
+	if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock($1)`, schedulerOutboxBatchGateID).Scan(&ready); err != nil {
+		return nil, err
+	}
+	if !ready {
+		return nil, nil
+	}
+	rows, err := tx.QueryContext(ctx, `
 		WITH selected AS MATERIALIZED (
 			SELECT id, event_type, account_id, group_id, payload, created_at
 			FROM scheduler_outbox
@@ -91,6 +114,9 @@ func (r *schedulerOutboxRepository) ListAfterAndReleaseDedup(ctx context.Context
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
 	return events, nil
 }
 
@@ -127,10 +153,7 @@ func (r *schedulerOutboxRepository) DeleteConsumedUpTo(ctx context.Context, wate
 	if limit <= 0 {
 		limit = schedulerOutboxDefaultCleanSize
 	}
-	// created_at < NOW() - INTERVAL '10 seconds' 防御 PG 序列号在事务内提前分配但
-	// 提交延迟的竞争：若某 Tx 在 watermark 推进前持有 id=N（未提交），watermark
-	// 跨过 N 后该 Tx 才提交，此时 row N 已经"低于 watermark"但从未被 poll；10s
-	// 宽限期让此类慢事务有机会提交后被消费，再被 cleanup 删除。
+	// 10 秒宽限只延迟清理，不能找回已被水位越过的事件。批次提交顺序由读写锁保护。
 	result, err := r.db.ExecContext(ctx, `
 		WITH doomed AS (
 			SELECT id

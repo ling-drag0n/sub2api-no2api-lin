@@ -154,7 +154,7 @@ func TestSimpleModeGroupIsolationReadsExistingRedisBuckets(t *testing.T) {
 
 			cfg := &config.Config{RunMode: config.RunModeSimple}
 			shared := service.NewSchedulerSnapshotService(cache, nil, nil, nil, cfg)
-			isolatedConfig := *cfg
+			isolatedConfig := config.Config{RunMode: config.RunModeSimple}
 			isolatedConfig.SimpleMode.GroupIsolation = true
 			isolated := service.NewSchedulerSnapshotService(cache, nil, nil, nil, &isolatedConfig)
 			for _, instance := range []*service.SchedulerSnapshotService{shared, isolated, shared} {

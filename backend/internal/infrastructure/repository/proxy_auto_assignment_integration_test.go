@@ -113,17 +113,27 @@ func TestProxyAutoAssignmentRebalancesParentsAndKeepsShadowsTogether(t *testing.
 	}
 }
 
+func (f *proxyAutoAssignmentIntegrationFixture) bulkEventCount(t *testing.T) int {
+	t.Helper()
+	var count int
+	require.NoError(t, scanSingleRow(f.ctx, f.tx, `SELECT COUNT(*) FROM scheduler_outbox WHERE event_type = $1`,
+		[]any{service.SchedulerOutboxEventAccountBulkChanged}, &count))
+	return count
+}
+
 func TestProxyHealthThresholdDeactivatesAndMigrates(t *testing.T) {
 	f := newProxyAutoAssignmentIntegrationFixture(t)
 	failedProxyID := f.createProxy(t, "failed")
 	healthyProxyID := f.createProxy(t, "healthy")
-	for i := 0; i < 4; i++ {
-		proxyID := failedProxyID
-		if i == 3 {
-			proxyID = healthyProxyID
-		}
-		f.createParentAccount(t, "health-parent-"+time.Now().Add(time.Duration(i)*time.Nanosecond).Format("150405.000000000"), &proxyID)
+	failedAccountIDs := []int64{
+		f.createParentAccount(t, "health-parent-a", &failedProxyID),
+		f.createParentAccount(t, "health-parent-b", &failedProxyID),
+		f.createParentAccount(t, "health-parent-c", &failedProxyID),
 	}
+	f.createParentAccount(t, "health-unrelated", &healthyProxyID)
+	shadowID := f.createShadow(t, failedAccountIDs[0], &failedProxyID)
+	affected := append(failedAccountIDs, shadowID)
+	before := f.bulkEventCount(t)
 
 	deactivated, err := f.repo.RecordProxyHealthCheck(f.ctx, failedProxyID, time.Now(), false, "probe_failed", 2)
 	require.NoError(t, err)
@@ -133,6 +143,7 @@ func TestProxyHealthThresholdDeactivatesAndMigrates(t *testing.T) {
 	require.Equal(t, service.ProxyHealthDegraded, first.HealthStatus)
 	require.Equal(t, 1, first.HealthConsecutiveFailures)
 	require.Equal(t, service.StatusActive, first.Status)
+	require.Equal(t, before, f.bulkEventCount(t))
 
 	deactivated, err = f.repo.RecordProxyHealthCheck(f.ctx, failedProxyID, time.Now(), false, "probe_failed", 2)
 	require.NoError(t, err)
@@ -141,27 +152,36 @@ func TestProxyHealthThresholdDeactivatesAndMigrates(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, service.ProxyHealthUnhealthy, second.HealthStatus)
 	require.Equal(t, service.ProxyStatusInactive, second.Status)
+	require.Equal(t, before+1, f.bulkEventCount(t))
+	require.Equal(t, affected, latestBulkAccountOutboxPayload(t, f.ctx, f.tx))
 
 	changed, err := f.repo.RebalanceActiveProxyAccounts(f.ctx, time.Now())
 	require.NoError(t, err)
-	require.EqualValues(t, 3, changed)
+	require.EqualValues(t, len(affected), changed)
+	require.Equal(t, before+2, f.bulkEventCount(t))
+	require.Equal(t, affected, latestBulkAccountOutboxPayload(t, f.ctx, f.tx))
 	var failedAssignments, healthyAssignments int64
 	require.NoError(t, scanSingleRow(f.ctx, f.tx, `SELECT COUNT(*) FROM accounts WHERE proxy_id = $1`, []any{failedProxyID}, &failedAssignments))
 	require.NoError(t, scanSingleRow(f.ctx, f.tx, `SELECT COUNT(*) FROM accounts WHERE proxy_id = $1`, []any{healthyProxyID}, &healthyAssignments))
 	require.Zero(t, failedAssignments)
-	require.EqualValues(t, 4, healthyAssignments)
+	require.EqualValues(t, 5, healthyAssignments)
 }
 
 func TestProxyHealthSuccessResetsFailureState(t *testing.T) {
 	f := newProxyAutoAssignmentIntegrationFixture(t)
 	proxyID := f.createProxy(t, "recovering")
+	f.createParentAccount(t, "health-recovering-account", &proxyID)
+	before := f.bulkEventCount(t)
+
 	deactivated, err := f.repo.RecordProxyHealthCheck(f.ctx, proxyID, time.Now(), false, "probe_failed", 3)
 	require.NoError(t, err)
 	require.False(t, deactivated)
+	require.Equal(t, before, f.bulkEventCount(t))
 
 	deactivated, err = f.repo.RecordProxyHealthCheck(f.ctx, proxyID, time.Now(), true, "", 3)
 	require.NoError(t, err)
 	require.False(t, deactivated)
+	require.Equal(t, before, f.bulkEventCount(t))
 	proxy, err := f.repo.GetByID(f.ctx, proxyID)
 	require.NoError(t, err)
 	require.Equal(t, service.ProxyHealthHealthy, proxy.HealthStatus)

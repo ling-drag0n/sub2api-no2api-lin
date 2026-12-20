@@ -914,8 +914,8 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 		if settings.Enabled {
 			if account.ProxyID != nil {
-				currentProxyID := *account.ProxyID
-				input.ProxyID = &currentProxyID
+				// 强制分配由系统维护，不能把取号后刚重排的代理写回旧值。
+				input.ProxyID = nil
 			} else {
 				proxyID, _, assignmentErr := s.forcedProxyAssignment(ctx)
 				if assignmentErr != nil {
@@ -1282,6 +1282,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			RateSyncEnabled:  requestedRateSyncEnabledUpdate,
 			GroupSyncEnabled: requestedGroupSyncEnabledUpdate,
 			RateMultiplier:   input.RateMultiplier,
+			ProxyID:          input.ProxyID,
 		}); err != nil {
 			return nil, err
 		}

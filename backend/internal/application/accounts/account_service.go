@@ -328,10 +328,6 @@ func (s *AccountService) Update(ctx context.Context, id int64, req UpdateAccount
 		account.Extra = extra
 	}
 
-	if req.ProxyID != nil {
-		account.ProxyID = req.ProxyID
-	}
-
 	if req.Concurrency != nil {
 		account.Concurrency = *req.Concurrency
 	}
@@ -358,7 +354,7 @@ func (s *AccountService) Update(ctx context.Context, id int64, req UpdateAccount
 	}
 
 	// 执行更新
-	if err := s.accountRepo.Update(ctx, account); err != nil {
+	if err := UpdateAccountWithProxyIntent(ctx, s.accountRepo, account, req.ProxyID); err != nil {
 		return nil, fmt.Errorf("update account: %w", err)
 	}
 
@@ -455,7 +451,7 @@ func (s *AccountService) UpdateStatus(ctx context.Context, id int64, status stri
 	account.Status = status
 	account.ErrorMessage = errorMessage
 
-	if err := s.accountRepo.Update(ctx, account); err != nil {
+	if err := UpdateAccountWithProxyIntent(ctx, s.accountRepo, account, nil); err != nil {
 		return fmt.Errorf("update account: %w", err)
 	}
 

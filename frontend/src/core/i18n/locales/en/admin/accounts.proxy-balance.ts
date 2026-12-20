@@ -1,6 +1,6 @@
 export default {
   title: 'Balance proxies',
-  applied: 'Updated proxies for {count} primary accounts',
+  applied: 'Updated proxies for {count} primary accounts. The scheduler will sync in the background.',
   scope: 'Assignment scope · {count} accounts selected',
   unbound: 'Unassigned only',
   rebalance: 'Rebalance selected accounts',
@@ -34,6 +34,10 @@ export default {
   empty: 'No eligible proxies. Check status, expiration and health in Proxies.',
   unavailable: 'A selected proxy is no longer available. Refresh and preview again.',
   stale: 'Assignments or proxy loads have changed. Preview again before confirming.',
+  previewStale: 'An account no longer exists or changed state. Close this dialog, refresh the account list, and select accounts again.',
+  targetChanged: 'Proxy details changed. Refresh the list and preview again.',
   previewFailed: 'Could not preview assignments. Please try again.',
-  applyFailed: 'The result is not confirmed. Retry or go back to preview again.'
+  applyFailed: 'The result is not confirmed. Retry or go back to preview again.',
+  applyInProgress: 'The assignment is still running. Retry with the same button later.',
+  applyRetryBackoff: 'The previous assignment is backing off. Retry with the same button later.'
 }

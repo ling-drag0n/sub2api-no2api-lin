@@ -36,7 +36,7 @@ type openAIWSHandshakeCompatibilityKey struct {
 	fingerprintKey   string
 	turnStateHash    [sha256.Size]byte
 	tlsProfileKey    string
-	egressRouteKey   string
+	egressRouteKey   [sha256.Size]byte
 	// reportedIdentity is the header-override variable part of the handshake;
 	// requests reporting different identities must not share a connection.
 	reportedIdentity string
@@ -56,8 +56,9 @@ func OpenAIWSAcquireCompatibility(req OpenAIWSAcquireRequest) openAIWSHandshakeC
 	compatibility.reportedIdentity = req.Account.HeaderOverrideReportedIdentity(req.Headers)
 	compatibility.tlsProfileKey = tlsfingerprint.FingerprintKey(req.TLSProfile)
 	route := openAIWSAcquireRoute(req)
-	if route.Mode == platformegress.ModeIPv6Pool {
-		compatibility.egressRouteKey = route.CacheKey()
+	if route.Mode == platformegress.ModeIPv6Pool || route.Mode == platformegress.ModeExternalProxy {
+		// 出口在拨号时已经固定。改绑或轮换凭据后不能复用旧连接，兼容键也不保留明文代理凭据。
+		compatibility.egressRouteKey = sha256.Sum256([]byte(route.CacheKey()))
 	}
 	return compatibility
 }

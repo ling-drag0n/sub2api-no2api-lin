@@ -341,7 +341,7 @@ describe('admin AccountsView bulk edit scope', () => {
     expect(wrapper.get('[data-test="upstream-billing-cell"]').attributes('data-global-enabled')).toBe('false')
   })
 
-  it('copies cross-page emails and opens proxy balancing for the same selection, clearing only after apply', async () => {
+  it.each([false, true])('copies cross-page emails and clears only the submitted selection (selection changed: %s)', async (changedDuringApply) => {
     const row = (id: number) => ({
       id, name: `account-${id}`, platform: 'openai', type: 'oauth', status: 'active', schedulable: true
     })
@@ -363,7 +363,7 @@ describe('admin AccountsView bulk edit scope', () => {
           emits: ['applied', 'close'],
           template: `<div data-test="proxy-dialog">{{ accountIds.join(',') }}
             <button data-test="cancel-balance" @click="$emit('close')" />
-            <button data-test="apply-balance" @click="$emit('applied', 1)" />
+            <button data-test="apply-balance" @click="$emit('applied', 1, [8, 3])" />
           </div>`
         },
         Icon: true
@@ -384,11 +384,12 @@ describe('admin AccountsView bulk edit scope', () => {
       await wrapper.get('[data-test="cancel-balance"]').trigger('click')
       expect(wrapper.find('[data-test="proxy-dialog"]').exists()).toBe(false)
       await wrapper.get('[data-test="bulk-action-proxy-balance"]').trigger('click')
+      if (changedDuringApply) await wrapper.get('[data-test="select-row"] input').trigger('change')
       await wrapper.get('[data-test="apply-balance"]').trigger('click')
       await flushPromises()
       expect(wrapper.find('[data-test="proxy-dialog"]').exists()).toBe(false)
-      expect(wrapper.getComponent({ name: 'AccountBulkActionsBar' }).props('selectedIds')).toEqual([])
-      await vi.waitFor(() => expect(wrapper.find('[data-test="account-bulk-actions-dock"]').exists()).toBe(false))
+      expect(wrapper.getComponent({ name: 'AccountBulkActionsBar' }).props('selectedIds')).toEqual(changedDuringApply ? [8] : [])
+      await vi.waitFor(() => expect(wrapper.find('[data-test="account-bulk-actions-dock"]').exists()).toBe(changedDuringApply))
       expect(listAccounts).toHaveBeenCalledTimes(3)
       expect(listAccounts.mock.calls[2][0]).toBe(2)
     } finally {

@@ -148,10 +148,14 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
     options.showProxyBalance.value = true
   }
 
-  const handleProxyBalanceApplied = (changed: number) => {
+  const handleProxyBalanceApplied = (changed: number, submittedIds: number[]) => {
     options.showProxyBalance.value = false
     options.invalidateUpstreamQuotaState()
-    clearSelection()
+    // 只消费提交时的勾选。较慢的分配响应不能清空用户之后选择的另一批账号。
+    const selected = options.selectedSet.value
+    if (!selectingAllResults.value && submittedIds.length === selected.size && submittedIds.every(id => selected.has(id))) {
+      clearSelection()
+    }
     options.showSuccess(t('admin.accounts.proxyBalance.applied', { count: changed }))
     void options.loadAccounts()
   }

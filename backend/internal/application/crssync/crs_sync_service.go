@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	appaccounts "github.com/DR-lin-eng/sub2api-no2api/internal/application/accounts"
 	appadmin "github.com/DR-lin-eng/sub2api-no2api/internal/application/admin"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
@@ -440,15 +441,12 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Platform = domain.PlatformAnthropic
 		existing.Type = targetType
 		existing.Credentials = credentials
-		if proxyID != nil {
-			existing.ProxyID = proxyID
-		}
 		existing.Concurrency = concurrency
 		existing.Priority = priority
 		existing.Status = status
 		existing.Schedulable = src.Schedulable
 
-		if err := s.accountRepo.Update(ctx, existing); err != nil {
+		if err := appaccounts.UpdateAccountWithProxyIntent(ctx, s.accountRepo, existing, proxyID); err != nil {
 			item.Action = "failed"
 			item.Error = "update failed: " + err.Error()
 			result.Failed++
@@ -569,15 +567,12 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Platform = domain.PlatformAnthropic
 		existing.Type = domain.AccountTypeAPIKey
 		existing.Credentials = credentials
-		if proxyID != nil {
-			existing.ProxyID = proxyID
-		}
 		existing.Concurrency = concurrency
 		existing.Priority = priority
 		existing.Status = status
 		existing.Schedulable = src.Schedulable
 
-		if err := s.accountRepo.Update(ctx, existing); err != nil {
+		if err := appaccounts.UpdateAccountWithProxyIntent(ctx, s.accountRepo, existing, proxyID); err != nil {
 			item.Action = "failed"
 			item.Error = "update failed: " + err.Error()
 			result.Failed++
@@ -719,15 +714,12 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Platform = domain.PlatformOpenAI
 		existing.Type = domain.AccountTypeOAuth
 		existing.Credentials = credentials
-		if proxyID != nil {
-			existing.ProxyID = proxyID
-		}
 		existing.Concurrency = concurrency
 		existing.Priority = priority
 		existing.Status = status
 		existing.Schedulable = src.Schedulable
 
-		if err := s.accountRepo.Update(ctx, existing); err != nil {
+		if err := appaccounts.UpdateAccountWithProxyIntent(ctx, s.accountRepo, existing, proxyID); err != nil {
 			item.Action = "failed"
 			item.Error = "update failed: " + err.Error()
 			result.Failed++
@@ -881,15 +873,12 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Platform = domain.PlatformOpenAI
 		existing.Type = domain.AccountTypeAPIKey
 		existing.Credentials = credentials
-		if proxyID != nil {
-			existing.ProxyID = proxyID
-		}
 		existing.Concurrency = concurrency
 		existing.Priority = priority
 		existing.Status = status
 		existing.Schedulable = src.Schedulable
 
-		if err := s.accountRepo.Update(ctx, existing); err != nil {
+		if err := appaccounts.UpdateAccountWithProxyIntent(ctx, s.accountRepo, existing, proxyID); err != nil {
 			item.Action = "failed"
 			item.Error = "update failed: " + err.Error()
 			result.Failed++
@@ -1013,15 +1002,12 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Platform = domain.PlatformGemini
 		existing.Type = domain.AccountTypeOAuth
 		existing.Credentials = credentials
-		if proxyID != nil {
-			existing.ProxyID = proxyID
-		}
 		existing.Concurrency = 3
 		existing.Priority = clampPriority(src.Priority)
 		existing.Status = mapCRSStatus(src.IsActive, src.Status)
 		existing.Schedulable = src.Schedulable
 
-		if err := s.accountRepo.Update(ctx, existing); err != nil {
+		if err := appaccounts.UpdateAccountWithProxyIntent(ctx, s.accountRepo, existing, proxyID); err != nil {
 			item.Action = "failed"
 			item.Error = "update failed: " + err.Error()
 			result.Failed++
@@ -1140,15 +1126,12 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		existing.Platform = domain.PlatformGemini
 		existing.Type = domain.AccountTypeAPIKey
 		existing.Credentials = credentials
-		if proxyID != nil {
-			existing.ProxyID = proxyID
-		}
 		existing.Concurrency = 3
 		existing.Priority = clampPriority(src.Priority)
 		existing.Status = mapCRSStatus(src.IsActive, src.Status)
 		existing.Schedulable = src.Schedulable
 
-		if err := s.accountRepo.Update(ctx, existing); err != nil {
+		if err := appaccounts.UpdateAccountWithProxyIntent(ctx, s.accountRepo, existing, proxyID); err != nil {
 			item.Action = "failed"
 			item.Error = "update failed: " + err.Error()
 			result.Failed++

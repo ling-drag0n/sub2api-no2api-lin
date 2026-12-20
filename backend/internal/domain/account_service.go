@@ -33,4 +33,5 @@ var (
 type AccountBillingSettingsUpdate struct {
 	ProbeEnabled, RateSyncEnabled, GroupSyncEnabled *bool
 	RateMultiplier                                  *float64
+	ProxyID                                         *int64 // nil 保留锁定行的出口，0 清除，正数替换。
 }

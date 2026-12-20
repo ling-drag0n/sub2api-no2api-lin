@@ -16,6 +16,18 @@ import (
 	entsql "entgo.io/ent/dialect/sql"
 )
 
+func expectProxyOutboxGate(mock sqlmock.Sqlmock) {
+	mock.ExpectExec(regexp.QuoteMeta("SELECT pg_advisory_xact_lock_shared($1)")).
+		WithArgs(schedulerOutboxBatchGateID).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+}
+
+const invalidateAndListBoundSQL = `(?s)WITH locked_snapshots AS MATERIALIZED.*type = 'apikey'.*` +
+	`platform IN \('openai', 'anthropic', 'gemini', 'antigravity', 'grok'\).*extra \? 'upstream_billing_probe'.*` +
+	`platform IN \('ollama_cloud', 'openai', 'anthropic', 'kimi', 'zhipu', 'deepseek', 'minimax'\).*extra \? 'ollama_cloud_usage_snapshot'.*` +
+	`ORDER BY \(parent_account_id IS NOT NULL\), id FOR NO KEY UPDATE.*UPDATE accounts.*` +
+	`- 'upstream_billing_probe' - 'ollama_cloud_usage_snapshot'.*SELECT id FROM accounts WHERE proxy_id = \$1 AND deleted_at IS NULL`
+
 func TestProxyUpdateInvalidatesBoundProbeSnapshotsAndEnqueuesOutboxAtomically(t *testing.T) {
 	db, mock, err := sqlmock.New()
 	require.NoError(t, err)
@@ -30,9 +42,10 @@ func TestProxyUpdateInvalidatesBoundProbeSnapshotsAndEnqueuesOutboxAtomically(t 
 			AddRow("http", "old.example", 8080, "user", "pass", service.StatusActive))
 	mock.ExpectExec(`(?s)UPDATE "proxies" SET`).WillReturnResult(sqlmock.NewResult(0, 1))
 	expectProxyUpdateReload(mock, 9, "new.example", "user", "pass")
-	mock.ExpectQuery(`(?s)UPDATE accounts.*- 'upstream_billing_probe'.*- 'ollama_cloud_usage_snapshot'.*type = 'apikey'.*platform IN \('openai', 'anthropic', 'gemini', 'antigravity', 'grok'\).*extra \? 'upstream_billing_probe'.*platform IN \('ollama_cloud', 'openai', 'anthropic', 'kimi', 'zhipu', 'deepseek', 'minimax'\).*extra \? 'ollama_cloud_usage_snapshot'.*RETURNING id`).
+	mock.ExpectQuery(invalidateAndListBoundSQL).
 		WithArgs(int64(9)).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(17)).AddRow(int64(18)))
+	expectProxyOutboxGate(mock)
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)")).
 		WithArgs(service.SchedulerOutboxEventAccountBulkChanged, nil, nil, accountIDsPayloadMatcher{want: []int64{17, 18}}).
 		WillReturnResult(sqlmock.NewResult(1, 1))
@@ -70,9 +83,10 @@ func TestProxyUpdateRollsBackWhenProbeInvalidationOutboxFails(t *testing.T) {
 			AddRow("http", "old.example", 8080, "", "", service.StatusActive))
 	mock.ExpectExec(`(?s)UPDATE "proxies" SET`).WillReturnResult(sqlmock.NewResult(0, 1))
 	expectProxyUpdateReload(mock, 9, "new.example", "", "")
-	mock.ExpectQuery(`(?s)UPDATE accounts.*- 'upstream_billing_probe'.*- 'ollama_cloud_usage_snapshot'.*type = 'apikey'.*platform IN \('openai', 'anthropic', 'gemini', 'antigravity', 'grok'\).*extra \? 'upstream_billing_probe'.*platform IN \('ollama_cloud', 'openai', 'anthropic', 'kimi', 'zhipu', 'deepseek', 'minimax'\).*extra \? 'ollama_cloud_usage_snapshot'.*RETURNING id`).
+	mock.ExpectQuery(invalidateAndListBoundSQL).
 		WithArgs(int64(9)).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(int64(17)))
+	expectProxyOutboxGate(mock)
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)")).
 		WillReturnError(errors.New("outbox failed"))
 	mock.ExpectRollback()
@@ -132,8 +146,9 @@ func TestEnqueueProxyAccountChangesChunksLargePayloads(t *testing.T) {
 	for i := range accountIDs {
 		accountIDs[i] = int64(i + 1)
 	}
-	for start := 0; start < len(accountIDs); start += proxyProbeOutboxAccountChunkSize {
-		end := start + proxyProbeOutboxAccountChunkSize
+	expectProxyOutboxGate(mock)
+	for start := 0; start < len(accountIDs); start += proxyOutboxAccountChunkSize {
+		end := start + proxyOutboxAccountChunkSize
 		if end > len(accountIDs) {
 			end = len(accountIDs)
 		}
@@ -142,7 +157,7 @@ func TestEnqueueProxyAccountChangesChunksLargePayloads(t *testing.T) {
 			WillReturnResult(sqlmock.NewResult(1, 1))
 	}
 
-	err = enqueueProxyProbeAccountChanges(context.Background(), db, accountIDs)
+	err = enqueueProxyAccountChanges(context.Background(), db, accountIDs)
 
 	require.NoError(t, err)
 	require.NoError(t, mock.ExpectationsWereMet())

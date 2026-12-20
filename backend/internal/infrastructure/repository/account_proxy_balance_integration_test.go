@@ -5,8 +5,10 @@ package repository
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	dbent "github.com/DR-lin-eng/sub2api-no2api/ent"
+	appaccounts "github.com/DR-lin-eng/sub2api-no2api/internal/application/accounts"
 	appadmin "github.com/DR-lin-eng/sub2api-no2api/internal/application/admin"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/pgsql"
@@ -38,7 +40,7 @@ func (f *proxyAutoAssignmentIntegrationFixture) checkBalanceOutbox(t *testing.T,
 
 func TestAccountProxyBalanceUnboundPreservesScopeAndPropagatesToShadow(t *testing.T) {
 	f := newProxyAutoAssignmentIntegrationFixture(t)
-	svc := appadmin.NewAccountProxyBalanceService(f.repo)
+	svc := appadmin.NewAccountProxyBalanceService(f.repo, nil)
 	busy := f.createProxy(t, "busy")
 	free := f.createProxy(t, "free")
 	outside := f.createParentAccount(t, "outside", &busy)
@@ -111,7 +113,7 @@ func TestAccountProxyBalanceUnboundPreservesScopeAndPropagatesToShadow(t *testin
 
 func TestAccountProxyBalanceRebalanceClearsOnlySelectedFallbacks(t *testing.T) {
 	f := newProxyAutoAssignmentIntegrationFixture(t)
-	svc := appadmin.NewAccountProxyBalanceService(f.repo)
+	svc := appadmin.NewAccountProxyBalanceService(f.repo, nil)
 	origin := f.createProxy(t, "original")
 	target := f.createProxy(t, "target")
 	direct := f.createParentAccount(t, "direct-fallback", nil)
@@ -167,7 +169,7 @@ func TestAccountProxyBalanceRefusesUnavailablePoolAndForcedAssignment(t *testing
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newProxyAutoAssignmentIntegrationFixture(t)
-			svc := appadmin.NewAccountProxyBalanceService(f.repo)
+			svc := appadmin.NewAccountProxyBalanceService(f.repo, nil)
 			account := f.createParentAccount(t, "unbound", nil)
 			bad := f.createProxy(t, "will-change")
 			good := f.createProxy(t, "available")
@@ -193,17 +195,32 @@ func TestAccountProxyBalanceRefusesUnavailablePoolAndForcedAssignment(t *testing
 }
 
 func TestAccountProxyBalanceRefusesStaleBindingOrLoadWithoutPartialWrites(t *testing.T) {
-	for _, change := range []string{"selected-binding", "other-load", "missing-account", "explicit-direct", "proxy-replaced"} {
+	for _, change := range []string{"selected-binding", "other-load", "missing-account", "explicit-direct", "proxy-replaced", "proxy-credentials"} {
 		t.Run(change, func(t *testing.T) {
 			f := newProxyAutoAssignmentIntegrationFixture(t)
-			svc := appadmin.NewAccountProxyBalanceService(f.repo)
+			svc := appadmin.NewAccountProxyBalanceService(f.repo, nil)
 			one := f.createParentAccount(t, "one", nil)
 			two := f.createParentAccount(t, "two", nil)
 			target := f.createProxy(t, "target")
+			if change == "proxy-credentials" {
+				_, err := f.tx.ExecContext(f.ctx, `UPDATE proxies SET username = 'test-user', password = 'first-secret' WHERE id = $1`, target)
+				require.NoError(t, err)
+			}
 			input := appadmin.ProxyBalanceInput{AccountIDs: []int64{one, two}, ProxyIDs: []int64{target}, Mode: "rebalance"}
 			preview, err := svc.Preview(f.ctx, input)
 			require.NoError(t, err)
 			require.Equal(t, 2, preview.Changed)
+			require.Equal(t, []appadmin.ProxyBalanceTarget{{
+				ID: target, Name: "target", Protocol: "http", Host: "127.0.0.1", Port: 8000,
+			}}, preview.Targets)
+			if change == "proxy-credentials" {
+				body, err := json.Marshal(preview)
+				require.NoError(t, err)
+				require.NotContains(t, string(body), "test-user")
+				require.NotContains(t, string(body), "first-secret")
+				require.NotContains(t, string(body), "ProxyVersions")
+				require.NotContains(t, string(body), "password")
+			}
 
 			// 改绑到池外节点时计划的目标和池内负载都不变，仍必须识别原绑定已变。
 			var manual int64
@@ -219,6 +236,8 @@ func TestAccountProxyBalanceRefusesStaleBindingOrLoadWithoutPartialWrites(t *tes
 				_, err = f.tx.ExecContext(f.ctx, `UPDATE accounts SET egress_mode = 'direct' WHERE id = $1`, one)
 			case "proxy-replaced":
 				_, err = f.tx.ExecContext(f.ctx, `UPDATE proxies SET host = 'other.example' WHERE id = $1`, target)
+			case "proxy-credentials":
+				_, err = f.tx.ExecContext(f.ctx, `UPDATE proxies SET password = 'second-secret' WHERE id = $1`, target)
 			}
 			require.NoError(t, err)
 			changed, err := svc.Apply(f.ctx, input, preview.PlanToken)
@@ -232,7 +251,7 @@ func TestAccountProxyBalanceRefusesStaleBindingOrLoadWithoutPartialWrites(t *tes
 
 func TestAccountProxyBalanceProtectsEgressAndChecksRotation(t *testing.T) {
 	f := newProxyAutoAssignmentIntegrationFixture(t)
-	svc := appadmin.NewAccountProxyBalanceService(f.repo)
+	svc := appadmin.NewAccountProxyBalanceService(f.repo, nil)
 	target := f.createProxy(t, "egress")
 	direct := f.createParentAccount(t, "direct", nil)
 	ipv6 := f.createParentAccount(t, "ipv6", nil)
@@ -287,7 +306,7 @@ func TestAccountProxyBalanceProtectsEgressAndChecksRotation(t *testing.T) {
 
 func TestAccountProxyBalanceShadowCreatedAfterRebalanceUsesCurrentParent(t *testing.T) {
 	f := newProxyAutoAssignmentIntegrationFixture(t)
-	svc := appadmin.NewAccountProxyBalanceService(f.repo)
+	svc := appadmin.NewAccountProxyBalanceService(f.repo, nil)
 	old := f.createProxy(t, "old")
 	target := f.createProxy(t, "new")
 	parent := f.createParentAccount(t, "parent", &old)
@@ -320,15 +339,105 @@ func TestAccountProxyBalanceShadowCreatedAfterRebalanceUsesCurrentParent(t *test
 	require.ErrorIs(t, repo.Create(ctx, shadow(deleted)), domain.ErrAccountNotFound)
 }
 
+func TestAccountProxyBalanceSurvivesStaleEdits(t *testing.T) {
+	for _, edit := range []string{"unrelated-parent-edit", "delayed-shadow-propagation"} {
+		t.Run(edit, func(t *testing.T) {
+			f := newProxyAutoAssignmentIntegrationFixture(t)
+			svc := appadmin.NewAccountProxyBalanceService(f.repo, nil)
+			old := f.createProxy(t, "old")
+			target := f.createProxy(t, "target")
+			parent := f.createParentAccount(t, "parent", &old)
+			child := f.createShadow(t, parent, &old)
+			repo := newAccountRepositoryWithSQL(f.tx.Client(), f.tx, nil)
+			ctx := dbent.NewTxContext(f.ctx, f.tx)
+			stale, err := repo.GetByID(ctx, parent)
+			require.NoError(t, err)
+
+			in := appadmin.ProxyBalanceInput{AccountIDs: []int64{parent}, ProxyIDs: []int64{target}, Mode: "rebalance"}
+			p, err := svc.Preview(ctx, in)
+			require.NoError(t, err)
+			_, err = svc.Apply(ctx, in, p.PlanToken)
+			require.NoError(t, err)
+			switch edit {
+			case "unrelated-parent-edit":
+				stale.Name = "renamed"
+				require.NoError(t, repo.UpdateWithAccountBillingSettings(ctx, stale, domain.AccountBillingSettingsUpdate{}))
+				saved, err := repo.GetByID(ctx, parent)
+				require.NoError(t, err)
+				require.Equal(t, "renamed", saved.Name)
+			case "delayed-shadow-propagation":
+				// 旧的母账号写已提交，影子传播在均分后才开始，不能再用旧出口。
+				require.NoError(t, appadmin.PropagateAccountProxyToShadows(ctx, repo, parent, &old))
+			}
+			f.checkBinding(t, parent, target, 0)
+			f.checkBinding(t, child, target, 0)
+		})
+	}
+}
+
+func TestAccountProxyBalanceRespectsExplicitProxyIntent(t *testing.T) {
+	for _, edit := range []string{"omitted", "clear", "replace"} {
+		t.Run(edit, func(t *testing.T) {
+			f := newProxyAutoAssignmentIntegrationFixture(t)
+			repo := newAccountRepositoryWithSQL(f.tx.Client(), f.tx, nil)
+			ctx := dbent.NewTxContext(f.ctx, f.tx)
+			account := f.createParentAccount(t, "stale", nil)
+			target := f.createProxy(t, "assigned")
+			_, err := f.tx.ExecContext(ctx, `UPDATE accounts SET type = 'apikey' WHERE id = $1`, account)
+			require.NoError(t, err)
+			stale, err := repo.GetByID(ctx, account)
+			require.NoError(t, err)
+			require.Nil(t, stale.ProxyID)
+
+			svc := appadmin.NewAccountProxyBalanceService(f.repo, nil)
+			in := appadmin.ProxyBalanceInput{AccountIDs: []int64{account}, ProxyIDs: []int64{target}, Mode: "unbound"}
+			preview, err := svc.Preview(ctx, in)
+			require.NoError(t, err)
+			_, err = svc.Apply(ctx, in, preview.PlanToken)
+			require.NoError(t, err)
+			// 更换出口后，计费探测已经写入新结果和费率。旧表单不得覆盖它们。
+			_, err = f.tx.ExecContext(ctx, `UPDATE accounts SET rate_multiplier = 2,
+				extra = '{"upstream_billing_probe_enabled":true,"upstream_billing_probe":{"status":"ok"}}'
+				WHERE id = $1`, account)
+			require.NoError(t, err)
+			var intent *int64
+			want := target
+			switch edit {
+			case "clear":
+				want = 0
+				intent = &want
+			case "replace":
+				want = f.createProxy(t, "replacement")
+				intent = &want
+			}
+			require.NoError(t, appaccounts.UpdateAccountWithProxyIntent(ctx, repo, stale, intent))
+			f.checkBinding(t, account, want, 0)
+			if want == 0 {
+				require.Nil(t, stale.ProxyID)
+			} else {
+				require.Equal(t, &want, stale.ProxyID)
+			}
+			saved, err := repo.GetByID(ctx, account)
+			require.NoError(t, err)
+			require.Equal(t, 2.0, *saved.RateMultiplier)
+			_, hasSnapshot := saved.Extra["upstream_billing_probe"]
+			require.Equal(t, edit == "omitted", hasSnapshot)
+		})
+	}
+}
+
 func TestAccountProxyBalanceRejectsExpiryBeforeWrite(t *testing.T) {
 	f := newProxyAutoAssignmentIntegrationFixture(t)
 	target := f.createProxy(t, "expires")
 	parent := f.createParentAccount(t, "parent", nil)
 	err := f.repo.ApplyProxyBalance(f.ctx, []int64{parent}, []int64{target},
-		func(_ *appadmin.ProxyBalanceSnapshot) ([]domain.ProxyBalanceChange, error) {
+		func(_ *appadmin.ProxyBalanceSnapshot) (domain.ProxyBalancePlan, error) {
 			// 在同一个测试事务内模拟规划后、落库前到期，不依赖实际等待。
 			_, err := f.tx.ExecContext(f.ctx, `UPDATE proxies SET expires_at = statement_timestamp() WHERE id = $1`, target)
-			return []domain.ProxyBalanceChange{{AccountID: parent, ProxyID: target}}, err
+			return domain.ProxyBalancePlan{
+				Changes: []domain.ProxyBalanceChange{{AccountID: parent, ProxyID: target}},
+				Loads:   []domain.ProxyBalanceLoad{{ProxyID: target, After: 1}},
+			}, err
 		})
 	require.ErrorIs(t, err, appadmin.ErrProxyBalanceStale)
 	f.checkBinding(t, parent, 0, 0)
@@ -336,14 +445,14 @@ func TestAccountProxyBalanceRejectsExpiryBeforeWrite(t *testing.T) {
 
 func TestAccountProxyBalanceChunksSchedulerEvents(t *testing.T) {
 	f := newProxyAutoAssignmentIntegrationFixture(t)
-	svc := appadmin.NewAccountProxyBalanceService(f.repo)
+	svc := appadmin.NewAccountProxyBalanceService(f.repo, nil)
 	target := f.createProxy(t, "pool")
 	var raw []byte
 	require.NoError(t, scanSingleRow(f.ctx, f.tx, `
 		WITH inserted AS (
 			INSERT INTO accounts (name, platform, type) SELECT 'bulk-' || n, 'openai', 'oauth'
 			FROM generate_series(1, $1::int) n RETURNING id
-		) SELECT jsonb_agg(id ORDER BY id) FROM inserted`, []any{proxyProbeOutboxAccountChunkSize + 1}, &raw))
+		) SELECT jsonb_agg(id ORDER BY id) FROM inserted`, []any{proxyOutboxAccountChunkSize + 1}, &raw))
 	var ids []int64
 	require.NoError(t, json.Unmarshal(raw, &ids))
 	in := appadmin.ProxyBalanceInput{AccountIDs: ids, ProxyIDs: []int64{target}, Mode: "unbound"}
@@ -360,13 +469,13 @@ func TestAccountProxyBalanceChunksSchedulerEvents(t *testing.T) {
 		[]any{domain.SchedulerOutboxEventAccountBulkChanged, ids[0], ids[len(ids)-1]}, &chunks, &total, &largest))
 	require.Equal(t, 2, chunks)
 	require.Equal(t, len(ids), total)
-	require.Equal(t, proxyProbeOutboxAccountChunkSize, largest)
+	require.Equal(t, proxyOutboxAccountChunkSize, largest)
 }
 
 func TestAccountProxyBalanceAtLimits(t *testing.T) {
 	const accounts, proxies = 20_000, 2_000
 	f := newProxyAutoAssignmentIntegrationFixture(t)
-	svc := appadmin.NewAccountProxyBalanceService(f.repo)
+	svc := appadmin.NewAccountProxyBalanceService(f.repo, nil)
 	// 先让连接缓存小批量的通用计划，再模拟批量导入；不能依赖全表统计已更新。
 	_, err := f.tx.ExecContext(f.ctx, `SET LOCAL plan_cache_mode = force_generic_plan`)
 	require.NoError(t, err)
@@ -374,8 +483,9 @@ func TestAccountProxyBalanceAtLimits(t *testing.T) {
 	require.NoError(t, err)
 	seed := f.createParentAccount(t, "warm-up", nil)
 	seedProxy := f.createProxy(t, "warm-up")
-	require.NoError(t, writeProxyBalance(f.ctx, f.tx, []int64{seedProxy}, []domain.ProxyBalanceChange{
-		{AccountID: seed, ProxyID: seedProxy},
+	require.NoError(t, writeProxyBalance(f.ctx, f.tx, []int64{seedProxy}, domain.ProxyBalancePlan{
+		Changes: []domain.ProxyBalanceChange{{AccountID: seed, ProxyID: seedProxy}},
+		Loads:   []domain.ProxyBalanceLoad{{ProxyID: seedProxy, After: 1}},
 	}))
 
 	in := appadmin.ProxyBalanceInput{Mode: "rebalance"}
@@ -397,30 +507,43 @@ func TestAccountProxyBalanceAtLimits(t *testing.T) {
 		FROM unnest($1::bigint[]) AS parent(id)`, pgsql.Array(in.AccountIDs))
 	require.NoError(t, err)
 
+	start := time.Now()
 	preview, err := svc.Preview(f.ctx, in)
 	require.NoError(t, err)
 	require.Equal(t, accounts, preview.Changed)
 	require.Len(t, preview.Loads, proxies)
+	t.Logf("preview: %s", time.Since(start))
+	start = time.Now()
 	changed, err := svc.Apply(f.ctx, in, preview.PlanToken)
 	require.NoError(t, err)
 	require.Equal(t, accounts, changed)
+	t.Logf("apply: %s", time.Since(start))
 
+	// 在相同的通用计划和超时限制下按主键独立核对，不在每一行反复遍历 2 万个 ID。
+	start = time.Now()
 	var balanced int
 	require.NoError(t, scanSingleRow(f.ctx, f.tx, `
 		SELECT COUNT(*) FROM (
-			SELECT proxy_id FROM accounts WHERE id = ANY($1::bigint[]) AND proxy_id = ANY($2::bigint[])
-			GROUP BY proxy_id HAVING COUNT(*) = $3
+			SELECT a.proxy_id FROM unnest($1::bigint[]) AS selected(id)
+			JOIN accounts a ON a.id = selected.id
+			JOIN unnest($2::bigint[]) AS pool(id) ON pool.id = a.proxy_id
+			GROUP BY a.proxy_id HAVING COUNT(*) = $3
 		) loads`, []any{pgsql.Array(in.AccountIDs), pgsql.Array(in.ProxyIDs), accounts / proxies}, &balanced))
 	require.Equal(t, proxies, balanced)
 	var synced int
 	require.NoError(t, scanSingleRow(f.ctx, f.tx, `
-		SELECT COUNT(*) FROM accounts child JOIN accounts parent ON parent.id = child.parent_account_id
-		WHERE child.parent_account_id = ANY($1::bigint[]) AND child.proxy_id = parent.proxy_id`,
+		SELECT COUNT(*) FROM unnest($1::bigint[]) AS selected(id)
+		JOIN accounts parent ON parent.id = selected.id
+		JOIN accounts child ON child.parent_account_id = parent.id AND child.proxy_id = parent.proxy_id
+		WHERE child.deleted_at IS NULL AND parent.deleted_at IS NULL`,
 		[]any{pgsql.Array(in.AccountIDs)}, &synced))
 	require.Equal(t, accounts, synced)
 	f.checkBinding(t, seed, seedProxy, 0)
+	t.Logf("verify: %s", time.Since(start))
+	start = time.Now()
 	next, err := svc.Preview(f.ctx, in)
 	require.NoError(t, err)
 	require.Zero(t, next.Changed)
 	require.Equal(t, accounts, next.Unchanged)
+	t.Logf("second preview: %s", time.Since(start))
 }

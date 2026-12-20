@@ -1,6 +1,6 @@
 export default {
   title: '代理均分',
-  applied: '已更新 {count} 个主账号的代理',
+  applied: '已更新 {count} 个主账号的代理，调度将在后台同步。',
   scope: '分配范围 · 已勾选 {count} 个账号',
   unbound: '仅分配未绑定账号',
   rebalance: '重新均衡勾选账号',
@@ -34,6 +34,10 @@ export default {
   empty: '没有符合条件的代理。请在「代理管理」检查启用状态、有效期和健康状态。',
   unavailable: '所选代理中有代理已不可用，请刷新列表并重新预览。',
   stale: '账号绑定或代理负载已变化，请重新预览后再确认。',
+  previewStale: '账号已不存在或状态已变化，请关闭窗口，刷新账号列表后重新勾选。',
+  targetChanged: '代理节点信息已变化，请刷新列表后重新预览。',
   previewFailed: '生成分配预览失败，请重试。',
-  applyFailed: '暂未确认分配结果。可直接重试，或返回重新预览。'
+  applyFailed: '暂未确认分配结果。可直接重试，或返回重新预览。',
+  applyInProgress: '分配仍在执行，请稍后再次点击确认，查看同一批次的结果。',
+  applyRetryBackoff: '上次分配未成功，请稍等片刻再点击确认。'
 }

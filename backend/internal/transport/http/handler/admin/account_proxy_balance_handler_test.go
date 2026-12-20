@@ -47,14 +47,14 @@ func (r *balanceHandlerRepo) ReadProxyBalance(_ context.Context, _, _ []int64) (
 	return &r.snapshot, nil
 }
 
-func (r *balanceHandlerRepo) ApplyProxyBalance(ctx context.Context, _, _ []int64, decide func(*appadmin.ProxyBalanceSnapshot) ([]domain.ProxyBalanceChange, error)) error {
-	changes, err := decide(&r.snapshot)
-	if err == nil && len(changes) > 0 {
+func (r *balanceHandlerRepo) ApplyProxyBalance(ctx context.Context, _, _ []int64, decide appadmin.ProxyBalanceDecision) error {
+	plan, err := decide(&r.snapshot)
+	if err == nil && len(plan.Changes) > 0 {
 		if r.onApply != nil {
 			r.onApply(ctx)
 		}
 		r.applies++
-		r.snapshot.Accounts[0].ProxyID = changes[0].ProxyID
+		r.snapshot.Accounts[0].ProxyID = plan.Changes[0].ProxyID
 		r.snapshot.Loads[0].Before++
 	}
 	return err
@@ -65,10 +65,12 @@ func TestAccountProxyBalanceHTTPPreviewApplyAndReplay(t *testing.T) {
 	t.Cleanup(func() { idempotency.SetDefaultIdempotencyCoordinator(previous) })
 	idempotency.SetDefaultIdempotencyCoordinator(idempotency.NewIdempotencyCoordinator(newMemoryIdempotencyRepoStub(), idempotency.DefaultIdempotencyConfig()))
 	repo := &balanceHandlerRepo{snapshot: appadmin.ProxyBalanceSnapshot{
-		Accounts: []domain.ProxyBalanceAccount{{ID: 7}},
-		Loads:    []domain.ProxyBalanceLoad{{ProxyID: 10}},
+		Accounts:      []domain.ProxyBalanceAccount{{ID: 7}},
+		Loads:         []domain.ProxyBalanceLoad{{ProxyID: 10}},
+		Targets:       []appadmin.ProxyBalanceTarget{{ID: 10, Name: "edge", Protocol: "http", Host: "127.0.0.1", Port: 8000}},
+		ProxyVersions: []string{"private-version"},
 	}}
-	h := NewAccountProxyBalanceHandler(appadmin.NewAccountProxyBalanceService(repo))
+	h := NewAccountProxyBalanceHandler(appadmin.NewAccountProxyBalanceService(repo, nil))
 	router := gin.New()
 	router.POST("/preview", h.Preview)
 	router.POST("/apply", h.Apply)
@@ -94,6 +96,8 @@ func TestAccountProxyBalanceHTTPPreviewApplyAndReplay(t *testing.T) {
 	var result struct{ Data appadmin.ProxyBalancePreview }
 	require.NoError(t, json.Unmarshal(preview.Body.Bytes(), &result))
 	require.Equal(t, 1, result.Data.Changed)
+	require.Equal(t, repo.snapshot.Targets, result.Data.Targets)
+	require.NotContains(t, preview.Body.String(), "private-version")
 	require.Len(t, result.Data.PlanToken, 64)
 	require.NotContains(t, preview.Body.String(), "account_ids")
 	body["plan_token"] = result.Data.PlanToken

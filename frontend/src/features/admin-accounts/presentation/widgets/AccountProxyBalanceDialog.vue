@@ -5,13 +5,13 @@ import BaseDialog from '@/common/widgets/feedback/BaseDialog.vue'
 import { useAccountProxyBalance } from '../composables/useAccountProxyBalance'
 
 const props = defineProps<{ accountIds: number[] }>()
-const emit = defineEmits<{ close: []; applied: [changed: number] }>()
+const emit = defineEmits<{ close: []; applied: [changed: number, submittedIds: number[]] }>()
 const { t } = useI18n()
 const {
   poolState, proxies, selected, mode, notice, plan, previewing, applying,
   accountLimit, proxyLimit, validAccounts, validSelection,
   loadPool, resetPreview, preview, apply
-} = useAccountProxyBalance(toRef(props, 'accountIds'), changed => emit('applied', changed))
+} = useAccountProxyBalance(toRef(props, 'accountIds'), (changed, submittedIds) => emit('applied', changed, submittedIds))
 
 const modeOptions = [
   { value: 'unbound', label: 'admin.accounts.proxyBalance.unbound' },
@@ -26,8 +26,12 @@ const poolMessages = {
 } as const
 const noticeMessages = {
   stale: 'admin.accounts.proxyBalance.stale',
+  previewStale: 'admin.accounts.proxyBalance.previewStale',
+  targetChanged: 'admin.accounts.proxyBalance.targetChanged',
   previewFailed: 'admin.accounts.proxyBalance.previewFailed',
-  applyFailed: 'admin.accounts.proxyBalance.applyFailed'
+  applyFailed: 'admin.accounts.proxyBalance.applyFailed',
+  applyInProgress: 'admin.accounts.proxyBalance.applyInProgress',
+  applyRetryBackoff: 'admin.accounts.proxyBalance.applyRetryBackoff'
 } as const
 
 const search = ref('')
@@ -74,9 +78,18 @@ function close() {
         {{ t(poolMessages[poolState]) }}
       </p>
       <template v-else>
-        <p v-if="notice" role="alert" class="rounded-lg bg-red-50 p-3 text-red-700 dark:bg-red-900/25 dark:text-red-200">
+        <div v-if="notice" role="alert" class="rounded-lg bg-red-50 p-3 text-red-700 dark:bg-red-900/25 dark:text-red-200">
           {{ t(noticeMessages[notice]) }}
-        </p>
+          <button
+            v-if="notice === 'targetChanged'"
+            type="button"
+            data-test="balance-target-refresh"
+            class="ml-2 font-medium underline"
+            @click="loadPool"
+          >
+            {{ t('common.refresh') }}
+          </button>
+        </div>
         <template v-if="!plan">
           <fieldset :disabled="applying" class="min-w-0 space-y-2">
             <legend class="font-medium">{{ t('admin.accounts.proxyBalance.scope', { count: accountIds.length }) }}</legend>
