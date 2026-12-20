@@ -3,6 +3,7 @@ import * as accountQueries from '@/features/admin-accounts/data/datasources/admi
 import * as accountActions from '@/features/admin-accounts/data/datasources/adminAccountActions'
 import { fetchAllAccountIds } from '@/features/admin-accounts/presentation/composables/accountSelection'
 import { useAccountUpstreamModelSync } from '@/features/admin-accounts/presentation/composables/useAccountUpstreamModelSync'
+import { useAccountEmailCopy } from './useAccountEmailCopy'
 import { useStepUp, isStepUpBlocked, isStepUpCancelled, stepUpBlockReason } from '@/common/composables/useStepUp'
 import type { AccountSortOrder } from '@/features/admin-accounts/presentation/accountSortState'
 import type { AccountActionConfirmOptions, AccountBulkEditTarget } from './useAccountsDialogs'
@@ -19,6 +20,7 @@ export interface UseAccountsBulkActionsOptions {
   clearSelectedIds: () => void
   selectCurrentPage: () => void
   showBulkEdit: Ref<boolean>
+  showProxyBalance: Ref<boolean>
   bulkEditTarget: Ref<AccountBulkEditTarget | null>
   showImportData: Ref<boolean>
   showExportDataDialog: Ref<boolean>
@@ -104,6 +106,7 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
   const selectionRequestVersion = ref(0)
   const exportingData = ref(false)
   const accountExportStepUp = useStepUp()
+  const emailCopy = useAccountEmailCopy(options)
 
   const allResultsSelected = computed(() => {
     const snapshot = selectedAllResultIDs.value
@@ -138,6 +141,19 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
 
   const selectPage = () => {
     options.selectCurrentPage()
+  }
+
+  const openProxyBalance = () => {
+    if (selectingAllResults.value || !options.selIds.value.length) return
+    options.showProxyBalance.value = true
+  }
+
+  const handleProxyBalanceApplied = (changed: number) => {
+    options.showProxyBalance.value = false
+    options.invalidateUpstreamQuotaState()
+    clearSelection()
+    options.showSuccess(t('admin.accounts.proxyBalance.applied', { count: changed }))
+    void options.loadAccounts()
   }
 
   const updateSchedulableInList = (accountIds: number[], schedulable: boolean) => {
@@ -466,6 +482,9 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
   }
 
   return {
+    ...emailCopy,
+    openProxyBalance,
+    handleProxyBalanceApplied,
     selPlatforms,
     selTypes,
     selectingAllResults,

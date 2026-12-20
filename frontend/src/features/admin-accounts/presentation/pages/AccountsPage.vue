@@ -269,6 +269,7 @@ const bulkActions = useAccountsBulkActions({
   clearSelectedIds,
   selectCurrentPage,
   showBulkEdit: dialogs.showBulkEdit,
+  showProxyBalance: dialogs.showProxyBalance,
   bulkEditTarget: dialogs.bulkEditTarget,
   showImportData: dialogs.showImportData,
   showExportDataDialog: dialogs.showExportDataDialog,

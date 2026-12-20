@@ -24,6 +24,10 @@ import (
 )
 
 func (r *accountRepository) Create(ctx context.Context, account *domain.Account) error {
+	if account.IsShadow() {
+		// 影子的母账号代理必须在插入事务内读取，避免与批量改绑交错后继承旧出口。
+		return r.CreateWithAccountGroups(ctx, account, nil)
+	}
 	if err := createAccountRecord(ctx, r.client, account); err != nil {
 		return err
 	}
@@ -118,7 +122,11 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 	if account == nil {
 		return domain.ErrAccountNilInput
 	}
-	tx, err := r.client.Tx(ctx)
+	client := r.client
+	if outer := dbent.TxFromContext(ctx); outer != nil {
+		client = outer.Client()
+	}
+	tx, err := client.Tx(ctx)
 	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
 		return err
 	}
@@ -129,7 +137,17 @@ func (r *accountRepository) CreateWithAccountGroups(ctx context.Context, account
 		txClient = tx.Client()
 	} else {
 		// Reuse a caller-owned transaction when this repository is already transactional.
-		txClient = r.client
+		txClient = client
+	}
+
+	if account.IsShadow() {
+		parent, err := txClient.Account.Query().
+			Where(dbaccount.IDEQ(*account.ParentAccountID), dbaccount.DeletedAtIsNil(), dbaccount.ParentAccountIDIsNil()).
+			ForShare().Select(dbaccount.FieldProxyID).Only(ctx)
+		if err != nil {
+			return translatePersistenceError(err, domain.ErrAccountNotFound, nil)
+		}
+		account.ProxyID = parent.ProxyID
 	}
 
 	if err := createAccountRecord(ctx, txClient, account); err != nil {

@@ -154,11 +154,12 @@ func (h *ProxyHandler) List(c *gin.Context) {
 
 // GetAll handles getting all active proxies without pagination
 // GET /api/v1/admin/proxies/all
-// Optional query param: with_count=true to include account count per proxy
+// Optional: with_count=true includes counts; view=assignment only returns non-credential picker fields.
 func (h *ProxyHandler) GetAll(c *gin.Context) {
 	withCount := c.Query("with_count") == "true"
+	assignment := c.Query("view") == "assignment"
 
-	if withCount {
+	if withCount && !assignment {
 		proxies, err := h.adminService.GetAllProxiesWithAccountCount(c.Request.Context())
 		if err != nil {
 			response.ErrorFrom(c, err)
@@ -178,6 +179,19 @@ func (h *ProxyHandler) GetAll(c *gin.Context) {
 		return
 	}
 
+	if assignment {
+		// 批量分配只展示节点，不把代理用户名、密码或探活错误带到选择器。
+		out := make([]gin.H, 0, len(proxies))
+		for i := range proxies {
+			p := &proxies[i]
+			out = append(out, gin.H{
+				"id": p.ID, "name": p.Name, "protocol": p.Protocol, "host": p.Host, "port": p.Port,
+				"status": p.Status, "health_status": p.HealthStatus, "expires_at": p.ExpiresAt,
+			})
+		}
+		response.Success(c, out)
+		return
+	}
 	out := make([]dto.AdminProxy, 0, len(proxies))
 	for i := range proxies {
 		out = append(out, *dto.ProxyFromServiceAdmin(&proxies[i]))

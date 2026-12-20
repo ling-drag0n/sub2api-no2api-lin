@@ -3,6 +3,7 @@
 管理代理 feature 负责代理列表、创建和编辑、连接与质量检测、自动均衡分配、失活迁移、批量操作及数据导入导出。
 
 - `data/datasources/`: 代理管理 API 与请求协议。
+- `adminProxiesDatasource.ts` 的 `getAssignmentOptions()` 只请求节点展示和筛选字段，供账号管理的局部均分选择器使用，不返回代理凭据。这里的全局「立即均衡」仍按全量主账号分配。
 - `presentation/pages/`: 路由级查询、取消、搜索防抖、批量并发和弹窗编排。
 - `presentation/widgets/ProxyTable.vue`: 表格渲染与同步交互转发。
 - `presentation/widgets/CreateProxyDialog.vue`: 标准和批量创建表单。

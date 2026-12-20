@@ -64,6 +64,17 @@ export async function getAll(): Promise<Proxy[]> {
   return data
 }
 
+export type ProxyAssignmentOption = Pick<Proxy, 'id' | 'name' | 'protocol' | 'host' | 'port' | 'status' | 'health_status' | 'expires_at'>
+
+/** 代理均分只需要候选节点，不请求代理凭据。 */
+export async function getAssignmentOptions(): Promise<ProxyAssignmentOption[]> {
+  const { data } = await apiClient.get<ProxyAssignmentOption[]>('/admin/proxies/all', {
+    params: { view: 'assignment' }
+  })
+  assertProxyArray(data)
+  return data
+}
+
 /**
  * Get all active proxies with account count (sorted by creation time desc)
  * @returns List of all active proxies with account count

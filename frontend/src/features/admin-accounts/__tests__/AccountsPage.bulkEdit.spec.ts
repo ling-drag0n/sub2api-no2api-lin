@@ -11,6 +11,8 @@ const {
   getUpstreamBillingProbeSettings,
   getAllProxies,
   getAllGroups,
+  getAccountEmails,
+  copyToClipboard,
   probeUpstreamBillingBatch
 } = vi.hoisted(() => ({
   listAccounts: vi.fn(),
@@ -20,8 +22,13 @@ const {
   getUpstreamBillingProbeSettings: vi.fn(),
   getAllProxies: vi.fn(),
   getAllGroups: vi.fn(),
+  getAccountEmails: vi.fn(),
+  copyToClipboard: vi.fn(),
   probeUpstreamBillingBatch: vi.fn()
 }))
+
+vi.mock('@/features/admin-accounts/data/datasources/accountEmailsDatasource', () => ({ getAccountEmails }))
+vi.mock('@/common/composables/useClipboard', () => ({ useClipboard: () => ({ copyToClipboard }) }))
 
 vi.mock('@/features/admin-accounts/data/datasources/adminAccountQueries', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/features/admin-accounts/data/datasources/adminAccountQueries')>()
@@ -119,6 +126,8 @@ describe('admin AccountsView bulk edit scope', () => {
     getUpstreamBillingProbeSettings.mockReset()
     getAllProxies.mockReset()
     getAllGroups.mockReset()
+    getAccountEmails.mockReset()
+    copyToClipboard.mockReset()
     probeUpstreamBillingBatch.mockReset()
 
     listAccounts.mockResolvedValue({
@@ -330,6 +339,61 @@ describe('admin AccountsView bulk edit scope', () => {
 
     expect(getUpstreamBillingProbeSettings).toHaveBeenCalledTimes(1)
     expect(wrapper.get('[data-test="upstream-billing-cell"]').attributes('data-global-enabled')).toBe('false')
+  })
+
+  it('copies cross-page emails and opens proxy balancing for the same selection, clearing only after apply', async () => {
+    const row = (id: number) => ({
+      id, name: `account-${id}`, platform: 'openai', type: 'oauth', status: 'active', schedulable: true
+    })
+    listAccounts
+      .mockResolvedValueOnce({ items: [row(8)], total: 2, page: 1, page_size: 1, pages: 2 })
+      .mockResolvedValueOnce({ items: [row(3)], total: 2, page: 2, page_size: 1, pages: 2 })
+    getAccountEmails.mockResolvedValue(new Map([[3, 'b@example.org'], [8, 'a@example.org']]))
+    const wrapper = mount(AccountsView, {
+      global: { stubs: {
+        AppLayout: { template: '<div><slot /></div>' },
+        TablePageLayout: { template: '<div><slot name="table" /><slot name="pagination" /></div>' },
+        DataTable: DataTableStub,
+        Pagination: PaginationStub,
+        AccountTableActions: true,
+        AccountTableFilters: true,
+        AccountActionMenu: true,
+        AccountProxyBalanceDialog: {
+          props: ['accountIds'],
+          emits: ['applied', 'close'],
+          template: `<div data-test="proxy-dialog">{{ accountIds.join(',') }}
+            <button data-test="cancel-balance" @click="$emit('close')" />
+            <button data-test="apply-balance" @click="$emit('applied', 1)" />
+          </div>`
+        },
+        Icon: true
+      } }
+    })
+    try {
+      await flushPromises()
+      await wrapper.get('[data-test="select-row"] input').trigger('change')
+      await wrapper.get('[data-test="next-page"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-test="select-row"] input').trigger('change')
+      await wrapper.get('[data-test="bulk-action-copy-emails"]').trigger('click')
+      await flushPromises()
+      expect(getAccountEmails).toHaveBeenCalledWith([8, 3], expect.any(AbortSignal))
+      expect(copyToClipboard).toHaveBeenCalledWith('a@example.org\nb@example.org', expect.any(String))
+      await wrapper.get('[data-test="bulk-action-proxy-balance"]').trigger('click')
+      expect(wrapper.get('[data-test="proxy-dialog"]').text()).toBe('8,3')
+      await wrapper.get('[data-test="cancel-balance"]').trigger('click')
+      expect(wrapper.find('[data-test="proxy-dialog"]').exists()).toBe(false)
+      await wrapper.get('[data-test="bulk-action-proxy-balance"]').trigger('click')
+      await wrapper.get('[data-test="apply-balance"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-test="proxy-dialog"]').exists()).toBe(false)
+      expect(wrapper.getComponent({ name: 'AccountBulkActionsBar' }).props('selectedIds')).toEqual([])
+      await vi.waitFor(() => expect(wrapper.find('[data-test="account-bulk-actions-dock"]').exists()).toBe(false))
+      expect(listAccounts).toHaveBeenCalledTimes(3)
+      expect(listAccounts.mock.calls[2][0]).toBe(2)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('submits selected account IDs from every page for backend eligibility checks', async () => {

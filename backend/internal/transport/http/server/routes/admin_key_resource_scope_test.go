@@ -249,6 +249,9 @@ func TestAdminKeyResourceCatalogCoversAccountAndGroupRoutes(t *testing.T) {
 // Cross-account aggregates, provider-wide settings, imports, exports, OAuth
 // bootstrap and group configuration writes are outside resource policies.
 const adminKeyResourceDeniedRoutes = `
+POST /accounts/emails/batch
+POST /accounts/proxy-balance/preview
+POST /accounts/proxy-balance/apply
 GET /accounts/upstream-billing-rates
 GET /accounts/upstream-billing-probe/settings
 PUT /accounts/upstream-billing-probe/settings

@@ -1,15 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 const { get } = vi.hoisted(() => ({ get: vi.fn() }))
 vi.mock('@/core/networks/client', () => ({ apiClient: { get } }))
-import { list, getAll, getAllWithCount } from '../data/datasources/adminProxiesDatasource'
+import { list, getAll, getAllWithCount, getAssignmentOptions } from '../data/datasources/adminProxiesDatasource'
 
 describe('proxy response shape', () => {
   beforeEach(() => get.mockReset())
-  it.each([getAll, getAllWithCount])('rejects a malformed all-proxies response', async (read) => {
+  it.each([getAll, getAllWithCount, getAssignmentOptions])('rejects a malformed all-proxies response', async (read) => {
     get.mockResolvedValue({ data: '<html>Error</html>' })
     await expect(read()).rejects.toThrow('Invalid proxy list response')
     get.mockResolvedValue({ data: [] })
     await expect(read()).resolves.toEqual([])
+  })
+  it('uses the credential-free projection for assignment', async () => {
+    get.mockResolvedValue({ data: [] })
+    await getAssignmentOptions()
+    expect(get).toHaveBeenCalledWith('/admin/proxies/all', { params: { view: 'assignment' } })
   })
   it('checks paginated items before updating page state', async () => {
     get.mockResolvedValue({ data: { items: null } })

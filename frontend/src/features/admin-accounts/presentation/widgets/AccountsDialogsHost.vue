@@ -101,6 +101,12 @@
     @close="dialogs.closeImportData"
     @imported="bulkActions.handleDataImported"
   />
+  <AccountProxyBalanceDialog
+    v-if="dialogs.showProxyBalance.value"
+    :account-ids="selectedIds"
+    @close="dialogs.closeProxyBalance"
+    @applied="bulkActions.handleProxyBalanceApplied"
+  />
   <BulkEditAccountModal
     v-if="dialogs.showBulkEdit.value"
     :show="dialogs.showBulkEdit.value"
@@ -199,6 +205,7 @@ const ScheduledTestsPanel = defineAsyncComponent(() => import('./ScheduledTestsP
 const SyncFromCrsModal = defineAsyncComponent(() => import('./SyncFromCrsDialog.vue'))
 const ImportDataModal = defineAsyncComponent(() => import('./ImportDataDialog.vue'))
 const BulkEditAccountModal = defineAsyncComponent(() => import('./BulkEditAccountDialog.vue'))
+const AccountProxyBalanceDialog = defineAsyncComponent(() => import('./AccountProxyBalanceDialog.vue'))
 const TempUnschedStatusModal = defineAsyncComponent(() => import('./TempUnschedStatusDialog.vue'))
 
 defineProps<{

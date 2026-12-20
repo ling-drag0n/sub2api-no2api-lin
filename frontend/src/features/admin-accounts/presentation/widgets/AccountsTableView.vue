@@ -445,6 +445,9 @@
         :total-results="table.pagination.total"
         :selecting-all="selection.selectingAllResults.value"
         :all-results-selected="selection.allResultsSelected.value"
+        :copying-emails="bulk.copyingEmails.value"
+        @copy-emails="bulk.handleCopyEmails"
+        @proxy-balance="bulk.openProxyBalance"
         :querying-upstream-quota="bulk.bulkQueryingUpstreamQuota.value"
         :querying-openai-quota="bulk.bulkQueryingOpenAIQuota.value"
         :resetting-openai-quota="bulk.bulkResettingOpenAIQuota.value"
@@ -467,7 +470,7 @@
     </template>
 
     <template #pagination>
-      <div :class="{ 'pb-16': selection.selIds.value.length > 0 }">
+      <div :class="{ 'pb-52 sm:pb-36 lg:pb-28': selection.selIds.value.length > 0 }">
         <Pagination
           v-if="table.pagination.total > 0"
           :page="table.pagination.page"

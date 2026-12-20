@@ -1,6 +1,7 @@
 import accountLabels from './accounts.shared'
 import accountTools from './accounts.tools'
 import usageWindow from './accounts.usage-window'
+import proxyBalance from './accounts.proxy-balance'
 import grokCatalog from './accounts.grok-catalog'
 import grokMediaEligibility from './accounts.grok-media-eligibility'
 import claudeResetCredits from './accounts.claude-reset'
@@ -354,6 +355,7 @@ export default {
       bulkSchedulablePartial: 'Scheduling updated partially: {success} succeeded, {failed} failed',
       bulkSchedulableResultUnknown: 'Bulk scheduling result incomplete. Please retry or refresh.',
       bulkActions: bulkActionsMessages,
+      proxyBalance,
       bulkEdit: {
         serviceTierUnchanged: 'Leave unchanged',
         serviceTierEnable: 'Enable',

@@ -59,7 +59,7 @@
           </button>
         </div>
 
-        <!-- 5 Grouped Bulk Actions -->
+        <!-- Selection actions -->
         <div class="flex flex-wrap items-center gap-1.5">
           <!-- 1. Bulk Edit -->
           <button
@@ -72,8 +72,31 @@
             <span>{{ t('admin.accounts.bulkActions.edit') }}</span>
           </button>
 
+          <button
+            type="button"
+            data-test="bulk-action-copy-emails"
+            class="dock-group-btn disabled:cursor-not-allowed disabled:opacity-50"
+            :disabled="selectingAll || copyingEmails"
+            :aria-busy="copyingEmails"
+            @click="runAndClose(() => $emit('copy-emails'))"
+          >
+            <Icon :name="copyingEmails ? 'refresh' : 'copy'" size="xs" :class="{ 'animate-spin': copyingEmails }" />
+            <span>{{ copyingEmails ? t('admin.accounts.bulkActions.copyingEmails') : t('admin.accounts.bulkActions.copyEmails') }}</span>
+          </button>
+          <button
+            type="button"
+            data-test="bulk-action-proxy-balance"
+            class="dock-group-btn disabled:cursor-not-allowed disabled:opacity-50"
+            :disabled="selectingAll"
+            aria-haspopup="dialog"
+            @click="runAndClose(() => $emit('proxy-balance'))"
+          >
+            <Icon name="globe" size="xs" />
+            <span>{{ t('admin.accounts.proxyBalance.title') }}</span>
+          </button>
+
           <!-- 2. Schedule Group -->
-          <div class="relative">
+          <div class="sm:relative">
             <button
               type="button"
               data-test="bulk-group-schedule"
@@ -122,7 +145,7 @@
           </div>
 
           <!-- 3. Quota & Probe Group -->
-          <div class="relative">
+          <div class="sm:relative">
             <button
               type="button"
               data-test="bulk-group-quota"
@@ -187,7 +210,7 @@
           </div>
 
           <!-- 4. Sync & Refresh Group -->
-          <div class="relative">
+          <div class="sm:relative">
             <button
               type="button"
               data-test="bulk-group-sync"
@@ -259,6 +282,7 @@ const props = withDefaults(defineProps<{
   selectedIds: number[]
   totalResults?: number
   selectingAll?: boolean
+  copyingEmails?: boolean
   allResultsSelected?: boolean
   queryingUpstreamQuota?: boolean
   queryingOpenaiQuota?: boolean
@@ -267,6 +291,7 @@ const props = withDefaults(defineProps<{
 }>(), {
   totalResults: 0,
   selectingAll: false,
+  copyingEmails: false,
   allResultsSelected: false,
   queryingUpstreamQuota: false,
   queryingOpenaiQuota: false,
@@ -277,6 +302,8 @@ const props = withDefaults(defineProps<{
 defineEmits([
   'delete',
   'edit-selected',
+  'copy-emails',
+  'proxy-balance',
   'edit-filtered',
   'clear',
   'select-page',
@@ -342,6 +369,7 @@ onUnmounted(() => {
 
 .dock-dropup-menu {
   @apply absolute bottom-full z-50 mb-2 overflow-hidden rounded-xl border border-slate-700 bg-slate-900 p-1.5 shadow-2xl;
+  @apply max-sm:left-3 max-sm:right-3 max-sm:w-auto;
 }
 
 .dock-menu-item {

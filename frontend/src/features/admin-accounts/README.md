@@ -2,6 +2,10 @@
 
 管理账号 feature 负责账号列表、创建/编辑、批量更新、授权和用量展示。
 
+勾选后，`AccountBulkActionsBar.vue` 显示「复制邮箱」和「代理均分」。`useAccountEmailCopy.ts` 按跨页勾选顺序取邮箱，`accountEmailsDatasource.ts` 每次请求至多 500 个 ID；全部成功后才按行复制，忽略大小写去重，跳过空值或无效值。选择改变、离开页面或请求失败时不写剪贴板。
+
+`AccountProxyBalanceDialog.vue` 与 `useAccountProxyBalance.ts` 管理候选代理、搜索选择、分配预览和确认。默认保留明确出口与回退，重新均衡会提示将覆盖的出口和清除的回退。选择变化作废旧预览；结果未知时用同一幂等键重试。成功后刷新列表、清空勾选，取消时保留勾选。详见[勾选账号批量操作](../../../../docs/REQUEST_LIFECYCLES.md#勾选账号复制邮箱和代理均分)。
+
 `AccountsPage.vue` 通过 `useAccountUsageCache.ts` 为列表和检查面板共享用量数据。同一版本和来源复用查询，手动刷新令牌变化时重新获取。缓存和进行中的请求索引各最多 512 项，数据有效期 5 分钟，管理员切换或页面销毁时清理。
 
 「添加账号」先从可搜索的厂商目录选择平台，再填写「连接与凭证」和「调度与策略」。OpenAI 新增及编辑表单通过「OpenAI 专属设置」配置 WS、Compact、图片工具和额度暂停策略；普通 OAuth 还可配置 Codex、TLS、订阅档位与 Excel BPS。API Key 是新表单的初始认证方式，Antigravity 默认使用上游地址和密钥。厂商支持的 OAuth、Bedrock、服务账号和其他授权入口在原有认证控件中选择。返回同一厂商保留草稿，更换厂商重新初始化凭证。编辑已有账号直接打开其配置，替换密钥通过原账号更新接口提交。选择厂商和填写账号复用同一个弹窗。首次使用导览等当前弹窗关闭后再自动启动。厂商清单在 `src/core/constants/modelProviders.ts`，与账号列表筛选和渠道创建共用。
@@ -104,4 +108,4 @@ OpenAI OAuth 的 `OpenAIQuotaResetCell.vue` 优先显示 5h / 7d 已用比例和
 
 `presentation/accountAutoResetCredit.ts` 还原和校验自动重置草稿，`OpenAIAutoResetCreditFields.vue` 提供独立 5h/7d 条件和阈值，`OpenAIAutoResetCreditStatus.vue` 展示账号列表状态。缺省关闭；开启至少选一窗；不把服务运行态随编辑写回。`useAutoResetCreditSwitch.ts` 只在普通 OpenAI OAuth 账号上提供快捷开关，开启前确认当前条件。保存经单账号 `bulkUpdate` 按键合并 `extra.auto_reset_credit_enabled`，不回写阈值、探针历史或调度。已开启时，主动查询额度成功会通知后台按条件检查是否用卡。
 
-`AccountsDialogsHost.vue` 保持行操作菜单同步可用。检查抽屉和 11 个低频对话框直接按文件异步导入。风控页通过 `modelWhitelistSelector.ts` 使用模型选择器，模型数据与同步操作仍由账号模块持有。
+`AccountsDialogsHost.vue` 保持行操作菜单同步可用。检查抽屉和低频对话框直接按文件异步导入。风控页通过 `modelWhitelistSelector.ts` 使用模型选择器，模型数据与同步操作仍由账号模块持有。

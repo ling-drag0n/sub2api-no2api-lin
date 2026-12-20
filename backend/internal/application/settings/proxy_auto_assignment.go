@@ -90,6 +90,12 @@ func (s *SettingService) GetProxyAutoAssignmentSettings(ctx context.Context) (*P
 		}
 		return nil, fmt.Errorf("get proxy auto-assignment settings: %w", err)
 	}
+	return ParseProxyAutoAssignmentSettings(raw)
+}
+
+// ParseProxyAutoAssignmentSettings 供普通配置读取和事务内的代理分配守卫共用。
+func ParseProxyAutoAssignmentSettings(raw string) (*ProxyAutoAssignmentSettings, error) {
+	defaults := DefaultProxyAutoAssignmentSettings()
 	if strings.TrimSpace(raw) == "" {
 		return defaults, nil
 	}

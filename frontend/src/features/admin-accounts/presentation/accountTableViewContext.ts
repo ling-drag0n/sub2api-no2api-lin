@@ -104,6 +104,9 @@ export interface AccountTableViewContext {
     handleSelectAllResults: () => Promise<void>
   }
   bulk: {
+    copyingEmails: Ref<boolean>
+    handleCopyEmails: () => Promise<void>
+    openProxyBalance: () => void
     bulkQueryingUpstreamQuota: Ref<boolean>
     bulkQueryingOpenAIQuota: Ref<boolean>
     bulkResettingOpenAIQuota: Ref<boolean>

@@ -1,6 +1,7 @@
 import accountLabels from './accounts.shared'
 import accountTools from './accounts.tools'
 import usageWindow from './accounts.usage-window'
+import proxyBalance from './accounts.proxy-balance'
 import grokCatalog from './accounts.grok-catalog'
 import grokMediaEligibility from './accounts.grok-media-eligibility'
 import claudeResetCredits from './accounts.claude-reset'
@@ -430,6 +431,7 @@ export default {
       bulkSchedulablePartial: '部分调度更新成功：成功 {success} 个，失败 {failed} 个',
       bulkSchedulableResultUnknown: '批量调度结果不完整，请稍后重试或刷新列表',
       bulkActions: bulkActionsMessages,
+      proxyBalance,
       bulkEdit: {
         serviceTierUnchanged: '不修改',
         serviceTierEnable: '开启',

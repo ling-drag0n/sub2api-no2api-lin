@@ -47,6 +47,7 @@ export function useAccountsDialogs() {
   const showExportDataDialog = ref(false)
   const includeProxyOnExport = ref(true)
   const showBulkEdit = ref(false)
+  const showProxyBalance = ref(false)
   const bulkEditTarget = ref<AccountBulkEditTarget | null>(null)
   const showTempUnsched = ref(false)
   const showDeleteDialog = ref(false)
@@ -156,6 +157,7 @@ export function useAccountsDialogs() {
   const closeSync = () => { showSync.value = false }
   const closeImportData = () => { showImportData.value = false }
   const closeBulkEdit = () => { showBulkEdit.value = false }
+  const closeProxyBalance = () => { showProxyBalance.value = false }
   const closeTempUnsched = () => { showTempUnsched.value = false }
   const closeDeleteDialog = () => { showDeleteDialog.value = false }
   const closeCreateShadowDialog = () => { showCreateShadowDialog.value = false }
@@ -170,6 +172,7 @@ export function useAccountsDialogs() {
       showImportData.value ||
       showExportDataDialog.value ||
       showBulkEdit.value ||
+      showProxyBalance.value ||
       showTempUnsched.value ||
       showDeleteDialog.value ||
       showCreateShadowDialog.value ||
@@ -203,6 +206,7 @@ export function useAccountsDialogs() {
     showExportDataDialog,
     includeProxyOnExport,
     showBulkEdit,
+    showProxyBalance,
     bulkEditTarget,
     showTempUnsched,
     showDeleteDialog,
@@ -240,6 +244,7 @@ export function useAccountsDialogs() {
     closeSync,
     closeImportData,
     closeBulkEdit,
+    closeProxyBalance,
     closeTempUnsched,
     closeDeleteDialog,
     closeCreateShadowDialog,

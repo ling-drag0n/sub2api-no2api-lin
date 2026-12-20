@@ -12,6 +12,8 @@
 
 账号基础读写位于 `account_handler.go`。列表筛选和 ETag 在 `account_list.go`，调度评分查询在 `account_scheduler_scores.go`。批量写入、OAuth、用量与运行状态、模型发现分别由 `account_batch_operations.go`、`account_oauth.go`、`account_runtime.go` 和 `account_models.go` 处理。
 
+`account_emails.go` 只投影勾选账号的 ID 和邮箱，每批最多 500 个，响应禁止缓存。`proxy_handler.go` 的 `view=assignment` 返回不含代理凭据的候选节点。`account_proxy_balance_handler.go` 分开预览与执行，执行要求 `plan_token` 和 `Idempotency-Key`；范围与事务语义见[账号批量操作](../../../../../../docs/REQUEST_LIFECYCLES.md#勾选账号复制邮箱和代理均分)。
+
 `redeem_secrets.go` 统一管理端卡密投影：没有显式 `admin.redeem.secrets` 的机器密钥读取脱敏码，包含用户余额历史和支付订单副本。返回明文的生成、创建兑换、导出及卡密搜索在幂等缓存前检查该权限；普通资源读写权限继续由管理鉴权检查。
 
 `openai_usage.go` 提供管理员账号额度 WebSocket 与固定资源用量 Query。协议校验、订阅、批量和分页边界位于 application 的 `openai_usage*`；见 [用量说明](../../../../../../docs/OPENAI_USAGE.md)。

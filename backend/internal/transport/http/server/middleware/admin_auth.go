@@ -193,6 +193,7 @@ func adminAPIKeyRequestAllowed(c *gin.Context, scopes []string, fullAccess bool)
 	}
 	for _, denied := range []string{
 		"/api/v1/admin/accounts/data",
+		"/api/v1/admin/accounts/emails/batch",
 		"/api/v1/admin/proxies/data",
 	} {
 		if path == denied {

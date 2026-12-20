@@ -11,6 +11,8 @@ type AdminHandlers struct {
 	User                   *admin.UserHandler
 	Group                  *admin.GroupHandler
 	Account                *admin.AccountHandler
+	AccountEmail           *admin.AccountEmailHandler
+	AccountProxyBalance    *admin.AccountProxyBalanceHandler
 	AccountInspection      *admin.AccountInspectionHandler
 	AccountQuality         *admin.AccountQualityHandler
 	Announcement           *admin.AnnouncementHandler

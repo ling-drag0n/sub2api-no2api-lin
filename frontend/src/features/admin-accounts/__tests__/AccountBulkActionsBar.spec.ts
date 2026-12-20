@@ -37,6 +37,26 @@ describe('AccountBulkActionsBar floating dock', () => {
     expect(wrapper.emitted('select-all-results')).toHaveLength(1)
   })
 
+  it('offers email copy and proxy balancing directly, but never acts on a partial select-all', async () => {
+    const wrapper = mountBar({ selectedIds: [9, 4], selectingAll: true })
+    const copy = wrapper.get('[data-test="bulk-action-copy-emails"]')
+    const balance = wrapper.get('[data-test="bulk-action-proxy-balance"]')
+    expect(copy.attributes('disabled')).toBeDefined()
+    expect(balance.attributes('disabled')).toBeDefined()
+    await wrapper.setProps({ selectingAll: false })
+    await wrapper.get('[data-test="bulk-group-schedule"]').trigger('click')
+    await copy.trigger('click')
+    expect(wrapper.emitted('copy-emails')).toHaveLength(1)
+    expect(wrapper.find('[data-test="bulk-menu-schedule"]').exists()).toBe(false)
+    await wrapper.setProps({ copyingEmails: true })
+    expect(copy.attributes('disabled')).toBeDefined()
+    expect(copy.attributes('aria-busy')).toBe('true')
+    await balance.trigger('click')
+    expect(wrapper.emitted('proxy-balance')).toHaveLength(1)
+    expect(wrapper.emitted('clear')).toBeUndefined()
+    wrapper.unmount()
+  })
+
   it('syncs selected accounts from Sync & Refresh group and blocks duplicate clicks while running', async () => {
     const wrapper = mountBar({ selectedIds: [1, 2] })
     await wrapper.get('[data-test="bulk-group-sync"]').trigger('click')
