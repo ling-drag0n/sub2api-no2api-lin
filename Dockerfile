@@ -118,7 +118,8 @@ FROM ${ALPINE_IMAGE} AS runtime
 
 LABEL maintainer="DR-lin-eng <github.com/DR-lin-eng>"
 LABEL description="Sub2API - AI API Gateway Platform"
-LABEL org.opencontainers.image.source="https://github.com/DR-lin-eng/sub2api-no2api"
+LABEL org.opencontainers.image.source="https://github.com/ling-drag0n/sub2api-no2api-lin"
+ENV SUB2API_CONTAINER=true
 
 RUN apk add --no-cache ca-certificates tzdata curl su-exec zstd-libs lz4-libs krb5-libs libldap libedit \
     && rm -rf /var/cache/apk/*

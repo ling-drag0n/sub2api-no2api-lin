@@ -4,7 +4,13 @@ import (
 	infraerrors "github.com/DR-lin-eng/sub2api-no2api/internal/shared/errors"
 )
 
+const (
+	ReleaseRepository = "ling-drag0n/sub2api-no2api-lin"
+	BuildTypeDocker   = "docker"
+)
+
 var (
+	ErrImageManaged              = infraerrors.Conflict("IMAGE_MANAGED", "update or roll back the container image instead of replacing its binary")
 	ErrNoUpdateAvailable         = infraerrors.Conflict("ALREADY_UP_TO_DATE", "no update available; current version is latest")
 	ErrRollbackVersionNotAllowed = infraerrors.BadRequest("ROLLBACK_VERSION_NOT_ALLOWED", "version is not in the allowed rollback list")
 	ErrReleaseVersionNotFound    = infraerrors.NotFound("RELEASE_VERSION_NOT_FOUND", "release version was not found")
@@ -18,7 +24,7 @@ type UpdateInfo struct {
 	ReleaseInfo    *ReleaseInfo `json:"release_info,omitempty"`
 	Cached         bool         `json:"cached"`
 	Warning        string       `json:"warning,omitempty"`
-	BuildType      string       `json:"build_type"` // "source" or "release"
+	BuildType      string       `json:"build_type"` // source, release or docker
 	DeploymentMode string       `json:"deployment_mode,omitempty"`
 }
 

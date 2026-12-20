@@ -4,11 +4,13 @@ import (
 	"context"
 	"time"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	"github.com/redis/go-redis/v9"
 )
 
-const updateCacheKey = "update:latest"
+// 切换发行仓库后，不复用旧实例缓存的版本和下载链接。
+const updateCacheKey = "update:latest:" + domain.ReleaseRepository
 
 type updateCache struct {
 	rdb *redis.Client

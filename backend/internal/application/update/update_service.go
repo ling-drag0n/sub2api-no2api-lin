@@ -26,9 +26,7 @@ import (
 )
 
 const (
-	updateCacheKey = "update_check_cache"
 	updateCacheTTL = 1200 // 20 minutes
-	githubRepo     = "DR-lin-eng/sub2api-no2api"
 
 	// UpdateSigningPublicKey is the repository release key committed in
 	// deploy/update-signing-public-key.txt. The private key only exists in the
@@ -53,7 +51,7 @@ type UpdateService struct {
 	cache          ports.UpdateCache
 	githubClient   ports.GitHubReleaseClient
 	currentVersion string
-	buildType      string // "source" for manual builds, "release" for CI builds
+	buildType      string
 }
 
 // NewUpdateService creates a new UpdateService
@@ -68,6 +66,11 @@ func NewUpdateService(cache ports.UpdateCache, githubClient ports.GitHubReleaseC
 
 // CheckUpdate checks for available updates
 func (s *UpdateService) CheckUpdate(ctx context.Context, force bool) (*domain.UpdateInfo, error) {
+	// GHCR 镜像与二进制 Release 独立发布，不能用后者判断镜像是否最新。
+	if s.buildType == domain.BuildTypeDocker {
+		return &domain.UpdateInfo{CurrentVersion: s.currentVersion, BuildType: s.buildType}, nil
+	}
+
 	// Try cache first
 	if !force {
 		if cached, err := s.getFromCache(ctx); err == nil && cached != nil {
@@ -85,8 +88,6 @@ func (s *UpdateService) CheckUpdate(ctx context.Context, force bool) (*domain.Up
 		}
 		return &domain.UpdateInfo{
 			CurrentVersion: s.currentVersion,
-			LatestVersion:  s.currentVersion,
-			HasUpdate:      false,
 			Warning:        err.Error(),
 			BuildType:      s.buildType,
 		}, nil
@@ -100,6 +101,9 @@ func (s *UpdateService) CheckUpdate(ctx context.Context, force bool) (*domain.Up
 // PerformUpdate downloads and applies the update
 // Uses atomic file replacement pattern for safe in-place updates
 func (s *UpdateService) PerformUpdate(ctx context.Context) error {
+	if s.buildType == domain.BuildTypeDocker {
+		return domain.ErrImageManaged
+	}
 	// Applying an update must not use CheckUpdate's availability fallback. A
 	// stale cache is useful for the version badge, but treating a failed live
 	// release lookup as "already up to date" hides a real update failure.
@@ -119,6 +123,9 @@ func (s *UpdateService) PerformUpdate(ctx context.Context) error {
 // once through the live latest-release endpoint; explicit versions must exist
 // in the recent stable release set.
 func (s *UpdateService) ResolveReleaseVersion(ctx context.Context, requested string) (string, error) {
+	if s.buildType == domain.BuildTypeDocker {
+		return "", domain.ErrImageManaged
+	}
 	target := strings.TrimPrefix(strings.TrimSpace(requested), "v")
 	if target == "" || strings.EqualFold(target, "latest") {
 		info, err := s.fetchLatestRelease(ctx)
@@ -137,6 +144,9 @@ func (s *UpdateService) ResolveReleaseVersion(ctx context.Context, requested str
 // InstallVersion installs one exact stable release. Cluster rollouts use this
 // instead of resolving "latest" independently on every node.
 func (s *UpdateService) InstallVersion(ctx context.Context, version string) error {
+	if s.buildType == domain.BuildTypeDocker {
+		return domain.ErrImageManaged
+	}
 	target := strings.TrimPrefix(strings.TrimSpace(version), "v")
 	if target == "" {
 		return domain.ErrReleaseVersionNotFound
@@ -152,7 +162,7 @@ func (s *UpdateService) InstallVersion(ctx context.Context, version string) erro
 }
 
 func (s *UpdateService) findStableRelease(ctx context.Context, target string) (*domain.GitHubRelease, error) {
-	releases, err := s.githubClient.FetchRecentReleases(ctx, githubRepo, 100)
+	releases, err := s.githubClient.FetchRecentReleases(ctx, domain.ReleaseRepository, 100)
 	if err != nil {
 		return nil, err
 	}
@@ -311,6 +321,9 @@ func (s *UpdateService) applyReleaseAssets(ctx context.Context, releaseAssets []
 
 // Rollback restores the previous version
 func (s *UpdateService) Rollback() error {
+	if s.buildType == domain.BuildTypeDocker {
+		return domain.ErrImageManaged
+	}
 	exePath, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("failed to get executable path: %w", err)
@@ -337,6 +350,9 @@ func (s *UpdateService) Rollback() error {
 // strictly older than the current version (the current version itself is excluded),
 // newest first. Draft and prerelease entries are skipped.
 func (s *UpdateService) ListRollbackVersions(ctx context.Context) ([]domain.RollbackVersion, error) {
+	if s.buildType == domain.BuildTypeDocker {
+		return []domain.RollbackVersion{}, nil
+	}
 	releases, err := s.fetchRollbackCandidates(ctx)
 	if err != nil {
 		return nil, err
@@ -357,6 +373,9 @@ func (s *UpdateService) ListRollbackVersions(ctx context.Context) ([]domain.Roll
 // The target must be one of the versions returned by ListRollbackVersions;
 // anything else (including the current version) is rejected.
 func (s *UpdateService) RollbackToVersion(ctx context.Context, version string) error {
+	if s.buildType == domain.BuildTypeDocker {
+		return domain.ErrImageManaged
+	}
 	target := strings.TrimPrefix(strings.TrimSpace(version), "v")
 	if target == "" {
 		return domain.ErrRollbackVersionNotAllowed
@@ -384,7 +403,7 @@ func (s *UpdateService) RollbackToVersion(ctx context.Context, version string) e
 // fetchRollbackCandidates fetches recent releases and keeps the newest
 // maxRollbackVersions entries strictly older than the current version.
 func (s *UpdateService) fetchRollbackCandidates(ctx context.Context) ([]*domain.GitHubRelease, error) {
-	releases, err := s.githubClient.FetchRecentReleases(ctx, githubRepo, rollbackFetchPageSize)
+	releases, err := s.githubClient.FetchRecentReleases(ctx, domain.ReleaseRepository, rollbackFetchPageSize)
 	if err != nil {
 		return nil, err
 	}
@@ -421,7 +440,7 @@ func (s *UpdateService) fetchRollbackCandidates(ctx context.Context) ([]*domain.
 }
 
 func (s *UpdateService) fetchLatestRelease(ctx context.Context) (*domain.UpdateInfo, error) {
-	release, err := s.githubClient.FetchLatestRelease(ctx, githubRepo)
+	release, err := s.githubClient.FetchLatestRelease(ctx, domain.ReleaseRepository)
 	if err != nil {
 		return nil, err
 	}

@@ -78,7 +78,7 @@ func TestUpdateServicePerformUpdateNoUpdateReturnsSentinel(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, errors.Is(err, domain.ErrNoUpdateAvailable))
 	require.ErrorIs(t, err, domain.ErrNoUpdateAvailable)
-	require.Equal(t, "DR-lin-eng/sub2api-no2api", client.latestRepo)
+	require.Equal(t, "ling-drag0n/sub2api-no2api-lin", client.latestRepo)
 }
 
 func TestUpdateServicePerformUpdateFailsWhenLiveReleaseLookupFails(t *testing.T) {
@@ -95,7 +95,40 @@ func TestUpdateServicePerformUpdateFailsWhenLiveReleaseLookupFails(t *testing.T)
 
 	require.ErrorIs(t, err, latestErr)
 	require.NotErrorIs(t, err, domain.ErrNoUpdateAvailable)
-	require.Equal(t, "DR-lin-eng/sub2api-no2api", client.latestRepo)
+	require.Equal(t, "ling-drag0n/sub2api-no2api-lin", client.latestRepo)
+}
+
+func TestDockerUpdatesAreManagedByTheImage(t *testing.T) {
+	// Docker 更新不依赖 Redis 或 GitHub Release，包括强制刷新及集群安装。
+	svc := NewUpdateService(nil, nil, "1.2.3", "docker")
+	ctx := context.Background()
+	for _, force := range []bool{false, true} {
+		info, err := svc.CheckUpdate(ctx, force)
+		require.NoError(t, err)
+		require.Equal(t, &domain.UpdateInfo{CurrentVersion: "1.2.3", BuildType: "docker"}, info)
+	}
+	versions, err := svc.ListRollbackVersions(ctx)
+	require.NoError(t, err)
+	require.Equal(t, []domain.RollbackVersion{}, versions)
+	require.ErrorIs(t, svc.PerformUpdate(ctx), domain.ErrImageManaged)
+	require.ErrorIs(t, svc.Rollback(), domain.ErrImageManaged)
+	require.ErrorIs(t, svc.RollbackToVersion(ctx, "1.2.2"), domain.ErrImageManaged)
+	for _, target := range []string{"latest", "1.2.4"} {
+		_, err := svc.ResolveReleaseVersion(ctx, target)
+		require.ErrorIs(t, err, domain.ErrImageManaged)
+	}
+	require.ErrorIs(t, svc.InstallVersion(ctx, "1.2.4"), domain.ErrImageManaged)
+}
+
+func TestUpdateServiceWithoutReleaseDoesNotClaimLatest(t *testing.T) {
+	client := &updateServiceGitHubClientStub{latestErr: errors.New("GitHub API returned 404")}
+	svc := NewUpdateService(&updateServiceCacheStub{}, client, "1.2.3", "source")
+	info, err := svc.CheckUpdate(context.Background(), false)
+	require.NoError(t, err)
+	require.Equal(t, "ling-drag0n/sub2api-no2api-lin", client.latestRepo)
+	require.Empty(t, info.LatestVersion)
+	require.False(t, info.HasUpdate)
+	require.NotEmpty(t, info.Warning)
 }
 
 func TestUpdateServiceResolveReleaseVersionFreezesStableTarget(t *testing.T) {
@@ -111,7 +144,7 @@ func TestUpdateServiceResolveReleaseVersionFreezesStableTarget(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, "1.2.4", version)
-	require.Equal(t, githubRepo, client.recentRepo)
+	require.Equal(t, "ling-drag0n/sub2api-no2api-lin", client.recentRepo)
 }
 
 func TestUpdateServiceResolveReleaseVersionRejectsUnknownTarget(t *testing.T) {
@@ -127,7 +160,7 @@ func TestApplyReleaseAssetsRequiresSignedChecksumManifest(t *testing.T) {
 	svc := NewUpdateService(&updateServiceCacheStub{}, &updateServiceGitHubClientStub{}, "0.1.132", "release")
 	archive := domain.ReleaseAsset{
 		Name:        "sub2api_0.1.133_" + svc.getArchiveName() + ".tar.gz",
-		DownloadURL: "https://github.com/DR-lin-eng/sub2api-no2api/releases/download/v0.1.133/sub2api.tar.gz",
+		DownloadURL: "https://github.com/ling-drag0n/sub2api-no2api-lin/releases/download/v0.1.133/sub2api.tar.gz",
 	}
 
 	err := svc.applyReleaseAssets(context.Background(), []domain.ReleaseAsset{archive})
@@ -135,7 +168,7 @@ func TestApplyReleaseAssetsRequiresSignedChecksumManifest(t *testing.T) {
 
 	err = svc.applyReleaseAssets(context.Background(), []domain.ReleaseAsset{
 		archive,
-		{Name: "checksums.txt", DownloadURL: "https://github.com/DR-lin-eng/sub2api-no2api/releases/download/v0.1.133/checksums.txt"},
+		{Name: "checksums.txt", DownloadURL: "https://github.com/ling-drag0n/sub2api-no2api-lin/releases/download/v0.1.133/checksums.txt"},
 	})
 	require.ErrorContains(t, err, "missing checksums.txt.sig")
 }
@@ -233,6 +266,9 @@ func TestUpdateServiceListRollbackVersionsFiltersAndCaps(t *testing.T) {
 	versions, err := svc.ListRollbackVersions(context.Background())
 
 	require.NoError(t, err)
+	client, ok := svc.githubClient.(*updateServiceGitHubClientStub)
+	require.True(t, ok)
+	require.Equal(t, "ling-drag0n/sub2api-no2api-lin", client.recentRepo)
 	require.Len(t, versions, 3)
 	require.Equal(t, "0.1.146", versions[0].Version)
 	require.Equal(t, "0.1.144", versions[1].Version)

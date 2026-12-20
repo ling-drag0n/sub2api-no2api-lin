@@ -24,6 +24,7 @@ export default {
     currentVersion: '当前版本',
     latestVersion: '最新版本',
     upToDate: '已是最新版本',
+    releaseUnknown: '暂未获取到发布版本',
     updateAvailable: '有新版本可用！',
     releaseNotes: '更新日志',
     noReleaseNotes: '暂无更新日志',
@@ -59,8 +60,12 @@ export default {
     rollbackSourceHint: '源码构建不支持在线回退',
     deployScript: '脚本部署',
     deployDocker: 'Docker',
-    dockerEditCompose: '修改 docker-compose.yml 中的镜像版本',
-    dockerRecreate: '重新创建容器'
+    dockerManaged: '通过 Docker 镜像管理版本',
+    dockerUpdateHint: '更新时，使用部署时的 Compose 文件拉取镜像，再重建 sub2api 服务。',
+    dockerRollbackHint: '回退时，先将 .env 中的 SUB2API_IMAGE 设为带旧版 sha- 标签或摘要的完整镜像地址，再重复上述操作。',
+    viewDockerImages: '在 GHCR 查看镜像',
+    dockerEditCompose: '请在部署目录的 .env 中同步设置下方的 SUB2API_IMAGE',
+    dockerRecreate: '使用部署时的 Compose 文件重建服务（如有 -f 参数，请保留）'
   },
 
   // Recharge / Subscription Page

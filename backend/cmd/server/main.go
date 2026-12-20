@@ -17,6 +17,7 @@ import (
 
 	_ "github.com/DR-lin-eng/sub2api-no2api/ent/runtime"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/bootstrap/setup"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/logger"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/transport/http/handler"
@@ -138,6 +139,15 @@ func runSetupServer() {
 	}
 }
 
+func runtimeBuildInfo() handler.BuildInfo {
+	info := handler.BuildInfo{Version: Version, BuildType: BuildType}
+	// GoReleaser 在镜像和裸机安装包中复用同一个二进制，更新方式由运行载体决定。
+	if os.Getenv("SUB2API_CONTAINER") == "true" {
+		info.BuildType = domain.BuildTypeDocker
+	}
+	return info
+}
+
 func runMainServer() {
 	cfg, err := config.LoadForBootstrap()
 	if err != nil {
@@ -150,12 +160,7 @@ func runMainServer() {
 		log.Println("⚠️  WARNING: Running in SIMPLE mode - billing and quota checks are DISABLED")
 	}
 
-	buildInfo := handler.BuildInfo{
-		Version:   Version,
-		BuildType: BuildType,
-	}
-
-	app, err := initializeApplication(buildInfo)
+	app, err := initializeApplication(runtimeBuildInfo())
 	if err != nil {
 		log.Fatalf("Failed to initialize application: %v", err)
 	}

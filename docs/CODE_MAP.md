@@ -9,6 +9,7 @@
 | 任务 | 先读 | 继续追踪 | 优先测试 |
 | --- | --- | --- | --- |
 | 服务启动、依赖注入 | `backend/cmd/server/main.go`, `wire.go` | 各层 `wire.go`、`server/router.go` | `go test ./cmd/server/...` |
+| 镜像发布和后台版本管理 | [发布流程](../.github/RELEASE_SECURITY.md)、[部署模板](../deploy/README.md) | `cmd/server/main.go`、`application/update/`、`common/widgets/data/VersionBadge.vue` | 更新服务单测、版本徽章 Vitest、Compose 配置解析 |
 | 新增浏览器/管理 API | `server/routes/user.go` 或 `admin.go` | 对应 handler、application service、repository | 路由测试 + handler/service 测试 |
 | 修改 API Key 鉴权 | `server/middleware/api_key_auth.go` | `application/identity/api_key*`, `infrastructure/repository/api_key*` | middleware + gateway route 测试 |
 | 修改 API Key 多分组路由 | `domain/api_key_group_routing.go` | `gateway_scheduling.go`, `openai_account_scheduler.go`, `repository/api_key_repo.go`, `api_key_repo_sort.go`, `features/keys/` | service fallback + repository integration + 前端 feature 测试 |

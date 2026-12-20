@@ -10,6 +10,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRuntimeBuildInfo(t *testing.T) {
+	t.Setenv("SUB2API_CONTAINER", "")
+	require.Equal(t, BuildType, runtimeBuildInfo().BuildType)
+
+	t.Setenv("SUB2API_CONTAINER", "true")
+	info := provideServiceBuildInfo(runtimeBuildInfo())
+	require.Equal(t, "docker", info.BuildType)
+	require.Equal(t, Version, info.Version)
+}
+
 func TestProvideServiceBuildInfo(t *testing.T) {
 	in := handler.BuildInfo{
 		Version:   "v-test",

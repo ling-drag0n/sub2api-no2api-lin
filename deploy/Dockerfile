@@ -87,7 +87,8 @@ RUN VERSION_VALUE="${VERSION}" && \
 FROM ${ALPINE_IMAGE}
 LABEL maintainer="DR-lin-eng <github.com/DR-lin-eng>"
 LABEL description="Sub2API - AI API Gateway Platform"
-LABEL org.opencontainers.image.source="https://github.com/DR-lin-eng/sub2api-no2api"
+LABEL org.opencontainers.image.source="https://github.com/ling-drag0n/sub2api-no2api-lin"
+ENV SUB2API_CONTAINER=true
 RUN apk add --no-cache ca-certificates tzdata curl su-exec && rm -rf /var/cache/apk/*
 RUN addgroup -g 1000 sub2api && adduser -u 1000 -G sub2api -s /bin/sh -D sub2api
 WORKDIR /app

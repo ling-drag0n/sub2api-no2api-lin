@@ -230,7 +230,7 @@
 
                 <a
                   v-if="authStore.isAdmin"
-                  href="https://github.com/DR-lin-eng/sub2api-no2api"
+                  :href="GITHUB_REPO_URL"
                   target="_blank"
                   rel="noopener noreferrer"
                   @click="closeDropdown"
@@ -318,6 +318,7 @@
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { useRouter, useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
+import { GITHUB_REPO_URL } from '@/core/constants/repository'
 import { useAppStore } from '@/core/stores/appStore'
 import { useOnboardingStore } from '@/core/stores/onboardingStore'
 import { useAuthStore } from '@/features/auth'

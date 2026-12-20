@@ -156,6 +156,9 @@ func (h *SystemHandler) PerformUpdate(c *gin.Context) {
 				}, nil
 			}
 			releaseReason = "SYSTEM_UPDATE_FAILED"
+			if errors.Is(err, domain.ErrImageManaged) {
+				return nil, err
+			}
 			// Keep implementation details (download URLs, filesystem paths, and
 			// proxy errors) in the server log while returning an actionable,
 			// stable response to the administrator.
