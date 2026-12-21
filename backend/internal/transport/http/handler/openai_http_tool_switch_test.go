@@ -50,6 +50,44 @@ func TestHTTPToolCompatSwitch(t *testing.T) {
 	}
 }
 
+func TestHTTPToolCompatSingleResultRestoresOnlyWhenEnabled(t *testing.T) {
+	// 让 item.id 与 Codex 规范化后的 call_id 不同，避免用错 ID 也能通过。
+	parent := strings.Replace(toolRetryParent, `"id":"fc_fixture"`, `"id":"fc_other_item"`, 1)
+	for _, mode := range []string{"off", "shadow", "on"} {
+		t.Run(mode, func(t *testing.T) {
+			u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{
+				httpToolResponse(parent), httpToolResponse(toolRetryCompleted),
+			}}
+			h, _ := compatHandler(t, u, mode, nil)
+			single := compatReplace(t, "["+toolRetryResult+"]", toolRetryResult)
+			if mode == "on" {
+				status, wire := httpToolRequest(t, h, false, true, toolRetryResult, single)
+				require.Equal(t, http.StatusBadRequest, status, wire)
+				require.Contains(t, wire, "Missing tool call history")
+				require.Empty(t, u.Bodies)
+			}
+			status, wire := httpToolRequest(t, h, false, true, httpToolFirst)
+			require.Equal(t, http.StatusOK, status, wire)
+			status, wire = httpToolRequest(t, h, false, true, toolRetryResult, single)
+			require.Equal(t, http.StatusOK, status, wire)
+			require.Len(t, u.Bodies, 2)
+			if mode == "on" {
+				items := gjson.GetBytes(u.LastBody, "input")
+				require.Len(t, items.Array(), 4)
+				require.Equal(t, "read fixture", items.Get("0.content").Str)
+				require.Equal(t, "function_call", items.Get("2.type").Str)
+				require.Equal(t, "function_call_output", items.Get("3.type").Str)
+				require.Equal(t, "fc_fixture", items.Get("2.call_id").Str)
+				require.Equal(t, items.Get("2.call_id").Str, items.Get("3.call_id").Str)
+				require.Equal(t, 1, strings.Count(items.Raw, "already read once"))
+				return
+			}
+			require.NotContains(t, string(u.LastBody), "read fixture")
+			require.NotContains(t, string(u.LastBody), "looking now")
+		})
+	}
+}
+
 func TestHTTPToolCompatHotSwitchIsolation(t *testing.T) {
 	for _, mode := range []string{"off", "shadow", "other_key", "off_then_on"} {
 		t.Run(mode, func(t *testing.T) {

@@ -19,7 +19,9 @@ const (
 type responseHintScope uint8
 
 const (
-	oauthResponseHints responseHintScope = iota
+	// 入口阶段只清理内部字段。真实出口确定后再由 normalizeCodexPromptCache
+	// 一起处理断点与显式模式；另两种范围仅用于上游明确拒绝后的重试。
+	inputMetadataOnly responseHintScope = iota
 	allResponseBreakpoints
 	contentBreakpoints
 )
@@ -27,7 +29,7 @@ const (
 // Remove runs of adjacent keys as a single span. Use the following comma
 // except at the end of the object, where the preceding one must go instead.
 // Offsets always refer to the original request, even inside large media items.
-func collectResponseHintEdits(obj gjson.Result, removeBreakpoint, removeMetadata bool, edits *[]jsonview.Edit) bool {
+func collectResponseHintEdits(obj gjson.Result, field string, edits *[]jsonview.Edit) bool {
 	if !obj.IsObject() {
 		return true
 	}
@@ -45,7 +47,7 @@ func collectResponseHintEdits(obj gjson.Result, removeBreakpoint, removeMetadata
 	}
 	valid := true
 	obj.ForEach(func(key, value gjson.Result) bool {
-		if (removeBreakpoint && key.Str == responseBreakpoint) || (removeMetadata && key.Str == responseInternalMetadata) {
+		if key.Str == field {
 			if start < 0 {
 				start = key.Index
 			}
@@ -71,18 +73,17 @@ func collectResponseHintEdits(obj gjson.Result, removeBreakpoint, removeMetadata
 // stripResponseHints copies the request at most once, regardless of the
 // number of items or hints. Unsupported shapes remain byte-for-byte intact.
 func stripResponseHints(body []byte, scope responseHintScope) ([]byte, bool, error) {
-	escaped := bytes.Contains(body, []byte(`\u`))
-	breakpoint := escaped || bytes.Contains(body, []byte(responseBreakpoint))
-	metadata := scope == oauthResponseHints && (escaped || bytes.Contains(body, []byte(responseInternalMetadata)))
-	if !breakpoint && !metadata {
+	field := responseBreakpoint
+	if scope == inputMetadataOnly {
+		field = responseInternalMetadata
+	}
+	if !bytes.Contains(body, []byte(field)) && !bytes.Contains(body, []byte(`\u`)) {
 		return body, false, nil
 	}
 	root := jsonview.ParseRaw(body)
 	var edits []jsonview.Edit
-	if breakpoint && scope != contentBreakpoints {
-		if !collectResponseHintEdits(root, true, false, &edits) {
-			return body, false, fmt.Errorf("locate response cache hint")
-		}
+	if scope == allResponseBreakpoints && !collectResponseHintEdits(root, field, &edits) {
+		return body, false, fmt.Errorf("locate response cache hint")
 	}
 	valid := true
 	if input := root.Get("input"); input.IsArray() {
@@ -91,15 +92,15 @@ func stripResponseHints(body []byte, scope responseHintScope) ([]byte, bool, err
 				return true
 			}
 			if scope != contentBreakpoints {
-				valid = collectResponseHintEdits(item, breakpoint, metadata, &edits)
+				valid = collectResponseHintEdits(item, field, &edits)
 				if !valid {
 					return false
 				}
 			}
-			if breakpoint {
+			if scope != inputMetadataOnly {
 				if content := item.Get("content"); content.IsArray() {
 					content.ForEach(func(_, part gjson.Result) bool {
-						valid = collectResponseHintEdits(part, true, false, &edits)
+						valid = collectResponseHintEdits(part, field, &edits)
 						return valid
 					})
 				}
@@ -126,5 +127,5 @@ func normalizeOpenAIWSInputHints(body []byte, account *domain.Account) ([]byte, 
 	if account == nil || !account.UsesOpenAICodexProtocol() {
 		return body, false, nil
 	}
-	return stripResponseHints(body, oauthResponseHints)
+	return stripResponseHints(body, inputMetadataOnly)
 }

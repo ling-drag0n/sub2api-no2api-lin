@@ -918,24 +918,13 @@ func extractOpenAIRequestMetaFromBody(body []byte) (model string, stream bool, p
 }
 
 func stripOpenAIInternalInputMetadataDecoded(reqBody map[string]any) bool {
-	_, changed := reqBody[responseBreakpoint]
-	delete(reqBody, responseBreakpoint)
+	changed := false
 	input, _ := reqBody["input"].([]any)
 	for _, v := range input {
 		item, _ := v.(map[string]any)
-		for _, key := range []string{responseInternalMetadata, responseBreakpoint} {
-			if _, exists := item[key]; exists {
-				delete(item, key)
-				changed = true
-			}
-		}
-		content, _ := item["content"].([]any)
-		for _, part := range content {
-			fields, _ := part.(map[string]any)
-			if _, present := fields[responseBreakpoint]; present {
-				delete(fields, responseBreakpoint)
-				changed = true
-			}
+		if _, exists := item[responseInternalMetadata]; exists {
+			delete(item, responseInternalMetadata)
+			changed = true
 		}
 	}
 	return changed
@@ -992,7 +981,7 @@ func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool) ([]byte, boo
 		}
 	}
 
-	next, stripped, err := stripResponseHints(normalized, oauthResponseHints)
+	next, stripped, err := stripResponseHints(normalized, inputMetadataOnly)
 	if err != nil {
 		return body, false, err
 	}

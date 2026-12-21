@@ -26,7 +26,7 @@ func isCodexResponsesURL(targetURL string) bool {
 // 只在协议定义的位置删除字段。工具参数、JSON Schema、用户正文及不透明的
 // 工具结果均按原始字节保留。每次发送独立构造，绝不原地改写重试用的请求。
 func normalizeCodexPromptCache(body []byte, account *domain.Account, targetURL string) ([]byte, error) {
-	if account == nil || !account.IsOpenAIOAuth() || account.IsOpenAISIWC() {
+	if !account.UsesOpenAICodexProtocol() || account.IsOpenAISIWC() {
 		return body, nil
 	}
 	// 字段名全为 ASCII，Unicode 转义后必然包含 \u00。
@@ -73,7 +73,7 @@ func (f *codexBreakpointFilter) object(obj gjson.Result, child string) {
 	prevEnd := 0
 	obj.ForEach(func(key, value gjson.Result) bool {
 		end := value.Index + len(value.Raw)
-		if key.Str == "prompt_cache_breakpoint" {
+		if key.Str == responseBreakpoint {
 			start := key.Index
 			if prevEnd != 0 {
 				start, prevEnd = prevEnd, end // 连同前面的逗号

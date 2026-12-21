@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	codexPromptCacheWSFirstFrame    = `{"type":"response.create","model":"gpt-5.5","stream":false,"prompt_cache_key":"ws-session-key","prompt_cache_breakpoint":"top-level-breakpoint","input":[{"type":"message","role":"user","prompt_cache_breakpoint":"item-breakpoint","content":[{"type":"input_text","text":"literal prompt_cache_breakpoint text stays unchanged","prompt_cache_breakpoint":"content-breakpoint"}]},{"type":"function_call_output","call_id":"call_fixture","output":"keep this output"}],"metadata":{"keep":"yes"}}`
-	codexPromptCacheWSFollowUpFrame = `{"type":"response.create","model":"gpt-5.5","stream":false,"previous_response_id":"resp_prompt_cache_1","prompt_cache_key":"ws-session-key","prompt_cache_breakpoint":"top-level-breakpoint-2","input":[{"type":"message","role":"user","prompt_cache_breakpoint":"item-breakpoint-2","content":[{"type":"input_text","text":"literal prompt_cache_breakpoint text stays unchanged","prompt_cache_breakpoint":"content-breakpoint-2"}]},{"type":"function_call_output","call_id":"call_fixture_2","output":"keep this output"}],"metadata":{"keep":"yes"}}`
+	codexPromptCacheWSFirstFrame    = `{"type":"response.create","model":"gpt-5.5","stream":false,"prompt_cache_key":"ws-session-key","prompt_cache_options":{"mode":"explicit","ttl":"30m"},"prompt_cache_breakpoint":"top-level-breakpoint","input":[{"type":"message","role":"user","prompt_cache_breakpoint":"item-breakpoint","content":[{"type":"input_text","text":"literal prompt_cache_breakpoint text stays unchanged","prompt_cache_breakpoint":"content-breakpoint"}]},{"type":"function_call_output","call_id":"call_fixture","output":"keep this output"}],"metadata":{"keep":"yes"}}`
+	codexPromptCacheWSFollowUpFrame = `{"type":"response.create","model":"gpt-5.5","stream":false,"previous_response_id":"resp_prompt_cache_1","prompt_cache_key":"ws-session-key","prompt_cache_options":{"mode":"explicit","ttl":"30m"},"prompt_cache_breakpoint":"top-level-breakpoint-2","input":[{"type":"message","role":"user","prompt_cache_breakpoint":"item-breakpoint-2","content":[{"type":"input_text","text":"literal prompt_cache_breakpoint text stays unchanged","prompt_cache_breakpoint":"content-breakpoint-2"}]},{"type":"function_call_output","call_id":"call_fixture_2","output":"keep this output"}],"metadata":{"keep":"yes"}}`
 )
 
 func TestCodexPromptCacheWSManagedOutboundFrames(t *testing.T) {
@@ -203,6 +203,8 @@ func assertCodexPromptCacheWSFrame(t *testing.T, payload []byte) {
 	require.False(t, gjson.GetBytes(payload, "input.0.prompt_cache_breakpoint").Exists())
 	require.False(t, gjson.GetBytes(payload, "input.0.content.0.prompt_cache_breakpoint").Exists())
 	require.Equal(t, "ws-session-key", gjson.GetBytes(payload, "prompt_cache_key").String())
+	require.False(t, gjson.GetBytes(payload, "prompt_cache_options.mode").Exists())
+	require.Equal(t, "30m", gjson.GetBytes(payload, "prompt_cache_options.ttl").Str)
 	require.Equal(t, "literal prompt_cache_breakpoint text stays unchanged", gjson.GetBytes(payload, "input.0.content.0.text").String())
 	require.Equal(t, "keep this output", gjson.GetBytes(payload, "input.1.output").String())
 	require.Equal(t, "yes", gjson.GetBytes(payload, "metadata.keep").String())

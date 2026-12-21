@@ -31,6 +31,7 @@ func TestCodexPromptCacheHTTPFirstAttempt(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			body := []byte(`{"model":"gpt-6-luna","stream":` + strconv.FormatBool(tc.stream) + `,
 				"instructions":"test","prompt_cache_key":"session","prompt_cache_breakpoint":{},
+				"prompt_cache_options":{"mode":"explicit","ttl":"30m"},
 				"input":[{"role":"user","type":"message","prompt_cache_breakpoint":true,
 					"content":[{"type":"input_text","text":"literal prompt_cache_breakpoint","prompt_cache_breakpoint":{"mode":"explicit"}}]}]}`)
 			original := bytes.Clone(body)
@@ -64,6 +65,10 @@ func TestCodexPromptCacheHTTPFirstAttempt(t *testing.T) {
 			require.Equal(t, 2, result.Usage.InputTokens)
 			require.Equal(t, 1, result.Usage.OutputTokens)
 			require.Equal(t, "session", gjson.GetBytes(upstream.LastBody, "prompt_cache_key").String())
+			require.False(t, gjson.GetBytes(upstream.LastBody, "prompt_cache_options.mode").Exists())
+			if tc.passthrough {
+				require.Equal(t, "30m", gjson.GetBytes(upstream.LastBody, "prompt_cache_options.ttl").Str)
+			}
 			require.Equal(t, "literal prompt_cache_breakpoint", gjson.GetBytes(upstream.LastBody, "input.0.content.0.text").String())
 			require.Equal(t, original, body, "a failover attempt must retain the client request")
 		})
@@ -88,6 +93,31 @@ func TestCodexPromptCacheSystemContent(t *testing.T) {
 	require.Contains(t, string(upstream.LastBody), "stable policy")
 	require.Contains(t, string(upstream.LastBody), "stable context")
 	require.Contains(t, string(upstream.LastBody), "hello")
+}
+
+func TestCodexPromptCachePublicRelayForward(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		t.Run("passthrough="+strconv.FormatBool(passthrough), func(t *testing.T) {
+			account := openAIOAuthCustomRelayAccount()
+			account.Extra["custom_base_url"] = "https://relay.example/v1"
+			account.Extra["openai_passthrough"] = passthrough
+			body := []byte(`{"model":"gpt-5.5","instructions":"test","stream":false,"prompt_cache_options":{"mode":"explicit","ttl":"30m"},
+				"input":[{"type":"message","role":"user","internal_chat_message_metadata_passthrough":{},
+				"content":[{"type":"input_text","text":"keep","prompt_cache_breakpoint":{"mode":"explicit"}}]}]}`)
+			upstream := &testutil.HttpUpstreamRecorder{Resp: openAIPassthroughTransportRetrySuccessResponse()}
+			svc := newOpenAIRejectedFieldTestService(upstream)
+			svc.cfg = openAIOAuthCustomRelayTestService().cfg
+			_, err := svc.Forward(t.Context(), newOpenAIRejectedFieldTestContext(body), account, body)
+			require.NoError(t, err)
+			require.Len(t, upstream.Requests, 1)
+			require.Equal(t, "/v1/responses", upstream.LastReq.URL.Path)
+			require.Equal(t, "explicit", gjson.GetBytes(upstream.LastBody, "input.0.content.0.prompt_cache_breakpoint.mode").Str)
+			require.False(t, gjson.GetBytes(upstream.LastBody, "input.0.internal_chat_message_metadata_passthrough").Exists())
+			if passthrough {
+				require.Equal(t, "explicit", gjson.GetBytes(upstream.LastBody, "prompt_cache_options.mode").Str)
+			}
+		})
+	}
 }
 
 func TestCodexPromptCacheHTTPBuilderScope(t *testing.T) {

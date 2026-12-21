@@ -41,7 +41,16 @@ func TestOAuthPromptCacheBreakpoint(t *testing.T) {
 	const body = `{"model":"gpt-6.3-astra","prompt_cache_key":"copilot-key","prompt_cache_breakpoint":{"mode":"explicit"},"tools":[{"type":"function","name":"echo","parameters":{"type":"object","properties":{"prompt_cache_breakpoint":{"type":"string"}}}}],"input":[{"role":"system","content":[{"type":"input_text","text":"sys-1","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"input_text","text":"sys-2","prompt_cache_breakpoint":{"mode":"explicit"}}]},{"role":"user","prompt_cache_breakpoint":{"mode":"explicit"},"content":[{"type":"input_text","text":"mention prompt_cache_breakpoint"}]},{"type":"function_call","call_id":"fc_1","name":"echo","arguments":"{\"prompt_cache_breakpoint\":true}"}]}`
 	for _, tt := range oauthCompatNormalizeCases() {
 		t.Run(tt.name, func(t *testing.T) {
-			out, _, err := tt.normalize([]byte(body))
+			prepared, _, err := tt.normalize([]byte(body))
+			require.NoError(t, err)
+			// 入口尚未确定出口，公开中继必须仍能收到原始断点。
+			require.True(t, gjson.GetBytes(prepared, "prompt_cache_breakpoint").Exists())
+			require.True(t, gjson.GetBytes(prepared, "input.0.content.0.prompt_cache_breakpoint").Exists())
+			account := newOpenAIOAuthNamespaceTestAccount()
+			if !tt.strip {
+				account = newOpenAIRejectedFieldTestAccount()
+			}
+			out, err := normalizeCodexPromptCache(prepared, account, codexCacheTestURL)
 			require.NoError(t, err)
 			require.True(t, gjson.ValidBytes(out))
 			require.Equal(t, !tt.strip, gjson.GetBytes(out, "prompt_cache_breakpoint").Exists())
@@ -63,7 +72,7 @@ func TestOAuthPromptCacheBreakpoint(t *testing.T) {
 
 func TestOAuthPromptCacheBreakpointMixedItemAndContent(t *testing.T) {
 	const raw = `{"input":[{"role":"system","prompt_cache_breakpoint":{"mode":"explicit"},"content":[null,"keep",{"type":"input_text","text":"a","prompt_cache_breakpoint":{"mode":"explicit"}},{"type":"input_text","text":"b","prompt_cache_breakpoint":{"mode":"explicit"}}]}]}`
-	out, changed, err := stripResponseHints([]byte(raw), oauthResponseHints)
+	out, changed, err := stripResponseHints([]byte(raw), allResponseBreakpoints)
 	require.NoError(t, err)
 	require.True(t, changed)
 	require.True(t, gjson.ValidBytes(out))
@@ -82,18 +91,20 @@ func TestResponseHintEditsPreserveUserData(t *testing.T) {
 		` {"prompt_cache_breakpoint":{}, "input":[{"content":[{"prompt_cache_breakpoint":1}]}],"prompt_cache_breakpoint":null} `,
 	} {
 		original := []byte(input)
-		out, changed, err := stripResponseHints(original, oauthResponseHints)
+		prepared, _, err := stripResponseHints(original, inputMetadataOnly)
+		require.NoError(t, err)
+		out, changed, err := stripResponseHints(prepared, allResponseBreakpoints)
 		require.NoError(t, err)
 		require.True(t, changed)
 		require.JSONEq(t, `{"input":[{"content":[{}]}]}`, string(out))
 		require.Equal(t, input, string(original))
 	}
 	raw := []byte(`{"input":[{"role":"user","content":[{"text":"☀雪","prompt_cache_breakpoint":{},"opaque":9007199254740993}]}],"tools":[{"prompt_cache_breakpoint":true}]}`)
-	out, changed, err := stripResponseHints(raw, oauthResponseHints)
+	out, changed, err := stripResponseHints(raw, allResponseBreakpoints)
 	require.NoError(t, err)
 	require.True(t, changed)
 	require.Equal(t, `{"input":[{"role":"user","content":[{"text":"☀雪","opaque":9007199254740993}]}],"tools":[{"prompt_cache_breakpoint":true}]}`, string(out))
-	out, changed, err = stripResponseHints(out, oauthResponseHints)
+	out, changed, err = stripResponseHints(out, allResponseBreakpoints)
 	require.NoError(t, err)
 	require.False(t, changed)
 	require.True(t, json.Valid(out))

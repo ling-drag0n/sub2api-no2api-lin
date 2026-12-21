@@ -162,7 +162,9 @@ func normalizeHTTPFunctionAliases(item gjson.Result) (string, bool) {
 		if field.Type != gjson.String {
 			return false
 		}
-		if current := gjson.Get(raw, key); current.Exists() && !(key == "name" && current.Type == gjson.String && strings.TrimSpace(current.Str) == "") {
+		current := gjson.Get(raw, key)
+		blankName := key == "name" && current.Type == gjson.String && strings.TrimSpace(current.Str) == ""
+		if current.Exists() && !blankName {
 			return current.Type == gjson.String && current.Str == field.Str
 		}
 		var err error
@@ -278,19 +280,24 @@ func prepareInlineHTTPToolInput(body []byte) ([]byte, []string, HTTPToolInputPro
 	root := jsonview.ParseRaw(body)
 	var input gjson.Result
 	hasOutput, normalize := false, false
+	inspect := func(_, item gjson.Result) bool {
+		role, kind := strings.TrimSpace(item.Get("role").Str), strings.TrimSpace(item.Get("type").Str)
+		hasOutput = hasOutput || kind == "function_call_output" || role == "tool"
+		normalize = normalize || role == "tool" || (role == "assistant" && item.Get("tool_calls").Exists()) ||
+			(kind == "function_call" && (item.Get("tool_name").Exists() || item.Get("function").Exists()))
+		return !hasOutput || !normalize
+	}
 	// 普通消息不引入新的请求校验。检查每个同名 input，防止只看首个值漏掉回执。
 	root.ForEach(func(key, value gjson.Result) bool {
-		if key.Str != "input" || !value.IsArray() {
+		if key.Str != "input" {
 			return true
 		}
 		input = value
-		input.ForEach(func(_, item gjson.Result) bool {
-			role, kind := strings.TrimSpace(item.Get("role").Str), strings.TrimSpace(item.Get("type").Str)
-			hasOutput = hasOutput || kind == "function_call_output" || role == "tool"
-			normalize = normalize || role == "tool" || (role == "assistant" && item.Get("tool_calls").Exists()) ||
-				(kind == "function_call" && (item.Get("tool_name").Exists() || item.Get("function").Exists()))
-			return !(hasOutput && normalize)
-		})
+		if value.IsArray() {
+			value.ForEach(inspect)
+		} else if value.IsObject() {
+			inspect(gjson.Result{}, value)
+		}
 		return !hasOutput
 	})
 	if !hasOutput {
@@ -298,6 +305,12 @@ func prepareInlineHTTPToolInput(body []byte) ([]byte, []string, HTTPToolInputPro
 	}
 	if hasDuplicateJSONObjectKeys(root) {
 		return body, nil, httpToolAmbiguous
+	}
+	// 透传会把单个对象包装成数组。对单条回执提前做同样的归一化，
+	// 才能在进入调度前复用校验和历史配对，普通消息仍沿用原始字节。
+	if input.IsObject() {
+		body = replaceOpenAIRawInput(body, input, []string{input.Raw})
+		input = jsonview.ParseRaw(body).Get("input")
 	}
 	if normalize {
 		var problem HTTPToolInputProblem

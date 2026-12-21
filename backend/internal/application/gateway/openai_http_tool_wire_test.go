@@ -43,6 +43,17 @@ func TestPrepareInlineHTTPToolInputChatCompatibility(t *testing.T) {
 			wantType: "function_call_output",
 		},
 		{
+			name:     "blank name may be supplied by a matching alias",
+			body:     `{"input":[{"type":"function_call","call_id":"call_lookup","name":"  ","tool_name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"call_lookup","output":{"ok":true}}]}`,
+			wantIDs:  []string{"call_lookup"},
+			wantType: "function_call_output",
+		},
+		{
+			name:    "blank arguments cannot be overwritten by an alias",
+			body:    `{"input":[{"type":"function_call","call_id":"call_lookup","name":"lookup","arguments":"","function":{"arguments":"{}"}},{"type":"function_call_output","call_id":"call_lookup","output":"ok"}]}`,
+			problem: httpToolAmbiguous,
+		},
+		{
 			name:    "missing function alias is rejected",
 			body:    `{"input":[{"role":"assistant","tool_calls":[{"type":"function","id":"call_lookup","function":{"arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_lookup","content":"ok"}]}`,
 			problem: httpToolAmbiguous,
@@ -80,6 +91,8 @@ func TestPrepareInlineHTTPToolInputChatCompatibility(t *testing.T) {
 			input := gjson.GetBytes(got, "input")
 			require.Equal(t, "function_call", input.Get("0.type").String())
 			require.Equal(t, "call_lookup", input.Get("0.call_id").String())
+			require.Equal(t, "lookup", input.Get("0.name").Str)
+			require.Equal(t, "{}", input.Get("0.arguments").Str)
 			require.Equal(t, tt.wantType, input.Get("1.type").String())
 			require.Equal(t, `{"ok":true}`, input.Get("1.output").Raw)
 		})
@@ -143,6 +156,7 @@ func TestNativeInlineToolResultStillSupportsExistingRetry(t *testing.T) {
 func TestHTTPToolInputScopeAndReferences(t *testing.T) {
 	for _, raw := range []string{
 		`{"input":"ordinary message","extra":1,"extra":2}`,
+		`{"input":{"role":"user","content":"ordinary message"},"extra":1,"extra":2}`,
 		`{"input":[{"role":"user","content":"function_call_output"}],"store":true,"store":false}`,
 	} {
 		body := []byte(raw)
@@ -154,6 +168,7 @@ func TestHTTPToolInputScopeAndReferences(t *testing.T) {
 	}
 	for _, raw := range []string{
 		`{"input":[],"input":[` + historyOutA + `]}`,
+		`{"input":[],"input":` + historyOutA + `}`,
 		`{"input":[` + historyOutA + `],"input":[]}`,
 		`{"input":[` + historyCallA + `,` + historyOutA + `,{"type":"item_reference","id":"fc_other","call_id":"foreign"}]}`,
 		`{"input":[{"type":"item_reference","id":" "},` + historyCallA + `,` + historyOutA + `]}`,
@@ -161,6 +176,20 @@ func TestHTTPToolInputScopeAndReferences(t *testing.T) {
 	} {
 		_, _, problem := prepareInlineHTTPToolInput([]byte(raw))
 		require.Equal(t, httpToolAmbiguous, problem, raw)
+	}
+}
+
+func TestHTTPToolSingleResultCannotSkipPairing(t *testing.T) {
+	for _, raw := range []string{
+		`{"input":` + historyOutA + `}`,
+		`{"input":{"role":"tool","tool_call_id":"call_A","content":"ok"}}`,
+	} {
+		body := []byte(raw)
+		got, ids, problem := prepareInlineHTTPToolInput(body)
+		require.Equal(t, httpToolNoHistory, problem)
+		require.Equal(t, []string{"call_A"}, ids)
+		require.Equal(t, "function_call_output", gjson.GetBytes(got, "input.0.type").Str)
+		require.Equal(t, raw, string(body))
 	}
 }
 

@@ -63,12 +63,13 @@ OpenAI 原生与兼容转换在终止事件保留上游实际 `service_tier`。�
 
 GPT-6.3 Astra 先执行分组推理上限，再按账号协议构造请求。API Key 账号的 Responses 普通转发、透传和 WS 每轮使用[公开持续模式参数](GPT6_MODELS.md#持续模式)。WS 转 HTTP 时，网关在既有历史容量限制内按顺序保留截止时间、时钟事件、加密推理和工具调用。历史超限时拒绝依赖缺失历史的增量续接。OAuth 保留 Codex 协议。
 
-OpenAI OAuth 通过 `/backend-api/codex/responses` 或其 `compact` 端点发送请求时，
+OpenAI OAuth 和 Setup Token 通过 `/backend-api/codex/responses` 或其 `compact` 端点发送请求时，
 [缓存参数兼容处理](../backend/internal/application/gateway/openai_codex_prompt_cache.go)
 会移除请求、输入项、消息内容块和结构化工具结果块上的 `prompt_cache_breakpoint`，
 并在移除断点时取消配套的显式缓存模式。HTTP、SSE 和 WS 各轮都保留原有的
 `prompt_cache_key` 处理规则。API Key、SIWC 和其他路径沿用各自的协议。
-此处理仅作用于当前账号的出站副本，不增加重试或覆盖换号所用的原始请求。
+入口阶段只清理内部消息元数据，断点处理只作用于确定实际出口后的请求副本，
+不增加重试或覆盖换号所用的原始请求。
 
 GPT-6.2 的请求参数与推理强度在最终账号模型映射后规范化；Ultrafast 优惠按计费时间自动切换，
 并保留动态/渠道基础价及既有长上下文规则。价卡和协议边界见 [GPT-6 模型说明](GPT6_MODELS.md)。
@@ -354,6 +355,8 @@ ID，指定自己的 Key 观察。`GET` / `PUT /api/v1/admin/settings/http-tool-
 **启用后的工具结果续接与失败重试是两件事。** 普通 `/v1/responses` 首次转发按
 `call_id` 逐个匹配前面的调用与 `function_call_output`，不会因为存在任意一个调用就放行
 其他孤立结果。允许并行调用逆序返回、其他异步调用尚未完成以及结果之后继续发消息。
+单对象形式的 `function_call_output` 或 `role:tool` 与单元素数组使用同一套配对规则，
+不会因为透传在后续阶段才包装数组而跳过校验。普通单对象消息保持原样。
 混用 Chat 格式的 `assistant.tool_calls` 仅在调用原文完整且转换不丢字段时展开。
 `item_reference.id` 引用输出项的 `id`，不是调用的 `call_id`，不按字符串前缀或相等关系猜测。
 原生、透传和 Chat 桥接在出站适配后再校验，结果丢失或调用 ID 合并即本地拒绝。
