@@ -215,6 +215,7 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 	if isFailureEnvelope && f.handleFailureEnvelope(dataBytes, eventType, failureEnvelopeMessage) {
 		return
 	}
+	reconstructedOutput := false
 	if plainTextDelta {
 		f.outputAccumulator.ProcessEvent(&apicompat.ResponsesStreamEvent{Type: eventTypeRaw, Delta: plainTextDeltaValue})
 	} else {
@@ -249,6 +250,7 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 			}
 		}
 		if normalizedData, normalized := gatewayprotocol.NormalizeResponsesStreamingTerminalOutput(dataBytes, &f.outputAccumulator, &f.doneItems, f.imageOutputs); normalized {
+			reconstructedOutput = true
 			dataBytes = normalizedData
 			data = string(normalizedData)
 			trimmedData = strings.TrimSpace(data)
@@ -333,6 +335,9 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 	if terminalEvent && !isFailureEnvelope &&
 		(eventType == "response.completed" || eventType == "response.done" || trimmedData == "[DONE]") {
 		f.successfulTerminalEvent = true
+		if !reconstructedOutput && !f.sawFailedEvent && !f.clientDisconnected && trimmedData != "[DONE]" {
+			captureHTTPToolResponse(f.c, dataBytes, true)
+		}
 	}
 	eventNeedsFlush := openAIStreamEventNeedsFlushKnownValidity(
 		trimmedData,

@@ -283,6 +283,7 @@ type OpenAIGatewayService struct {
 	openaiProxyStreamCircuit       *openAIProxyStreamCircuit
 	openaiProxyStreamFailOpenLogAt atomic.Int64
 	openaiContentSessions          *openAIContentSessionTracker
+	httpToolHistory                httpToolHistory
 	openAIWorkspaceRoutingEnabled  bool
 	openAIWorkspaceRoutingCache    sync.Map
 	openAIWorkspaceRoutingSF       singleflight.Group

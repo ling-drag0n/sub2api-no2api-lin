@@ -207,6 +207,25 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 	}
 
+	var toolTurn *gatewaycore.HTTPToolTurn
+	if !forceImageTool {
+		allowHistory := requestPlatform == domain.PlatformOpenAI && !compactionRoute.requiresResponses() && !videoRead && !clientVideo
+		before := len(body)
+		var problem gatewaycore.HTTPToolInputProblem
+		body, toolTurn, problem = h.gatewayService.PrepareHTTPToolInput(c, apiKey, subject.UserID, body, allowHistory)
+		if problem != "" {
+			reqLog.Warn("openai.request_validation_failed", zap.String("reason", string(problem)))
+			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", problem.Message())
+			return
+		}
+		if len(body) != before {
+			if limit := gatewayMaxBodySize(h.cfg); limit > 0 && int64(len(body)) > limit {
+				h.errorResponse(c, http.StatusRequestEntityTooLarge, "invalid_request_error", buildBodyTooLargeMessage(limit))
+				return
+			}
+			h.concurrencyHelper.SetPriorityAdmissionPendingBytes(c, int64(len(body)))
+		}
+	}
 	setOpsRequestContext(c, reqModel, reqStream)
 	setOpsEndpointContext(c, "", int16(domain.RequestTypeFromLegacy(reqStream, false)))
 	pricingCtx, pricingAt := h.gatewayService.WithOpenAIRequestPricingContext(c.Request.Context(), apiKey.GroupID)
@@ -269,7 +288,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			h.handleStreamingAwareError(c, http.StatusInternalServerError, "api_error", "Failed to prepare Codex continuation scheduling", streamStarted)
 			return
 		}
-		c.Request = c.Request.WithContext(continuationSchedulingCtx)
+		c.Request = c.Request.WithContext(toolTurn.WithAffinity(continuationSchedulingCtx))
 	}
 	seedOpenAIForwardImageIntentHint(c, channelMapping.Mapped, imageIntent)
 	if channelMapping.Mapped {
@@ -280,10 +299,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		))
 	}
 
-	// 提前校验 function_call_output 是否具备可关联上下文，避免上游 400。
-	if !forceImageTool && !h.validateFunctionCallOutputRequest(c, body, reqLog) {
-		return
-	}
 	// Slow admission and account selection precede Forward's HTTP/header loop.
 	// Start the same serialized, replay-safe heartbeat before those waits.
 	recoverStreamPool := llmStream && requestPlatform == domain.PlatformOpenAI
@@ -631,7 +646,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				defer lease.ReleaseAll()
 				forwardCtx = openaivideo.WithWorkingLease(attemptCtx, lease)
 			}
-			return h.gatewayService.Forward(forwardCtx, c, account, attemptBody)
+			return h.gatewayService.ForwardHTTPToolTurn(forwardCtx, c, account, attemptBody, toolTurn)
 		}()
 		cyberBlockKeyHTTP, cyberPayloadHash := "", ""
 		if gatewaycore.GetOpsCyberPolicy(c) != nil {
@@ -705,7 +720,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					if failoverErr.ShouldReportAccountScheduleFailure() {
 						h.gatewayService.ReportOpenAIAccountStreamScheduleResult(account.ID, account.GetMappedModel(reqModel), false, nil, llmStream)
 					}
-					if !failoverErr.ShouldRetryNextAccount() {
+					// 回执已认领，保留失败上报及 SSE 收尾，但不切号或重放。
+					if toolTurn.Restored() || !failoverErr.ShouldRetryNextAccount() {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
 					}

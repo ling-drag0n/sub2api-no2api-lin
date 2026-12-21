@@ -265,6 +265,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 
 	needModelReplace := strings.TrimSpace(originalModel) != "" && strings.TrimSpace(mappedModel) != "" && strings.TrimSpace(originalModel) != strings.TrimSpace(mappedModel)
 	resultWithUsage := func() *openaiStreamingResultPassthrough {
+		if clientDisconnected {
+			discardHTTPToolResponse(c)
+		}
 		if localFirstEventTTFTMs != nil && successfulTerminalEvent {
 			firstTokenMs = localFirstEventTTFTMs
 		}
@@ -470,6 +473,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				sawTerminalEvent = true
 				if !isFailureEnvelope && (eventType == "response.completed" || eventType == "response.done" || trimmedData == "[DONE]") {
 					successfulTerminalEvent = true
+					if !sawFailedEvent && !clientDisconnected && trimmedData != "[DONE]" {
+						captureHTTPToolResponse(c, dataBytes, true)
+					}
 				}
 				stopFirstOutputWatchdog()
 			}
