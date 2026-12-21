@@ -408,7 +408,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				failureEnvelopeMessage, isFailureEnvelope = OpenAIWorkspaceIPDeniedMessage, true
 			} else if eventType == "error" {
 				failureEnvelopeMessage = extractOpenAISSEErrorMessage(dataBytes)
-				isFailureEnvelope = openAIStreamFailureIsExplicitlyRetryable(dataBytes, failureEnvelopeMessage)
+				isFailureEnvelope = openAIStreamErrorEventShouldFailover(dataBytes, failureEnvelopeMessage) || isOpenAIStreamDeterministicClientError(dataBytes, failureEnvelopeMessage)
 				if !isFailureEnvelope {
 					failureRules.apply(s, c, account, dataBytes, mappedModel)
 				}
@@ -459,6 +459,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 						}
 						logger.LegacyPrintf("service.openai_gateway", "OpenAI passthrough response.failed after semantic output; failover skipped: response already committed account=%d request_id=%s", accountID, upstreamRequestID)
 					}
+				}
+				if isOpenAIStreamDeterministicClientError(dataBytes, failedMessage) {
+					_, _, failedMessage = s.markClientTerminal(c, account, dataBytes, failedMessage)
 				}
 				forceFlushFailedEvent = true
 				sawFailedEvent = true

@@ -22,6 +22,8 @@
 | 修改 Codex Remote Control client 证明 | `modules/codexremotecontrol/` | `shared/remotecontrol/device_key.go`, `platform/devicekey/`, `gateway/openai_codex_remote_control_client.go` | JS golden、HTTP/WS challenge、本地 native 可用性与回退测试 |
 | 修改 OpenAI/Codex/Responses/Decisions | `handler/openai_gateway_responses.go`, `handler/openai_decisions.go` | `application/gateway/openai_gateway_forward*`, `openai_gateway_stream*`, `openai_ws_forwarder_ingress*`, `openai_ws_forwarder_v2*` | responses/chat/WS/Decisions 的流式与非流式测试 |
 | 修改 ChatGPT App 生图与旧版回退 | `application/gateway/openai_images_chatgpt.go`, `setting_openai_images_mode.go` | `modules/chatgptimages/`、admin settings DTO 与媒体工坊协议能力；见 [生图对照](CHATGPT_APP_IMAGES.md) | 新旧选路、PoW/VM、SSE/topic、上传下载、计费保留、设置与前端 + Docker |
+| 进程切换、排空与重启探测 | `backend/cmd/server/main.go` | `internal/platform/graceful/`、`transport/http/server/drain/`、`shared/sysutil/` | `graceful_unix_test.go`、`VersionBadge.restart.spec.ts` |
+| Gemini Interactions 与 8K | `handler/gemini_v1beta_handler.go` | `application/upstream/gemini/gemini_interaction*.go`、`application/billing/billing_service_media.go` | `gemini_interactions_test.go`、`nano_banana_test.go` |
 | 修改 Gemini/Antigravity/Grok | `routes/gateway.go` | `application/upstream/gemini/`, `antigravity*`, `grok*` | 平台专项 service/handler 测试 |
 | Gemini Responses 历史与引用 | `application/upstream/gemini/gemini_responses_compat_service.go` | `gemini_responses_state.go`、`gemini_grounding.go`、`repository/gateway_cache_gemini_responses.go` | JSON/SSE 转发、用户与 Key 隔离、Redis 跨实例与 TTL |
 | 组合账号归属与跨平台池 | `application/routing/composite_route_resolver.go` | `domain/composite_account_claims.go`、`application/gateway/composite_pool_accounts.go`、`transport/http/handler/composite_pool_attempt.go`；见[组合分组](COMPOSITE_GROUPS.md) | 声明优先级、失败排除、渠道/配额、粘性与槽位释放 |
@@ -42,6 +44,7 @@
 | 修改账号 IPv6 出口 | `modules/egress/`, `platform/egress/` | `repository/egress_repo.go`, `http_upstream.go`, `features/admin-egress/`, `deploy/docker-compose.ipv6-egress*.yml`, `deploy/ipv6-egress-sidecar.sh` | route/dialer + repository integration + Docker IPv6/6in4 sidecar + 前端 feature 测试 |
 | 修改计费/余额 | `application/gateway/gateway_usage_billing.go`, `openai_gateway_usage.go`, `billing_service*.go` | `infrastructure/repository/usage_billing*`, `billing_cache*`, `channel_repo_pricing.go` | billing unit + repository integration; channel time pricing is validated/cached in `channel_time_pricing.go`; `pricing.override_file` merge/hot reload lives in `pricing_service_overrides.go` |
 | 修改分组用量汇总 | `application/groups/group_usage_rollup.go` | `infrastructure/repository/group_usage_rollup_repo.go`, `usage_log_repo_group_rollup.go`, `features/admin-groups/` | rollup unit/integration + admin-groups feature tests |
+| 订阅进度与剩余窗口 | `handler/subscription_handler.go` | `application/subscription/subscription_service.go`、`features/subscriptions/data/datasources/subscriptionsDatasource.ts` | `subscription_progress_test.go`、`subscription_progress_owner_test.go` |
 | 修改订阅配额 | `application/subscription/` | `repository/subscription*`, middleware | subscription + gateway billing 测试 |
 | 修改支付 | `internal/modules/payment/`, `frontend/src/features/billing/paymentContracts.ts` | `routes/payment.go`, payment handlers/repositories；前端 `features/billing/`, `features/admin-orders/` | provider、webhook、订单状态 + 前端 billing/admin-orders 测试 |
 | 商户硬限额与退款返利 | `modules/payment/usecase/payment_provider_budget.go`, `payment_refund.go`, `affiliate_refund.go` | `modules/payment/budget.go`, `repository/affiliate_refund.go`, `features/affiliate/` | PostgreSQL 并发准入、追回/解冻/转出、成功凭证重试与欠额展示 |
@@ -49,6 +52,7 @@
 | 修改活动中心/抽奖 | `internal/modules/activitycenter/campaign.go`, `transport/http/server/routes/user.go`, `admin.go` | `repository/activity_center_repo.go`, `modules/activitycenter/usecase/activity_center_rewards.go`, 前端 `features/activity-center/` | activitycenter + DTO/handler 编译 + activity-center Vitest/typecheck |
 | 修改数据库表 | `backend/ent/schema/` | `backend/migrations/`, repository, DTO | generate + migration/integration tests |
 | 修改运行配置 | `platform/config/` | `deploy/config.example.yaml`, setting service/admin UI | config tests + 相关 service/前端测试 |
+| 修改 [RASP](RASP.md) | `platform/rasp/`、`cmd/server/main.go` | `shared/pgsql/rasp.go`、`repository/http_upstream*`、`application/openaiws/`、`handler/page_handler.go`、`admin-ops/` | 三模式、PostgreSQL、出站、进程与文件边界、运维快照、Docker |
 | 修改多实例节点或集群发布 | `application/cluster/` | `repository/cluster*`, admin cluster handler, `features/admin-cluster/` | cluster service/repository + handler + 页面测试 |
 | 修改 Ops/审计 | `handler/admin/ops*`, `application/ops/` | `repository/ops*`, 前端 `features/admin-ops/`, `features/admin-audit/` | query/service + 前端 feature 测试 |
 | 修改入口风控或 Cloudflare 封禁联动 | `application/identity/invalid_auth_abuse_limiter.go`, `application/edgeconfig/cloudflare_ingress_settings.go`, `server/middleware/ingress_reject.go` | `repository/cloudflare_ingress*`, `repository/cloudflare_waf*`, admin ops handler, `features/admin-risk-control/` | limiter + 持久密文 + Access Rule/WAF mock + Redis 状态 + 入口页测试 |
@@ -201,7 +205,7 @@ rg -n 'adminAccountQueries|adminAccountActions' frontend/src/features/admin-acco
 
 需要理解调用时序时，继续阅读 [关键请求链路](REQUEST_LIFECYCLES.md)。
 
-TypeSafe 原生协议入口为 [独立模块](../backend/internal/modules/typesafe/README.md)，HTTP/application 编排为 `gateway_systemone.go`；充值阶梯纯规则归属 [支付模块](../backend/internal/modules/payment/README.md)。升级与验证见 [专项适配](UPSTREAM_ADAPT_20261006.md)。
+TypeSafe 和 Ollama Cloud 的 System One 原生协议入口为 [独立模块](../backend/internal/modules/typesafe/README.md)，HTTP/application 编排为 `gateway_systemone.go`，平台资格和旧清单由 `domain/account_systemone.go` 处理；充值阶梯纯规则归属 [支付模块](../backend/internal/modules/payment/README.md)。升级与验证见 [专项适配](UPSTREAM_ADAPT_20261006.md)。
 
 模型发现元数据的纯规则见 [modelcatalog](../backend/internal/modules/modelcatalog/README.md)，刷新与持久化由 `upstream_model_catalog.go` 和 `oauth_model_sync_service.go` 编排，Codex 客户端投影由 `openai_codex_models_metadata.go` 负责。
 

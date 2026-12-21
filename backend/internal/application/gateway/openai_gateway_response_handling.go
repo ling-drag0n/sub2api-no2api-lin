@@ -202,7 +202,7 @@ func (s *OpenAIGatewayService) handleSSEToJSONWithAccount(
 				failedMessage = openAIReplayUnsafeTransientFailureMessage
 			}
 		}
-		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, failedMessage)
+		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, account, failurePayload, failedMessage)
 	}
 	finalResponse, ok := ExtractOpenAINonStreamingFinalResponse(bodyText)
 	hasFinalOutput := false

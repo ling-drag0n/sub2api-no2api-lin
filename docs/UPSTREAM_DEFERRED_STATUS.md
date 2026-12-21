@@ -115,3 +115,9 @@ DeepSeek 原实现对每条 assistant 消息在完整请求上执行一次 JSON 
 2026-12-19 冻结 `e1f344e18..27119a9db`，共 29 个提交，14 个首父 PR。见[审查与升级记录](reviews/upstream-sync-20261219/README.md)和[机器台账](reviews/upstream-sync-20261219/UPSTREAM_PRS.json)。10 项适配、4 项优化。仅重开 #5925 的 Grok 输入空字段处理和 #7683 的 Bedrock 结构化输出内联，沿用 #9367 的计费规则及 #9523 的推理摘要处理。下次从 `27119a9db` 继续，按 PR、净补丁摘要及各项重开条件复用决定。
 
 2026-12-19 第二批冻结 `27119a9db..fd2cd2e02`，共 7 个提交，首父链有 #9562 和 #9561 两个 PR。见[审查与升级记录](reviews/upstream-sync-20261219-followup/README.md)和[机器台账](reviews/upstream-sync-20261219-followup/UPSTREAM_PRS.json)。两个增量均完成适配和性能优化。复用 #8549 已关闭的显式会话边界，以及现有固定目录、调度快照和结算流程。下一批从 `fd2cd2e02` 继续，只在补丁、依赖契约或对应测试变化时重开。
+
+2026-12-21 冻结 `fd2cd2e02..3b2c6b041`，共 6 个提交，首父链为 #9564 和 #9575。见[审查和同库升级](reviews/upstream-sync-20261221/README.md)及[机器台账](reviews/upstream-sync-20261221/UPSTREAM_PRS.json)。补齐视频工具预检与 System One 多模型支持。仅重开 #7425 的平台与固定模型范围，以及 #7114 的 Ollama 组合调度和旧缓存投影。下次从 `3b2c6b041` 继续，按冻结补丁摘要与重开条件复用原决定。
+
+2026-12-21 第二批冻结 `3b2c6b041..675aeaaa4`，22 个提交、9 个首父 PR。见[审查和升级记录](reviews/upstream-sync-20261221-followup/README.md)及[机器台账](reviews/upstream-sync-20261221-followup/UPSTREAM_PRS.json)。5 项适配、3 项优化，#9593 复用现有测试。#9590 仅重开 #7060 的 Gemini 图片兼容入口，修复 API Key 中继在解析阶段被拒绝的问题。下次从 `675aeaaa4` 继续，仅在净补丁、依赖契约或回归证据变化时重开。
+
+2026-12-21 第三批冻结 `675aeaaa4..eb78a3370`，31 个提交，首父链含 13 个 PR 和一次上游版本更新。见[审查与同库验证](reviews/upstream-sync-20261221-followup2/README.md)及[机器台账](reviews/upstream-sync-20261221-followup2/UPSTREAM_PRS.json)。#9604 只重开 #5888 的 OpenAI setup-token 推理路径。#7247 保留本地冻结与事务结算，#8804 保留客户端工具处理。#9573 隔离跨用户缓存，保留真实来源，不采纳第三方身份替换。本项目版本独立发布。下次从 `eb78a3370` 继续，按净补丁摘要与各项重开条件复用本批决定。

@@ -332,7 +332,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 	logger.L().Debug("openai chat_completions: model mapping applied", logFields...)
 
-	if account.Type == domain.AccountTypeOAuth {
+	if account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol() {
 		var reqBody map[string]any
 		if err := jsonx.Unmarshal(responsesBody, &reqBody); err != nil {
 			return nil, fmt.Errorf("unmarshal for codex transform: %w", err)
@@ -388,50 +388,74 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	responsesBody = updatedBody
 
 	// 5. Get access token
-	token, _, err := s.GetAccessToken(ctx, account)
+	token, _, err := s.openAIInferenceCredential(ctx, account)
 	if err != nil {
 		return nil, fmt.Errorf("get access token: %w", err)
 	}
 
-	// 6. Build upstream request
+	// 6-7. Rebuild the request on a confirmed field rejection so each
+	// attempt gets a fresh body and the same per-client session boundary.
 	upstreamCtx, releaseUpstreamCtx := detachOpenAIUpstreamContext(ctx, account)
+	defer releaseUpstreamCtx()
 	cancelUpstream := func() {}
 	if clientStream {
 		upstreamCtx, cancelUpstream = context.WithCancel(upstreamCtx)
 	}
 	defer cancelUpstream()
-	upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, promptCacheKey, false)
-	releaseUpstreamCtx()
-	if err != nil {
-		return nil, fmt.Errorf("build upstream request: %w", err)
-	}
-
-	if promptCacheKey != "" {
-		apiKeyID := gatewayprotocol.GetAPIKeyIDFromContext(c)
-		sessionKey := promptCacheKey
-		if !compatPromptCacheTenantIsolated {
-			sessionKey = isolateOpenAISessionID(apiKeyID, promptCacheKey)
-		}
-		upstreamReq.Header.Set("session_id", gatewayprotocol.InternalGenerateSessionUUID(sessionKey))
-	}
-
-	// 7. Send request
 	proxyURL := ""
 	if account.Proxy != nil {
 		proxyURL = account.Proxy.URL()
 	}
-	resp, err := s.doAccountHTTPUpstream(upstreamReq, proxyURL, account)
-	if err != nil {
-		return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+	var resp *http.Response
+	var respBody []byte
+	var upstreamMsg string
+	var completeErrorBody bool
+	var rejectedFields *openAIResponsesRejectedFieldRetryState
+	for {
+		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, promptCacheKey, false)
+
+		if err != nil {
+			return nil, fmt.Errorf("build upstream request: %w", err)
+		}
+
+		if promptCacheKey != "" {
+			apiKeyID := gatewayprotocol.GetAPIKeyIDFromContext(c)
+			sessionKey := promptCacheKey
+			if !compatPromptCacheTenantIsolated {
+				sessionKey = isolateOpenAISessionID(apiKeyID, promptCacheKey)
+			}
+			upstreamReq.Header.Set("session_id", gatewayprotocol.InternalGenerateSessionUUID(sessionKey))
+		}
+
+		resp, err = s.doAccountHTTPUpstream(upstreamReq, proxyURL, account)
+		if err != nil {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			return nil, s.handleOpenAIUpstreamTransportError(ctx, c, account, err, false)
+		}
+		if resp.StatusCode < 400 {
+			break
+		}
+		respBody, upstreamMsg, completeErrorBody = s.readOpenAIUpstreamErrorWithCompleteness(resp)
+		if distillation || account.Platform != domain.PlatformOpenAI || resp.StatusCode != http.StatusBadRequest {
+			break
+		}
+		next, retry, retryErr := retryCompatResponsesField(ctx, c, responsesBody, respBody, completeErrorBody, &rejectedFields)
+		if retryErr != nil {
+			return nil, fmt.Errorf("prepare Chat Responses field retry: %w", retryErr)
+		}
+		if !retry {
+			break
+		}
+		responsesBody = next
 	}
-	defer func() {
-		cancelUpstream()
-		_ = resp.Body.Close()
-	}()
+	// The final streaming reader may be waiting on the upstream context.
+	// Cancel first, otherwise Close can wait indefinitely for it to return.
+	defer func() { cancelUpstream(); _ = resp.Body.Close() }()
 
 	// 8. Handle error response with failover
 	if resp.StatusCode >= 400 {
-		respBody, upstreamMsg, completeErrorBody := s.readOpenAIUpstreamErrorWithCompleteness(resp)
 		if distillation {
 			return s.handleChatCompletionsErrorResponse(resp, c, account, billingModel)
 		}
@@ -731,7 +755,7 @@ func (s *OpenAIGatewayService) HandleChatStreamingResponse(
 			refusalDetector.ObservePayload([]byte(payload))
 		}
 
-		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)
+		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type) || event.Type == "error"
 		if isTerminalEvent {
 			if event.Usage != nil {
 				usage = CopyOpenAIUsageFromResponsesUsage(event.Usage)
@@ -742,7 +766,7 @@ func (s *OpenAIGatewayService) HandleChatStreamingResponse(
 			captureOpenAIResponseServiceTier([]byte(payload), &usage)
 		}
 		markOpenAITerminalSafety(c, strings.TrimSpace(event.Type), []byte(payload), requestID)
-		if strings.TrimSpace(event.Type) == "response.failed" {
+		if event.Type == "response.failed" || event.Type == "error" {
 			payloadBytes := []byte(payload)
 			message := extractOpenAISSEErrorMessage(payloadBytes)
 			if detail, policy := openAIUpstreamPolicyErrorDetails(payloadBytes); policy {
@@ -760,23 +784,31 @@ func (s *OpenAIGatewayService) HandleChatStreamingResponse(
 			}
 
 			accountBlocked := s.applyCompatStreamTerminalAccountError(c, account, payloadBytes, upstreamModel)
-			if !clientOutputStarted && openAIStreamFailedEventShouldFailover(payloadBytes, message) {
+			if !clientOutputStarted && openAIResponseFailureShouldFailover(payloadBytes, message) {
 				streamFailoverErr = s.compatStreamFailover(c, account, requestID, payloadBytes, message, resp.Header, accountBlocked)
 				return true
 			}
-			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
-			defaultStatus, defaultErrType, defaultMsg := http.StatusBadGateway, "upstream_error", message
+			defaultStatus, defaultErrType := http.StatusBadGateway, "upstream_error"
+			var defaultMsg string
 			// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
 			// 使按错误码配置的透传规则可命中。
 			if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
 				c, account.Platform, payloadBytes, message,
 			); matched {
+				defaultMsg = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 				if errMsg == "" {
 					errMsg = defaultMsg
 				}
 				defaultStatus, defaultErrType, defaultMsg = status, errType, errMsg
 				ops.MarkResponseCommitted(c)
+			} else if isOpenAIStreamDeterministicClientError(payloadBytes, message) {
+				_, _, msg := s.markClientTerminal(c, account, payloadBytes, message)
+				defaultStatus, defaultErrType, defaultMsg = http.StatusBadRequest, gatewayprotocol.OpenAIUpstreamClientErrorFallbackType, msg
+				ops.MarkResponseCommitted(c)
+			} else {
+				defaultMsg = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 			}
+
 			errorPayload, _ := jsonx.Marshal(gin.H{
 				"error": gin.H{
 					"type":    defaultErrType,
@@ -797,7 +829,7 @@ func (s *OpenAIGatewayService) HandleChatStreamingResponse(
 			if !clientDisconnected {
 				c.Writer.Flush()
 			}
-			streamNonFailoverErr = fmt.Errorf("upstream response failed: %s", message)
+			streamNonFailoverErr = fmt.Errorf("upstream response failed: %s", defaultMsg)
 			return true
 		}
 

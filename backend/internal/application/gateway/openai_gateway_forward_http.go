@@ -253,7 +253,7 @@ func (f *openAIResponsesHTTPForward) handleRejectedResponse(resp *http.Response)
 	}
 	if retryBody, reason, changed, retryErr := f.rejectedFieldRetry(resp.StatusCode, respBody); retryErr != nil {
 		return nil, false, fmt.Errorf("normalize rejected Responses field retry body: %w", retryErr)
-	} else if changed && f.rejectedFields.Allow(retryBody) {
+	} else if changed && complete && f.ctx.Err() == nil && f.rejectedFields.allowForRequest(f.c, retryBody) {
 		f.payload.body = retryBody
 		f.payload.view = NewOpenAIRequestView(f.payload.body)
 		f.payload.decoded = nil

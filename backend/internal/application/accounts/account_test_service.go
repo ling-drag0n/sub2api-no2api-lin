@@ -15,6 +15,7 @@ import (
 	httptest "net/http/httptest"
 	"net/url"
 	regexp "regexp"
+	sort "sort"
 	strings "strings"
 	sync "sync"
 	time "time"
@@ -41,6 +42,7 @@ import (
 	tlsfingerprint "github.com/DR-lin-eng/sub2api-no2api/internal/shared/tlsfingerprint"
 	upstreamerror "github.com/DR-lin-eng/sub2api-no2api/internal/shared/upstreamerror"
 	urlvalidator "github.com/DR-lin-eng/sub2api-no2api/internal/shared/urlvalidator"
+
 	gin "github.com/gin-gonic/gin"
 	uuid "github.com/google/uuid"
 )
@@ -253,6 +255,19 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 
 	// Route to platform-specific test method
 	if account.IsOpenAI() || account.IsCNProvider() || account.IsOllamaCloud() {
+		if modelID == "" && account.IsOllamaCloud() {
+			models := account.GetOllamaCloudOutboundModels()
+			sort.Strings(models)
+			if len(models) > 0 {
+				modelID = models[0]
+			}
+		}
+		if account.IsOllamaCloud() {
+			base, _, _ := strings.Cut(strings.ToLower(account.GetMappedModel(modelID)), ":")
+			if (base == "clef" || base == "clef-2") && !isQualityProbeRequest(ctx) {
+				return s.testSystemOneAccountConnection(c, account, modelID, prompt)
+			}
+		}
 		return s.TestOpenAIAccountConnection(c, account, modelID, prompt, gatewaycore.NormalizeAccountTestMode(mode))
 	}
 
@@ -269,7 +284,7 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	}
 
 	if account.IsTypeSafe() {
-		return s.testTypeSafeAccountConnection(c, account, prompt)
+		return s.testSystemOneAccountConnection(c, account, modelID, prompt)
 	}
 
 	return s.testClaudeAccountConnection(c, account, modelID)
@@ -285,6 +300,7 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		testModelID = claude.DefaultTestModel
 	}
 
+	requestModel := testModelID
 	// API Key 账号测试连接时也需要应用通配符模型映射。
 	if account.Type == "apikey" {
 		testModelID = account.GetMappedModel(testModelID)
@@ -349,7 +365,9 @@ func (s *AccountTestService) testClaudeAccountConnection(c *gin.Context, account
 		return s.sendErrorAndEnd(c, "Failed to create request")
 	}
 
-	applyClaudeAccountTestHeaders(req, account, authToken)
+	if err := s.applyClaudeAccountTestHeaders(req, account, authToken, requestModel); err != nil {
+		return s.sendErrorAndEnd(c, err.Error())
+	}
 
 	// Get proxy URL
 	proxyURL := ""

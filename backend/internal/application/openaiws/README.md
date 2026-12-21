@@ -6,6 +6,8 @@
 
 `OpenAIWSAcquireCompatibility` 将外部代理和 IPv6 出口的路由摘要计入握手兼容键。新请求切换代理、轮换代理凭据或恢复直连后，不再复用旧路由的空闲连接；已借出的连接仍按原租约结束。
 
+`openai_ws_client.go` 对接 [RASP](../../platform/rasp/README.md) 的握手 URL、重定向和直连 IP 检查。升级后的消息保持原读写路径。
+
 账号准入、身份投影、跨协议回退、逐轮重试和可靠计费属于网关请求编排。HTTP/WS 共享的无状态消息转换由相邻 `protocol/` 持有。这里不导入兼容门面或网关具体实现。连接池继续由网关按原时机惰性创建和关闭，不增加 Wire 单例或后台任务。
 
 测试：在 backend 目录运行 `go test -race -tags=unit ./internal/application/openaiws/...`；真实网关的多轮、断流、重试与结算组合回归由网关测试覆盖。

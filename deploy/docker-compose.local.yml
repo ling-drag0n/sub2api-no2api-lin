@@ -52,6 +52,13 @@ services:
       # =======================================================================
       - SERVER_HOST=0.0.0.0
       - SERVER_PORT=8080
+      - SERVER_GRACEFUL_RELOAD_ENABLED
+      - SERVER_SHUTDOWN_DRAIN_SECONDS
+      - SERVER_SHUTDOWN_TIMEOUT_SECONDS
+      - SERVER_GRACEFUL_RELOAD_TIMEOUT_SECONDS
+      - GATEWAY_SCHEDULING_SKIP_STARTUP_SLOT_CLEANUP
+      - SUB2API_NO_SUPERVISOR
+      - SUB2API_WORKER_READY_TIMEOUT_SECONDS
       - SERVER_FRONTEND_ASSET_ORIGINS=${SERVER_FRONTEND_ASSET_ORIGINS:-}
       - SERVER_LOCAL_ASSET_KIB_PER_SECOND=${SERVER_LOCAL_ASSET_KIB_PER_SECOND:-0}
       - SERVER_LOCAL_ASSET_MAX_INFLIGHT=${SERVER_LOCAL_ASSET_MAX_INFLIGHT:-0}
@@ -187,8 +194,9 @@ services:
       - GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS=${GATEWAY_ANTIGRAVITY_FALLBACK_COOLDOWN_SECONDS:-}
 
       # =======================================================================
-      # Security Configuration (URL Allowlist)
+      # Security Configuration
       # =======================================================================
+      - SECURITY_RASP_MODE=${SECURITY_RASP_MODE:-}
       # Enable URL allowlist validation (false to skip allowlist checks)
       - SECURITY_URL_ALLOWLIST_ENABLED=${SECURITY_URL_ALLOWLIST_ENABLED:-false}
       # Allow public image HTTP URLs and HTTPS-to-HTTP redirects (default: false)

@@ -305,7 +305,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// fields are read from here on, so drop the body-sized input.
 	responsesReq.Input = nil
 
-	if account.Type == domain.AccountTypeOAuth && account.Platform != domain.PlatformGrok {
+	if (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) && account.Platform != domain.PlatformGrok {
 		var reqBody map[string]any
 		if err := jsonx.Unmarshal(responsesBody, &reqBody); err != nil {
 			return nil, fmt.Errorf("unmarshal for codex transform: %w", err)
@@ -438,59 +438,23 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	estimatedInputTokens := estimateOpenAIAnthropicStreamInputTokens(responsesBody, upstreamModel)
 
 	// 5. Get access token
-	token, _, err := s.InternalGetRequestCredential(modelCtx, c, account)
+	var token string
+	if account.Type == domain.AccountTypeSetupToken {
+		token, _, err = s.openAIInferenceCredential(modelCtx, account)
+	} else {
+		token, _, err = s.InternalGetRequestCredential(modelCtx, c, account)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("get access token: %w", err)
 	}
 
 	// 6. Build upstream request
-	if account.Type == domain.AccountTypeOAuth && account.Platform != domain.PlatformGrok {
+	if (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) && account.Platform != domain.PlatformGrok {
 		// Messages 兼容桥即使 body 未带 todo-guard/prompt_cache_key 标记（如映射到非
 		// gpt-5/codex 模型），也必须让 buildUpstreamRequest 走 bridge 分支，以保留
 		// 既有 body/session/conversation 行为。身份头在 post-build 阶段统一恢复。
 		setOpenAICompatMessagesBridgeContext(c, true)
 	}
-	upstreamCtx, releaseUpstreamCtx := detachOpenAIUpstreamContext(modelCtx, account)
-	var upstreamReq *http.Request
-	if account.Platform == domain.PlatformGrok {
-		upstreamReq, err = buildGrokResponsesRequest(upstreamCtx, c, account, responsesBody, token, grokCacheIdentity, s.cfg)
-	} else {
-		upstreamReq, err = s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, isStream, promptCacheKey, false)
-	}
-	releaseUpstreamCtx()
-	if err != nil {
-		return nil, fmt.Errorf("build upstream request: %w", err)
-	}
-
-	// Override session_id with a deterministic UUID derived from the isolated
-	// session key, ensuring different API keys produce different upstream sessions.
-	if account.Platform != domain.PlatformGrok && promptCacheKey != "" {
-		isolatedSessionID := gatewayprotocol.InternalGenerateSessionUUID(isolateOpenAISessionID(apiKeyID, promptCacheKey))
-		upstreamReq.Header.Set("session_id", isolatedSessionID)
-		if upstreamReq.Header.Get("conversation_id") != "" {
-			upstreamReq.Header.Set("conversation_id", isolatedSessionID)
-		}
-	}
-	if account.Type == domain.AccountTypeOAuth && account.Platform != domain.PlatformGrok {
-		// buildUpstreamRequest 保留 Messages bridge 的 body/session 兼容行为，并会先
-		// 清除身份头。真正发送前恢复完整 Codex 身份，避免 ChatGPT Codex 上游因缺失
-		// originator/OpenAI-Beta 返回 404（issue #3901）。
-		clientidentity.EnsureCodexIdentityHeaders(upstreamReq.Header)
-		clientidentity.EnforceCodexIdentityHeadersWithUA(upstreamReq.Header, s.codexIdentityOverrideUA(account))
-		logger.L().Debug("openai messages: upstream identity restored",
-			zap.Int64("account_id", account.ID),
-			zap.String("upstream_model", upstreamModel),
-			zap.Bool("compat_identity_restored", true),
-		)
-	}
-	if account.Type == domain.AccountTypeOAuth && promptCacheKey != "" && strings.TrimSpace(c.GetHeader("conversation_id")) == "" {
-		upstreamReq.Header.Del("conversation_id")
-	}
-	if compatTurnState != "" && upstreamReq.Header.Get("x-codex-turn-state") == "" &&
-		!s.codexAutoTurnStateModelIsWatched(modelCtx, openAICodexTurnStateModel(c)) {
-		upstreamReq.Header.Set("x-codex-turn-state", compatTurnState)
-	}
-
 	// 7. Send request
 	proxyURL := ""
 	if account.Proxy != nil {
@@ -500,21 +464,66 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// account/cache identity. Match forwardGrokResponses: one strip+retry before
 	// treating the 400 as a hard failure / failover trigger.
 	var resp *http.Response
+	var rejectedFields *openAIResponsesRejectedFieldRetryState
 	for attempt := 0; ; attempt++ {
-		if attempt > 0 {
-			if account.Platform != domain.PlatformGrok {
-				break
-			}
-			upstreamCtxRetry, releaseRetry := detachUpstreamContext(modelCtx)
-			upstreamReq, err = buildGrokResponsesRequest(upstreamCtxRetry, c, account, responsesBody, token, grokCacheIdentity, s.cfg)
-			releaseRetry()
-			if err != nil {
-				return nil, fmt.Errorf("build grok retry request: %w", err)
+		upstreamCtx, releaseUpstreamCtx := detachOpenAIUpstreamContext(modelCtx, account)
+		var upstreamReq *http.Request
+		if account.Platform == domain.PlatformGrok {
+			upstreamReq, err = buildGrokResponsesRequest(upstreamCtx, c, account, responsesBody, token, grokCacheIdentity, s.cfg)
+		} else {
+			upstreamReq, err = s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, isStream, promptCacheKey, false)
+		}
+		releaseUpstreamCtx()
+		if err != nil {
+			return nil, fmt.Errorf("build upstream request: %w", err)
+		}
+
+		// Override session_id with a deterministic UUID derived from the isolated
+		// session key, ensuring different API keys produce different upstream sessions.
+		if account.Platform != domain.PlatformGrok && promptCacheKey != "" {
+			isolatedSessionID := gatewayprotocol.InternalGenerateSessionUUID(isolateOpenAISessionID(apiKeyID, promptCacheKey))
+			upstreamReq.Header.Set("session_id", isolatedSessionID)
+			if upstreamReq.Header.Get("conversation_id") != "" {
+				upstreamReq.Header.Set("conversation_id", isolatedSessionID)
 			}
 		}
+		if (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) && account.Platform != domain.PlatformGrok {
+			// buildUpstreamRequest 保留 Messages bridge 的 body/session 兼容行为，并会先
+			// 清除身份头。真正发送前恢复完整 Codex 身份，避免 ChatGPT Codex 上游因缺失
+			// originator/OpenAI-Beta 返回 404（issue #3901）。
+			clientidentity.EnsureCodexIdentityHeaders(upstreamReq.Header)
+			clientidentity.EnforceCodexIdentityHeadersWithUA(upstreamReq.Header, s.codexIdentityOverrideUA(account))
+			logger.L().Debug("openai messages: upstream identity restored",
+				zap.Int64("account_id", account.ID),
+				zap.String("upstream_model", upstreamModel),
+				zap.Bool("compat_identity_restored", true),
+			)
+		}
+		if account.Type == domain.AccountTypeOAuth && promptCacheKey != "" && strings.TrimSpace(c.GetHeader("conversation_id")) == "" {
+			upstreamReq.Header.Del("conversation_id")
+		}
+		if compatTurnState != "" && upstreamReq.Header.Get("x-codex-turn-state") == "" &&
+			!s.codexAutoTurnStateModelIsWatched(modelCtx, openAICodexTurnStateModel(c)) {
+			upstreamReq.Header.Set("x-codex-turn-state", compatTurnState)
+		}
+
 		resp, err = s.doAccountHTTPUpstream(upstreamReq, proxyURL, account)
 		if err != nil {
+			if resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
 			return nil, s.handleOpenAIUpstreamTransportError(modelCtx, c, account, err, false)
+		}
+		if !distillation && account.Platform == domain.PlatformOpenAI && resp.StatusCode == http.StatusBadRequest {
+			reply, _, complete := s.readOpenAIUpstreamErrorWithCompleteness(resp)
+			next, retry, retryErr := retryCompatResponsesField(modelCtx, c, responsesBody, reply, complete, &rejectedFields)
+			if retryErr != nil {
+				return nil, fmt.Errorf("prepare Messages Responses field retry: %w", retryErr)
+			}
+			if retry {
+				responsesBody = next
+				continue
+			}
 		}
 		if account.Platform != domain.PlatformGrok || attempt > 0 || grokEncryptedContentStripRetried(ctx) ||
 			(resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnprocessableEntity) {
@@ -861,15 +870,15 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 		}
 		message := openAICompatFailedResponseMessage(finalResponse)
 		accountBlocked := s.applyCompatStreamTerminalAccountError(c, account, payload, upstreamModel)
-		if openAIStreamFailedEventShouldFailover(payload, message) {
+		if openAIResponseFailureShouldFailover(payload, message) {
 			return nil, s.compatStreamFailover(c, account, requestID, payload, message, resp.Header, accountBlocked)
 		}
-		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
 		// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
 		// 使按错误码配置的透传规则可命中。
 		if status, errType, errMsg, matched := applyOpenAIStreamFailedErrorPassthroughRule(
 			c, account.Platform, payload, message,
 		); matched {
+			message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
 			if errMsg == "" {
 				errMsg = message
 			}
@@ -877,6 +886,13 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 			writeAnthropicError(c, status, errType, errMsg)
 			return nil, fmt.Errorf("upstream response failed (passthrough): %s", errMsg)
 		}
+		if isOpenAIStreamDeterministicClientError(payload, message) {
+			_, _, msg := s.markClientTerminal(c, account, payload, message)
+			ops.MarkResponseCommitted(c)
+			writeAnthropicError(c, http.StatusBadRequest, gatewayprotocol.OpenAIUpstreamClientErrorFallbackType, msg)
+			return nil, fmt.Errorf("upstream response failed: %s", msg)
+		}
+		message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payload, message)
 		writeAnthropicError(c, http.StatusBadGateway, "api_error", message)
 		return nil, fmt.Errorf("upstream response failed: %s", message)
 	}
@@ -1398,7 +1414,7 @@ func (s *OpenAIGatewayService) runOpenAIAnthropicCompactFallbackResponsesRequest
 	if err != nil {
 		return nil, domain.OpenAIUsage{}, "", err
 	}
-	if account.Type == domain.AccountTypeOAuth && account.Platform != domain.PlatformGrok {
+	if (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) && account.Platform != domain.PlatformGrok {
 		req.Header.Del("OpenAI-Beta")
 		req.Header.Del("originator")
 		req.Header.Del("conversation_id")
@@ -1489,7 +1505,7 @@ func (s *OpenAIGatewayService) buildOpenAIAnthropicCompactFallbackResponsesBody(
 	}
 
 	requestModel := upstreamModel
-	if account.Type == domain.AccountTypeOAuth && account.Platform != domain.PlatformGrok {
+	if (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) && account.Platform != domain.PlatformGrok {
 		var reqBody map[string]any
 		if err := jsonx.Unmarshal(body, &reqBody); err != nil {
 			return nil, requestModel, err
@@ -2155,6 +2171,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalForAccount(
 					markOpenAITerminalSafety(timingContext, gjson.Get(payload, "type").Str, []byte(payload), requestID)
 					var event apicompat.ResponsesStreamEvent
 					if err := jsonx.Unmarshal([]byte(payload), &event); err == nil {
+						normalizeCompatTerminal(&event, payload)
 						acc.ProcessEvent(&event)
 						if observer != nil && event.Response != nil {
 							observer.Observe(event.Response.Model, isOpenAICompatResponsesTerminalEvent(event.Type))
@@ -2211,6 +2228,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalForAccount(
 				continue
 			}
 
+			normalizeCompatTerminal(&event, payload)
 			acc.ProcessEvent(&event)
 			if observer != nil && event.Response != nil {
 				observer.Observe(event.Response.Model, isOpenAICompatResponsesTerminalEvent(event.Type))
@@ -2459,23 +2477,31 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 				// two model streams together. Surface a proper Anthropic error event
 				// instead of returning a failover error that the handler cannot retry.
 				accountBlocked := s.applyCompatStreamTerminalAccountError(c, account, payloadBytes, upstreamModel)
-				if !clientOutputStarted && openAIStreamFailedEventShouldFailover(payloadBytes, message) {
+				if !clientOutputStarted && openAIResponseFailureShouldFailover(payloadBytes, message) {
 					streamFailoverErr = s.compatStreamFailover(c, account, requestID, payloadBytes, message, resp.Header, accountBlocked)
 					return true
 				}
-				message = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
-				errStatus, errType, errMsg := http.StatusBadGateway, "api_error", message
+				errStatus, errType := http.StatusBadGateway, "api_error"
+				var errMsg string
 				// 统一走语义状态推断 + body 归一化（与 /v1/responses 路径一致），
 				// 使按错误码配置的透传规则可命中。
 				if status, et, em, matched := applyOpenAIStreamFailedErrorPassthroughRule(
 					c, account.Platform, payloadBytes, message,
 				); matched {
+					errMsg = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 					if em == "" {
 						em = errMsg
 					}
 					errStatus, errType, errMsg = status, et, em
 					ops.MarkResponseCommitted(c)
+				} else if isOpenAIStreamDeterministicClientError(payloadBytes, message) {
+					_, _, msg := s.markClientTerminal(c, account, payloadBytes, message)
+					errStatus, errType, errMsg = http.StatusBadRequest, gatewayprotocol.OpenAIUpstreamClientErrorFallbackType, msg
+					ops.MarkResponseCommitted(c)
+				} else {
+					errMsg = s.recordOpenAIStreamUpstreamError(c, account, false, requestID, "http_error", payloadBytes, message)
 				}
+
 				if !clientDisconnected {
 					if !clientOutputStarted {
 						writeAnthropicError(c, errStatus, errType, errMsg)

@@ -425,6 +425,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 
 	requiredTransport := domain.OpenAIUpstreamTransportAny
 	videoSkippedIncompatible := false
+	videoCompatSkips := 0
+	const maxVideoCompatSkips = 64
 	if clientVideo {
 		requiredCapability = domain.OpenAIEndpointCapabilityClientVideo
 		requiredTransport = domain.OpenAIUpstreamTransportHTTPSSE
@@ -492,12 +494,17 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					if channelMapping.Mapped && channelMapping.MappedModel != "" {
 						model = channelMapping.MappedModel
 					}
-					if spark, unsupported := h.gatewayService.OpenAIVideoReadSparkModelUnsupported(c.Request.Context(), apiKey, model); unsupported {
+					failure := h.gatewayService.DiagnoseVideoReadSelection(c.Request.Context(), apiKey, model)
+					if spark := failure.SparkModel; spark != "" {
 						ops.MarkOpsClientBusinessLimited(c, ops.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 						h.handleStreamingAwareError(c, http.StatusBadRequest, "invalid_request_error", fmt.Sprintf("model %s does not support video_read", spark), streamStarted)
 						return
 					}
-					if h.gatewayService.OpenAIVideoReadLacksCompatibleCredential(c.Request.Context(), apiKey) {
+					if failure.ToolUnsupported {
+						h.videoToolUnsupported(c, streamStarted)
+						return
+					}
+					if failure.NoCredential {
 						ops.MarkOpsClientBusinessLimited(c, ops.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 						h.handleStreamingAwareError(c, http.StatusUnprocessableEntity, "invalid_request_error", openaivideo.ErrUnsupported.Error(), streamStarted)
 						return
@@ -762,6 +769,19 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					}
 					h.gatewayService.RecordOpenAIAccountSwitch()
 					addFailedAccountID(&failedAccountIDs, account.ID)
+					if videoRead && failoverErr.Reason == gatewaycore.OpenAIVideoReadToolUnsupportedReason {
+						// Compatibility skips consume neither the normal switch
+						// budget nor an earlier actionable error (e.g. 429).
+						if lastFailoverErr == nil {
+							lastFailoverErr = failoverErr
+						}
+						videoCompatSkips++
+						if videoCompatSkips > maxVideoCompatSkips {
+							h.handleFailoverExhausted(c, lastFailoverErr, streamStarted)
+							return
+						}
+						continue
+					}
 					lastFailoverErr = failoverErr
 					if !recoverStreamPool && switchCount >= maxAccountSwitches {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
@@ -791,7 +811,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					reqLog.Warn("openai.upstream_failover_switching", failoverSwitchFields...)
 					continue
 				}
-				if !skipVideoAccountReport(c, err) {
+				if !skipOpenAIHTTPAccountReport(c, err) {
 					h.gatewayService.ReportOpenAIAccountStreamScheduleResult(account.ID, account.GetMappedModel(reqModel), false, nil, llmStream)
 				}
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
@@ -818,7 +838,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if account.Type == domain.AccountTypeOAuth && !account.IsShadow() {
 				h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(c.Request.Context(), account.ID, result.ResponseHeaders)
 			}
-			if !videoRead || !skipVideoAccountReport(c, err) {
+			if !ops.IsClientRequestError(c) && (!videoRead || !skipOpenAIHTTPAccountReport(c, err)) {
 				h.gatewayService.ReportOpenAIAccountStreamScheduleResult(account.ID, account.GetMappedModel(reqModel), (!videoRead || err == nil) && openAIForwardSucceededForScheduling(result), openAIFirstTokenForTTFT(result, imageIntent), llmStream)
 			}
 		} else {

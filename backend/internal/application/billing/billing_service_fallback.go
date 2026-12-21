@@ -80,6 +80,7 @@ func (s *BillingService) initFallbackPricing() {
 	s.initClaude55FallbackPricing()
 	s.initClaude52FallbackPricing()
 
+	s.fallbackPrices["gemini-nano-banana-3"] = &domain.ModelPricing{InputPricePerToken: 1.5e-6, OutputPricePerToken: 7.5e-6, ImageOutputPricePerToken: 30e-6}
 	// Gemini 3.1 Pro
 	s.fallbackPrices["gemini-3.1-pro"] = &domain.ModelPricing{
 		InputPricePerToken:         2e-6,   // $2 per MTok
@@ -369,11 +370,14 @@ func (s *BillingService) initFallbackPricing() {
 		SupportsCacheBreakdown: false,
 	}
 
-	// TypeSafe Jev bills input tokens only: $0.042 per million tokens.
-	s.fallbackPrices["jev-latest"] = &domain.ModelPricing{
-		InputPricePerToken:  0.042 / 1_000_000,
-		OutputPricePerToken: 0,
+	// System One list rates (USD per input token). Temporary discounts are
+	// operator overrides. Sources: https://docs.typesafe.ai/models and https://ollama.com/pricing
+	jev := &domain.ModelPricing{InputPricePerToken: 0.042e-6}
+	for _, id := range []string{"jev-latest", "jev-preview", "jev-1.16.0", "jev-1.14.0", "jev-1.13.0"} {
+		s.fallbackPrices[id] = jev
 	}
+	clef := &domain.ModelPricing{InputPricePerToken: 0.24e-6}
+	s.fallbackPrices["clef"], s.fallbackPrices["clef-2"] = clef, clef
 
 	// ---- 智谱 GLM（Z.AI）----
 	// Source: https://docs.z.ai/guides/overview/pricing (USD per 1M tokens)

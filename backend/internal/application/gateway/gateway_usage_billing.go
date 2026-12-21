@@ -47,6 +47,7 @@ func (s *GatewayService) ResolveUserGroupRateMultiplier(ctx context.Context, use
 // RecordUsageInput 记录使用量的输入参数。
 // 异步 worker 只接收计费所需快照，不能持有 ParsedRequest/RequestBodyRef 这类大请求体引用。
 type RecordUsageInput struct {
+	SystemOnePricing   *SystemOnePricing
 	CyberBlocked       bool
 	Result             *domain.ForwardResult
 	APIKey             *domain.APIKey
@@ -430,6 +431,7 @@ func (s *GatewayService) billingDeps() *appbilling.BillingDeps {
 
 // recordUsageOpts 内部选项，参数化普通计费与长上下文计费的差异点。
 type RecordUsageOpts struct {
+	systemOnePricing *SystemOnePricing
 	// 长上下文计费（仅 Gemini 路径需要）
 	LongContextThreshold  int
 	LongContextMultiplier float64
@@ -455,7 +457,7 @@ func (s *GatewayService) RecordUsage(ctx context.Context, input *RecordUsageInpu
 		APIKeyService:      input.APIKeyService,
 		QuotaPlatform:      input.QuotaPlatform,
 		ChannelUsageFields: input.ChannelUsageFields,
-	}, &RecordUsageOpts{})
+	}, &RecordUsageOpts{systemOnePricing: input.SystemOnePricing})
 }
 
 // RecordUsageLongContextInput 记录使用量的输入参数（支持长上下文双倍计费）
@@ -582,14 +584,12 @@ func (s *GatewayService) recordUsageCore(ctx context.Context, input *RecordUsage
 	// Composite public aliases are billable only when they have explicit channel
 	// pricing. Otherwise bill the concrete forwarded model. Resolve the selected
 	// pricing once and pass it into the cost path to avoid repeated model parsing.
-	billingModel, resolvedBillingPricing := s.selectBillableModelPricing(
-		ctx,
-		apiKey,
-		billingModel,
-		concreteBillingModel,
-		result.UpstreamModel,
-		result.Model,
-	)
+	var resolvedBillingPricing *domain.ResolvedPricing
+	if opts != nil && opts.systemOnePricing != nil {
+		billingModel, resolvedBillingPricing = opts.systemOnePricing.model, opts.systemOnePricing.resolved
+	} else {
+		billingModel, resolvedBillingPricing = s.selectBillableModelPricing(ctx, apiKey, billingModel, concreteBillingModel, result.UpstreamModel, result.Model)
+	}
 
 	// 确定 RequestedModel（渠道映射前的原始模型）
 	requestedModel := result.Model
@@ -878,7 +878,10 @@ func (s *GatewayService) calculateTokenCostWithPricing(
 	resolved *domain.ResolvedPricing,
 ) *appbilling.CostBreakdown {
 	tokens := result.Usage.BillingUsageTokens()
-
+	var imageRate *float64
+	if result.ImageCount > 0 && apiKey != nil && apiKey.Group != nil && apiKey.Group.ImageRateIndependent {
+		imageRate = tokenImageRateMultiplier(apiKey, domain.ResolveImageRateMultiplier(apiKey, multiplier))
+	}
 	var cost *appbilling.CostBreakdown
 	var err error
 
@@ -896,18 +899,19 @@ func (s *GatewayService) calculateTokenCostWithPricing(
 			group = apiKey.Group
 		}
 		cost, err = s.billingService.CalculateCostUnified(appbilling.CostInput{
-			Ctx:             ctx,
-			Model:           billingModel,
-			GroupID:         groupID,
-			Group:           group,
-			Tokens:          tokens,
-			RequestCount:    1,
-			RateMultiplier:  multiplier,
-			ReasoningEffort: paymentapp.DerefStr(result.ReasoningEffort),
-			ServiceTier:     paymentapp.DerefStr(result.ServiceTier),
-			PricingAt:       pricingAt,
-			Resolver:        s.resolver,
-			Resolved:        resolved,
+			Ctx:                 ctx,
+			Model:               billingModel,
+			GroupID:             groupID,
+			Group:               group,
+			Tokens:              tokens,
+			RequestCount:        1,
+			RateMultiplier:      multiplier,
+			ImageRateMultiplier: imageRate,
+			ReasoningEffort:     paymentapp.DerefStr(result.ReasoningEffort),
+			ServiceTier:         paymentapp.DerefStr(result.ServiceTier),
+			PricingAt:           pricingAt,
+			Resolver:            s.resolver,
+			Resolved:            resolved,
 		})
 	} else if opts != nil && opts.LongContextThreshold > 0 &&
 		(apiKey == nil || apiKey.Group == nil || apiKey.Group.LongContextPricingEnabled) {
@@ -944,6 +948,9 @@ func (s *GatewayService) BuildRecordUsageLog(
 	durationMs := int(result.Duration.Milliseconds())
 	requestID := ResolveUsageBillingRequestID(ctx, result.RequestID)
 	sentModel := upstreamSentModel(result.Model, result.UpstreamModel)
+	if result.GeminiImageOutputObserved && result.ImageCount > 0 && result.Usage.ImageOutputTokens <= 0 && cost != nil && cost.BillingMode == string(domain.BillingModeToken) {
+		slog.Warn("gemini_image_output_tokens_missing", "account_id", account.ID, "request_id", requestID, "sent_model", sentModel, "image_count", result.ImageCount, "output_tokens", result.Usage.OutputTokens)
+	}
 	if result.UpstreamResponseModelConflict {
 		slog.Warn("upstream_response_model_conflict",
 			"platform", account.Platform,
@@ -1003,7 +1010,7 @@ func (s *GatewayService) BuildRecordUsageLog(
 	if input.CyberBlocked {
 		usageLog.RequestType = domain.RequestTypeCyberBlocked
 	}
-	if result.ImageCount > 0 && (cost == nil || cost.BillingMode != string(domain.BillingModeToken)) {
+	if result.ImageCount > 0 && imageUsageHasIndependentRate(apiKey, cost) {
 		usageLog.RateMultiplier = imageMultiplier
 	}
 	if cost != nil {

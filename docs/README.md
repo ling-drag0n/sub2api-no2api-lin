@@ -32,7 +32,8 @@
 | --- | --- |
 | [权限组与客服账号教程](PERMISSION_GROUPS.md) | 启用客服、自定义权限组、分配员工账号、验收和回退 |
 | [Admin API](ADMIN_API.md) | Admin API Key、权限范围和管理接口调用方式 |
-| [公开文档站](../docs-site/README.md) | 面向调用方的独立 API 文档站，源码在 `docs-site/`，发布到 [自定义域名](https://sub2apiword.chatapi.dpdns.org/) |
+| [应用运行时防护 RASP](RASP.md) | 默认仅观察、阻断边界、运维计数、Docker 验证与回退 |
+| [公开文档站](../docs-site/README.md) | [管理员入门](../docs-site/admin/start.md)、[厂商接入](../docs-site/admin/providers/index.md)、渠道定价、日常运维与调用方指南，发布到[文档中心](https://sub2apiword.chatapi.dpdns.org/) |
 | [生图与视频 API 调用指南](MEDIA_API.md) | 用网关 Key 生成或编辑图片、处理 SSE、提交视频、轮询与下载 |
 | [批量同步账号上游模型](ACCOUNT_UPSTREAM_MODELS_SYNC.md) | OAuth/API Key 账号的一键模型同步、保留规则、逐账号结果与验证 |
 | [OpenAI SIWC 账号授权](OPENAI_SIWC.md) | 管理端 Sign in with ChatGPT 入口、完整回调、动态客户端、token 刷新与模型请求 |
@@ -56,6 +57,9 @@
 | 文档 | 内容 |
 | --- | --- |
 | [GPT-6.3 计费补充](reviews/gpt63-billing-20261212.md) | Astra/Healthcare 官方价、长上下文、缓存写入、Fast 与升级边界 |
+| [上游主线增量（2026-12-21 第三批）](reviews/upstream-sync-20261221-followup2/README.md) | Codex 输出上限、订阅进度、视频结算、额度只读和客户端归因 |
+| [上游主线增量（2026-12-21 第二批）](reviews/upstream-sync-20261221-followup/README.md) | 进程蓝绿切换、Gemini Interactions、8K 计费与流错误归因 |
+| [上游主线增量（2026-12-21）](reviews/upstream-sync-20261221/README.md) | 视频工具预检、System One 多模型和旧调度缓存兼容 |
 | [上游主线第二批（2026-12-19）](reviews/upstream-sync-20261219-followup/README.md) | 上游安全拒绝、风控摘录与计费、渠道模型列表、同库升级和回退 |
 | [上游主线增量（2026-12-19）](reviews/upstream-sync-20261219/README.md) | 网关改写、流内错误与粘性会话、异步图片任务终态、额度刷新、搜索及升级验证 |
 | [上游主线增量（2026-12-18）](reviews/upstream-sync-20261218/README.md) | API Key 视频中继、Grok 推理历史与重试、性能及同库回退 |
@@ -98,7 +102,8 @@
 | [CPA 多号池动态负载](CPA_POOL_DYNAMIC_LOAD_BALANCING_CN.md) | CPA 凭据容量、动态分流和运维检查 |
 | [调度候选索引优化](SCHEDULER_CANDIDATE_INDEX_OPTIMIZATION_CN.md) | 实验调度引擎、索引一致性和回退行为 |
 | [账号级 IPv6 出口](IPV6_EGRESS.md) | 稳定账号源地址、失败关闭、HE 6in4 和 Linux/Docker 路由边界 |
-| [支付系统（中文）](PAYMENT_CN.md) / [English](PAYMENT.md) | 支付服务商、订单、回调和配置 |
+| [支付系统（中文）](PAYMENT_CN.md) / [English](PAYMENT.md) | 支付服务商、订单、回调、升级与回退 |
+| [虚拟货币收款配置图解](crypto-payment/README.md) | 币安 ID、欧易 UID、TRC20 钱包、BEpusdt 和 Binance Pay 的凭据、填表示例、费率与到账核对 |
 | [上游同步审查记录（2026-08-19）](UPSTREAM_SYNC_20260819.md) | 冻结上游 SHA、语义移植、复用和迁移冲突决策 |
 | [上游同步审查记录（2026-08-21）](UPSTREAM_SYNC_20260821.md) | 最新上游 PR 的选择性移植、性能边界、Docker 与发布验证 |
 | [上游同步审查记录（2026-08-22）](UPSTREAM_SYNC_20260822.md) | 增量 PR 的兼容性筛选、性能边界、Docker 与精确 SHA 发布验证 |

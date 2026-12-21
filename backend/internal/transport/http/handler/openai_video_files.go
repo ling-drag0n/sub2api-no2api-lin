@@ -3,7 +3,6 @@ package handler
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openaivideo"
 	middleware2 "github.com/DR-lin-eng/sub2api-no2api/internal/transport/http/server/middleware"
+
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
@@ -208,7 +208,8 @@ func (h *OpenAIGatewayHandler) buildVideoFrameModerator(
 	}
 }
 
-func skipVideoAccountReport(c *gin.Context, err error) bool {
-	var fast *gatewaycore.OpenAIFastBlockedError
-	return err != nil && (ops.HasOpsClientBusinessLimited(c) || openaivideo.IsAccountNeutralError(err) || gatewaycore.IsReasoningEffortPolicyDenied(err) || errors.As(err, &fast))
+func (h *OpenAIGatewayHandler) videoToolUnsupported(c *gin.Context, streamStarted bool) {
+	ops.MarkOpsClientBusinessLimited(c, ops.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+	ops.SetOpsUpstreamError(c, http.StatusUnprocessableEntity, gatewaycore.OpenAIVideoReadToolUnsupportedMessage, "")
+	h.handleStreamingAwareError(c, http.StatusUnprocessableEntity, "invalid_request_error", gatewaycore.OpenAIVideoReadToolUnsupportedMessage, streamStarted)
 }

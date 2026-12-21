@@ -18,6 +18,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/claude"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/logger"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/urlvalidator"
+
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
@@ -63,6 +64,12 @@ func (s *GatewayService) BuildUpstreamRequest(ctx context.Context, c *gin.Contex
 	if c != nil && c.Request != nil {
 		clientHeaders = c.Request.Header
 	}
+	// Preserve a third-party caller's attribution on this request only.
+	callerUA := clientHeaders.Get("User-Agent")
+	thirdParty := tokenType == "oauth" && clientidentity.IsClaudeThirdPartyClient(callerUA)
+	if thirdParty {
+		mimicClaudeCode = false
+	}
 
 	// OAuth账号：应用统一指纹和metadata重写（受设置开关控制）
 	var fingerprint *domain.Fingerprint
@@ -103,7 +110,7 @@ func (s *GatewayService) BuildUpstreamRequest(ctx context.Context, c *gin.Contex
 	}
 
 	// Mimicry may override the cached User-Agent later, even without a fingerprint.
-	if billingUA := effectiveBillingUserAgent(tokenType, mimicClaudeCode, fingerprint); billingUA != "" {
+	if billingUA := effectiveBillingUserAgent(tokenType, mimicClaudeCode, fingerprint); billingUA != "" && !thirdParty {
 		body = syncBillingHeaderVersion(body, billingUA)
 	}
 
@@ -184,6 +191,10 @@ func (s *GatewayService) BuildUpstreamRequest(ctx context.Context, c *gin.Contex
 	// （user-agent/x-stainless-*/x-app/Accept/x-stainless-helper-method/x-client-request-id）
 	if tokenType == "oauth" && mimicClaudeCode {
 		applyClaudeCodeMimicHeaders(req, reqStream)
+	}
+	if thirdParty {
+		deleteHeaderAllForms(req.Header, "User-Agent")
+		req.Header.Set("User-Agent", callerUA)
 	}
 
 	// 写入最终 anthropic-beta header
@@ -659,10 +670,14 @@ type betaPolicyResult struct {
 
 // evaluateBetaPolicy loads settings once and evaluates all rules against the given request.
 func (s *GatewayService) evaluateBetaPolicy(ctx context.Context, betaHeader string, account *domain.Account, model string) betaPolicyResult {
-	if s.settingService == nil {
+	return evaluateAnthropicBetaPolicy(ctx, s.settingService, betaHeader, account, model)
+}
+
+func evaluateAnthropicBetaPolicy(ctx context.Context, reader GatewaySettingsReader, betaHeader string, account *domain.Account, model string) betaPolicyResult {
+	if reader == nil {
 		return betaPolicyResult{}
 	}
-	settings, err := gatewaySettings(s.settingService).GetBetaPolicyRuntimeSettings(ctx)
+	settings, err := gatewaySettings(reader).GetBetaPolicyRuntimeSettings(ctx)
 	if err != nil || settings == nil {
 		return betaPolicyResult{}
 	}

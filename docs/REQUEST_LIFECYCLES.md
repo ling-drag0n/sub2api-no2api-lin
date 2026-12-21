@@ -16,7 +16,9 @@ Anthropic 非流式转发在 `gateway.non_stream_client_disconnect_timeout` 大�
 
 ## API Key 模型请求
 
-典型入口包括 TypeSafe 原生非流式 `/v1/systemone`、`/v1/messages`、`/v1/responses`、`/v1/decisions`、`/v1/chat/completions`、`/v1beta/...` 以及无 `/v1` 的兼容别名。所有绑定在 `backend/internal/transport/http/server/routes/gateway.go`。
+主服务启动时加载 [RASP](RASP.md)，默认只观察。主数据库连接池在内置迁移完成后开始检查语句。HTTP 上游在借用连接前检查目标，重定向逐跳复查，受保护的直连拨号器在连接前检查数值地址。WebSocket 只检查握手。模型消息、SQL 绑定参数、SSE 流和 WS 帧不进入检查器。阻断沿用各调用点的错误与资源释放路径。运维设置快照只读返回当前进程的模式和命中计数。
+
+典型入口包括 TypeSafe 和 Ollama Cloud 原生非流式 `/v1/systemone`、`/v1/messages`、`/v1/responses`、`/v1/decisions`、`/v1/chat/completions`、`/v1beta/...` 以及无 `/v1` 的兼容别名。所有绑定在 `backend/internal/transport/http/server/routes/gateway.go`。
 
 [媒体工坊对话附件](CUSTOM_MODELS_AND_MEDIA.md#对话附件)由浏览器组装为 `/v1/chat/completions` 的用户消息。文字、图片和 PDF 分别使用 `text`、`image_url` 和 `file` 内容块。会话沿用托管 Cookie 和网关的鉴权及计费流程。
 
@@ -766,6 +768,10 @@ sequenceDiagram
 
 跨功能 UI 位于 `frontend/src/common/`，Router、网络、i18n 和共享 Store 位于 `frontend/src/core/`。管理端路由按需加载 `adminAccounts`、`adminSettings`、`adminOps`。账号弹窗和非默认设置标签在首次挂载时下载，切换回已访问的标签时保留输入。
 
+### 虚拟货币充值与订阅
+
+`payment_crypto_config.go` 根据实例确定支付方式、法币和手续费。下单在事务外核对交易所账号并取得 CoinLore 或固定汇率。用户与商户限额锁定后，`payment_crypto_reservation.go` 对同一收款目标串行分配精确币量，订单快照单独保存十进制币量和汇率。自有钱包和交易所账号按原订单时窗只读查账，BEpusdt 和 Binance Pay 商户通知走原实例验签、查单。只有与快照一致的收款才能通过 `payment_confirmation.go` 和数据库唯一索引进入原有履约流程。配置和升级见[虚拟货币收款](PAYMENT_CN.md#虚拟货币收款)。
+
 ### 易支付异步支付
 
 EasyPay 的 `async` 选项通过服务端 `mapi.php` 创建订单，前端接收返回的扫码串或收银台地址。原有 `popup` 继续使用 `submit.php`，`qrcode` 和历史 API 模式也保持原行为，管理员可手动切换。各模式的异步通知均由 `payment_webhook_handler.go` 验签后交给 `payment_confirmation.go`，在本地金额和实例校验后查上游确认，再由 `payment_fulfillment.go` 幂等充值；同步跳转页不决定到账。首次收款同时受 `expires_at + 30 分钟` 限制，包含未收款的创建失败订单。超过窗口的支付先持久化审计再 ACK；存储或原商户配置异常保留可重试响应。查单与迟到创建响应不会改写已收款订单的流水或履约锁。详见 [支付配置](PAYMENT_CN.md)。
@@ -1012,16 +1018,44 @@ MCP requests pass fail-closed network rate limits, a fresh joined credential/gra
 
 ## OpenAI 自动重置卡
 
-账号列表「用量窗口」的快捷开关仅对普通 OpenAI OAuth 账号显示。开启前展示已配置的触发条件并确认；保存时以单个 `account_ids` 调用 `POST /api/v1/admin/accounts/bulk-update`，仅合并 `extra.auto_reset_credit_enabled`。展开详情只读已有结果；手动用卡另行确认后调用 `POST /api/v1/admin/openai/accounts/:id/reset-quota`，与探针停调和恢复分开处理。
+账号级 `auto_reset_credit_enabled` 缺省关闭，仅布尔值 `true` 授权自动兑换。配额查询和刷新不会发送自动兑换信号。调度器按快照判断独立的 5h/7d 触发窗口并通知后台任务。后台定向消费在凭据准备完成后、每次发送前重读母账号，核对授权、活动状态和可调度性。管理员手动兑换沿用独立入口。worker 以有界队列和已启用账号 ID 游标补偿扫描，账号租约与现有 PostgreSQL 幂等记录保护定向兑换。兑换后复用账号状态恢复及本地额度快照。真实卡 ID 只留在调用内，公开 DTO 与持久运行态只保留脱敏投影。启用前全节点升级、回退前关闭并排空；详见[冻结审查与升级边界](reviews/upstream-sync-20261212/README.md)。
 
-账号级 `auto_reset_credit_enabled` 缺省关闭。启用后，当前 scheduler 只按快照判断独立 5h/7d 触发窗口并通知 upstream/openai worker；quota 显式查询成功也发送轻量信号。worker 以有界队列和已启用账号 ID 游标补偿扫描，账号租约与现有 PostgreSQL 幂等记录保护定向兑换。兑换后复用账号状态恢复及本地额度快照。真实卡 ID 只留在调用内，公开 DTO 与持久运行态只保留脱敏投影。启用前全节点升级、回退前关闭并排空；详见[冻结审查与升级边界](reviews/upstream-sync-20261212/README.md)。
+## System One 结构化判断
+
+`POST /v1/systemone` 只接受非流式 JSON。按原顺序保留 TypeSafe、Ollama Cloud 和组合分组的 Key 绑定。组合路由可用 `any` 指向支持的平台。开启自动归属后，两个支持平台同时声明的模型按候选池选择，按当次平台检查额度和渠道。TypeSafe 仅支持此协议，其他文本入口仍返回 404。
+
+模型由账号公开映射键决定。没有映射时使用 `extra.allowed_models`，仍为空时 TypeSafe 只允许 `jev-latest`，Ollama Cloud 拒绝。请求通过模型与权限检查后，在发往上游前解析分组、渠道或基础价格。无价返回 400。沿用原生 JSON 用量解码和可靠结算，记录公开名、实际出站名和上游响应名。详见[升级与回退审查](reviews/upstream-sync-20261221/README.md)。
 
 ## 视频理解
 
-[客户端读取](VIDEO_UNDERSTANDING.md)在 HTTP Responses 上只选择支持原生 Responses 的 OpenAI API Key，调用方负责处理模型请求的帧和音频。每个请求各自审核和计费。可选的服务端读取从 `POST /v1/files` 或 `POST /files` 建立调用方专属的短期文件，经 Responses 验证归属、模型权限、余额和并发后才执行上传。已上传时禁止换号重放，最后一次性提交分轮计价后的用量。删除路径为 `DELETE /v1/files/:file_id` 或根路径别名，余额不足时仍需认证和验证归属。
+[客户端读取](VIDEO_UNDERSTANDING.md)在 HTTP Responses 上只选择支持原生 Responses 的 OpenAI API Key，调用方负责处理模型请求的帧和音频。每个请求各自审核和计费。可选的服务端读取从 `POST /v1/files` 或 `POST /files` 建立调用方专属的短期文件，经 Responses 验证归属、模型权限、余额和并发后才执行上传。启用 OAuth 桥接的工作区等账号先检查工具目录，明确缺少工具时只跳过本次视频候选。已上传时禁止换号重放，最后一次性提交分轮计价后的用量。删除路径为 `DELETE /v1/files/:file_id` 或根路径别名，余额不足时仍需认证和验证归属。
 
 ## 模型发现与渠道限制
 
 分组启用固定目录后，普通和 Codex 列表复用相同来源顺序。先按当前账号绑定筛选，再映射每个来源、合并去重并执行分组白名单。默认仍使用原有目录。详见[同步与升级](reviews/upstream-sync-20261217-followup/README.md)。
 
 启用渠道模型限制后，`GET /v1/models`、单模型查询和 Codex 目录复用调度前的计费模型和渠道价格检查。先确定分组可见范围，再按渠道过滤，空交集不恢复默认目录。组合分组按路由和候选平台判断，Codex 使用 Responses 端点。按上游模型计费时，保留选号后才能确定的映射。共享目录不随分组修改，条件请求以过滤后的内容为准。
+
+## Gemini Interactions 和图像结算
+
+`POST /v1beta/interactions` 复用 Gemini 原生网关，先读正文中的模型和布尔型 `stream`。模型白名单、渠道映射、图片权限、内容审核、余额预留和用户并发仍在各自的入口执行。只用 Gemini AI Studio 或 Vertex 候选，排除 Code Assist 项目 OAuth 及混入的其他平台。成功后按 API Key 隔离绑定响应 ID，后续请求可通过 `previous_interaction_id` 续接。流内失败不更新续接绑定。
+
+JSON 和 SSE 共用输出统计。排除思考步骤，合并最终快照和分层增量，避免 SVG 与同一输出的栅格预览重复计费。Gemini 与 Antigravity 的累计用量按字段更新，缺失字段保留前值。按 token 计费且已观察到输出图片但缺少图像 token 时记录 `gemini_image_output_tokens_missing`。独立倍率只作用于图像分项。按张计费支持 8K、显式零价与分组覆盖。
+
+`/v1/images/generations` 和 `/v1/images/edits` 的 Gemini 图片模型由 OpenAI 兼容 API Key 账号中继。渠道和账号映射也要检查该限制，OAuth 不参与。保留 multipart 文件和扩展参数，原生 Responses 模型判定保持独立。
+
+## OpenAI 流内请求错误
+
+当上游 HTTP 200 流返回确定的请求参数错误时，未提交的响应按入口协议返回 400。已提交的流保留 HTTP 状态并给出终止帧。错误字段脱敏后按请求归因，不换号或计入账号故障。每次尝试独立记录，容量、鉴权、策略及其他上游错误继续按原分类处理。
+
+## Responses 的输出限制和兼容字段
+
+OpenAI 普通推理保留 `max_output_tokens`。非 CLI 请求兼容 `max_tokens`，已有的非空原生值优先。Chat 和 Messages 继续使用各自转换及最小输出配置。compact 和 `generate=false` 的预热不需要输出上限，WS 业务轮保留上限。视频理解始终按配置估算多轮预留。OpenAI setup-token 仅在推理时读取静态凭据，保持普通 OAuth 刷新、自动用卡和图片账号限制。
+
+OAuth 的 HTTP、透传和 WS 只在协议限定位置清理 `prompt_cache_breakpoint` 与内部消息元数据。API Key 请求保留支持方可用的提示。普通 Responses 转发及使用 Responses 的 Chat、Messages 桥收到完整且未报告用量的 400 参数拒绝时，才允许按错误路径移除对应字段。每次重建请求沿用隔离会话，单个请求最多重试六次被拒字段。传输、授权恢复和 Grok 的错误重试沿用各自边界。
+
+空 SSE 心跳在 JSON 文档拆分前识别。前缀最多缓冲 16 行、8 KiB，保留带内容的多行事件和明确的错误事件。
+
+## 订阅进度快照
+
+订阅列表进度和日周月用量来自同一份已加载快照。读取单条进度时先约束查询主体，再在副本上应用相同的过期规则，查询不重置持久化窗口。

@@ -1,6 +1,6 @@
 # Payment System Configuration Guide
 
-Sub2API has a built-in payment system that enables user self-service top-up without deploying a separate payment service.
+Sub2API supports self-service top-ups and subscriptions. Direct wallets and exchange transfers use the built-in payment service. The optional BEpusdt adapter requires a separate gateway.
 
 ---
 
@@ -10,6 +10,7 @@ Sub2API has a built-in payment system that enables user self-service top-up with
 - [Quick Start](#quick-start)
 - [System Settings](#system-settings)
 - [Provider Configuration](#provider-configuration)
+- [Cryptocurrency Payments](#cryptocurrency-payments)
 - [Provider Instance Management](#provider-instance-management)
 - [Webhook Configuration](#webhook-configuration)
 - [Payment Flow](#payment-flow)
@@ -25,6 +26,10 @@ Sub2API has a built-in payment system that enables user self-service top-up with
 | **Alipay (Direct)** | Desktop QR code, mobile Alipay redirect | Direct integration with Alipay Open Platform, returning desktop QR codes and mobile WAP/app launch links |
 | **WeChat Pay (Direct)** | Native QR, H5, MP/JSAPI Pay | Direct integration with WeChat Pay APIv3 with environment-aware routing |
 | **Stripe** | Card, Alipay, WeChat Pay, Link, etc. | International payments, multi-currency support |
+| **USDT wallet** | TRON mainnet TRC20 | Watch-only collection with confirmed TronGrid receipts |
+| **BEpusdt** | USDT, USDC, TRX, ETH, BNB | Self-hosted gateway with a fixed asset and network per instance |
+| **Binance and OKX transfers** | USDT, USDC | Internal transfer to a verified recipient UID |
+| **Binance Pay** | USDT | Merchant checkout and QR code |
 
 > Alipay/WeChat Pay direct and EasyPay can both exist as backend provider instances. The frontend uses the shared `Alipay` and `WeChat Pay` names; enabled instances and their supported methods determine which provider handles checkout. Direct channels connect to payment APIs directly with lower fees; EasyPay aggregates through third-party platforms with easier setup.
 
@@ -41,9 +46,9 @@ Sub2API has a built-in payment system that enables user self-service top-up with
 
 1. Go to Admin Dashboard → **Settings** → **Payment Settings** tab
 2. Enable **Payment**
-3. Configure basic parameters (amount range, timeout, etc.)
-4. Add at least one provider instance in **Provider Management**
-5. Users can now top up from the frontend
+3. Set the amount range and timeout, select the provider types you plan to use, and save the settings.
+4. In **Provider Management**, add an instance, enter its credentials, enable it, and save.
+5. Check the available methods, fees, and total on the user checkout page.
 
 ---
 
@@ -108,6 +113,32 @@ Prevents users from repeatedly creating and canceling orders:
 Each provider type requires different credentials. Select the type when adding a new provider instance in **Provider Management → Add Provider**.
 
 > **Callback URLs are auto-generated**: When adding a provider, the Notify URL and Return URL are automatically constructed from your site domain. You only need to confirm the domain is correct.
+
+### Cryptocurrency Payments
+
+The [illustrated setup guide in Chinese](crypto-payment/README.md) shows the provider forms, callback domains, fee calculation, and checkout screens. For transfers to a personal Binance ID, select **Binance internal transfer**. Use **Binance Pay** for a merchant checkout with a QR code.
+
+In **Settings → Payment Settings**, enable payment, select the desired provider and add an instance. These channels start unconfigured. Each instance represents one asset on one network for both top-ups and subscriptions. All active instances of the same method must agree on the fiat currency, rate and fee policy.
+
+| Provider | Configuration and settlement |
+|---|---|
+| Direct USDT wallet | Enter a dedicated TRON mainnet address. A TronGrid API key helps avoid anonymous rate limits. The server checks [confirmed transfers](https://developers.tron.network/reference/get-trc20-transaction-info-by-account-address), the [solidified receipt](https://developers.tron.network/reference/gettransactioninfobyid-1), the [USDT contract](https://tether.to/en/supported-protocols/), destination, time and exact units. |
+| BEpusdt | Use a public HTTPS base URL, API token, [trade type](https://github.com/v03413/BEpusdt/blob/main/docs/trade-type.md), notification and return domains. Optionally specify a receiving address. Use exact matching, synchronized prices and a 3–60 minute order timeout. [Create transaction](https://github.com/v03413/BEpusdt/blob/main/docs/api/api.md) locks the rate. The server verifies signed notifications and queries the same trade for status 2. |
+| Binance internal | Enter the numeric Binance ID and read-only account HMAC key and secret. The backend checks the UID and [incoming personal transfer records](https://github.com/binance/binance-connector-python/blob/master/clients/pay/src/binance_sdk_pay/rest_api/api/default_api.py). |
+| OKX internal | Enter the numeric OKX UID, read-only API key, secret and API passphrase. Select the [official domain for your region](https://www.okx.com/docs-v5/en/). Matching covers [tokens received](https://www.okx.com/docs-v5/en/#funding-account-rest-api-asset-bills-details) and [successful internal deposits](https://www.okx.com/docs-v5/en/#funding-account-rest-api-get-deposit-history). Ordinary on-chain deposits and withdrawals are excluded. |
+| Binance Pay merchant | Provide Binance Pay merchant credentials and the HTTPS notification and return domains. The server creates a USDT order, [verifies the platform signature](https://github.com/binance/binance-pay-signature-examples/blob/master/python/webhook.py), then checks the prepay ID, merchant order, asset and amount with Binance. |
+
+Internal transfers follow the account-based approach in [HashPay](https://github.com/TGDash/HashPay). Use a dedicated recipient, read-only API access and a server IP allowlist. Disable trading and withdrawals. The account UID must match its credentials. Never enter a wallet private key, seed phrase or login password. Send internal transfers by UID in the same exchange. Binance Pay merchant credentials are separate.
+
+Use dedicated addresses and accounts. Amount and time alone cannot identify a sender's local user account. Do not share destinations with unrelated transfers or payment systems. Keep the direct wallet separate from BEpusdt. Custom gateway hosts must resolve to public addresses over HTTPS. If Clash uses Fake-IP, arrange real DNS resolution for the self-hosted BEpusdt domain. Keep the encryption key (for example, `TOTP_ENCRYPTION_KEY`) stable across all nodes and synchronize server clocks.
+
+**Pricing and reconciliation**
+
+- Choose CNY (default) or USD. Leave the fixed rate blank to use [CoinLore v2](https://www.coinlore.com/cryptocurrency-data-api#playground). A 60-second process cache shares prices. Missing, nonpositive or stale prices older than five minutes block live checkout. A positive fixed rate specifies fiat units per coin with up to 12 decimals and skips live pricing.
+- A blank fee inherits the global rate. Enter 0 for no fee, or a percentage between 0 and 100 with up to two decimals. A 70 CNY payment with a 2.5% fee and a rate of 7 CNY per USDT costs 71.75 CNY or 10.25 USDT before any unique suffix. Existing discounts, subscription conversion and balance multipliers remain in effect.
+- Direct wallets and internal transfers round up to six decimals. A collision can add up to 0.000999 units, capped at 1%. Amounts remain reserved until 24 hours past the original expiry, including paid or cancelled orders. Binance Pay uses eight decimals. BEpusdt supplies the final assigned amount within 1% of the computed quote.
+- Pay the exact units shown in one transfer after fees. Keep all decimals. The authenticated **My Orders** page can resume an unexpired checkout. A price or fee change affects new orders only. Background reconciliation and authenticated verification can recover missed notifications. Only direct transfers recorded during the original payment window qualify. Late, split, incorrect and unresolved payments require manual review. Automatic refunds are disabled for these providers.
+- Migrations 389 and 390 add concurrent indexes. Upgrade all application nodes and workers before enabling the new methods. Before rollback stop new orders, settle outstanding and recoverable orders, and disable the new instances. Keep the indexes and order history. Older versions cannot process these orders or edit the new credentials.
 
 ### EasyPay
 
@@ -180,8 +211,8 @@ You can create **multiple instances** of the same provider type for load balanci
 - **Multi-instance load balancing** — Distribute orders via round-robin or least-amount strategy
 - **Independent limits** — Each instance can have its own min/max amount and daily limit
 - **Independent toggle** — Enable/disable individual instances without affecting others
-- **Refund control** — Enable or disable refunds per instance
-- **Payment methods** — Each instance can support a subset of payment methods
+- **Refund control** — Configure refunds per instance where supported. Cryptocurrency providers do not support automatic refunds.
+- **Payment methods** — Each cryptocurrency instance uses one asset and network. Other providers can offer a subset of their supported methods.
 - **Ordering** — Drag to reorder instances
 
 ### Instance Limit Configuration
@@ -212,6 +243,10 @@ When adding a provider, the system auto-generates callback URLs from your site d
 | **Alipay (Direct)** | `https://your-domain.com/api/v1/payment/webhook/alipay` |
 | **WeChat Pay (Direct)** | `https://your-domain.com/api/v1/payment/webhook/wxpay` |
 | **Stripe** | `https://your-domain.com/api/v1/payment/webhook/stripe` |
+| **BEpusdt** | `https://your-domain.com/api/v1/payment/webhook/bepusdt` |
+| **Binance Pay merchant** | `https://your-domain.com/api/v1/payment/webhook/binancepay` |
+
+Direct wallet and Binance/OKX UID transfers rely on read-only reconciliation and need no webhook.
 
 > Replace `your-domain.com` with your actual domain. For EasyPay / Alipay / WeChat Pay, the callback URL is auto-filled when adding the provider — no manual configuration needed.
 

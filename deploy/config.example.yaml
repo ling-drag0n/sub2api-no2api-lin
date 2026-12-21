@@ -76,6 +76,11 @@ ipv6_egress:
 # 服务器配置
 # =============================================================================
 server:
+  # Standalone Unix only. Keep off until Redis and memory can support two workers.
+  graceful_reload_enabled: false
+  shutdown_drain_seconds: 0
+  shutdown_timeout_seconds: 5
+  graceful_reload_timeout_seconds: 600
   # Bind address (0.0.0.0 for all interfaces)
   # 绑定地址（0.0.0.0 表示监听所有网络接口）
   host: "0.0.0.0"
@@ -197,9 +202,14 @@ cors:
 # 安全配置
 # =============================================================================
 security:
+  # Runtime application self-protection. Observe by default, enforce only on opt-in.
+  # 运行时应用自保护。audit 仅观察，block 阻断，off 关闭。重启后生效。
+  # See docs/RASP.md for coverage, exceptions and rollback.
+  rasp:
+    mode: "audit"
   url_allowlist:
-    # Enable URL allowlist validation (disable to skip all URL checks)
-    # 启用 URL 白名单验证（禁用则跳过所有 URL 检查）
+    # Enable the URL allowlist. Independent destination checks still apply.
+    # 启用 URL 白名单验证。独立的目标地址检查仍然生效。
     enabled: false
     # Allowed upstream hosts for API proxying
     # 允许代理的上游 API 主机列表
@@ -727,6 +737,7 @@ gateway:
   # Scheduling configuration
   # 调度配置
   scheduling:
+    skip_startup_slot_cleanup: false
     # Sticky session max waiting queue size
     # 粘性会话最大排队长度
     sticky_session_max_waiting: 3

@@ -60,9 +60,24 @@ See [APPLE_CONTAINER.md](./APPLE_CONTAINER.md) for configuration, upgrades, pers
 
 ---
 
+## 进程蓝绿切换
+
+Linux、macOS 和 FreeBSD 单实例可设置 `SERVER_GRACEFUL_RELOAD_ENABLED=true`（或 `server.graceful_reload_enabled: true`），首次启用需正常重启服务。默认关闭。多实例继续沿用原有滚动升级和协调机制。`SUB2API_NO_SUPERVISOR=1` 可以强制单进程启动。
+
+- 先确认 Redis 可用，给两个工作进程预留内存和数据库连接。启用后用户与 API Key 并发使用共享槽位。新一代会跳过对旧进程槽位的启动清理。普通启动保留原有清理，若有外部编排管理重叠进程可配置 `GATEWAY_SCHEDULING_SKIP_STARTUP_SLOT_CLEANUP=true`。
+- 使用内置更新，或在同一文件系统内原子替换已校验的可执行文件。对启用了监督进程的主 PID 发送 `SIGUSR2` 或 `SIGHUP`，使用新版服务单元也可执行 `systemctl reload sub2api`。单进程会忽略这两个信号。更换容器镜像仍需由编排工具重建容器。
+- 新进程就绪等待时间由 `SUB2API_WORKER_READY_TIMEOUT_SECONDS` 控制，默认 300 秒。检查 `/ready` 和 `/health` 的 `X-Sub2API-Boot-ID`。新进程未就绪时旧进程继续处理请求。旧进程的排空上限默认 600 秒，由 `SERVER_GRACEFUL_RELOAD_TIMEOUT_SECONDS` 控制。内存会话及未持久化的上传不会搬到新进程。
+- 正常停服前等待 `SERVER_SHUTDOWN_DRAIN_SECONDS`（默认 0 秒），再按 `SERVER_SHUTDOWN_TIMEOUT_SECONDS` 排空（默认 5 秒）。服务管理器的停止宽限需覆盖等待、排空和清理。第二次停止信号会强制结束等待。修改监听、监督开关或回退到不支持握手的旧版时，预留正常重启窗口。
+
+涉及 8K 定价的混跑顺序见[同库升级与回退](../docs/reviews/upstream-sync-20261221-followup/README.md#同库升级与回退)。
+
 ## 前端静态资源加速
 
 管理端的前端加速默认关闭。两个文档站均可同时托管应用文件，主站保留内嵌资源。额外静态来源由 `SERVER_FRONTEND_ASSET_ORIGINS` 指定，本地哈希下载可通过 `SERVER_LOCAL_ASSET_KIB_PER_SECOND` 和 `SERVER_LOCAL_ASSET_MAX_INFLIGHT` 设置单实例预算。参见[发布和验收指南](../docs/FRONTEND_STATIC_ACCELERATION_PLAN.md)。
+
+## 应用运行时防护
+
+[RASP](../docs/RASP.md) 默认仅观察。通过 `SECURITY_RASP_MODE` 或 `security.rasp.mode` 选择 `audit`、`block` 或 `off`，重启应用生效。Compose 更改环境变量后需重建应用容器。运维监控设置显示当前实例模式和规则计数。
 
 ## Docker Deployment (Recommended)
 
@@ -284,6 +299,7 @@ docker compose down -v
 | `JWT_SECRET` | **Recommended** | *(auto-generated)* | JWT secret (fixed for persistent sessions) |
 | `TOTP_ENCRYPTION_KEY` | **Recommended** | *(auto-generated)* | TOTP encryption key (fixed for persistent 2FA) |
 | `SERVER_PORT` | No | `8080` | Server port |
+| `SECURITY_RASP_MODE` | No | `audit` | Runtime protection mode. Use `audit` to observe, `block` to enforce or `off` to disable RASP. |
 | `GATEWAY_CODEX_SIMULATION_PROBE_CONCURRENCY` | No | `64` | Maximum concurrent automatic probe attempts per process across HTTP and WebSocket. Accepts 1–128. Zero restores the default. Restart to apply. |
 | `GATEWAY_OPENAI_CODEX_SUBSCRIPTION_BILLING` | No | `false` | Ignore default tier echoes and waive Astra model long-context surcharges for OpenAI OAuth and setup-token accounts. Enable after all nodes upgrade. |
 | `GATEWAY_OPENAI_GPT63_STRICT_REASONING` | No | `false` | Reject GPT-6.3 Astra requests with none or minimal reasoning. Check older clients before enabling. |
