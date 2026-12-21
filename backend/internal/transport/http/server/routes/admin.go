@@ -758,6 +758,9 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		adminSettings.PUT("/codex-simulation", h.Admin.Setting.UpdateCodexSimulationSettings)
 		adminSettings.POST("/codex-simulation/sync-turn-states", h.Admin.Setting.SyncCodexTurnStates)
 		adminSettings.POST("/codex-simulation/restore-original", h.Admin.Setting.RestoreOriginalCodexBehavior)
+		// Responses HTTP tool compatibility rollout
+		adminSettings.GET("/http-tool-compat", h.Admin.Setting.GetHTTPToolCompatSettings)
+		adminSettings.PUT("/http-tool-compat", middleware.AdminSessionOnly(), h.Admin.Setting.UpdateHTTPToolCompatSettings)
 		// 面板 API 限流配置
 		adminSettings.GET("/panel-rate-limit", h.Admin.Setting.GetPanelRateLimitSettings)
 		adminSettings.PUT("/panel-rate-limit", h.Admin.Setting.UpdatePanelRateLimitSettings)

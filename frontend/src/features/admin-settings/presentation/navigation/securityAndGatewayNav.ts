@@ -189,6 +189,13 @@ export const SECURITY_AND_GATEWAY_NAV_GROUPS: readonly SettingsNavGroup[] = [
         keywords: ["openai", "images", "oauth", "cooldown", "生图", "图片", "冷却"],
         saveMode: "independent",
       },
+      {
+        id: "gateway-http-tool-compat",
+        tab: "gateway",
+        labelKey: "admin.settings.httpToolCompat.title",
+        keywords: ["responses", "function_call_output", "item_reference", "call_id", "工具调用", "工具回执", "兼容"],
+        saveMode: "independent",
+      },
     ],
   },
   {

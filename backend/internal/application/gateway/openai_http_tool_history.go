@@ -28,17 +28,13 @@ const (
 
 type httpToolScope [sha256.Size]byte
 
-func httpToolHistoryScope(c *gin.Context, key *domain.APIKey, userID int64, root gjson.Result) (httpToolScope, bool) {
-	if c == nil || c.Request == nil || key == nil || key.ID <= 0 || key.User == nil || key.User.ID != userID ||
-		(key.UserID != 0 && key.UserID != userID) || root.Get("model").Str == "" ||
-		userID <= 0 || key.GroupID == nil || *key.GroupID <= 0 || key.Group == nil || key.Group.ID != *key.GroupID ||
-		key.Group.Platform != domain.PlatformOpenAI || root.Get("store").Type != gjson.True ||
-		root.Get("conversation").Exists() || root.Get("previous_response_id").Exists() || root.Get("prompt").Exists() ||
-		hasDuplicateJSONObjectKeys(root) {
-		return httpToolScope{}, false
+func canStoreHTTPToolHistory(root gjson.Result) bool {
+	if root.Get("store").Type != gjson.True || root.Get("conversation").Exists() ||
+		root.Get("previous_response_id").Exists() || root.Get("prompt").Exists() || hasDuplicateJSONObjectKeys(root) {
+		return false
 	}
 	if background := root.Get("background"); background.Exists() && background.Type != gjson.False {
-		return httpToolScope{}, false
+		return false
 	}
 	if tools := root.Get("tools"); tools.Exists() {
 		local := tools.IsArray()
@@ -46,9 +42,18 @@ func httpToolHistoryScope(c *gin.Context, key *domain.APIKey, userID int64, root
 			local = local && tool.Get("type").Str == "function" && !hasDuplicateJSONObjectKeys(tool)
 			return local
 		})
-		if !local {
-			return httpToolScope{}, false
-		}
+		return local
+	}
+	return true
+}
+
+// 身份和留存资格分开：本轮即使不允许存储，也必须在开始转发时淘汰上轮候选。
+func httpToolSessionScope(c *gin.Context, key *domain.APIKey, userID int64, root gjson.Result, revision uint64) (httpToolScope, bool) {
+	if c == nil || c.Request == nil || key == nil || key.ID <= 0 || key.User == nil || key.User.ID != userID ||
+		(key.UserID != 0 && key.UserID != userID) || root.Get("model").Str == "" ||
+		userID <= 0 || key.GroupID == nil || *key.GroupID <= 0 || key.Group == nil || key.Group.ID != *key.GroupID ||
+		key.Group.Platform != domain.PlatformOpenAI {
+		return httpToolScope{}, false
 	}
 	// 不使用 prompt_cache_key、内容相似度或粘性账号推断会话。多个会话头同时
 	// 存在时必须全部匹配，包括同一个 session-id 下不同的 thread-id。
@@ -73,7 +78,7 @@ func httpToolHistoryScope(c *gin.Context, key *domain.APIKey, userID int64, root
 		}
 	}
 	// 同一个数据库 ID 轮换 Key 后不继承旧 Key 的待回执上下文。
-	data, _ := json.Marshal([]any{userID, key.ID, sha256.Sum256([]byte(key.Key)), *key.GroupID,
+	data, _ := json.Marshal([]any{revision, userID, key.ID, sha256.Sum256([]byte(key.Key)), *key.GroupID,
 		root.Get("model").Str, root.Get("user").Str, root.Get("metadata.user_id").Str, root.Get("safety_identifier").Str, headers})
 	return sha256.Sum256(data), true
 }
@@ -94,9 +99,10 @@ type httpToolHistory struct {
 }
 
 type httpToolSlot struct {
-	until   time.Time
-	timer   *time.Timer
-	pending *httpToolSnapshot
+	until     time.Time
+	timer     *time.Timer
+	pending   *httpToolSnapshot
+	displaced map[[sha256.Size]byte]bool
 }
 
 func (h *httpToolHistory) lookup(key httpToolScope) *httpToolSnapshot {
@@ -106,6 +112,17 @@ func (h *httpToolHistory) lookup(key httpToolScope) *httpToolSnapshot {
 		return slot.pending
 	}
 	return nil
+}
+
+func (h *httpToolHistory) invalidate(key httpToolScope) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if slot := h.slots[key]; slot != nil {
+		if slot.timer != nil {
+			slot.timer.Stop()
+		}
+		delete(h.slots, key)
+	}
 }
 
 // 排队、审核和计费准入期间不消费历史。仅在转发前原子认领，两个并发回执
@@ -127,6 +144,13 @@ func (h *httpToolHistory) begin(key httpToolScope, previous *httpToolSnapshot) (
 		h.slots = make(map[httpToolScope]*httpToolSlot)
 	}
 	slot := &httpToolSlot{}
+	if previous == nil && old != nil && old.pending != nil {
+		// 新任务占用同一会话并复用旧调用 ID 时，裸回执无法辨认所属轮次。
+		slot.displaced = make(map[[sha256.Size]byte]bool, len(old.pending.calls))
+		for id := range old.pending.calls {
+			slot.displaced[sha256.Sum256([]byte(id))] = true
+		}
+	}
 	h.slots[key] = slot
 	return slot, true
 }
@@ -141,6 +165,13 @@ func (h *httpToolHistory) finish(key httpToolScope, slot *httpToolSlot, pending 
 		delete(h.slots, key)
 		return
 	}
+	for id := range pending.calls {
+		if slot.displaced[sha256.Sum256([]byte(id))] {
+			delete(h.slots, key)
+			return
+		}
+	}
+	slot.displaced = nil
 	slot.pending = pending
 	slot.until = time.Now().Add(httpToolHistoryTTL)
 	slot.timer = time.AfterFunc(httpToolHistoryTTL, func() { h.finish(key, slot, nil) })
@@ -295,7 +326,7 @@ func (s *httpToolSnapshot) matchesReferences(refs []string) bool {
 }
 
 // 只有纯增量结果（可带真实引用）可用缓存补全，绝不把两段不明历史拼接起来。
-func (s *httpToolSnapshot) restore(body []byte) ([]byte, bool) {
+func (s *httpToolSnapshot) restore(body []byte) ([]byte, []string) {
 	input := jsonview.ParseRaw(body).Get("input")
 	items := make([]string, len(s.items), len(s.items)+len(s.calls))
 	copy(items, s.items)
@@ -325,11 +356,12 @@ func (s *httpToolSnapshot) restore(body []byte) ([]byte, bool) {
 		return valid
 	})
 	if !valid || len(seen) != len(s.calls) || !s.matchesReferences(refs) {
-		return body, false
+		return body, nil
 	}
 	restored := replaceOpenAIRawInput(body, input, items)
-	if checkHTTPToolPairs(jsonview.ParseRaw(restored).Get("input")) != "" {
-		return body, false
+	ids, problem := checkHTTPToolPairs(jsonview.ParseRaw(restored).Get("input"), false)
+	if problem != "" {
+		return body, nil
 	}
-	return restored, true
+	return restored, ids
 }

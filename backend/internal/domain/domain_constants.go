@@ -560,6 +560,9 @@ const (
 	// simulation switches, state TTL, and server-generated identity secret.
 	// When absent, runtime behavior falls back to gateway.codex_simulation.
 	SettingKeyCodexSimulationSettings = "codex_simulation_settings"
+	// SettingKeyHTTPToolCompatSettings stores the Responses tool compatibility
+	// rollout mode and optional API-key scope.
+	SettingKeyHTTPToolCompatSettings = "http_tool_compat_settings"
 	// SettingKeyOpenAIVisibleOutputTTFTEnabled controls whether OpenAI TTFT is
 	// measured from the first client-usable value (true) or the legacy semantic
 	// output event classifier (false). Missing values default to true.

@@ -331,12 +331,13 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 		f.earlyErr = newOpenAIResponsesEmptyCompletedFailoverError(f.c, f.account, f.upstreamRequestID)
 		return
 	}
+	observeHTTPToolFrame(f.c, eventType, dataBytes)
 	terminalEvent := openAIStreamEventIsTerminalWithType(data, eventTypeRaw)
 	if terminalEvent && !isFailureEnvelope &&
 		(eventType == "response.completed" || eventType == "response.done" || trimmedData == "[DONE]") {
 		f.successfulTerminalEvent = true
-		if !reconstructedOutput && !f.sawFailedEvent && !f.clientDisconnected && trimmedData != "[DONE]" {
-			captureHTTPToolResponse(f.c, dataBytes, true)
+		if !f.sawFailedEvent && !f.clientDisconnected && trimmedData != "[DONE]" {
+			captureHTTPToolResponse(f.c, dataBytes, true, reconstructedOutput)
 		}
 	}
 	eventNeedsFlush := openAIStreamEventNeedsFlushKnownValidity(

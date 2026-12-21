@@ -50,6 +50,10 @@ func (u *openAIResponsesFailoverCancelUpstream) calls() []int64 {
 }
 
 func newOpenAIResponsesFailoverTestHandler(t *testing.T, upstream service.HTTPUpstream, setup ...func(*[]service.Account, *config.Config)) *OpenAIGatewayHandler {
+	return newResponsesHandlerWithSettings(t, upstream, nil, setup...)
+}
+
+func newResponsesHandlerWithSettings(t *testing.T, upstream service.HTTPUpstream, settings *service.SettingService, setup ...func(*[]service.Account, *config.Config)) *OpenAIGatewayHandler {
 	t.Helper()
 	accounts := []service.Account{
 		{
@@ -101,7 +105,7 @@ func newOpenAIResponsesFailoverTestHandler(t *testing.T, upstream service.HTTPUp
 		nil,
 		nil,
 		nil,
-		nil,
+		settings,
 		nil,
 	)
 	billingService := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)

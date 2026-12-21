@@ -27,6 +27,8 @@ const {
   getOverloadCooldownSettings,
   getRateLimit429CooldownSettings,
   updateRateLimit429CooldownSettings,
+  getHttpToolCompatSettings,
+  updateHttpToolCompatSettings,
   getOpenAIImagesOAuthUnavailableCooldownSettings,
   updateOpenAIImagesOAuthUnavailableCooldownSettings,
   getOAuth401CleanupSettings,
@@ -71,6 +73,8 @@ const {
   getOverloadCooldownSettings: vi.fn(),
   getRateLimit429CooldownSettings: vi.fn(),
   updateRateLimit429CooldownSettings: vi.fn(),
+  getHttpToolCompatSettings: vi.fn(),
+  updateHttpToolCompatSettings: vi.fn(),
   getOpenAIImagesOAuthUnavailableCooldownSettings: vi.fn(),
   updateOpenAIImagesOAuthUnavailableCooldownSettings: vi.fn(),
   getOAuth401CleanupSettings: vi.fn(),
@@ -116,6 +120,11 @@ const {
 }));
 
 const localeRef = vi.hoisted(() => ({ value: "zh-CN" }));
+
+vi.mock("@/features/admin-settings/data/datasources/httpToolCompatDatasource", () => ({
+  getHttpToolCompatSettings,
+  updateHttpToolCompatSettings,
+}));
 
 vi.mock(
   "@/features/admin-settings/data/datasources/adminSettingsQueries",
@@ -335,6 +344,8 @@ export function resetSettingsPageMocks(
     getOverloadCooldownSettings.mockReset();
     getRateLimit429CooldownSettings.mockReset();
     updateRateLimit429CooldownSettings.mockReset();
+    getHttpToolCompatSettings.mockReset().mockResolvedValue({ mode: "off", scope: "selected", api_key_ids: [] });
+    updateHttpToolCompatSettings.mockReset().mockImplementation(async (settings) => settings);
     getOpenAIImagesOAuthUnavailableCooldownSettings.mockReset();
     updateOpenAIImagesOAuthUnavailableCooldownSettings.mockReset();
     getOAuth401CleanupSettings.mockReset();
@@ -526,6 +537,7 @@ export {
   getGroups,
   getOAuth401CleanupSettings,
   getOllamaCloudUsageSettings,
+  getHttpToolCompatSettings,
   getOpenAIImagesOAuthUnavailableCooldownSettings,
   getOverloadCooldownSettings,
   getPanelRateLimitSettings,
@@ -548,6 +560,7 @@ export {
   updateGlobalTempUnschedulableSettings,
   updateOAuth401CleanupSettings,
   updateOllamaCloudUsageSettings,
+  updateHttpToolCompatSettings,
   updateOpenAIImagesOAuthUnavailableCooldownSettings,
   updatePanelRateLimitSettings,
   updateProvider,

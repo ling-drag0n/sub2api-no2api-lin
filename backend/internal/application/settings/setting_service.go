@@ -127,6 +127,10 @@ type SettingService struct {
 	codexSimulationSettingsLoadMu   sync.Mutex
 	codexSimulationSettingsSyncOnce sync.Once
 
+	httpToolCompatSettings         atomic.Pointer[httpToolCompatRuntimeSnapshot]
+	httpToolCompatSettingsMu       sync.Mutex
+	httpToolCompatSettingsSyncOnce sync.Once
+
 	streamResponseHeaderTimeoutDegradationEnabled atomic.Bool
 	streamResponseHeaderTimeoutSeconds            atomic.Int64
 	streamResponseHeaderTimeoutLoaded             atomic.Int64
@@ -292,6 +296,8 @@ func NewSettingService(settingRepo ports.SettingRepository, cfg *config.Config) 
 	svc.requestPriorityAdmissionSettings.Store(defaultRequestPriorityAdmissionSettings())
 	codexSimulationSettings := svc.defaultCodexSimulationSettings()
 	svc.codexSimulationSettings.Store(&codexSimulationSettings)
+	httpToolCompatSettings := defaultHTTPToolCompatSettings()
+	svc.httpToolCompatSettings.Store(&httpToolCompatRuntimeSnapshot{Settings: httpToolCompatSettings})
 	codexsimulation.SetCLevelEnabled(codexSimulationSettings.CLevelSimulationEnabled)
 	codexsimulation.SetExperimentalTransportEnabled(codexSimulationSettings.ExperimentalTransportEnabled)
 	codexsimulation.SetPrewarmContinuationEnabled(codexSimulationSettings.CodexPrewarmContinuationForceEnabled)

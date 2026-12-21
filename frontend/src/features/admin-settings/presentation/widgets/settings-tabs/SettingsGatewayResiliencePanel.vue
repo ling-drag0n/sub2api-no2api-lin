@@ -29,6 +29,9 @@
 
     <!-- OpenAI OAuth Image Generation Cooldown Settings -->
     <SettingsOpenAIImagesCooldownCard />
+
+    <!-- HTTP tool-call receipt compatibility -->
+    <SettingsHttpToolCompatCard />
   </div>
 </template>
 
@@ -43,4 +46,5 @@ import SettingsRequestRectifierCard from './gateway-resilience/SettingsRequestRe
 import SettingsBetaPolicyCard from './gateway-resilience/SettingsBetaPolicyCard.vue'
 import SettingsOpenAIFastPolicyCard from './gateway-resilience/SettingsOpenAIFastPolicyCard.vue'
 import SettingsOpenAIImagesCooldownCard from './gateway-resilience/SettingsOpenAIImagesCooldownCard.vue'
+import SettingsHttpToolCompatCard from './gateway-resilience/SettingsHttpToolCompatCard.vue'
 </script>

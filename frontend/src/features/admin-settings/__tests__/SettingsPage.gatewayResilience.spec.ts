@@ -4,6 +4,7 @@ import {
   forceDisableCodexSimulationSettings,
   getCodexSimulationSettings,
   getGlobalTempUnschedulableSettings,
+  getHttpToolCompatSettings,
   getOAuth401CleanupSettings,
   getOpenAIImagesOAuthUnavailableCooldownSettings,
   getRateLimit429CooldownSettings,
@@ -15,6 +16,7 @@ import {
   syncCodexTurnStates,
   updateCodexSimulationSettings,
   updateGlobalTempUnschedulableSettings,
+  updateHttpToolCompatSettings,
   updateOAuth401CleanupSettings,
   updateOpenAIImagesOAuthUnavailableCooldownSettings,
   updateOllamaCloudUsageSettings,
@@ -28,6 +30,24 @@ import { openGatewayTab } from "./helpers/settingsPageTestFixtures";
 describe("admin SettingsView gateway resilience, probes, and scheduler controls", () => {
   beforeEach(() => {
     resetSettingsPageMocks();
+  });
+
+  it("loads the HTTP tool switch with Gateway and saves independently from Codex simulation", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    expect(getHttpToolCompatSettings).not.toHaveBeenCalled();
+    await openGatewayTab(wrapper);
+    expect(getHttpToolCompatSettings).toHaveBeenCalledOnce();
+    const card = wrapper.get('[data-settings-section="gateway-http-tool-compat"]');
+    await card.get("#http-tool-compat-mode").setValue("on");
+    await card.get("#http-tool-compat-api-key-ids").setValue("42");
+    await card.get('[data-testid="http-tool-compat-save"]').trigger("click");
+    await flushPromises();
+    expect(updateHttpToolCompatSettings).toHaveBeenCalledWith({
+      mode: "on", scope: "selected", api_key_ids: [42],
+    });
+    expect(updateCodexSimulationSettings).not.toHaveBeenCalled();
+    expect(updateSettings).not.toHaveBeenCalled();
   });
 
   it("loads and saves the global temporary scheduling pause switch", async () => {

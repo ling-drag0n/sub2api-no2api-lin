@@ -224,6 +224,9 @@ func (s *OpenAIGatewayService) sendCCUpstreamRequest(
 	if account != nil && account.Type == domain.AccountTypeAPIKey {
 		body = prepareGeminiStudioChatHistory(targetURL, body)
 	}
+	if err := validateHTTPToolWire(ctx, body, true); err != nil {
+		return nil, err
+	}
 	upstreamCtx, releaseUpstreamCtx := detachUpstreamContext(ctx)
 	upstreamReq, err := http.NewRequestWithContext(upstreamCtx, http.MethodPost, targetURL, bytes.NewReader(body))
 	releaseUpstreamCtx()

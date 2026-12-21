@@ -45,7 +45,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 ) (*domain.OpenAIForwardResult, error) {
 	responseHeaderSnapshot := cloneOpenAIUncommittedResponseHeaders(c)
 	budget := openAIPassthroughBudgetForContext(c)
-	replaySafe := openAIPassthroughRequestReplaySafe(
+	replaySafe := !activeHTTPToolTurn(c).Restored() && openAIPassthroughRequestReplaySafe(
 		c,
 		reqModel,
 		body,
@@ -499,7 +499,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthroughOnce(
 			*compactModelFallbackRetried = true
 			continue
 		}
-		if agentTaskRecoveryTried != nil && !*agentTaskRecoveryTried && s.isAgentIdentityAccount(ctx, account) && openaiupstream.IsAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, probeBody) {
+		allowRecovery := !activeHTTPToolTurn(c).Restored()
+		if allowRecovery && agentTaskRecoveryTried != nil && !*agentTaskRecoveryTried && s.isAgentIdentityAccount(ctx, account) && openaiupstream.IsAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, probeBody) {
 			*agentTaskRecoveryTried = true
 			expectedTaskID := account.GetCredential("task_id")
 			if recoveryErr := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); recoveryErr != nil {
@@ -507,7 +508,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthroughOnce(
 			}
 			continue
 		}
-		if !openAIAuthRecoveryTried && s.openAITokenProvider != nil &&
+		if allowRecovery && !openAIAuthRecoveryTried && s.openAITokenProvider != nil &&
 			shouldRefreshOpenAIOAuth401(account, resp.StatusCode, probeBody) {
 			openAIAuthRecoveryTried = true
 			if refreshedToken, refreshErr := s.tryRefreshOpenAIRequestToken(ctx, c, account, "http_passthrough"); refreshErr != nil {

@@ -469,12 +469,13 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			if trimmedData == "[DONE]" {
 				sawDone = true
 			}
+			observeHTTPToolFrame(c, eventType, dataBytes)
 			if openAIStreamEventIsTerminal(trimmedData) {
 				sawTerminalEvent = true
 				if !isFailureEnvelope && (eventType == "response.completed" || eventType == "response.done" || trimmedData == "[DONE]") {
 					successfulTerminalEvent = true
 					if !sawFailedEvent && !clientDisconnected && trimmedData != "[DONE]" {
-						captureHTTPToolResponse(c, dataBytes, true)
+						captureHTTPToolResponse(c, dataBytes, true, false)
 					}
 				}
 				stopFirstOutputWatchdog()

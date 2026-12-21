@@ -96,6 +96,11 @@ vi.mock("vue-i18n", async (importOriginal) => {
   };
 });
 
+vi.mock("@/features/admin-settings/data/datasources/httpToolCompatDatasource", () => ({
+  getHttpToolCompatSettings: async () => ({ mode: "off", scope: "selected", api_key_ids: [] }),
+  updateHttpToolCompatSettings: vi.fn(),
+}));
+
 vi.mock("@/features/admin-settings/data/datasources/registrationEmailBlacklistDatasource", () => ({
   getRegistrationEmailBlacklist: vi.fn().mockResolvedValue({ emails: [], max: 20000 }),
   updateRegistrationEmailBlacklist: vi.fn(),

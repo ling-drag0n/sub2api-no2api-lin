@@ -249,6 +249,10 @@ func ProvideSettingService(settingRepo SettingRepository, groupRepo GroupReposit
 		logger.LegacyPrintf("service.setting", "Warning: load Codex simulation settings failed: %v", err)
 	}
 	svc.StartCodexSimulationSettingsSync(context.Background())
+	if err := svc.LoadHTTPToolCompatSettings(context.Background()); err != nil {
+		logger.LegacyPrintf("service.setting", "Warning: load HTTP tool compatibility settings failed: %v", err)
+	}
+	svc.StartHTTPToolCompatSettingsSync(context.Background())
 	if err := svc.LoadRequestPriorityAdmissionSettings(context.Background()); err != nil {
 		logger.LegacyPrintf("service.setting", "Warning: load request priority admission settings failed: %v", err)
 	}

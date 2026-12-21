@@ -85,8 +85,8 @@ func TestHTTPToolHistoryRestoresOnlyExactRounds(t *testing.T) {
 	snapshot := buildHTTPToolSnapshot(gjson.Parse(`"first"`), `[`+reasoning+`,`+historyCallA+`,`+historyCallB+`]`)
 	require.NotNil(t, snapshot)
 	for _, items := range []string{results, refs + `,` + results, `{"id":"rs_1"},` + refs + `,` + results} {
-		restored, ok := snapshot.restore([]byte(`{"input":[` + items + `],"extra":1234567890123456789}`))
-		require.True(t, ok)
+		restored, ids := snapshot.restore([]byte(`{"input":[` + items + `],"extra":1234567890123456789}`))
+		require.Equal(t, []string{"call_B", "call_A"}, ids)
 		require.Equal(t, `{"input":[{"type":"message","role":"user","content":"first"},`+reasoning+`,`+historyCallA+`,`+historyCallB+`,`+results+`],"extra":1234567890123456789}`, string(restored))
 	}
 	for name, items := range map[string]string{
@@ -105,9 +105,37 @@ func TestHTTPToolHistoryRestoresOnlyExactRounds(t *testing.T) {
 		"mixed_history":    `{"role":"user","content":"different"},` + results,
 	} {
 		body := []byte(`{"input":[` + items + `]}`)
-		got, ok := snapshot.restore(body)
-		require.False(t, ok, name)
+		got, ids := snapshot.restore(body)
+		require.Empty(t, ids, name)
 		require.Equal(t, body, got, name)
+	}
+}
+
+func TestHTTPToolSparseSSERequiresConsistentParallelItems(t *testing.T) {
+	var frames httpToolSSEItems
+	const created = `{"type":"response.created","response":{"id":"resp_p"}}`
+	require.True(t, frames.observe("response.created", []byte(created)))
+	frame := func(kind, response string, index int, item string) bool {
+		event := "response.output_item." + kind
+		data := fmt.Sprintf(`{"type":%q,"response_id":%q,"output_index":%d,"item":%s}`, event, response, index, item)
+		return frames.observe(event, []byte(data))
+	}
+	require.True(t, frame("added", "resp_p", 0, historyCallA))
+	require.True(t, frame("added", "resp_p", 1, historyCallB))
+	require.False(t, frame("done", "resp_other", 1, historyCallB))
+	require.True(t, frame("done", "resp_p", 1, historyCallB))
+	require.False(t, frames.complete("resp_p", gjson.Result{}).Exists())
+	require.True(t, frame("done", "resp_p", 0, historyCallA))
+	want := `[` + historyCallA + `,` + historyCallB + `]`
+	require.Equal(t, want, frames.complete("resp_p", gjson.Result{}).Raw)
+	require.Equal(t, want, frames.complete("resp_p", gjson.Parse(want)).Raw)
+	for _, bad := range []string{
+		`[` + historyCallA + `]`,
+		`[` + historyCallB + `,` + historyCallA + `]`,
+		strings.Replace(want, `"arguments":"{}"`, `"arguments":"[]"`, 1),
+		strings.Replace(want, `"arguments":"{}"`, `"arguments":"{}","extra":"`+strings.Repeat("x", httpToolHistoryBytes)+`"`, 1),
+	} {
+		require.False(t, frames.complete("resp_p", gjson.Parse(bad)).Exists())
 	}
 }
 
@@ -157,40 +185,46 @@ func TestHTTPToolHistoryScope(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
 	headers := c.Request.Header
-	_, ok := httpToolHistoryScope(c, key, 8, gjson.Parse(base))
+	_, ok := httpToolSessionScope(c, key, 8, gjson.Parse(base), 1)
 	require.False(t, ok)
 	headers.Set("Session-Id", "one")
-	scope, ok := httpToolHistoryScope(c, key, 8, gjson.Parse(base))
+	scope, ok := httpToolSessionScope(c, key, 8, gjson.Parse(base), 1)
 	require.True(t, ok)
+	require.True(t, canStoreHTTPToolHistory(gjson.Parse(base)))
+	switched, ok := httpToolSessionScope(c, key, 8, gjson.Parse(base), 2)
+	require.True(t, ok)
+	require.NotEqual(t, scope, switched)
 	for _, body := range []string{
 		`{"model":"m","input":"first"}`, `{"model":"m","store":false}`, `{"model":"m","store":"true"}`,
 		`{"model":"m","store":true,"store":false}`, `{"model":"m","store":true,"background":"false"}`,
 		`{"model":"m","store":true,"background":true}`, `{"model":"m","store":true,"conversation":null}`,
 		`{"model":"m","store":true,"previous_response_id":""}`, `{"model":"m","store":true,"tools":[{"type":"web_search"}]}`,
 	} {
-		_, ok = httpToolHistoryScope(c, key, 8, gjson.Parse(body))
-		require.False(t, ok, body)
+		unchanged, valid := httpToolSessionScope(c, key, 8, gjson.Parse(body), 1)
+		require.True(t, valid, body)
+		require.Equal(t, scope, unchanged, body)
+		require.False(t, canStoreHTTPToolHistory(gjson.Parse(body)), body)
 	}
 	for _, name := range []string{"thread-id", "session_id", CodexProjectIDHeader, "OpenAI-Project", "OpenAI-Organization"} {
 		headers.Set(name, "other")
-		other, valid := httpToolHistoryScope(c, key, 8, gjson.Parse(base))
+		other, valid := httpToolSessionScope(c, key, 8, gjson.Parse(base), 1)
 		require.True(t, valid, name)
 		require.NotEqual(t, scope, other, name)
 		headers.Add(name, "duplicate")
-		_, valid = httpToolHistoryScope(c, key, 8, gjson.Parse(base))
+		_, valid = httpToolSessionScope(c, key, 8, gjson.Parse(base), 1)
 		require.False(t, valid, name)
 		headers.Del(name)
 	}
 	headers.Add("session-id", "other")
-	_, ok = httpToolHistoryScope(c, key, 8, gjson.Parse(base))
+	_, ok = httpToolSessionScope(c, key, 8, gjson.Parse(base), 1)
 	require.False(t, ok)
 	headers.Set("Session-Id", "one")
 	key.Key = "rotated"
-	rotated, ok := httpToolHistoryScope(c, key, 8, gjson.Parse(base))
+	rotated, ok := httpToolSessionScope(c, key, 8, gjson.Parse(base), 1)
 	require.True(t, ok)
 	require.NotEqual(t, scope, rotated)
 	key.UserID++
-	_, ok = httpToolHistoryScope(c, key, 8, gjson.Parse(base))
+	_, ok = httpToolSessionScope(c, key, 8, gjson.Parse(base), 1)
 	require.False(t, ok)
 }
 
@@ -203,16 +237,22 @@ func TestHTTPToolTurnKeepsAccountConstraints(t *testing.T) {
 	require.True(t, codexContinuationSchedulingMatches(ctx, a))
 	require.False(t, codexContinuationSchedulingMatches(ctx, &domain.Account{ID: 1}))
 	require.False(t, codexContinuationSchedulingMatches(ctx, &domain.Account{ID: a.ID, Name: "blocked"}))
-	owner, ok := httpToolPrincipal(a, "model")
+	body := []byte(`{"model":"model"}`)
+	owner, ok := httpToolPrincipal(nil, a, body)
 	require.True(t, ok)
-	otherModel, _ := httpToolPrincipal(a, "other")
+	otherModel, _ := httpToolPrincipal(nil, a, []byte(`{"model":"other"}`))
 	require.NotEqual(t, owner, otherModel)
 	a.Credentials["base_url"] = "https://other.invalid"
-	other, _ := httpToolPrincipal(a, "model")
+	other, _ := httpToolPrincipal(nil, a, body)
 	require.NotEqual(t, owner, other)
 	a.Credentials["api_key"] = "rotated"
-	rotated, _ := httpToolPrincipal(a, "model")
+	rotated, _ := httpToolPrincipal(nil, a, body)
 	require.NotEqual(t, other, rotated)
+	a.Extra = map[string]any{domain.FeatureKeyOpenAIForceImageAPI: true}
+	_, eligible := httpToolPrincipal(nil, a, []byte(`{"model":"gpt-image-1"}`))
+	require.False(t, eligible)
+	_, eligible = httpToolPrincipal(nil, a, []byte(`{"model":"deepseek-chat","input":[{"type":"additional_tools","tools":[{}]}]}`))
+	require.False(t, eligible)
 }
 
 func BenchmarkHTTPToolInput(b *testing.B) {
@@ -223,16 +263,12 @@ func BenchmarkHTTPToolInput(b *testing.B) {
 		{"large_output", historyCallA + `,` + strings.Replace(historyOutA, "result A", large, 1)},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
-			c, _ := gin.CreateTestContext(httptest.NewRecorder())
-			s := &OpenAIGatewayService{}
 			body := []byte(`{"model":"m","store":false,"input":[` + tc.input + `]}`)
-			// 与入口一致：model、input 类型索引在归一化前已经存在。
-			OpenAIRequestBodyMayHaveInputItemType(c, body, "function_call_output")
 			b.SetBytes(int64(len(body)))
 			b.ReportAllocs()
 			for b.Loop() {
-				got, turn, problem := s.PrepareHTTPToolInput(c, nil, 0, body, true)
-				if problem != "" || turn != nil || !sameOpenAIRequestBody(got, body) {
+				got, _, problem := prepareInlineHTTPToolInput(body)
+				if problem != "" || !sameOpenAIRequestBody(got, body) {
 					b.Fatal("a self-contained request should reuse its input")
 				}
 			}

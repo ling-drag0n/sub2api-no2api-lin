@@ -63,7 +63,7 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 	// 固定渠道映射后的请求级 canonical body；账号 normalize/strip 不得改写跨 failover hint。
 	canonicalImageIntentBody := body
 	if c != nil && account != nil && account.IsOpenAI() {
-		c.Set(openAIOriginalRequestReplaySafeKey, openaiws.OpenAIWSHTTPReplaySafeBody(body))
+		c.Set(openAIOriginalRequestReplaySafeKey, !activeHTTPToolTurn(c).Restored() && openaiws.OpenAIWSHTTPReplaySafeBody(body))
 		c.Set(openAIOriginalRequestStreamKey, gjson.GetBytes(body, "stream").Bool())
 		c.Set(openAIOriginalRequestStreamPresentKey, gjson.GetBytes(body, "stream").Exists())
 	}

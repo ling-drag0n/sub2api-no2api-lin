@@ -94,6 +94,7 @@ type GatewaySettingsReader interface {
 	IsWebSearchEmulationEnabled(context.Context) bool
 	ImageIndependentSchedulingEnabled(context.Context) bool
 	CodexSimulationSettingsSnapshot(_ context.Context) appsettings.CodexSimulationSettings
+	HTTPToolCompatForKey(apiKeyID int64) (string, uint64)
 	GetBetaPolicyRuntimeSettings(ctx context.Context) (*appsettings.BetaPolicySettings, error)
 	GetClaudeOAuthSystemPromptInjectionSettings(ctx context.Context) (enabled bool, prompt string, blocks string)
 	GetCodexRestrictionPolicy(ctx context.Context) appsettings.CodexRestrictionPolicy

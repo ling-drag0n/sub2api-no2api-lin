@@ -18,6 +18,7 @@
 - `presentation/widgets/settings-tabs/SettingsGatewayForwardingPanel.vue`: 独立 OAuth attestation 与 Lenovo 归因开关；统一持久化保存和回填，运行时刷新，旧客户端省略时保留现值。
 - `presentation/widgets/settings-tabs/SettingsOpenAIImagesModeFields.vue`: 网关生图旧版回退开关；关闭时默认使用新版 App 流程，复用主设置的读取、部分保存与回填。
 - `presentation/widgets/settings-tabs/gateway-resilience/SettingsOAuth401CleanupCard.vue`: 网关 OAuth 失效账号处理；自动删除与同工作区联动停用独立保存，联动默认关闭，覆盖所有分组中的同工作区 OAuth owner 和影子账号。
+- `presentation/widgets/settings-tabs/gateway-resilience/SettingsHttpToolCompatCard.vue` 和 `data/datasources/httpToolCompatDatasource.ts`: 网关服务 → 容错与冷却 → HTTP 工具调用兼容。默认关闭，支持指定内部 Key ID 观察或启用，完整管理员独立保存或一键关闭，不写入通用设置或 Codex 模拟。见[请求生命周期](../../../../docs/REQUEST_LIFECYCLES.md)。
 - `presentation/widgets/settings-tabs/SettingsOAuth2ProviderPanel.vue`: 完整管理员专用的 OAuth2 provider 总开关、issuer、token TTL、客户端、回调、scope 与密钥轮换面板。
 - `presentation/widgets/settings-tabs/gateway-resilience/`: Codex A/B/C、系统强制账号预热、关注模型的 Turn State 自动监测/代理探测/重放、兼容多值随机重放与质量巡检一键同步、临时不可调度、OAuth 401 自动清理、冷却、流超时、请求修正与策略设置卡片；直接复用页面 context，由网关韧性 panel 按原顺序装配。Codex 查询失败时不得显示默认关闭状态，独立强制恢复 action 必须保持可用。
 - `presentation/widgets/settings-tabs/identity-providers/`: LinuxDo、邮箱 OAuth、微信、钉钉与 OIDC 静态设置卡片；直接复用页面 context，由身份源 panel 按原顺序装配。

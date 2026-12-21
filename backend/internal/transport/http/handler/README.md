@@ -29,3 +29,5 @@ handler 负责协议边界：校验请求、提取调用上下文、调用 appli
 本包不得导入 repository、Ent、GORM 或 Redis。长 handler 应把协议写入器、失败映射和子流程拆到同名前缀文件。
 
 `openai_video_files.go` 是进程内视频暂存、删除、身份绑定和帧审核入口。`openai_gateway_responses.go` 区分原生客户端读取和显式启用的服务端读取。
+
+`openai_gateway_responses.go` 在审核前调用 `PrepareHTTPToolInput`，按修复后体积重新检查限制；仅观察或未命中时保留原校验。`admin/setting_handler_http_tool_compat.go` 独立读写策略，路由层要求完整管理员会话才能修改。参见[请求生命周期](../../../../../docs/REQUEST_LIFECYCLES.md)。

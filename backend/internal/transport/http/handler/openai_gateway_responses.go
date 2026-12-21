@@ -208,11 +208,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	}
 
 	var toolTurn *gatewaycore.HTTPToolTurn
-	if !forceImageTool {
-		allowHistory := requestPlatform == domain.PlatformOpenAI && !compactionRoute.requiresResponses() && !videoRead && !clientVideo
+	if requestPlatform == domain.PlatformOpenAI && !forceImageTool && !compactionRoute.requiresResponses() && !videoRead && !clientVideo {
 		before := len(body)
 		var problem gatewaycore.HTTPToolInputProblem
-		body, toolTurn, problem = h.gatewayService.PrepareHTTPToolInput(c, apiKey, subject.UserID, body, allowHistory)
+		body, toolTurn, problem = h.gatewayService.PrepareHTTPToolInput(c, apiKey, subject.UserID, body)
 		if problem != "" {
 			reqLog.Warn("openai.request_validation_failed", zap.String("reason", string(problem)))
 			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", problem.Message())
@@ -224,6 +223,9 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				return
 			}
 			h.concurrencyHelper.SetPriorityAdmissionPendingBytes(c, int64(len(body)))
+		}
+		if toolTurn != nil {
+			defer toolTurn.Close()
 		}
 	}
 	setOpsRequestContext(c, reqModel, reqStream)
@@ -299,6 +301,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		))
 	}
 
+	// 关闭、仅观察和未命中范围的请求在原位置执行原校验。
+	if !forceImageTool && toolTurn == nil && !h.validateFunctionCallOutputRequest(c, body, reqLog) {
+		return
+	}
 	// Slow admission and account selection precede Forward's HTTP/header loop.
 	// Start the same serialized, replay-safe heartbeat before those waits.
 	recoverStreamPool := llmStream && requestPlatform == domain.PlatformOpenAI

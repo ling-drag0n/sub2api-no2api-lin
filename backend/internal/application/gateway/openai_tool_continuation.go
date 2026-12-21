@@ -8,8 +8,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// FunctionCallOutputValidation 是旧接口的存在性摘要，不证明每个结果均已配对，
-// 也不解析 item_reference。HTTP 首发请使用 PrepareHTTPToolInput。
+// FunctionCallOutputValidation 汇总 function_call_output 关联性校验结果。
 type FunctionCallOutputValidation struct {
 	HasFunctionCallOutput              bool
 	HasToolCallContext                 bool
@@ -125,7 +124,7 @@ func AnalyzeToolContinuationSignals(reqBody map[string]any) gatewayprotocol.Tool
 	return signals
 }
 
-// ValidateFunctionCallOutputContextBytes 返回与旧 map 接口一致的信号，不能用作 HTTP 放行依据。
+// ValidateFunctionCallOutputContextBytes 基于 raw JSON 校验工具输出续链，避免 handler 预校验阶段全量解码大 input。
 func ValidateFunctionCallOutputContextBytes(body []byte) FunctionCallOutputValidation {
 	result := FunctionCallOutputValidation{}
 	if len(body) == 0 {
@@ -186,7 +185,7 @@ func ValidateFunctionCallOutputContextBytes(body []byte) FunctionCallOutputValid
 	return result
 }
 
-// ValidateFunctionCallOutputContext 为兼容调用方提供低开销存在性摘要：
+// ValidateFunctionCallOutputContext 为 handler 提供低开销校验结果：
 // 1) 无工具输出直接返回
 // 2) 若已存在工具调用上下文则提前返回
 // 3) 仅在无工具上下文时才构建 call_id / item_reference 集合

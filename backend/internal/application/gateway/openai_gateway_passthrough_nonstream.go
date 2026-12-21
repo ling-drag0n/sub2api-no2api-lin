@@ -116,7 +116,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		c.Data(resp.StatusCode, contentType, body)
 	}
-	captureHTTPToolResponse(c, body, false)
+	captureHTTPToolResponse(c, body, false, false)
 	return &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:      usage,
 		usage:            usage,
@@ -234,8 +234,8 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSONWithAccount(
 		c.Data(resp.StatusCode, contentType, body)
 	}
 
-	if hasFinalOutput {
-		captureHTTPToolResponse(c, body, false)
+	if ok {
+		captureHTTPToolBufferedSSE(c, body, bodyText, hasFinalOutput)
 	}
 	return &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:      usage,

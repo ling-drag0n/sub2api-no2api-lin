@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
+	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/testutil"
 	middleware "github.com/DR-lin-eng/sub2api-no2api/internal/transport/http/server/middleware"
@@ -30,11 +31,45 @@ func httpToolResponse(event string) *http.Response {
 
 func httpToolHandler(t *testing.T, upstream *testutil.HttpUpstreamRecorder, pass bool) *OpenAIGatewayHandler {
 	t.Helper()
-	return newOpenAIResponsesFailoverTestHandler(t, upstream, func(accounts *[]service.Account, _ *config.Config) {
-		*accounts = (*accounts)[:1]
-		(*accounts)[0].Credentials["chatgpt_account_id"] = "tool-owner"
+	h, _ := compatHandler(t, upstream, "on", nil, func(accounts *[]service.Account, _ *config.Config) {
 		(*accounts)[0].Extra = map[string]any{"openai_passthrough": pass}
 	})
+	return h
+}
+
+func compatHandler(t *testing.T, upstream service.HTTPUpstream, mode string, ids []int64, setup ...func(*[]service.Account, *config.Config)) (*OpenAIGatewayHandler, *appsettings.SettingService) {
+	t.Helper()
+	defaultAccount := func(accounts *[]service.Account, _ *config.Config) {
+		*accounts = (*accounts)[:1]
+		(*accounts)[0].Credentials["chatgpt_account_id"] = "tool-owner"
+	}
+	s := appsettings.NewSettingService(testutil.NewSettingRepositoryStub(), &config.Config{})
+	setCompatMode(t, s, mode, ids)
+	h := newResponsesHandlerWithSettings(t, upstream, s, append([]func(*[]service.Account, *config.Config){defaultAccount}, setup...)...)
+	return h, s
+}
+
+func setCompatMode(t *testing.T, s *appsettings.SettingService, mode string, ids []int64) {
+	t.Helper()
+	scope := "selected"
+	if ids == nil {
+		scope, ids = "all", []int64{}
+	}
+	_, err := s.SetHTTPToolCompatSettings(t.Context(), appsettings.HTTPToolCompatSettings{Mode: mode, Scope: scope, APIKeyIDs: ids})
+	require.NoError(t, err)
+}
+
+func compatReplace(t *testing.T, from, to string) func(*gin.Context) {
+	t.Helper()
+	return func(c *gin.Context) {
+		raw, err := io.ReadAll(c.Request.Body)
+		require.NoError(t, err)
+		body := strings.Replace(string(raw), from, to, 1)
+		require.NotEqual(t, string(raw), body)
+		require.True(t, gjson.Valid(body))
+		c.Request.Body = io.NopCloser(strings.NewReader(body))
+		c.Request.ContentLength = int64(len(body))
+	}
 }
 
 func httpToolRequest(t *testing.T, h *OpenAIGatewayHandler, stream, store bool, items string, options ...func(*gin.Context)) (int, string) {
@@ -184,16 +219,7 @@ func TestHTTPToolContinuationIsolation(t *testing.T) {
 	h := httpToolHandler(t, u, false)
 	status, parent := httpToolRequest(t, h, false, true, httpToolFirst)
 	require.Equal(t, http.StatusOK, status, parent)
-	changeBody := func(from, to string) func(*gin.Context) {
-		return func(c *gin.Context) {
-			data, err := io.ReadAll(c.Request.Body)
-			require.NoError(t, err)
-			body := strings.Replace(string(data), from, to, 1)
-			require.NotEqual(t, string(data), body)
-			c.Request.Body = io.NopCloser(strings.NewReader(body))
-			c.Request.ContentLength = int64(len(body))
-		}
-	}
+	changeBody := func(from, to string) func(*gin.Context) { return compatReplace(t, from, to) }
 	for name, change := range map[string]func(*gin.Context){
 		"user": func(c *gin.Context) {
 			key, _ := middleware.GetAPIKeyFromContext(c)
@@ -237,10 +263,9 @@ func TestHTTPToolContinuationDoesNotRetainStatelessTurns(t *testing.T) {
 	for _, mode := range []string{"store_false", "store_omitted", "no_session", "unknown_owner"} {
 		t.Run(mode, func(t *testing.T) {
 			u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{httpToolResponse(toolRetryParent), httpToolResponse(toolRetryCompleted)}}
-			h := newOpenAIResponsesFailoverTestHandler(t, u, func(accounts *[]service.Account, _ *config.Config) {
-				*accounts = (*accounts)[:1]
-				if mode != "unknown_owner" {
-					(*accounts)[0].Credentials["chatgpt_account_id"] = "owner"
+			h, _ := compatHandler(t, u, "on", nil, func(accounts *[]service.Account, _ *config.Config) {
+				if mode == "unknown_owner" {
+					delete((*accounts)[0].Credentials, "chatgpt_account_id")
 				}
 			})
 			status, wire := httpToolRequest(t, h, false, mode != "store_false", httpToolFirst, func(c *gin.Context) {
@@ -277,8 +302,7 @@ func TestHTTPToolContinuationJSONAPIKey(t *testing.T) {
 		t.Run(fmt.Sprintf("pass=%t", pass), func(t *testing.T) {
 			second := strings.NewReplacer("resp_parent", "resp_two", "call_fixture", "call_second", "fc_fixture", "fc_second", "msg_fixture", "msg_second").Replace(toolRetryParent)
 			u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{jsonResponse(toolRetryParent), jsonResponse(second), jsonResponse(toolRetryCompleted)}}
-			h := newOpenAIResponsesFailoverTestHandler(t, u, func(accounts *[]service.Account, _ *config.Config) {
-				*accounts = (*accounts)[:1]
+			h, _ := compatHandler(t, u, "on", nil, func(accounts *[]service.Account, _ *config.Config) {
 				a := &(*accounts)[0]
 				a.Type = service.AccountTypeAPIKey
 				a.Credentials = map[string]any{"api_key": "fixture"}
@@ -301,8 +325,7 @@ func TestHTTPToolContinuationJSONAPIKey(t *testing.T) {
 func TestHTTPToolContinuationChecksAccountAfterAdmission(t *testing.T) {
 	u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{httpToolResponse(toolRetryParent), httpToolResponse(toolRetryCompleted)}}
 	credentials := map[string]any{"access_token": "fixture", "chatgpt_account_id": "owner-one"}
-	h := newOpenAIResponsesFailoverTestHandler(t, u, func(accounts *[]service.Account, _ *config.Config) {
-		*accounts = (*accounts)[:1]
+	h, _ := compatHandler(t, u, "on", nil, func(accounts *[]service.Account, _ *config.Config) {
 		(*accounts)[0].Credentials = credentials
 	})
 	status, wire := httpToolRequest(t, h, false, true, httpToolFirst)
@@ -328,7 +351,9 @@ func TestHTTPToolContinuationNoFailoverOrReplay(t *testing.T) {
 					u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{
 						httpToolResponse(toolRetryParent), rejected, httpToolResponse(toolRetryCompleted),
 					}}
-					h := newOpenAIResponsesFailoverTestHandler(t, u, func(accounts *[]service.Account, _ *config.Config) {
+					settings := appsettings.NewSettingService(testutil.NewSettingRepositoryStub(), &config.Config{})
+					setCompatMode(t, settings, "on", nil)
+					h := newResponsesHandlerWithSettings(t, u, settings, func(accounts *[]service.Account, _ *config.Config) {
 						for i := range *accounts {
 							a := &(*accounts)[i]
 							a.Credentials["chatgpt_account_id"] = a.Name
@@ -424,10 +449,7 @@ func (u *concurrentToolUpstream) Do(_ *http.Request, _ string, _ int64, _ int) (
 
 func TestHTTPToolContinuationConcurrentRequests(t *testing.T) {
 	u := &concurrentToolUpstream{}
-	h := newOpenAIResponsesFailoverTestHandler(t, u, func(accounts *[]service.Account, _ *config.Config) {
-		*accounts = (*accounts)[:1]
-		(*accounts)[0].Credentials["chatgpt_account_id"] = "owner"
-	})
+	h, _ := compatHandler(t, u, "on", nil)
 	status, wire := httpToolRequest(t, h, false, true, httpToolFirst)
 	require.Equal(t, http.StatusOK, status, wire)
 	start := make(chan struct{})

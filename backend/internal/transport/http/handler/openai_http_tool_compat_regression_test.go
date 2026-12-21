@@ -1,0 +1,339 @@
+//go:build unit
+
+package handler
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/testutil"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+func TestHTTPToolCompatAlias(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		alias string
+	}{
+		{name: "tool_name", alias: `"tool_name":"read"`},
+		{name: "function_name", alias: `"function":{"name":"read"}`},
+		{name: "same_arguments", alias: `"function":{"name":"read","arguments":"{}"}`},
+		{name: "nested_arguments", alias: `"function":{"name":"read","arguments":"{}"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := &testutil.HttpUpstreamRecorder{Resp: httpToolResponse(toolRetryCompleted)}
+			h, _ := compatHandler(t, u, "on", nil)
+			call := strings.Replace(toolRetryCall, `"name":"read"`, tc.alias, 1)
+			if tc.name == "nested_arguments" {
+				call = `{"type":"function_call","call_id":"call_fixture",` + tc.alias + `}`
+			}
+
+			status, _ := httpToolRequest(t, h, false, false, call+","+toolRetryResult)
+
+			require.Equal(t, http.StatusOK, status)
+			require.Len(t, u.Bodies, 1)
+			sent := gjson.GetBytes(u.LastBody, "input")
+			require.Equal(t, "read", sent.Get("0.name").Str)
+			require.Equal(t, "{}", sent.Get("0.arguments").Str)
+			require.False(t, sent.Get("0.tool_name").Exists())
+			require.False(t, sent.Get("0.function").Exists())
+			require.Equal(t, sent.Get("0.call_id").Str, sent.Get("1.call_id").Str)
+		})
+	}
+}
+
+func TestHTTPToolCompatRestoredDoesNotChangeTransport(t *testing.T) {
+	for _, tc := range []struct {
+		name, setting string
+		value         any
+		apiKey        bool
+	}{
+		{"excel", domain.ExcelBPSEnabledExtraKey, true, false},
+		{"prewarm", domain.CodexPrewarmContinuationExtraKey, true, false},
+		{"chat", "openai_responses_mode", "force_chat_completions", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{
+				httpToolResponse(toolRetryParent), httpToolResponse(toolRetryCompleted),
+			}}
+			extra := map[string]any{}
+			h, _ := compatHandler(t, u, "on", nil, func(accounts *[]service.Account, _ *config.Config) {
+				a := &(*accounts)[0]
+				a.Extra = extra
+				if tc.apiKey {
+					a.Type = service.AccountTypeAPIKey
+					a.Credentials = map[string]any{"api_key": "fixture"}
+				}
+			})
+			status, wire := httpToolRequest(t, h, false, true, httpToolFirst)
+			require.Equal(t, http.StatusOK, status, wire)
+			extra[tc.setting] = tc.value
+			status, wire = httpToolRequest(t, h, false, true, toolRetryResult)
+			require.Len(t, u.Bodies, 1, "a different protocol must not receive the cached input")
+			require.Equal(t, http.StatusConflict, status, wire)
+			require.NotContains(t, wire, "already read once")
+		})
+	}
+}
+
+func TestHTTPToolCompatNoStaleResubmit(t *testing.T) {
+	apiKeySetup := func(accounts *[]service.Account, _ *config.Config) {
+		*accounts = (*accounts)[:1]
+		account := &(*accounts)[0]
+		account.Type = service.AccountTypeAPIKey
+		account.Credentials = map[string]any{"api_key": "fixture"}
+	}
+
+	for _, mode := range []string{"store_false", "store_omitted", "extra_tool", "still_true"} {
+		for _, apiKey := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/apikey=%v", mode, apiKey), func(t *testing.T) {
+				u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{
+					httpToolResponse(toolRetryParent),
+					httpToolResponse(toolRetryCompleted),
+					httpToolResponse(toolRetryCompleted),
+				}}
+				var setup []func(*[]service.Account, *config.Config)
+				if apiKey {
+					setup = append(setup, apiKeySetup)
+				}
+				h, _ := compatHandler(t, u, "on", nil, setup...)
+
+				status, parent := httpToolRequest(t, h, false, true, httpToolFirst)
+				require.Equal(t, http.StatusOK, status, parent)
+				output := gjson.Get(parent, "output").Array()
+				require.Len(t, output, 2)
+				require.Equal(t, "call_fixture", output[1].Get("call_id").Str)
+
+				full := httpToolFirst + "," + output[0].Raw + "," + output[1].Raw + "," + toolRetryResult
+				var options []func(*gin.Context)
+				store := mode != "store_false"
+				if mode == "store_omitted" {
+					options = append(options, compatReplace(t, `"store":true,`, ""))
+				}
+				if mode == "extra_tool" {
+					options = append(options, compatReplace(t, `"tools":[`, `"tools":[{"type":"web_search"},`))
+				}
+				status, _ = httpToolRequest(t, h, false, store, full, options...)
+				require.Equal(t, http.StatusOK, status)
+				require.Len(t, u.Bodies, 2)
+
+				status, _ = httpToolRequest(t, h, false, true, toolRetryResult)
+				require.Equal(t, http.StatusBadRequest, status)
+				require.Len(t, u.Bodies, 2, "a completed turn must not resubmit its tool result")
+			})
+		}
+	}
+}
+
+func TestHTTPToolCompatNoWrongCallResume(t *testing.T) {
+	apiKeySetup := func(accounts *[]service.Account, _ *config.Config) {
+		*accounts = (*accounts)[:1]
+		account := &(*accounts)[0]
+		account.Type = service.AccountTypeAPIKey
+		account.Credentials = map[string]any{"api_key": "fixture"}
+	}
+
+	for _, tc := range []struct{ apiKey, storeSecond bool }{
+		{false, false}, {true, false}, {false, true}, {true, true},
+	} {
+		t.Run(fmt.Sprintf("apikey=%v/store_second=%v", tc.apiKey, tc.storeSecond), func(t *testing.T) {
+			other := strings.NewReplacer(
+				"resp_parent", "resp_second",
+				"fc_fixture", "fc_second",
+				`"name":"read"`, `"name":"read_second"`,
+			).Replace(toolRetryParent)
+			u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{
+				httpToolResponse(toolRetryParent),
+				httpToolResponse(other),
+				httpToolResponse(toolRetryCompleted),
+			}}
+			var setup []func(*[]service.Account, *config.Config)
+			if tc.apiKey {
+				setup = append(setup, apiKeySetup)
+			}
+			h, _ := compatHandler(t, u, "on", nil, setup...)
+
+			status, first := httpToolRequest(t, h, false, true, httpToolFirst)
+			require.Equal(t, http.StatusOK, status)
+			status, second := httpToolRequest(t, h, false, tc.storeSecond, `{"role":"user","content":"second task"}`,
+				compatReplace(t, `"name":"read"`, `"name":"read_second"`))
+			require.Equal(t, http.StatusOK, status)
+			require.Equal(t, gjson.Get(first, "output.1.call_id").Str, gjson.Get(second, "output.1.call_id").Str)
+			require.NotEqual(t, gjson.Get(first, "output.1.id").Str, gjson.Get(second, "output.1.id").Str)
+			require.NotEqual(t, gjson.Get(first, "output.1.name").Str, gjson.Get(second, "output.1.name").Str)
+
+			status, _ = httpToolRequest(t, h, false, true,
+				strings.Replace(toolRetryResult, "already read once", "result of second task", 1),
+				compatReplace(t, `"name":"read"`, `"name":"read_second"`))
+			require.Equal(t, http.StatusBadRequest, status)
+			require.Len(t, u.Bodies, 2, "an ambiguous call ID must not resume an older snapshot")
+		})
+	}
+}
+
+func TestHTTPToolCompatSparseTerminalNeedsCompleteItems(t *testing.T) {
+	const created = `{"type":"response.created","response":{"id":"resp_retry","status":"in_progress"}}`
+	const added = `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_fixture","type":"function_call","name":"read","arguments":"","call_id":"call_fixture"}}`
+	const done = `{"type":"response.output_item.done","output_index":0,"item":` + toolRetryCall + `}`
+	const delta = `{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_fixture","delta":"{}"}`
+	for _, tc := range []struct {
+		name   string
+		events []string
+		ok     bool
+	}{
+		{"complete", []string{created, added, delta, done}, true},
+		{"only_deltas", []string{created, added, delta}, false},
+		{"no_begin", []string{added, done}, false},
+		{"missing_add", []string{created, done}, false},
+		{"duplicate", []string{created, added, done, done}, false},
+		{"missing_slot", []string{created, added, strings.Replace(done, `"output_index":0`, `"output_index":2`, 1)}, false},
+		{"wrong_item", []string{created, added, strings.Replace(done, "fc_fixture", "fc_unrelated", 1)}, false},
+		{"wrong_call", []string{created, added, strings.Replace(done, "call_fixture", "call_unrelated", 1)}, false},
+		{"other_response", []string{strings.Replace(created, "resp_retry", "resp_other", 1), added, done}, false},
+	} {
+		for _, pass := range []bool{false, true} {
+			for _, stream := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/pass=%t/stream=%t", tc.name, pass, stream), func(t *testing.T) {
+					events := strings.Join(tc.events, "\n\ndata: ") + "\n\ndata: " + toolRetryCompleted
+					u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{httpToolResponse(events), httpToolResponse(toolRetryCompleted)}}
+					h := httpToolHandler(t, u, pass)
+					status, wire := httpToolRequest(t, h, stream, true, httpToolFirst)
+					require.Len(t, u.Bodies, 1)
+					if tc.ok {
+						require.Equal(t, http.StatusOK, status, wire)
+						require.Contains(t, wire, "call_fixture")
+					}
+					status, wire = httpToolRequest(t, h, false, true, toolRetryResult)
+					if !tc.ok {
+						require.Equal(t, http.StatusBadRequest, status, wire)
+						require.Len(t, u.Bodies, 1)
+						return
+					}
+					require.Equal(t, http.StatusOK, status, wire)
+					require.Len(t, u.Bodies, 2)
+					require.Equal(t, "{}", gjson.GetBytes(u.LastBody, "input.1.arguments").Str)
+					require.Equal(t, "already read once", gjson.GetBytes(u.LastBody, "input.2.output").Str)
+				})
+			}
+		}
+	}
+}
+
+func TestHTTPToolCompatRestoredRejectionDoesNotStartFieldRetry(t *testing.T) {
+	const rejection = `{"error":{"type":"invalid_request_error","code":"unsupported_parameter","param":"max_output_tokens","message":"Unsupported parameter: 'max_output_tokens'."}}`
+	u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{
+		httpToolResponse(toolRetryParent),
+		{StatusCode: http.StatusBadRequest, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(rejection))},
+		httpToolResponse(toolRetryCompleted),
+	}}
+	h, _ := compatHandler(t, u, "on", nil, func(accounts *[]service.Account, _ *config.Config) {
+		a := &(*accounts)[0]
+		a.Type = service.AccountTypeAPIKey
+		a.Credentials = map[string]any{"api_key": "fixture"}
+		a.Extra = map[string]any{"openai_responses_supported": true}
+	})
+	status, wire := httpToolRequest(t, h, false, true, httpToolFirst)
+	require.Equal(t, http.StatusOK, status, wire)
+	status, wire = httpToolRequest(t, h, false, true, toolRetryResult, compatReplace(t, `"input":[`, `"max_output_tokens":120,"input":[`))
+	require.Len(t, u.Bodies, 2)
+	require.Equal(t, int64(120), gjson.GetBytes(u.LastBody, "max_output_tokens").Int())
+	require.Equal(t, http.StatusBadRequest, status, wire)
+	require.NotContains(t, wire, "already forwarded")
+}
+
+func TestHTTPToolCompatMixedChatOutbox(t *testing.T) {
+	const chat = `{"role":"assistant","content":null,"tool_calls":[{"type":"function","id":"call_fixture","function":{"name":"read","arguments":"{}"}}]}`
+	const orphan = `{"role":"tool","tool_call_id":"call_zzz","content":"orphan result"}`
+	u := &testutil.HttpUpstreamRecorder{Resp: httpToolResponse(toolRetryCompleted)}
+	h, _ := compatHandler(t, u, "on", nil)
+
+	status, _ := httpToolRequest(t, h, false, false, chat+","+toolRetryResult+","+orphan)
+	require.Equal(t, http.StatusBadRequest, status)
+	require.Empty(t, u.Bodies, "an orphan must not be forwarded or silently dropped")
+}
+
+func TestHTTPToolCompatParallelResume(t *testing.T) {
+	const call2 = `{"id":"fc_second","type":"function_call","call_id":"fc_fixture","name":"read","arguments":"{\"second\":true}"}`
+	const output2 = `{"type":"function_call_output","call_id":"fc_fixture","output":"second result"}`
+	parent := strings.Replace(toolRetryParent, toolRetryCall, toolRetryCall+","+call2, 1)
+
+	for _, pass := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pass=%v", pass), func(t *testing.T) {
+			u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{
+				httpToolResponse(parent),
+				httpToolResponse(toolRetryCompleted),
+			}}
+			h, _ := compatHandler(t, u, "on", nil, func(accounts *[]service.Account, _ *config.Config) {
+				*accounts = (*accounts)[:1]
+				(*accounts)[0].Extra = map[string]any{"openai_passthrough": pass}
+			})
+
+			status, reply := httpToolRequest(t, h, false, true, httpToolFirst)
+			require.Equal(t, http.StatusOK, status)
+			require.NotEqual(t, gjson.Get(reply, "output.1.call_id").Str, gjson.Get(reply, "output.2.call_id").Str)
+
+			status, wire := httpToolRequest(t, h, false, true, toolRetryResult+","+output2)
+			if !pass {
+				require.Equal(t, http.StatusBadRequest, status, wire)
+				require.Contains(t, wire, "one-to-one")
+				require.Len(t, u.Bodies, 1, "OAuth ID collision must be rejected before dispatch")
+				return
+			}
+			require.Equal(t, http.StatusOK, status, wire)
+			require.Len(t, u.Bodies, 2)
+			sent := gjson.GetBytes(u.LastBody, "input").Array()
+			require.Len(t, sent, 6)
+			firstID, secondID := sent[2].Get("call_id").Str, sent[3].Get("call_id").Str
+			require.Equal(t, firstID, sent[4].Get("call_id").Str)
+			require.Equal(t, secondID, sent[5].Get("call_id").Str)
+			require.NotEqual(t, firstID, secondID, "parallel calls require one-to-one outgoing IDs")
+		})
+	}
+}
+
+func TestHTTPToolCompatChatBridgeOutput(t *testing.T) {
+	const upstream = `{"id":"chatcmpl-test","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":1,"total_tokens":9}}`
+	const data = `{"count":12,"ok":true}`
+
+	for _, shape := range []string{"object", "text"} {
+		t.Run(shape, func(t *testing.T) {
+			u := &testutil.HttpUpstreamRecorder{Resp: &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(upstream)),
+			}}
+			h, _ := compatHandler(t, u, "on", nil, func(accounts *[]service.Account, _ *config.Config) {
+				*accounts = (*accounts)[:1]
+				account := &(*accounts)[0]
+				account.Type = service.AccountTypeAPIKey
+				account.Credentials = map[string]any{"api_key": "fixture"}
+				account.Extra = map[string]any{
+					"openai_responses_mode":      "force_chat_completions",
+					"openai_responses_supported": false,
+				}
+			})
+			result := strings.Replace(toolRetryResult, `"already read once"`, data, 1)
+			if shape == "text" {
+				result = strings.Replace(toolRetryResult, `"already read once"`, handlerMustJSON(t, data), 1)
+			}
+
+			status, wire := httpToolRequest(t, h, false, false,
+				httpToolFirst+","+toolRetryCall+","+result,
+				compatReplace(t, "gpt-6.3-astra", "gpt-4o"))
+			require.Equal(t, http.StatusOK, status, wire)
+			require.Len(t, u.Bodies, 1)
+			require.True(t, strings.HasSuffix(u.LastReq.URL.Path, "/chat/completions"))
+			msg := gjson.GetBytes(u.LastBody, `messages.#(role=="tool")`)
+			require.Equal(t, "call_fixture", msg.Get("tool_call_id").Str)
+			require.JSONEq(t, data, msg.Get("content").Str)
+		})
+	}
+}

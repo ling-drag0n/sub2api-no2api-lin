@@ -18,6 +18,7 @@
             </div>
           </div>
           <div class="mt-3 flex flex-wrap gap-4 text-xs text-gray-500">
+            <span>{{ t('admin.users.columns.id') }}: <span class="select-all font-mono">{{ key.id }}</span></span>
             <div class="flex items-center gap-1">
               <span>{{ t('admin.users.group') }}:</span>
               <button

@@ -49,6 +49,9 @@ func newOpenAIHTTPUpstreamRequest(
 			return nil, err
 		}
 	}
+	if err := validateHTTPToolWire(ctx, body, false); err != nil {
+		return nil, err
+	}
 	upstreamBody, compressed, err := compressOpenAIOAuthCodexRequestBody(account, body)
 	if err != nil {
 		return nil, fmt.Errorf("compress OpenAI OAuth request body: %w", err)

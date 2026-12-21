@@ -159,10 +159,12 @@ func (f *openAIResponsesHTTPForward) send() (resp *http.Response, retry bool, er
 		if headerGuard != nil {
 			headerGuard.close()
 		}
-		if retry, retryErr := f.tlsRecovery.retry(f.ctx, f.c, f.account, err); retryErr != nil {
-			return nil, false, retryErr
-		} else if retry {
-			return nil, true, nil
+		if !activeHTTPToolTurn(f.c).Restored() {
+			if retry, retryErr := f.tlsRecovery.retry(f.ctx, f.c, f.account, err); retryErr != nil {
+				return nil, false, retryErr
+			} else if retry {
+				return nil, true, nil
+			}
 		}
 		// Transport-level failure (proxy/DNS/TCP/TLS — no HTTP response). Convert to
 		// a failover so the handler switches to a healthy account, and temporarily
@@ -176,6 +178,13 @@ func (f *openAIResponsesHTTPForward) send() (resp *http.Response, retry bool, er
 	return resp, false, nil
 }
 
+func (f *openAIResponsesHTTPForward) rejectedFieldRetry(statusCode int, upstreamBody []byte) ([]byte, string, bool, error) {
+	if activeHTTPToolTurn(f.c).Restored() {
+		return nil, "", false, nil
+	}
+	return normalizeOpenAIResponsesRejectedFieldRetryBody(statusCode, f.payload.body, upstreamBody)
+}
+
 func (f *openAIResponsesHTTPForward) handleRejectedResponse(resp *http.Response) (result *domain.OpenAIForwardResult, retry bool, err error) {
 	respBody, upstreamMsg, complete := f.service.readOpenAIUpstreamErrorWithCompleteness(resp)
 
@@ -186,7 +195,9 @@ func (f *openAIResponsesHTTPForward) handleRejectedResponse(resp *http.Response)
 		return nil, false, f.service.toolResultFailover(f.ctx, f.c, f.account, resp.Header, respBody, f.payload.upstreamModel)
 	}
 	upstreamCode := gatewayprotocol.ExtractUpstreamErrorCode(respBody)
-	if !f.authRecoveryTried && f.service.openAITokenProvider != nil &&
+	// 已补齐的回执只发送一次；保留真实拒绝原因和原有账号、策略处理。
+	allowRecovery := !activeHTTPToolTurn(f.c).Restored()
+	if allowRecovery && !f.authRecoveryTried && f.service.openAITokenProvider != nil &&
 		shouldRefreshOpenAIOAuth401(f.account, resp.StatusCode, respBody) {
 		f.authRecoveryTried = true
 		if refreshedToken, refreshErr := f.service.tryRefreshOpenAIRequestToken(f.ctx, f.c, f.account, "http"); refreshErr != nil {
@@ -198,14 +209,14 @@ func (f *openAIResponsesHTTPForward) handleRejectedResponse(resp *http.Response)
 			return nil, true, nil
 		}
 	}
-	if complete && f.retryCompactModelFallback(resp.StatusCode, upstreamMsg, respBody) {
+	if allowRecovery && complete && f.retryCompactModelFallback(resp.StatusCode, upstreamMsg, respBody) {
 		return nil, true, nil
 	}
 	if f.distillation {
 		result, err = f.service.HandleErrorResponse(f.ctx, resp, f.c, f.account, f.payload.body, f.payload.billingModel)
 		return result, false, err
 	}
-	if !f.agentTaskRecoveryTried && f.service.isAgentIdentityAccount(f.ctx, f.account) && openaiupstream.IsAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
+	if allowRecovery && !f.agentTaskRecoveryTried && f.service.isAgentIdentityAccount(f.ctx, f.account) && openaiupstream.IsAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
 		f.agentTaskRecoveryTried = true
 		expectedTaskID := f.account.GetCredential("task_id")
 		if err := f.service.recoverAgentIdentityTask(f.ctx, f.account, expectedTaskID); err != nil {
@@ -223,7 +234,7 @@ func (f *openAIResponsesHTTPForward) handleRejectedResponse(resp *http.Response)
 	if resp.StatusCode == http.StatusBadRequest && invalidEncryptedContentError {
 		f.service.markCodexContinuationExternalOnInvalidEncryptedContent(f.ctx, f.c)
 	}
-	if !codexContinuationRecoveryForbidden(f.c) && !f.encryptedContentRetryTried && resp.StatusCode == http.StatusBadRequest && invalidEncryptedContentError {
+	if allowRecovery && !codexContinuationRecoveryForbidden(f.c) && !f.encryptedContentRetryTried && resp.StatusCode == http.StatusBadRequest && invalidEncryptedContentError {
 		decoded, decodeErr := f.payload.decode(f.c)
 		if decodeErr != nil {
 			return nil, false, decodeErr
@@ -240,7 +251,7 @@ func (f *openAIResponsesHTTPForward) handleRejectedResponse(resp *http.Response)
 		}
 		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Skip non-WSv2 invalid_encrypted_content retry because encrypted reasoning items are missing (account: %s)", f.account.Name)
 	}
-	if retryBody, reason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(resp.StatusCode, f.payload.body, respBody); retryErr != nil {
+	if retryBody, reason, changed, retryErr := f.rejectedFieldRetry(resp.StatusCode, respBody); retryErr != nil {
 		return nil, false, fmt.Errorf("normalize rejected Responses field retry body: %w", retryErr)
 	} else if changed && f.rejectedFields.Allow(retryBody) {
 		f.payload.body = retryBody

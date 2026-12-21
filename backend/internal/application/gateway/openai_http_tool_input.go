@@ -36,7 +36,7 @@ func (p HTTPToolInputProblem) Message() string {
 
 // 首次 HTTP 转发按结果逐个配对，不要求其他异步调用已经完成，也不要求
 // 结果是末项。自动重试仍走 openAICompleteToolResultRequest 的更严格条件。
-func checkHTTPToolPairs(input gjson.Result) HTTPToolInputProblem {
+func checkHTTPToolPairs(input gjson.Result, nativeWire bool) ([]string, HTTPToolInputProblem) {
 	type state uint8
 	const (
 		pending state = iota + 1
@@ -45,12 +45,26 @@ func checkHTTPToolPairs(input gjson.Result) HTTPToolInputProblem {
 	)
 	calls := make(map[string]state)
 	var problem HTTPToolInputProblem
-	hasReference := false
+	var ids []string
+	var references map[string]bool
 	input.ForEach(func(_, item gjson.Result) bool {
 		kind := item.Get("type").Str
+		if kind != strings.TrimSpace(kind) || hasDuplicateJSONObjectKeys(item) || strings.TrimSpace(item.Get("role").Str) == "tool" {
+			problem = httpToolAmbiguous
+			return false
+		}
 		switch {
 		case kind == "item_reference" || (kind == "" && item.Get("id").Str != "" && !item.Get("role").Exists()):
-			hasReference = true
+			// 引用还可能指向消息或推理项。校验形状，但绝不据此推断函数调用。
+			id := item.Get("id").Str
+			if id == "" || strings.TrimSpace(id) != id || references[id] || !httpToolFieldsOnly(item, "id", "type") {
+				problem = httpToolAmbiguous
+				return false
+			}
+			if references == nil {
+				references = make(map[string]bool)
+			}
+			references[id] = true
 		case gatewayprotocol.IsCodexToolCallContextItemType(kind):
 			id := item.Get("call_id").Str
 			if id == "" {
@@ -60,10 +74,8 @@ func checkHTTPToolPairs(input gjson.Result) HTTPToolInputProblem {
 			case calls[id] == consumed:
 				problem = httpToolBadPair
 				return false
-			case calls[id] != 0 || (kind != "function_call" && kind != "tool_call" && kind != "local_shell_call"):
+			case calls[id] != 0 || !completeHTTPToolCall(item, kind):
 				// 其他工具族和无关的待执行项不在本校验器的职责范围内。
-				calls[id] = invalid
-			case hasDuplicateJSONObjectKeys(item) || (kind == "function_call" && !completeHTTPFunctionCall(item)):
 				calls[id] = invalid
 			default:
 				calls[id] = pending
@@ -77,7 +89,8 @@ func checkHTTPToolPairs(input gjson.Result) HTTPToolInputProblem {
 				return false
 			}
 			output := item.Get("output")
-			if strings.TrimSpace(id) != id || hasDuplicateJSONObjectKeys(item) || (output.Type != gjson.String && !output.IsArray()) {
+			if strings.TrimSpace(id) != id || !httpToolCompleted(item) || item.Get("tool_call_id").Exists() ||
+				(output.Type != gjson.String && !output.IsArray() && (nativeWire || !output.IsObject())) {
 				problem = httpToolBadPair
 				return false
 			}
@@ -90,19 +103,36 @@ func checkHTTPToolPairs(input gjson.Result) HTTPToolInputProblem {
 			}
 			// 保留已经消费过的 ID，防止重复结果或先有结果后有调用。
 			calls[id] = consumed
+			ids = append(ids, id)
 		}
 		return true
 	})
-	if problem == httpToolNoHistory && hasReference {
-		return httpToolUnknownRef
+	if problem == httpToolNoHistory && len(references) != 0 {
+		return ids, httpToolUnknownRef
 	}
-	return problem
+	return ids, problem
+}
+
+func httpToolCompleted(item gjson.Result) bool {
+	status := item.Get("status")
+	return !status.Exists() || status.Str == "completed"
+}
+
+func completeHTTPToolCall(item gjson.Result, kind string) bool {
+	switch kind {
+	case "function_call", "tool_call":
+		return completeHTTPFunctionCall(item)
+	case "local_shell_call":
+		return httpToolCompleted(item) && item.Get("action.type").Str == "exec" && item.Get("action.command").IsArray()
+	default:
+		return false
+	}
 }
 
 func completeHTTPFunctionCall(item gjson.Result) bool {
 	id := item.Get("call_id").Str
 	return id != "" && strings.TrimSpace(id) == id && strings.TrimSpace(item.Get("name").Str) != "" &&
-		item.Get("arguments").Type == gjson.String
+		item.Get("arguments").Type == gjson.String && httpToolCompleted(item) && !item.Get("tool_call_id").Exists()
 }
 
 func httpToolFieldsOnly(item gjson.Result, allowed ...string) bool {
@@ -114,22 +144,97 @@ func httpToolFieldsOnly(item gjson.Result, allowed ...string) bool {
 	return valid
 }
 
-// 部分兼容客户端在 Responses.input 中保留了 Chat 的 assistant.tool_calls。
-// 只展开有完整原文的函数调用；这里的 id 是 Chat tool_call.id，而不是
-// Responses item.id。保留原始参数字符串，不从工具结果或引用猜调用。
-func expandHTTPChatCalls(body []byte, input gjson.Result) ([]byte, bool) {
-	if !strings.Contains(input.Raw, `"tool_calls"`) {
-		return body, false
+// 仅展开明确提供的别名。不能把 Chat 包装原样交给原生接口，也不能
+// 静默删除扩展字段、选取冲突参数或填写兜底名称。
+func normalizeHTTPFunctionAliases(item gjson.Result) (string, bool) {
+	alias, function := item.Get("tool_name"), item.Get("function")
+	if !alias.Exists() && !function.Exists() {
+		return item.Raw, true
 	}
+	if function.Exists() && !httpToolFieldsOnly(function, "name", "arguments") {
+		return "", false
+	}
+	raw := item.Raw
+	merge := func(key string, field gjson.Result) bool {
+		if !field.Exists() {
+			return true
+		}
+		if field.Type != gjson.String {
+			return false
+		}
+		if current := gjson.Get(raw, key); current.Exists() && !(key == "name" && current.Type == gjson.String && strings.TrimSpace(current.Str) == "") {
+			return current.Type == gjson.String && current.Str == field.Str
+		}
+		var err error
+		raw, err = sjson.SetRaw(raw, key, field.Raw)
+		return err == nil
+	}
+	if !merge("name", alias) || !merge("name", function.Get("name")) || !merge("arguments", function.Get("arguments")) {
+		return "", false
+	}
+	for _, key := range []string{"tool_name", "function"} {
+		if item.Get(key).Exists() {
+			var err error
+			if raw, err = sjson.Delete(raw, key); err != nil {
+				return "", false
+			}
+		}
+	}
+	return raw, true
+}
+
+func normalizeHTTPChatResult(item gjson.Result) (string, bool) {
+	if typ := item.Get("type"); (typ.Exists() && typ.Str != "message") ||
+		!httpToolFieldsOnly(item, "role", "type", "content", "output", "call_id", "tool_call_id") {
+		return "", false
+	}
+	id, alias := item.Get("tool_call_id"), item.Get("call_id")
+	if !id.Exists() {
+		id = alias
+	}
+	if id.Str == "" || (alias.Exists() && alias.Str != id.Str) {
+		return "", false
+	}
+	content, output := item.Get("content"), item.Get("output")
+	if !content.Exists() || content.Type == gjson.Null {
+		content = output
+	} else if output.Exists() {
+		return "", false
+	}
+	if !content.Exists() {
+		return "", false
+	}
+	return `{"type":"function_call_output","call_id":` + id.Raw + `,"output":` + content.Raw + `}`, true
+}
+
+// 同时展开 Chat 的调用和结果，防止后置 role:tool 转换产生未校验的孤儿回执。
+// Chat tool_call.id 是调用 ID，Responses item.id 则永远不能用作调用 ID。
+func normalizeHTTPToolItems(body []byte, input gjson.Result) ([]byte, HTTPToolInputProblem) {
 	var items []string
 	changed, valid := false, true
 	input.ForEach(func(_, item gjson.Result) bool {
+		if hasDuplicateJSONObjectKeys(item) {
+			valid = false
+			return false
+		}
+		if item.Get("role").Str == "tool" {
+			raw, ok := normalizeHTTPChatResult(item)
+			valid, changed = ok, true
+			items = append(items, raw)
+			return valid
+		}
+		if item.Get("type").Str == "function_call" {
+			raw, ok := normalizeHTTPFunctionAliases(item)
+			valid, changed = ok, changed || raw != item.Raw
+			items = append(items, raw)
+			return valid
+		}
 		calls := item.Get("tool_calls")
 		if item.Get("role").Str != "assistant" || !calls.IsArray() || calls.Get("#").Int() == 0 {
 			items = append(items, item.Raw)
 			return true
 		}
-		if typ := item.Get("type"); (typ.Exists() && typ.Str != "message") || hasDuplicateJSONObjectKeys(item) {
+		if typ := item.Get("type"); typ.Exists() && typ.Str != "message" {
 			valid = false
 			return false
 		}
@@ -160,24 +265,48 @@ func expandHTTPChatCalls(body []byte, input gjson.Result) ([]byte, bool) {
 		changed = true
 		return valid
 	})
-	if !valid || !changed {
-		return body, false
-	}
-	return replaceOpenAIRawInput(body, input, items), true
-}
-
-func prepareInlineHTTPToolInput(body []byte) ([]byte, HTTPToolInputProblem) {
-	root := jsonview.ParseRaw(body)
-	if hasDuplicateJSONObjectKeys(root) {
+	if !valid {
 		return body, httpToolAmbiguous
 	}
-	input := root.Get("input")
-	if !input.IsArray() {
+	if !changed {
 		return body, ""
 	}
-	if expanded, changed := expandHTTPChatCalls(body, input); changed {
-		body = expanded
+	return replaceOpenAIRawInput(body, input, items), ""
+}
+
+func prepareInlineHTTPToolInput(body []byte) ([]byte, []string, HTTPToolInputProblem) {
+	root := jsonview.ParseRaw(body)
+	var input gjson.Result
+	hasOutput, normalize := false, false
+	// 普通消息不引入新的请求校验。检查每个同名 input，防止只看首个值漏掉回执。
+	root.ForEach(func(key, value gjson.Result) bool {
+		if key.Str != "input" || !value.IsArray() {
+			return true
+		}
+		input = value
+		input.ForEach(func(_, item gjson.Result) bool {
+			role, kind := strings.TrimSpace(item.Get("role").Str), strings.TrimSpace(item.Get("type").Str)
+			hasOutput = hasOutput || kind == "function_call_output" || role == "tool"
+			normalize = normalize || role == "tool" || (role == "assistant" && item.Get("tool_calls").Exists()) ||
+				(kind == "function_call" && (item.Get("tool_name").Exists() || item.Get("function").Exists()))
+			return !(hasOutput && normalize)
+		})
+		return !hasOutput
+	})
+	if !hasOutput {
+		return body, nil, ""
+	}
+	if hasDuplicateJSONObjectKeys(root) {
+		return body, nil, httpToolAmbiguous
+	}
+	if normalize {
+		var problem HTTPToolInputProblem
+		body, problem = normalizeHTTPToolItems(body, input)
+		if problem != "" {
+			return body, nil, problem
+		}
 		input = jsonview.ParseRaw(body).Get("input")
 	}
-	return body, checkHTTPToolPairs(input)
+	ids, problem := checkHTTPToolPairs(input, false)
+	return body, ids, problem
 }

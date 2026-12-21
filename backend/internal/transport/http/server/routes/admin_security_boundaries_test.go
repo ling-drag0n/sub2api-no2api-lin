@@ -167,6 +167,41 @@ func TestSecurityH2S3TestRoutesRequireStepUp(t *testing.T) {
 	}
 }
 
+func TestHTTPToolCompatRequiresAdministratorSessionForWrites(t *testing.T) {
+	for _, tc := range []struct {
+		name, role, auth string
+		status           int
+	}{
+		{"missing", "", "", http.StatusUnauthorized},
+		{"machine", service.RoleAdmin, service.AuditAuthMethodAdminAPIKey, http.StatusForbidden},
+		{"delegated", "settings_staff", service.AuditAuthMethodJWT, http.StatusForbidden},
+		{"admin", service.RoleAdmin, service.AuditAuthMethodJWT, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := service.NewSettingService(&securitySettings{values: map[string]string{}}, nil)
+			router := gin.New()
+			router.Use(func(c *gin.Context) {
+				if tc.role != "" {
+					c.Set(string(middleware.ContextKeyUserRole), tc.role)
+					c.Set("auth_method", tc.auth)
+				}
+				c.Next()
+			})
+			h := adminhandler.NewSettingHandler(settings, nil, nil, nil, nil, nil, nil)
+			registerSettingsRoutes(router.Group("/api/v1/admin"), &handler.Handlers{
+				Admin: &handler.AdminHandlers{Setting: h},
+			}, middleware.StepUpAuthMiddleware(func(c *gin.Context) { c.Next() }))
+			out := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/settings/http-tool-compat",
+				strings.NewReader(`{"mode":"on","scope":"all","api_key_ids":[]}`))
+			router.ServeHTTP(out, req)
+			require.Equal(t, tc.status, out.Code)
+			mode, _ := settings.HTTPToolCompatForKey(1)
+			require.Equal(t, tc.status == http.StatusOK, mode == "on")
+		})
+	}
+}
+
 func TestSiteMigrationAdminKeyGrantsHonorStepUp(t *testing.T) {
 	settings := service.NewSettingService(&securitySettings{values: map[string]string{service.SettingKeyStepUpEnabled: "true"}}, nil)
 	key, _, err := settings.CreateAdminAPIKey(t.Context(), service.AdminAPIKeyCreateInput{Name: "synthetic"}, 1)
