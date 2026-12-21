@@ -15,6 +15,7 @@ const { appStore, getRollbackVersions } = vi.hoisted(() => ({
 }))
 
 vi.mock('@/core/stores/appStore', () => ({ useAppStore: () => appStore }))
+vi.mock('@/core/networks/client', () => ({ probeGatewayHealth: vi.fn() }))
 vi.mock('@/features/auth', () => ({ useAuthStore: () => ({ isAdmin: true }) }))
 vi.mock('@/features/admin-settings/data/datasources/systemDatasource', () => ({ getRollbackVersions }))
 vi.mock('@/common/composables/useClipboard', () => ({ useClipboard: () => ({}) }))

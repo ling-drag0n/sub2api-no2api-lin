@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync } from 'node:fs'
-import { dirname, extname, join, relative, resolve } from 'node:path'
+import { dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
@@ -17,7 +17,7 @@ function collectRuntimeSources(directory: string): Array<{ path: string; source:
     }
     if (!new Set(['.ts', '.vue']).has(extname(entry.name))) continue
     sources.push({
-      path: relative(srcDir, absolutePath),
+      path: relative(srcDir, absolutePath).split(sep).join('/'),
       source: readFileSync(absolutePath, 'utf8'),
     })
   }
