@@ -15,7 +15,6 @@ import (
 	httptest "net/http/httptest"
 	"net/url"
 	regexp "regexp"
-	sort "sort"
 	strings "strings"
 	sync "sync"
 	time "time"
@@ -255,19 +254,6 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 
 	// Route to platform-specific test method
 	if account.IsOpenAI() || account.IsCNProvider() || account.IsOllamaCloud() {
-		if modelID == "" && account.IsOllamaCloud() {
-			models := account.GetOllamaCloudOutboundModels()
-			sort.Strings(models)
-			if len(models) > 0 {
-				modelID = models[0]
-			}
-		}
-		if account.IsOllamaCloud() {
-			base, _, _ := strings.Cut(strings.ToLower(account.GetMappedModel(modelID)), ":")
-			if (base == "clef" || base == "clef-2") && !isQualityProbeRequest(ctx) {
-				return s.testSystemOneAccountConnection(c, account, modelID, prompt)
-			}
-		}
 		return s.TestOpenAIAccountConnection(c, account, modelID, prompt, gatewaycore.NormalizeAccountTestMode(mode))
 	}
 
@@ -586,7 +572,14 @@ func (s *AccountTestService) TestOpenAIAccountConnection(c *gin.Context, account
 	// Align test routing with gateway behavior. Native remote compaction v2 rides
 	// the ordinary /responses endpoint, so legacy compact-only model mappings do
 	// not apply to this probe.
-	testModelID := account.GetMappedModel(openAIConnectionTestModel(account, modelID))
+	requestedModel := openAIConnectionTestModel(account, modelID)
+	testModelID := account.GetMappedModel(requestedModel)
+	if account.IsOllamaCloud() && isOllamaClefModel(testModelID) {
+		if quality {
+			return s.sendErrorAndEnd(c, "Quality probe requires a text model")
+		}
+		return s.testSystemOneAccountConnection(c, account, requestedModel, prompt)
+	}
 	if account.IsOpenCodeGo() && gatewaycore.IsOpenCodeUnsupportedModel(testModelID) {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Model %q is not supported on OpenCode standard gateway; use its native Gemini or System One endpoint", testModelID))
 	}

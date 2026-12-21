@@ -10,4 +10,6 @@
 
 `account_quality_capability.go` 从路由模型目录生成 `probe_platforms`，并在排队和发送前校验实际账号及模型。`account_test_reasoning.go` 使用 `context.Context` 区分质量探针和普通测试，强度在模型映射后适配。`default` 只省略强度参数，不关闭流完整性检查和用量采集。
 
+Ollama Cloud 的手动测试与质量巡检共用默认模型选择。映射后的 Clef 和 Clef-2（含标签）只支持 System One 结构化判断，手动测试走原生接口，不进入文本质量巡检。
+
 `wire.go` 提供本域 ProviderSet。跨域启动装配保留在 `application/service/wire.go`；外部旧调用通过该包的别名继续兼容。独立回归在 `backend/` 执行 `go test -race -tags=unit ./internal/application/accounts/...`。

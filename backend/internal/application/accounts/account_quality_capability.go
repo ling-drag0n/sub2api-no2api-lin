@@ -106,7 +106,7 @@ func qualityTextProbeModel(account *domain.Account, model string) (requested, ma
 	}
 	if account.IsOllamaCloud() {
 		// 该平台的默认测试模型已是可出站目标名，不一定是映射表的键。
-		if !slices.Contains(account.GetOllamaCloudOutboundModels(), mapped) {
+		if isOllamaClefModel(mapped) || !slices.Contains(account.GetOllamaCloudOutboundModels(), mapped) {
 			return "", "", false
 		}
 	} else if !account.IsModelSupported(requested) {
@@ -138,6 +138,12 @@ func qualityTextModel(model string) bool {
 		}
 	}
 	return true
+}
+
+// Clef 使用 System One 结构化判断协议，不能用来回答文本巡检题。按映射后的模型判断。
+func isOllamaClefModel(mapped string) bool {
+	base, _, _ := strings.Cut(mapped, ":")
+	return strings.EqualFold(base, "clef") || strings.EqualFold(base, "clef-2")
 }
 
 // 与手动测试共用默认模型选择。映射仍由调用方执行一次。

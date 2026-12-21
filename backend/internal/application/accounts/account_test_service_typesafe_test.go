@@ -7,6 +7,7 @@ import (
 	httptest "net/http/httptest"
 	strings "strings"
 	testing "testing"
+	"time"
 
 	gatewaycore "github.com/DR-lin-eng/sub2api-no2api/internal/application/gateway"
 	domain "github.com/DR-lin-eng/sub2api-no2api/internal/domain"
@@ -120,4 +121,65 @@ func TestSystemOneAccountTestHonorsDecisionAlias(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, pair.model, model)
 	}
+}
+
+func TestOllamaClefManualTestAndQualityProbe(t *testing.T) {
+	for _, tc := range []struct{ name, requested, mapped string }{
+		{"default", "", "clef"},
+		{"explicit", "clef-2:35b-a3b", "clef-2:35b-a3b"},
+		{"alias", "judge", "CLEF:27b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, repo, requests, c, _ := newTypeSafeAccountTestFixture(t, http.StatusOK, `{"answers":{}}`)
+			account := repo.account
+			account.Platform, account.Status = domain.PlatformOllamaCloud, domain.StatusActive
+			account.Extra = map[string]any{domain.OllamaCloudAllowedModelsExtraKey: []string{"z-text", tc.mapped}}
+			if tc.requested != "" && tc.requested != tc.mapped {
+				account.Credentials["model_mapping"] = map[string]any{tc.requested: tc.mapped}
+			}
+
+			settings := AccountQualitySettings{AccountScope: "all", Model: tc.requested}
+			require.Empty(t, settings.probeQueue([]domain.Account{*account}, time.Now()))
+			result, err := svc.RunQualityTestBackground(t.Context(), account.ID, tc.requested, "question", "default")
+			require.NoError(t, err)
+			require.Equal(t, "failed", result.Status)
+			require.Contains(t, result.ErrorMessage, "supported text model")
+			require.Empty(t, *requests)
+			require.Zero(t, repo.errorCalls)
+
+			require.NoError(t, svc.TestAccountConnection(c, account.ID, tc.requested, "", gatewaycore.AccountTestModeDefault))
+			require.Len(t, *requests, 1)
+			req := (*requests)[0]
+			require.Equal(t, typesafe.SystemOnePath, req.URL.Path)
+			body, err := io.ReadAll(req.Body)
+			require.NoError(t, err)
+			model, err := typesafe.ValidateSystemOneRequest(body)
+			require.NoError(t, err)
+			require.Equal(t, tc.mapped, model)
+		})
+	}
+}
+
+func TestOllamaQualityProbeUsesMappedTextModel(t *testing.T) {
+	stream := `data: {"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}` + "\n\ndata: [DONE]\n\n"
+	svc, repo, requests, _, _ := newTypeSafeAccountTestFixture(t, http.StatusOK, stream)
+	account := repo.account
+	account.Platform, account.Status = domain.PlatformOllamaCloud, domain.StatusActive
+	account.Credentials["model_mapping"] = map[string]any{"clef-2": "clef-chat"}
+	settings := AccountQualitySettings{AccountScope: "all", Model: "clef-2"}
+	queue := settings.probeQueue([]domain.Account{*account}, time.Now())
+	require.Len(t, queue, 1)
+	require.Equal(t, "clef-chat", queue[0].mappedModel)
+
+	result, err := svc.RunQualityTestBackground(t.Context(), account.ID, settings.Model, "question", "default")
+	require.NoError(t, err)
+	require.Equal(t, "success", result.Status, "%s", result.ErrorMessage)
+	require.Equal(t, "answer", result.ResponseText)
+	require.Len(t, *requests, 1)
+	req := (*requests)[0]
+	require.Equal(t, "/v1/chat/completions", req.URL.Path)
+	body, err := io.ReadAll(req.Body)
+	require.NoError(t, err)
+	require.Contains(t, string(body), `"model":"clef-chat"`)
+	require.Contains(t, string(body), "question")
 }
