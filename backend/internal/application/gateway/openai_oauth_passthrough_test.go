@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
@@ -1777,51 +1778,41 @@ func TestOpenAIGatewayService_OpenAIPassthrough_ClientCancellationStopsTransport
 }
 
 func TestOpenAIGatewayService_OpenAIPassthrough_RequestContextCompletionBeforeHTTPErrorStopsFailover(t *testing.T) {
-	tests := []struct {
-		name       string
-		newContext func(t *testing.T) (context.Context, func())
-	}{
-		{
-			name: "canceled",
-			newContext: func(t *testing.T) (context.Context, func()) {
-				ctx, cancel := context.WithCancel(context.Background())
-				return ctx, cancel
+	check := func(t *testing.T, ctx context.Context, completeContext func(), want error) {
+		t.Helper()
+		upstream := &testutil.HttpUpstreamRecorder{
+			OnDo: completeContext,
+			Resp: &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"late upstream error"}}`)),
 			},
-		},
-		{
-			name: "deadline",
-			newContext: func(t *testing.T) (context.Context, func()) {
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-				return ctx, func() {
-					<-ctx.Done()
-					cancel()
-				}
-			},
-		},
+		}
+		svc, c, _, account, body := newOpenAIPassthroughTransportRetryFixture(t, upstream)
+
+		_, err := svc.Forward(ctx, c, account, body)
+
+		require.ErrorIs(t, ctx.Err(), want)
+		require.ErrorIs(t, err, want)
+		var failoverErr *domain.UpstreamFailoverError
+		require.False(t, errors.As(err, &failoverErr), "请求上下文结束后返回的 HTTP 错误不能触发切号")
+		require.Len(t, upstream.Requests, 1)
+		require.False(t, c.Writer.Written())
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx, completeContext := tt.newContext(t)
-			upstream := &testutil.HttpUpstreamRecorder{
-				OnDo: completeContext,
-				Resp: &http.Response{
-					StatusCode: http.StatusServiceUnavailable,
-					Header:     http.Header{"Content-Type": []string{"application/json"}},
-					Body:       io.NopCloser(strings.NewReader(`{"error":{"message":"late upstream error"}}`)),
-				},
-			}
-			svc, c, _, account, body := newOpenAIPassthroughTransportRetryFixture(t, upstream)
-
-			_, err := svc.Forward(ctx, c, account, body)
-
-			require.ErrorIs(t, err, ctx.Err())
-			var failoverErr *domain.UpstreamFailoverError
-			require.False(t, errors.As(err, &failoverErr), "请求上下文结束后返回的 HTTP 错误不能触发切号")
-			require.Len(t, upstream.Requests, 1)
-			require.False(t, c.Writer.Written())
+	t.Run("canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		check(t, ctx, cancel, context.Canceled)
+	})
+	t.Run("deadline", func(t *testing.T) {
+		// 只在上游收到请求、等待返回 503 时推进时钟，避免慢机器在发送前就耗尽期限。
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
+			defer cancel()
+			check(t, ctx, func() { <-ctx.Done() }, context.DeadlineExceeded)
 		})
-	}
+	})
 }
 
 func TestOpenAIGatewayService_OpenAIPassthrough_CompactNetworkErrorsRetrySameAccountThenFailover(t *testing.T) {
