@@ -64,9 +64,8 @@ func matchingHTTPToolIDs(expected, actual []string) bool {
 }
 
 func validHTTPChatPairs(messages gjson.Result, expected []string) bool {
-	// Chat 也会承载其他工具族；其结果同样必须有前置调用，但不冒充函数回执。
-	pending := make(map[string]bool)
-	next := 0
+	// 保留已回执的键，重复调用、重复结果和没有前置调用的结果均不合法。
+	pending := make(map[string]bool, len(expected))
 	valid := messages.IsArray()
 	messages.ForEach(func(_, message gjson.Result) bool {
 		if hasDuplicateJSONObjectKeys(message) {
@@ -90,11 +89,22 @@ func validHTTPChatPairs(messages gjson.Result, expected []string) bool {
 			content := message.Get("content")
 			valid = valid && pending[id] && (content.Type == gjson.String || content.IsArray())
 			pending[id] = false
-			if next < len(expected) && (id == expected[next] || id == sanitizeOpenAIResponsesCallID(expected[next])) {
-				next++
-			}
 		}
 		return valid
 	})
-	return valid && next == len(expected)
+	if !valid {
+		return false
+	}
+	// Chat 会按调用顺序重排并行回执。逐个消费实际已配对的 ID，其他工具族
+	// 的独立回执既不抵数，也不影响匹配；保留长 ID 在出站前被压缩的兼容性。
+	for _, id := range expected {
+		if _, exists := pending[id]; !exists {
+			id = sanitizeOpenAIResponsesCallID(id)
+		}
+		if waiting, exists := pending[id]; !exists || waiting {
+			return false
+		}
+		delete(pending, id)
+	}
+	return true
 }

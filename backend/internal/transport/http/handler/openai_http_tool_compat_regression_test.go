@@ -299,35 +299,39 @@ func TestHTTPToolCompatParallelResume(t *testing.T) {
 	}
 }
 
-func TestHTTPToolCompatChatBridgeOutput(t *testing.T) {
+func httpToolChatBridgeRequest(t *testing.T, mode, items string) (int, string, *testutil.HttpUpstreamRecorder) {
+	t.Helper()
 	const upstream = `{"id":"chatcmpl-test","object":"chat.completion","model":"gpt-4o","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":1,"total_tokens":9}}`
+	u := &testutil.HttpUpstreamRecorder{Resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(upstream)),
+	}}
+	h, _ := compatHandler(t, u, mode, nil, func(accounts *[]service.Account, _ *config.Config) {
+		account := &(*accounts)[0]
+		account.Type = service.AccountTypeAPIKey
+		account.Credentials = map[string]any{"api_key": "fixture"}
+		account.Extra = map[string]any{
+			"openai_responses_mode":      "force_chat_completions",
+			"openai_responses_supported": false,
+		}
+	})
+	status, wire := httpToolRequest(t, h, false, false, httpToolFirst+","+items,
+		compatReplace(t, "gpt-6.3-astra", "gpt-4o"))
+	return status, wire, u
+}
+
+func TestHTTPToolCompatChatBridgeOutput(t *testing.T) {
 	const data = `{"count":12,"ok":true}`
 
 	for _, shape := range []string{"object", "text"} {
 		t.Run(shape, func(t *testing.T) {
-			u := &testutil.HttpUpstreamRecorder{Resp: &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": {"application/json"}},
-				Body:       io.NopCloser(strings.NewReader(upstream)),
-			}}
-			h, _ := compatHandler(t, u, "on", nil, func(accounts *[]service.Account, _ *config.Config) {
-				*accounts = (*accounts)[:1]
-				account := &(*accounts)[0]
-				account.Type = service.AccountTypeAPIKey
-				account.Credentials = map[string]any{"api_key": "fixture"}
-				account.Extra = map[string]any{
-					"openai_responses_mode":      "force_chat_completions",
-					"openai_responses_supported": false,
-				}
-			})
 			result := strings.Replace(toolRetryResult, `"already read once"`, data, 1)
 			if shape == "text" {
 				result = strings.Replace(toolRetryResult, `"already read once"`, handlerMustJSON(t, data), 1)
 			}
 
-			status, wire := httpToolRequest(t, h, false, false,
-				httpToolFirst+","+toolRetryCall+","+result,
-				compatReplace(t, "gpt-6.3-astra", "gpt-4o"))
+			status, wire, u := httpToolChatBridgeRequest(t, "on", toolRetryCall+","+result)
 			require.Equal(t, http.StatusOK, status, wire)
 			require.Len(t, u.Bodies, 1)
 			require.True(t, strings.HasSuffix(u.LastReq.URL.Path, "/chat/completions"))
@@ -336,4 +340,115 @@ func TestHTTPToolCompatChatBridgeOutput(t *testing.T) {
 			require.JSONEq(t, data, msg.Get("content").Str)
 		})
 	}
+}
+
+func TestHTTPToolCompatChatBridgeParallelOutputs(t *testing.T) {
+	const callB = `{"type":"function_call","call_id":"call_b","name":"read","arguments":"{}"}`
+	const resultB = `{"type":"function_call_output","call_id":"call_b","output":"second result"}`
+	const customB = `{"type":"custom_tool_call","call_id":"call_b","name":"lookup","input":"sample"}`
+	const customResultB = `{"type":"custom_tool_call_output","call_id":"call_b","output":"second result"}`
+	const chatB = `{"role":"assistant","tool_calls":[{"type":"function","id":"call_b","function":{"name":"read","arguments":"{}"}}]}`
+	const chatResultB = `{"role":"tool","tool_call_id":"call_b","content":"second result"}`
+	reverse := callB + "," + resultB + "," + toolRetryResult
+	for _, tc := range []struct{ name, mode, items string }{
+		{"ordered", "on", callB + "," + toolRetryResult + "," + resultB},
+		{"reversed", "on", reverse},
+		{"reversed_off", "off", reverse},
+		{"reversed_shadow", "shadow", reverse},
+		{"chat_alias", "on", chatB + "," + chatResultB + "," + toolRetryResult},
+		{"distinct_custom", "on", customB + "," + customResultB + "," + toolRetryResult},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status, wire, u := httpToolChatBridgeRequest(t, tc.mode, toolRetryCall+","+tc.items)
+			require.Equal(t, http.StatusOK, status, wire)
+			require.Len(t, u.Bodies, 1)
+			require.True(t, strings.HasSuffix(u.LastReq.URL.Path, "/chat/completions"))
+			var calls []string
+			outputs := make(map[string][]string)
+			for _, msg := range gjson.GetBytes(u.LastBody, "messages").Array() {
+				switch msg.Get("role").Str {
+				case "assistant":
+					for _, call := range msg.Get("tool_calls").Array() {
+						calls = append(calls, call.Get("id").Str)
+					}
+				case "tool":
+					id := msg.Get("tool_call_id").Str
+					outputs[id] = append(outputs[id], msg.Get("content").Str)
+				}
+			}
+			require.ElementsMatch(t, []string{"call_fixture", "call_b"}, calls)
+			require.Equal(t, map[string][]string{"call_fixture": {"already read once"}, "call_b": {"second result"}}, outputs)
+		})
+	}
+}
+
+func TestHTTPToolCompatChatBridgeRejectsCrossFamilyOutputs(t *testing.T) {
+	for _, kind := range []string{"custom_tool_call_output", "tool_search_output", "mcp_tool_call_output"} {
+		other := fmt.Sprintf(`{"type":%q,"call_id":"call_fixture","output":"other result"}`, kind)
+		if kind == "tool_search_output" {
+			other = `{"type":"tool_search_output","call_id":"call_fixture","tools":[{"type":"function","name":"lookup"}]}`
+		}
+		for _, tc := range []struct{ name, outputs string }{
+			{"before", other + "," + toolRetryResult},
+			{"after", toolRetryResult + "," + other},
+			{"wrong_family_only", other},
+		} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				status, wire, u := httpToolChatBridgeRequest(t, "on", toolRetryCall+","+tc.outputs)
+				require.Equal(t, http.StatusBadRequest, status, wire)
+				require.Equal(t, "invalid_request_error", gjson.Get(wire, "error.type").Str)
+				require.NotContains(t, wire, "call_fixture")
+				require.NotContains(t, wire, "other result")
+				require.Empty(t, u.Bodies)
+			})
+		}
+	}
+}
+
+func TestHTTPToolCompatChatBridgeMixedHistoryWithoutFunctionOutput(t *testing.T) {
+	const assistant = `{"role":"assistant","content":null,"reasoning_content":"keep","tool_calls":[{"type":"function","id":"call_fixture","function":{"name":"read","arguments":"{}"}}]}`
+	const custom = `{"type":"custom_tool_call","call_id":"call_b","name":"lookup","input":"sample"}`
+	const other = `{"type":"custom_tool_call_output","call_id":"call_fixture","output":"other result"}`
+	const refs = `{"type":"item_reference","id":"msg_a"},{"type":"item_reference","id":"msg_a"}`
+
+	// 没有函数回执时只核对 ID 归属，不展开或丢弃其他协议的历史扩展字段。
+	items := assistant + "," + custom
+	status, wire, original := httpToolChatBridgeRequest(t, "off", items)
+	require.Equal(t, http.StatusOK, status, wire)
+	require.Len(t, original.Bodies, 1)
+	status, wire, checked := httpToolChatBridgeRequest(t, "on", items)
+	require.Equal(t, http.StatusOK, status, wire)
+	require.Len(t, checked.Bodies, 1)
+	require.JSONEq(t, gjson.GetBytes(original.LastBody, "messages").Raw, gjson.GetBytes(checked.LastBody, "messages").Raw)
+
+	for _, conflict := range []string{
+		assistant + "," + other,
+		refs + "," + toolRetryCall + "," + other,
+		toolRetryCall + "," + strings.Replace(custom, "call_b", "call_fixture", 1),
+	} {
+		status, wire, u := httpToolChatBridgeRequest(t, "on", conflict)
+		require.Equal(t, http.StatusBadRequest, status, wire)
+		require.Contains(t, wire, "Conflicting tool call IDs")
+		require.Empty(t, u.Bodies)
+	}
+}
+
+func TestHTTPToolCompatChatBridgeLongID(t *testing.T) {
+	longID := "call_" + strings.Repeat("x", 80)
+	items := strings.ReplaceAll(toolRetryCall+","+toolRetryResult, "call_fixture", longID)
+	status, wire, u := httpToolChatBridgeRequest(t, "on", items)
+	require.Equal(t, http.StatusOK, status, wire)
+	require.Len(t, u.Bodies, 1)
+	messages := gjson.GetBytes(u.LastBody, "messages")
+	shortID := messages.Get(`#(role=="assistant").tool_calls.0.id`).Str
+	require.NotEmpty(t, shortID)
+	require.NotEqual(t, longID, shortID)
+	require.Equal(t, shortID, messages.Get(`#(role=="tool").tool_call_id`).Str)
+	require.Equal(t, "already read once", messages.Get(`#(role=="tool").content`).Str)
+
+	// 异族结果直接携带压缩后的 ID 也不应覆盖长 ID 的真实回执。
+	other := fmt.Sprintf(`{"type":"custom_tool_call_output","call_id":%q,"output":"other result"}`, shortID)
+	status, wire, u = httpToolChatBridgeRequest(t, "on", items+","+other)
+	require.Equal(t, http.StatusBadRequest, status, wire)
+	require.Empty(t, u.Bodies)
 }

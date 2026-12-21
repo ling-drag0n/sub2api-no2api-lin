@@ -19,6 +19,7 @@ const (
 	httpToolNoHistory  HTTPToolInputProblem = "function_call_output_missing_call"
 	httpToolUnknownRef HTTPToolInputProblem = "function_call_output_unresolved_reference"
 	httpToolAmbiguous  HTTPToolInputProblem = "function_call_output_ambiguous_input"
+	httpToolIDConflict HTTPToolInputProblem = "tool_call_id_conflict"
 )
 
 func (p HTTPToolInputProblem) Message() string {
@@ -29,9 +30,44 @@ func (p HTTPToolInputProblem) Message() string {
 		return "Each function_call_output must include output and match exactly one earlier function_call by call_id. Send the original call with name and arguments and its result once."
 	case httpToolAmbiguous:
 		return "Ambiguous Responses input. Send a single input array with unique JSON fields and the original tool calls."
+	case httpToolIDConflict:
+		return "Conflicting tool call IDs. Use a distinct call_id for each tool call and its matching output."
 	default:
 		return "Missing tool call history. Include the original input and previous response.output items before each function_call_output, using the original call_id. An item_reference identifies an item, not a call_id. For previous_response_id use Responses WebSocket v2."
 	}
+}
+
+// 以桥接后的 ID 为键，同时保留原值，防止压缩后的短 ID 冒充长 ID。
+type httpToolIDOwner struct{ id, family string }
+
+type httpToolIDOwners map[string]httpToolIDOwner
+
+func (owners httpToolIDOwners) claim(id, family string) bool {
+	if id == "" {
+		return true
+	}
+	key := sanitizeOpenAIResponsesCallID(id)
+	owner := httpToolIDOwner{id, family}
+	if previous, ok := owners[key]; ok {
+		return previous == owner
+	}
+	owners[key] = owner
+	return true
+}
+
+// Chat 会把不同工具族折叠为同一种消息，因此要在转换前核对 ID 归属。
+func (owners httpToolIDOwners) claimItem(item gjson.Result, kind string) bool {
+	if !gatewayprotocol.IsCodexToolCallContextItemType(kind) && !gatewayprotocol.IsCodexToolCallOutputItemType(kind) {
+		return true
+	}
+	family := strings.TrimSuffix(kind, "_output")
+	switch kind {
+	case "tool_call", "local_shell_call": // 沿用现有的 function_call_output 回执协议。
+		family = "function_call"
+	case "tool_search_output":
+		family = "tool_search_call"
+	}
+	return owners.claim(item.Get("call_id").Str, family)
 }
 
 // 首次 HTTP 转发按结果逐个配对，不要求其他异步调用已经完成，也不要求
@@ -44,6 +80,7 @@ func checkHTTPToolPairs(input gjson.Result, nativeWire bool) ([]string, HTTPTool
 		consumed
 	)
 	calls := make(map[string]state)
+	owners := make(httpToolIDOwners)
 	var problem HTTPToolInputProblem
 	var ids []string
 	var references map[string]bool
@@ -51,6 +88,11 @@ func checkHTTPToolPairs(input gjson.Result, nativeWire bool) ([]string, HTTPTool
 		kind := item.Get("type").Str
 		if kind != strings.TrimSpace(kind) || hasDuplicateJSONObjectKeys(item) || strings.TrimSpace(item.Get("role").Str) == "tool" {
 			problem = httpToolAmbiguous
+			return false
+		}
+		// 原生适配器也可能改写 ID，须按实际出站的值再次核对归属。
+		if nativeWire && !owners.claimItem(item, kind) {
+			problem = httpToolIDConflict
 			return false
 		}
 		switch {
@@ -279,13 +321,35 @@ func normalizeHTTPToolItems(body []byte, input gjson.Result) ([]byte, HTTPToolIn
 func prepareInlineHTTPToolInput(body []byte) ([]byte, []string, HTTPToolInputProblem) {
 	root := jsonview.ParseRaw(body)
 	var input gjson.Result
-	hasOutput, normalize := false, false
+	hasOutput, normalize, conflict := false, false, false
+	owners := make(httpToolIDOwners)
 	inspect := func(_, item gjson.Result) bool {
 		role, kind := strings.TrimSpace(item.Get("role").Str), strings.TrimSpace(item.Get("type").Str)
 		hasOutput = hasOutput || kind == "function_call_output" || role == "tool"
-		normalize = normalize || role == "tool" || (role == "assistant" && item.Get("tool_calls").Exists()) ||
-			(kind == "function_call" && (item.Get("tool_name").Exists() || item.Get("function").Exists()))
-		return !hasOutput || !normalize
+		// 无函数回执的混合历史只核对 ID，不展开或改写原始消息。
+		if !owners.claimItem(item, kind) {
+			conflict = true
+			return false
+		}
+		switch role {
+		case "tool":
+			id := item.Get("tool_call_id")
+			if !id.Exists() {
+				id = item.Get("call_id")
+			}
+			conflict = !owners.claim(id.Str, "function_call")
+			normalize = true
+		case "assistant":
+			if calls := item.Get("tool_calls"); calls.IsArray() {
+				normalize = true
+				calls.ForEach(func(_, call gjson.Result) bool {
+					conflict = !owners.claim(call.Get("id").Str, "function_call")
+					return !conflict
+				})
+			}
+		}
+		normalize = normalize || (kind == "function_call" && (item.Get("tool_name").Exists() || item.Get("function").Exists()))
+		return !conflict
 	}
 	// 普通消息不引入新的请求校验。检查每个同名 input，防止只看首个值漏掉回执。
 	root.ForEach(func(key, value gjson.Result) bool {
@@ -298,8 +362,11 @@ func prepareInlineHTTPToolInput(body []byte) ([]byte, []string, HTTPToolInputPro
 		} else if value.IsObject() {
 			inspect(gjson.Result{}, value)
 		}
-		return !hasOutput
+		return !hasOutput && !conflict
 	})
+	if conflict {
+		return body, nil, httpToolIDConflict
+	}
 	if !hasOutput {
 		return body, nil, ""
 	}
