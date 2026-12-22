@@ -29,6 +29,24 @@ const SearchInputStub = defineComponent({
 })
 
 describe('AccountTableFilters OAuth quota options', () => {
+  it('notifies the list only once for a query typed into the debounced search field', async () => {
+    vi.useFakeTimers()
+    const wrapper = mount(AccountTableFilters, {
+      props: { searchQuery: '', filters: {}, groups: [] },
+      global: { stubs: { Select: SelectStub } }
+    })
+    try {
+      await wrapper.get('input').setValue('demo')
+      expect(wrapper.emitted('update:searchQuery')).toEqual([['demo']])
+      expect(wrapper.emitted('change')).toHaveLength(1)
+      await vi.runAllTimersAsync()
+      expect(wrapper.emitted('change')).toHaveLength(1)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
   it('offers all server-side quota modes and scopes OpenAI modes to OpenAI', async () => {
     const wrapper = mount(AccountTableFilters, {
       props: {

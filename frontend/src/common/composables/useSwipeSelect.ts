@@ -1,5 +1,4 @@
 import { ref, onMounted, onUnmounted, type Ref } from 'vue'
-import type { Virtualizer } from '@tanstack/vue-virtual'
 
 /**
  * WeChat-style swipe/drag to select rows in a DataTable,
@@ -30,47 +29,35 @@ export interface SwipeSelectAdapter {
 }
 
 export interface SwipeSelectVirtualContext {
-  /** Get the virtualizer instance */
-  getVirtualizer: () => Virtualizer<HTMLElement, Element> | null
+  /** 表体实际滚动容器，卡片布局没有可拖选的表格。 */
+  getScrollElement: () => HTMLElement | null
   /** Get all sorted data */
   getSortedData: () => any[]
   /** Get row ID from data row */
   getRowId: (row: any, index: number) => number
 }
 
-/**
- * Locate a row index from a viewport Y coordinate using the real DOM rows
- * (`tbody tr[data-index]`). Used when the virtualizer window is empty because the
- * list is small enough to be rendered in full (virtualization disabled). Rows are
- * vertically ordered, so this binary-searches — mirroring findRowIndexAtY — and
- * returns each row's `data-index` (its absolute index in the sorted data), or -1
- * when no rows are rendered. Exported for unit testing.
- */
-export function findRowIndexByDomPosition(scrollEl: Element, clientY: number): number {
-  const domRows = Array.from(scrollEl.querySelectorAll('tbody tr[data-index]')) as HTMLElement[]
-  const len = domRows.length
-  if (len === 0) return -1
-  const idxOf = (el: HTMLElement) => Number(el.getAttribute('data-index'))
-
-  // Boundary checks
-  if (clientY < domRows[0].getBoundingClientRect().top) return idxOf(domRows[0])
-  if (clientY > domRows[len - 1].getBoundingClientRect().bottom) return idxOf(domRows[len - 1])
-
-  // Binary search — rows are vertically ordered
-  let lo = 0, hi = len - 1
+// 行高可变，按当前屏幕位置二分查找；指针落在行间空隙时取最近的一行。
+function nearestRow(rows: ArrayLike<Element>, clientY: number): number {
+  if (!rows.length) return -1
+  let lo = 0, hi = rows.length - 1
   while (lo <= hi) {
     const mid = (lo + hi) >>> 1
-    const rect = domRows[mid].getBoundingClientRect()
+    const rect = rows[mid].getBoundingClientRect()
     if (clientY < rect.top) hi = mid - 1
     else if (clientY > rect.bottom) lo = mid + 1
-    else return idxOf(domRows[mid])
+    else return mid
   }
-  // In a gap between rows — pick the closer one
-  if (hi < 0) return idxOf(domRows[0])
-  if (lo >= len) return idxOf(domRows[len - 1])
-  const rHi = domRows[hi].getBoundingClientRect()
-  const rLo = domRows[lo].getBoundingClientRect()
-  return (clientY - rHi.bottom < rLo.top - clientY) ? idxOf(domRows[hi]) : idxOf(domRows[lo])
+  if (hi < 0) return 0
+  if (lo >= rows.length) return rows.length - 1
+  return clientY - rows[hi].getBoundingClientRect().bottom < rows[lo].getBoundingClientRect().top - clientY ? hi : lo
+}
+
+// 虚拟行随滚动替换，data-index 才是整页排序后的绝对下标。
+export function findRowIndexByDomPosition(scrollEl: Element, clientY: number): number {
+  const rows = scrollEl.querySelectorAll('tbody tr[data-index]')
+  const index = nearestRow(rows, clientY)
+  return index < 0 ? -1 : Number(rows[index].getAttribute('data-index'))
 }
 
 export function useSwipeSelect(
@@ -114,65 +101,12 @@ export function useSwipeSelect(
     return Number.isFinite(id) ? id : null
   }
 
-  /** Find the row index closest to a viewport Y coordinate (binary search). */
   function findRowIndexAtY(clientY: number): number {
-    const len = cachedRows.length
-    if (len === 0) return -1
-
-    // Boundary checks
-    const firstRect = cachedRows[0].getBoundingClientRect()
-    if (clientY < firstRect.top) return 0
-    const lastRect = cachedRows[len - 1].getBoundingClientRect()
-    if (clientY > lastRect.bottom) return len - 1
-
-    // Binary search — rows are vertically ordered
-    let lo = 0, hi = len - 1
-    while (lo <= hi) {
-      const mid = (lo + hi) >>> 1
-      const rect = cachedRows[mid].getBoundingClientRect()
-      if (clientY < rect.top) hi = mid - 1
-      else if (clientY > rect.bottom) lo = mid + 1
-      else return mid
-    }
-    // In a gap between rows — pick the closer one
-    if (hi < 0) return 0
-    if (lo >= len) return len - 1
-    const rHi = cachedRows[hi].getBoundingClientRect()
-    const rLo = cachedRows[lo].getBoundingClientRect()
-    return (clientY - rHi.bottom < rLo.top - clientY) ? hi : lo
+    return nearestRow(cachedRows, clientY)
   }
 
-  /** Virtual mode: find row index from Y coordinate using virtualizer data */
   function findRowIndexAtYVirtual(clientY: number): number {
-    const virt = virtualContext!.getVirtualizer()
-    if (!virt) return -1
-    const scrollEl = virt.scrollElement
-    if (!scrollEl) return -1
-
-    const scrollRect = scrollEl.getBoundingClientRect()
-    const thead = scrollEl.querySelector('thead')
-    const theadHeight = thead ? thead.getBoundingClientRect().height : 0
-    const contentY = clientY - scrollRect.top - theadHeight + scrollEl.scrollTop
-
-    // Search in rendered virtualItems first
-    const items = virt.getVirtualItems()
-    for (const item of items) {
-      if (contentY >= item.start && contentY < item.end) return item.index
-    }
-
-    // Virtualization disabled (small list rendered in full): the window is empty, so
-    // locate the row via real DOM rows instead of the (now-misleading) height estimate.
-    if (items.length === 0) {
-      const domIdx = findRowIndexByDomPosition(scrollEl, clientY)
-      if (domIdx >= 0) return domIdx
-    }
-
-    // Outside visible range: estimate
-    const totalCount = virtualContext!.getSortedData().length
-    if (totalCount === 0) return -1
-    const est = virt.options.estimateSize(0)
-    const guess = Math.floor(contentY / est)
-    return Math.max(0, Math.min(totalCount - 1, guess))
+    return cachedScrollParent ? findRowIndexByDomPosition(cachedScrollParent, clientY) : -1
   }
 
   // --- Prevent text selection via selectstart (no body style mutation) ---
@@ -367,9 +301,7 @@ export function useSwipeSelect(
     if (shouldPreferNativeSelectionOutsideRows(target)) return
 
     if (virtualContext) {
-      // Virtual mode: check data availability instead of DOM rows
-      const data = virtualContext.getSortedData()
-      if (data.length === 0) return
+      if (!virtualContext.getScrollElement() || !virtualContext.getSortedData().length) return
     } else {
       cachedRows = getDataRows()
       if (cachedRows.length === 0) return
@@ -452,6 +384,7 @@ export function useSwipeSelect(
 
   /** Virtual mode: begin drag using data array */
   function beginDragVirtual(clientY: number) {
+    cachedScrollParent = virtualContext!.getScrollElement()
     startRowIndex = findRowIndexAtYVirtual(clientY)
     const data = virtualContext!.getSortedData()
     const startRowId = startRowIndex >= 0 && startRowIndex < data.length
@@ -470,11 +403,6 @@ export function useSwipeSelect(
     startY = clientY
     lastMouseY = clientY
     lastEndIndex = -1
-
-    // In virtual mode, scroll parent is the virtualizer's scroll element
-    const virt = virtualContext!.getVirtualizer()
-    cachedScrollParent = virt?.scrollElement ?? (containerRef.value ? getScrollParent(containerRef.value) : null)
-
     createMarquee()
     updateMarquee(clientY)
     applyRangeVirtual(startRowIndex)

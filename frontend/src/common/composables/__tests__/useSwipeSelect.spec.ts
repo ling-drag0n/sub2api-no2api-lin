@@ -1,6 +1,8 @@
-import { describe, it, expect } from 'vitest'
+import { ref } from 'vue'
+import { mount } from '@vue/test-utils'
+import { afterEach, describe, it, expect, vi } from 'vitest'
 
-import { findRowIndexByDomPosition } from '../useSwipeSelect'
+import { findRowIndexByDomPosition, useSwipeSelect } from '../useSwipeSelect'
 
 /**
  * Build a fake scroll element whose `tbody tr[data-index]` rows expose stubbed
@@ -30,7 +32,7 @@ function makeScrollEl(rows: Array<{ index: number; top: number; bottom: number }
   } as unknown as Element
 }
 
-describe('findRowIndexByDomPosition (swipe-select full-render fallback)', () => {
+describe('findRowIndexByDomPosition', () => {
   // Variable row heights on purpose — the third row is taller.
   const rows = [
     { index: 0, top: 100, bottom: 200 },
@@ -70,5 +72,61 @@ describe('findRowIndexByDomPosition (swipe-select full-render fallback)', () => 
     ])
     expect(findRowIndexByDomPosition(remapped, 150)).toBe(5)
     expect(findRowIndexByDomPosition(remapped, 250)).toBe(9)
+  })
+})
+
+describe('useSwipeSelect', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  it('uses absolute virtual indices and scrolls only the table when dragging near its edge', () => {
+    const frames: FrameRequestCallback[] = []
+    vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => frames.push(callback))
+    vi.stubGlobal('cancelAnimationFrame', vi.fn())
+    vi.spyOn(document.documentElement, 'clientWidth', 'get').mockReturnValue(1200)
+    vi.spyOn(document.documentElement, 'clientHeight', 'get').mockReturnValue(800)
+
+    const selected = new Set<number>()
+    const rows = Array.from({ length: 200 }, (_, index) => ({ id: index + 1 }))
+    const wrapper = mount({
+      setup() {
+        const root = ref<HTMLElement | null>(null)
+        const scroller = ref<HTMLElement | null>(null)
+        useSwipeSelect(root, {
+          isSelected: id => selected.has(id),
+          select: id => selected.add(id),
+          deselect: id => selected.delete(id)
+        }, {
+          getScrollElement: () => scroller.value,
+          getSortedData: () => rows,
+          getRowId: row => row.id
+        })
+        return { root, scroller }
+      },
+      template: `
+        <div ref="root"><div ref="scroller" class="table-wrapper"><table><tbody>
+          <tr data-index="80" data-row-id="81"><td>one</td></tr>
+          <tr data-index="81" data-row-id="82"><td>two</td></tr>
+        </tbody></table></div></div>
+      `
+    }, { attachTo: document.body })
+    try {
+      const scroller = wrapper.get<HTMLElement>('.table-wrapper').element
+      vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 100, 300, 200))
+      wrapper.findAll('tr').forEach(({ element }, i) => {
+        vi.spyOn(element, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 100 + i * 100, 300, 100))
+      })
+      wrapper.element.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, clientX: 10, clientY: 150 }))
+      document.dispatchEvent(new MouseEvent('mousemove', { clientX: 10, clientY: 295 }))
+      frames[0](0)
+      expect([...selected]).toEqual([81, 82])
+      expect(scroller.scrollTop).toBeGreaterThan(0)
+      expect(wrapper.element.scrollTop).toBe(0)
+      document.dispatchEvent(new MouseEvent('mouseup'))
+    } finally {
+      wrapper.unmount()
+    }
   })
 })

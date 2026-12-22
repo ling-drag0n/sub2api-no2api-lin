@@ -36,6 +36,7 @@ export default {
     overloadedUntil: 'Overloaded until {time}',
     viewTempUnschedDetails: 'View temp unschedulable details'
   },
+  copyName: 'Copy account name: {name}',
   columns: {
     name: 'Name',
     id: 'Account ID',

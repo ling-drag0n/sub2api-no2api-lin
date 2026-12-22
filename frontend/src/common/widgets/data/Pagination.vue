@@ -5,8 +5,24 @@
       ? 'pagination-compact-root'
       : 'border-t border-gray-200 bg-white px-4 py-3 dark:border-dark-700 dark:bg-dark-800 sm:px-6'"
   >
-    <div class="flex flex-1 items-center justify-between sm:hidden">
+    <div
+      class="flex-1 items-center sm:hidden"
+      :class="showMobilePageSize ? 'mobile-page-sizes grid grid-cols-[auto_minmax(0,1fr)_auto] gap-y-2' : 'flex justify-between'"
+    >
       <!-- Mobile pagination -->
+      <label
+        v-if="showMobilePageSize && showPageSizeSelector"
+        class="col-span-3 flex items-center justify-between text-sm text-gray-700 dark:text-gray-300"
+      >
+        {{ t('pagination.perPage') }}
+        <select
+          :value="effectivePageSize"
+          class="h-9 rounded-md border border-gray-300 bg-white px-2 dark:border-dark-600 dark:bg-dark-800"
+          @change="handlePageSizeChange(($event.target as HTMLSelectElement).value)"
+        >
+          <option v-for="size in normalizedPageSizeOptions" :key="size" :value="size">{{ size }}</option>
+        </select>
+      </label>
       <button
         @click="goToPage(page - 1)"
         :disabled="page === 1"
@@ -117,6 +133,7 @@
             <Select
               :model-value="effectivePageSize"
               :options="pageSizeSelectOptions"
+              :aria-label="t('pagination.perPage')"
               @update:model-value="handlePageSizeChange"
             />
           </div>
@@ -206,6 +223,7 @@ interface Props {
   pageSize: number
   pageSizeOptions?: number[]
   showPageSizeSelector?: boolean
+  showMobilePageSize?: boolean
   showJump?: boolean
   compact?: boolean
 }
@@ -351,6 +369,13 @@ const submitJump = () => {
 </script>
 
 <style scoped>
+.mobile-page-sizes > button {
+  @apply ml-0 px-2.5;
+}
+.mobile-page-sizes > span {
+  @apply text-center;
+}
+
 .pagination-compact-root {
   container-type: inline-size;
   flex: 1 0 14.5rem;

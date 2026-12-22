@@ -88,6 +88,9 @@ export default {
   manualOAuth: '手动 OAuth',
   accountStatusLoadFailed: '读取授权守护状态失败。',
   accountGuardStatus: '授权守护状态',
+  badgeNotRegistered: '未登记',
+  badgeReady: '已登记',
+  badgeDisabled: '已禁用',
   registrationNotManaged: '未启用授权守护',
   importSubmitted: '授权任务已提交，后台会继续执行。',
   jobStatus: {

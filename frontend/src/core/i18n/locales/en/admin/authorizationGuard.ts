@@ -88,6 +88,9 @@ export default {
   manualOAuth: 'Manual OAuth',
   accountStatusLoadFailed: 'Could not load authorization guard status.',
   accountGuardStatus: 'Authorization guard status',
+  badgeNotRegistered: 'Not registered',
+  badgeReady: 'Registered',
+  badgeDisabled: 'Disabled',
   registrationNotManaged: 'Authorization guard not enabled',
   importSubmitted: 'Authorization job submitted and will continue in the background.',
   jobStatus: {

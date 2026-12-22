@@ -27,8 +27,8 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, toRaw, watch } from 'vue'
-import { useIntervalFn } from '@vueuse/core'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, toRaw, watch } from 'vue'
+import { useIntervalFn, useTimeoutFn } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/core/stores/appStore'
 import { provideAccountUsageCache } from '../composables/useAccountUsageCache'
@@ -100,7 +100,6 @@ const {
   pagination,
   load: baseLoad,
   reload: baseReload,
-  debouncedReload: baseDebouncedReload,
   handlePageChange: baseHandlePageChange,
   handlePageSizeChange: baseHandlePageSizeChange
 } = useTableLoader<Account, any>({
@@ -134,7 +133,6 @@ const {
   todayStatsByAccountId,
   todayStatsLoading,
   todayStatsError,
-  pendingTodayStatsRefresh,
   refreshTodayStatsBatch
 } = useAccountTodayStats({
   getAccounts: () => accounts.value,
@@ -202,17 +200,23 @@ const {
 })
 
 const swipeVirtualContext: SwipeSelectVirtualContext = {
-  getVirtualizer: () => dataTableRef.value?.virtualizer ?? null,
+  getScrollElement: () => dataTableRef.value?.tableWrapperEl ?? null,
   getSortedData: () => dataTableRef.value?.sortedData ?? accounts.value,
   getRowId: (row: any) => row.id
 }
 useSwipeSelect(accountTableRef, { isSelected, select, deselect, batchUpdate }, swipeVirtualContext)
 
+// 列表和顶部统计共用一次防抖。离开页面时 VueUse 会撤销未执行的查询。
+const filterReload = useTimeoutFn(() => {
+  void refreshStatusSummary()
+  void applyQuery()
+}, 300, { immediate: false })
+
 const autoRefresh = useAccountsAutoRefresh({
   accounts,
   pagination,
-  params: params as Record<string, unknown>,
-  isLoading: () => loading.value,
+  params,
+  isLoading: () => loading.value || filterReload.isPending.value,
   isAnyModalOpen: () => dialogs.isAnyModalOpen.value,
   isMenuOrPopoverOpen: () =>
     dialogs.menu.show ||
@@ -229,21 +233,29 @@ const autoRefresh = useAccountsAutoRefresh({
 })
 
 type AccountLoadOptions = { refreshTodayStats?: boolean }
+type ListChange = 'query' | 'page'
+let pendingListChange: ListChange | undefined
 
-const load = async (options: AccountLoadOptions = {}) => {
+const prepareListLoad = (change?: ListChange) => {
+  // 防抖期间排序、切状态或翻页，直接使用最新筛选，不再补发请求。
+  if (change && filterReload.isPending.value) {
+    filterReload.stop()
+    void refreshStatusSummary()
+  }
+  pendingListChange = change
   columnPrefs.syncAccountListDerivedParams()
   autoRefresh.hasPendingListSync.value = false
   autoRefresh.resetAutoRefreshCache()
-  pendingTodayStatsRefresh.value = false
+}
+
+const load = async (options: AccountLoadOptions = {}) => {
+  prepareListLoad()
   await baseLoad()
   if (options.refreshTodayStats !== false) await refreshTodayStatsBatch()
 }
 
 const reload = async () => {
-  columnPrefs.syncAccountListDerivedParams()
-  autoRefresh.hasPendingListSync.value = false
-  autoRefresh.resetAutoRefreshCache()
-  pendingTodayStatsRefresh.value = false
+  prepareListLoad()
   await baseReload()
   await refreshTodayStatsBatch()
 }
@@ -343,19 +355,15 @@ const inspectedAccount = computed<Account | null>(() => {
   return accounts.value.find(account => account.id === dialogs.inspectedAccountId.value) ?? null
 })
 
-const prepareListReload = () => {
-  columnPrefs.syncAccountListDerivedParams()
-  autoRefresh.hasPendingListSync.value = false
-  autoRefresh.resetAutoRefreshCache()
-  pendingTodayStatsRefresh.value = true
+function applyQuery() {
+  prepareListLoad('query')
+  return baseReload()
 }
 
 const debouncedReload = () => {
   saveAccountFilterState({ platform: params.platform, status: params.status })
   bulkActions.clearSelection()
-  prepareListReload()
-  baseDebouncedReload()
-  void refreshStatusSummary()
+  filterReload.start()
 }
 
 const resetAllFilters = () => { saveAccountFilterState({ platform: '', status: '' }) }
@@ -365,34 +373,40 @@ const selectStatusFromSummary = (status: string) => {
   params.status = status
   saveAccountFilterState({ platform: params.platform, status: params.status })
   bulkActions.clearSelection()
-  prepareListReload()
-  void reload()
+  void applyQuery()
 }
 
-const handlePageChange = (page: number) => { prepareListReload(); baseHandlePageChange(page) }
-const handlePageSizeChange = (size: number) => { prepareListReload(); baseHandlePageSizeChange(size) }
+const handlePageChange = (page: number) => { prepareListLoad('page'); baseHandlePageChange(page) }
+const handlePageSizeChange = (size: number) => { prepareListLoad('page'); baseHandlePageSizeChange(size) }
 
 const handleSort = (key: string, order: AccountSortOrder) => {
   sortState.sort_by = key
   sortState.sort_order = order
-  const requestParams = params as any
-  requestParams.sort_by = key
-  requestParams.sort_order = order
-  pagination.page = 1
-  prepareListReload()
-  void load()
+  params.sort_by = key
+  params.sort_order = order
+  void applyQuery()
 }
 
-watch(loading, (isLoading, wasLoading) => {
-  if (wasLoading && !isLoading) {
-    upstreamBilling.upstreamBillingNow.value = Date.now()
+const resetListPosition = (change: ListChange) => {
+  const scroller = dataTableRef.value?.tableWrapperEl
+  if (scroller) {
+    scroller.scrollTop = 0
+  } else if (change === 'page') {
+    const grid = accountTableRef.value
+    grid?.focus({ preventScroll: true })
+    grid?.scrollIntoView?.({ block: 'start', inline: 'nearest', behavior: 'instant' })
   }
-  if (wasLoading && !isLoading && pendingTodayStatsRefresh.value) {
-    pendingTodayStatsRefresh.value = false
-    refreshTodayStatsBatch().catch((error) => {
-      console.error('Failed to refresh account today stats after table load:', error)
-    })
-  }
+}
+
+watch(loading, (isLoading) => {
+  if (isLoading) return
+  upstreamBilling.upstreamBillingNow.value = Date.now()
+  // 等新数据和虚拟行锚点更新后再回顶；刷新不改变阅读位置。
+  const change = pendingListChange
+  if (!change) return
+  pendingListChange = undefined
+  void nextTick(() => resetListPosition(change))
+  void refreshTodayStatsBatch()
 })
 
 const loadUpstreamBillingProbeGlobalState = async () => {
@@ -405,7 +419,9 @@ const loadUpstreamBillingProbeGlobalState = async () => {
 }
 
 const handleManualRefresh = async () => {
-  await Promise.all([load(), loadUpstreamBillingProbeGlobalState(), refreshStatusSummary()])
+  const applyPendingQuery = filterReload.isPending.value
+  filterReload.stop()
+  await Promise.all([applyPendingQuery ? applyQuery() : load(), loadUpstreamBillingProbeGlobalState(), refreshStatusSummary()])
   autoRefresh.usageManualRefreshToken.value += 1
 }
 
@@ -540,10 +556,10 @@ onUnmounted(() => {
 
 <style scoped>
 @media (min-width: 768px) {
-  /* AppHeader 的 h-16 和底边框以外，剩余空间全部交给账号表。 */
   .accounts-page :deep(main) {
-    @apply flex flex-col pb-3 pt-6;
-    height: calc(100dvh - 4rem - 1px);
+    @apply pt-6;
+    --accounts-bottom-gap: 0.625rem;
+    padding-bottom: var(--accounts-bottom-gap);
   }
 }
 </style>

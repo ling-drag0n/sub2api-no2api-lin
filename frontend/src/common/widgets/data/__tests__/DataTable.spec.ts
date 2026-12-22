@@ -122,6 +122,37 @@ describe('DataTable', () => {
     expect(instance.options.count).toBe(data.length)
   })
 
+  it('follows the desktop table scroll offset independently of the document', async () => {
+    const height = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(60)
+    const scrollY = vi.spyOn(window, 'scrollY', 'get').mockReturnValue(480)
+    const wrapper = mount(DataTable, {
+      props: {
+        columns: [{ key: 'name', label: 'Name' }],
+        data: Array.from({ length: 200 }, (_, i) => ({ id: i, name: `Row ${i}` })),
+        estimateRowHeight: 60, overscan: 2, virtualAnchor: 'end'
+      }
+    })
+    try {
+      await wrapper.vm.$nextTick()
+      const table = wrapper.get<HTMLElement>('.table-wrapper')
+      expect(wrapper.vm.virtualizer.scrollElement).toBe(table.element)
+      expect(wrapper.vm.virtualizer.options.anchorTo).toBe('end')
+      expect(wrapper.find('tr[data-index="0"]').exists()).toBe(true)
+      table.element.scrollTop = 6000
+      await table.trigger('scroll')
+      expect(wrapper.find('tr[data-index="100"]').exists()).toBe(true)
+      expect(wrapper.findAll('tr[data-index]').length).toBeLessThan(30)
+      expect(window.scrollY).toBe(480)
+      await wrapper.setProps({ data: [{ id: 1, name: 'Small page' }] })
+      expect(wrapper.findAll('tr[data-index]')).toHaveLength(1)
+      expect(wrapper.find('tr[aria-hidden]').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+      height.mockRestore()
+      scrollY.mockRestore()
+    }
+  })
+
   it('keys the virtualizer size cache by row identity, not index (avoids stale heights on sort/filter)', async () => {
     const data = Array.from({ length: 12 }, (_, i) => ({ id: 100 + i, name: `Row ${i + 1}` }))
     const wrapper = mount(DataTable, {
@@ -307,6 +338,51 @@ describe('DataTable', () => {
 
     expect(wrapper.emitted('update:selectedKeys')?.at(-1)?.[0]).toEqual([99, 2])
     expect(wrapper.emitted('selectionChange')?.at(-1)?.[0]).toEqual([99, 2])
+  })
+
+  it('renders only nearby mobile cards on a large page-scrolling list and keeps absolute indices', async () => {
+    stubMobileMatchMedia()
+    const scroll = vi.spyOn(window, 'scrollTo').mockImplementation(() => {})
+    const scrollY = vi.spyOn(window, 'scrollY', 'get').mockReturnValue(320 + 100 * 612)
+    const height = vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(600)
+    const docHeight = vi.spyOn(document.documentElement, 'scrollHeight', 'get').mockReturnValue(320 + 200 * 612 + 160)
+    const wrapper = mount(DataTable, {
+      props: {
+        columns: [{ key: 'name', label: 'Name' }],
+        data: Array.from({ length: 200 }, (_, i) => ({ id: i + 1, name: `Card ${i}` })),
+        estimateRowHeight: 600, windowScrollMargin: 320, virtualAnchor: 'end', overscan: 2, clickableRows: true
+      }
+    })
+    try {
+      await wrapper.vm.$nextTick()
+      expect(wrapper.findAll('[data-field="name"]').length).toBeLessThan(15)
+      const card = wrapper.get('[data-index="100"]')
+      expect(card.text()).toContain('Card 100')
+      await card.trigger('click')
+      expect(wrapper.emitted('rowClick')?.[0]).toEqual([{ id: 101, name: 'Card 100' }])
+      const rows = wrapper.vm.virtualizer.getVirtualItems()
+      const { style } = wrapper.element as HTMLElement
+      expect(style.paddingTop).toBe(`${rows[0].index * 612}px`)
+      expect(style.height).toBe(`${200 * 612 - 12}px`)
+
+      // 末屏换入、移出预渲染卡片时，列表总高仅随实测高度变化，不叠加 DOM 自然高度。
+      scrollY.mockReturnValue(document.documentElement.scrollHeight - window.innerHeight)
+      window.dispatchEvent(new Event('scroll'))
+      await wrapper.vm.$nextTick()
+      expect(wrapper.find('[data-index="199"]').exists()).toBe(true)
+      expect(style.height).toBe(`${200 * 612 - 12}px`)
+      scroll.mockClear()
+      wrapper.vm.virtualizer.resizeItem(197, 576)
+      await wrapper.vm.$nextTick()
+      expect(style.height).toBe(`${200 * 612 - 12 - 24}px`)
+      expect(scroll).toHaveBeenCalledWith({ top: window.scrollY - 24, behavior: 'instant' })
+    } finally {
+      wrapper.unmount()
+      docHeight.mockRestore()
+      scroll.mockRestore()
+      scrollY.mockRestore()
+      height.mockRestore()
+    }
   })
 
   it('keeps the single usage field shrinkable in a 320px mobile card', () => {

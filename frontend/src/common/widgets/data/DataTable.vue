@@ -1,5 +1,9 @@
 <template>
-  <div v-if="!isDesktopViewport" class="space-y-3">
+  <div
+    v-if="!isDesktopViewport"
+    class="space-y-3"
+    :style="mobileVirtualStyle"
+  >
     <template v-if="loading">
       <div v-for="i in 5" :key="i" class="rounded-lg border border-gray-200 bg-white p-4 dark:border-dark-700 dark:bg-dark-900">
         <div class="space-y-3">
@@ -46,8 +50,10 @@
         </label>
       </div>
       <div
-        v-for="(row, index) in sortedData"
+        v-for="{ row, index, measure } in renderRows"
         :key="resolveRowKey(row, index)"
+        :data-index="measure ? index : undefined"
+        v-measure-row="measure"
         class="rounded-lg border border-gray-200 bg-white p-4 dark:border-dark-700 dark:bg-dark-900"
         :class="{
           'cursor-pointer': clickableRows,
@@ -213,7 +219,7 @@
             :key="resolveRowKey(item.row, item.index)"
             :data-row-id="resolveRowKey(item.row, item.index)"
             :data-index="item.index"
-            :ref="item.measure ? measureElement : undefined"
+            v-measure-row="item.measure"
             class="hover:bg-gray-50 dark:hover:bg-dark-800"
             :class="{
               'cursor-pointer': clickableRows,
@@ -265,8 +271,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, onMounted, onUnmounted, watch, nextTick } from 'vue'
-import { useVirtualizer, observeElementRect as observeElementRectDefault } from '@tanstack/vue-virtual'
+import { computed, ref, onMounted, onUnmounted, watch, nextTick, type FunctionDirective } from 'vue'
+import {
+  observeElementRect as observeElementRectDefault,
+  useVirtualizer,
+  useWindowVirtualizer,
+  windowScroll
+} from '@tanstack/vue-virtual'
 import { useI18n } from 'vue-i18n'
 import { safeLocalStorage } from '@/core/utils/safeStorage'
 import type { Column } from '@/common/types/uiTypes'
@@ -473,6 +484,10 @@ interface Props {
    * estimated-vs-actual row heights when rows have variable height.
    */
   virtualizeThreshold?: number
+  /** 页面滚动的列表距文档顶部的偏移；挂载时省略则使用表格内部滚动。 */
+  windowScrollMargin?: number
+  /** 跳到末行后，行高从估值变为实测值时保持底部可见。 */
+  virtualAnchor?: 'start' | 'end'
   /** Enable controlled row selection. Stable row keys are strongly recommended. */
   selectable?: boolean
   /** Selected row keys. Keys outside the current data page are preserved. */
@@ -766,15 +781,15 @@ const toggleAllVisible = (checked: boolean) => {
 }
 
 // --- Virtual scrolling ---
-// 是否启用虚拟化:仅桌面端且行数超过阈值时开启。小列表全量渲染,彻底绕开虚拟器的
-// 估算/测量/滚动补偿链路,消除可变行高导致的滚动抖动。
+// 桌面默认在表格内虚拟滚动。手机卡片仅在页面提供文档偏移时启用虚拟化。
 const shouldVirtualize = computed(() =>
-  isDesktopViewport.value && (sortedData.value?.length ?? 0) > (props.virtualizeThreshold ?? 100)
+  (isDesktopViewport.value || props.windowScrollMargin !== undefined)
+    && (sortedData.value?.length ?? 0) > (props.virtualizeThreshold ?? 100)
 )
 
-const rowVirtualizer = useVirtualizer(computed(() => ({
+const virtualOptions = computed(() => ({
   count: shouldVirtualize.value ? (sortedData.value?.length ?? 0) : 0,
-  getScrollElement: () => tableWrapperRef.value,
+  anchorTo: props.virtualAnchor,
   // 用行主键(与模板 :key 一致)而非默认的 index 作为 itemSizeCache 键,
   // 这样排序/筛选/跨阈值来回都能复用正确的已测行高,而不是残留的按 index 缓存 → 消除高度校正抖动。
   getItemKey: (index: number) => {
@@ -782,21 +797,45 @@ const rowVirtualizer = useVirtualizer(computed(() => ({
     return row != null ? resolveRowKey(row, index) : index
   },
   estimateSize: () => props.estimateRowHeight ?? 56,
+  gap: isDesktopViewport.value ? 0 : 12, // 与手机卡片的 space-y-3 一致
   overscan: props.overscan ?? 5,
   // 兜底高度:首个有效高度读数到来前,先按一屏渲染,避免空白帧
   initialRect: { width: 0, height: estimatedViewportHeight() },
-  // 关键:过滤 0 高度读数,杜绝 scrollRect 被钉成 0 → calculateRange 返回 null → 整表空白
-  observeElementRect: observeElementRectNonZero,
   // 把测量类 ResizeObserver 回调批到 rAF,避免滚动中同步 reflow 风暴导致的校正抖动/空白
   useAnimationFrameWithResizeObserver: true,
-})))
+}))
+
+// 卡片测高补偿应立即生效，不继承文档的平滑滚动。
+const scrollWindow: typeof windowScroll = (offset, options, instance) => {
+  windowScroll(offset, { ...options, behavior: options.behavior ?? 'instant' }, instance)
+}
+
+// 滚动容器由页面在挂载时选定；工具栏换行、展开筛选时只更新表体偏移量。
+const rowVirtualizer = props.windowScrollMargin === undefined
+  ? useVirtualizer<HTMLElement, Element>(computed(() => ({
+      ...virtualOptions.value,
+      getScrollElement: () => tableWrapperRef.value,
+      observeElementRect: observeElementRectNonZero,
+    })))
+  : useWindowVirtualizer(computed(() => ({
+      ...virtualOptions.value,
+      enabled: shouldVirtualize.value,
+      scrollMargin: props.windowScrollMargin,
+      scrollToFn: scrollWindow,
+    })))
 
 const virtualItems = computed(() => rowVirtualizer.value.getVirtualItems())
 
 const virtualPaddingTop = computed(() => {
   const items = virtualItems.value
-  return items.length > 0 ? items[0].start : 0
+  return items.length > 0 ? Math.max(0, items[0].start - rowVirtualizer.value.options.scrollMargin) : 0
 })
+
+// 用卡片总高度稳定文档末端，避免虚拟行换入换出时分页上下抖动。
+const mobileVirtualStyle = computed(() => shouldVirtualize.value ? {
+  height: rowVirtualizer.value.getTotalSize() + 'px',
+  paddingTop: virtualPaddingTop.value + 'px'
+} : undefined)
 
 const virtualPaddingBottom = computed(() => {
   const items = virtualItems.value
@@ -804,10 +843,9 @@ const virtualPaddingBottom = computed(() => {
   return rowVirtualizer.value.getTotalSize() - items[items.length - 1].end
 })
 
-const measureElement = (el: any) => {
-  if (el) {
-    rowVirtualizer.value.measureElement(el as Element)
-  }
+// mounted / updated 在整批行和占位都插入后执行；函数 ref 会在换页过程中逐行强制布局。
+const vMeasureRow: FunctionDirective<Element, boolean> = (el, { value }) => {
+  if (value) rowVirtualizer.value.measureElement(el)
 }
 
 type RowIdentityToken = string | number | object | symbol

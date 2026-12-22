@@ -1,42 +1,78 @@
 <template>
   <button
     type="button"
-    class="inline-flex items-center rounded-md px-2 py-1 text-xs font-medium text-primary-700 hover:bg-primary-50 dark:text-primary-300 dark:hover:bg-primary-950/30"
+    class="inline-flex min-h-8 max-w-32 items-center gap-1 rounded-md px-1 text-left text-[11px] font-medium leading-4 hover:bg-gray-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 md:min-h-6 dark:hover:bg-dark-700"
+    :class="tones[badge.tone]"
+    :aria-label="badge.title"
+    :title="badge.title"
+    aria-haspopup="dialog"
     data-testid="guard-account-badge"
     @click="emit('authorize')"
   >
-    {{ t('admin.authorizationGuard.accountGuardStatus') }} · {{ label }}
+    <Icon :name="badge.tone === 'active' ? 'shield' : 'shieldExclamation'" size="sm" class="shrink-0" aria-hidden="true" />
+    <span class="min-w-0 whitespace-normal break-words">{{ badge.text }}</span>
   </button>
 </template>
 
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
+import Icon from '@/common/widgets/icons/Icon.vue'
 import type { AuthorizationGuardRegistration } from '../../data/datasources/authorizationGuardQueries'
 
 const props = defineProps<{ registration?: AuthorizationGuardRegistration | null }>()
 const emit = defineEmits<{ authorize: [] }>()
-const { t } = useI18n()
+const { t, tm, rt } = useI18n()
 
-const label = computed(() => {
+const tones = {
+  muted: 'text-gray-600 dark:text-gray-400',
+  active: 'text-primary-700 dark:text-primary-300',
+  warning: 'text-amber-800 dark:text-amber-300',
+}
+
+function status(detail: string, tone: keyof typeof tones, text = detail) {
+  return { text, tone, title: `${t('admin.authorizationGuard.accountGuardStatus')} · ${detail}` }
+}
+
+// 只取本地词表中已定义的枚举，不把上游返回值当作翻译路径。
+function resolveLabel(labels: Record<string, string>, code: string) {
+  return Object.prototype.hasOwnProperty.call(labels, code) ? rt(labels[code]) : undefined
+}
+
+function reasonStatus(reason: string) {
+  const label = resolveLabel(tm('admin.authorizationGuard.reasonCodes'), reason)
+  if (!label) return
+  if (reason === 'cancelled') return status(label, 'muted')
+  const active = ['queued', 'running', 'completed', 'manual_pause_preserved', 'no_issue', 'cache_sync_pending'].includes(reason)
+  return status(label, active ? 'active' : 'warning')
+}
+
+const badge = computed(() => {
   const registration = props.registration
-  if (!registration) return t('admin.authorizationGuard.accountNotRegistered')
-  if (!registration.enabled && !registration.last_job?.can_cancel) return t('admin.authorizationGuard.registrationDisabled')
-  const reason = registration.last_job?.reason || registration.last_reason
-  if (reason && !['queued', 'running', 'completed'].includes(reason)) {
-    const key = `admin.authorizationGuard.reasonCodes.${reason}`
-    if (t(key) !== key) return t(key)
+  if (!registration) {
+    return status(t('admin.authorizationGuard.accountNotRegistered'), 'muted', t('admin.authorizationGuard.badgeNotRegistered'))
   }
-  const status = registration.last_job?.status
-  if (status) {
-    const key = `admin.authorizationGuard.jobStatus.${status}`
-    const translated = t(key)
-    if (translated !== key) return translated
+  const job = registration.last_job
+  if (!registration.enabled && !job?.can_cancel) {
+    return status(t('admin.authorizationGuard.registrationDisabled'), 'muted', t('admin.authorizationGuard.badgeDisabled'))
   }
-  if (registration.last_reason) {
-    const key = `admin.authorizationGuard.reasonCodes.${registration.last_reason}`
-    return t(key) === key ? t('admin.authorizationGuard.reasonCodes.authorization_failed') : t(key)
+  if (!job && !registration.last_reason) {
+    return status(t('admin.authorizationGuard.accountReady'), 'active', t('admin.authorizationGuard.badgeReady'))
   }
-  return t('admin.authorizationGuard.accountReady')
+  // 具体原因优先于通用任务状态，尤其是尚未得到外部确认的取消。
+  const reason = job?.reason || registration.last_reason
+  if (job && reason && !['queued', 'running', 'completed'].includes(reason)) {
+    const result = reasonStatus(reason)
+    if (result) return result
+  }
+  if (job?.status) {
+    const label = resolveLabel(tm('admin.authorizationGuard.jobStatus'), job.status)
+    if (label) {
+      if (['cancelled', 'superseded'].includes(job.status)) return status(label, 'muted')
+      return status(label, ['queued', 'running', 'succeeded'].includes(job.status) ? 'active' : 'warning')
+    }
+  }
+  const last = registration.last_reason && reasonStatus(registration.last_reason)
+  return last || status(t('admin.authorizationGuard.jobStatus.unknown'), 'warning')
 })
 </script>
