@@ -193,7 +193,7 @@ func (c *Client) do(ctx context.Context, target *url.URL, key string, allowPriva
 		// have completed OAuth even though this caller did not receive it.
 		return nil, &authguard.ExternalError{Reason: "service_unavailable"}
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		raw, readErr := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 		if readErr != nil {
@@ -372,7 +372,7 @@ func (c *Client) Cancel(
 		}
 		return &authguard.ExternalError{Reason: "service_unavailable"}
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	// Authentication and transport failures are fixed local reasons and do not
 	// need the remote body. This also prevents arbitrary response text leaking.
 	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {

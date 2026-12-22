@@ -375,7 +375,7 @@ func (s *fakeStore) activeOrPendingLocked(registrationID string) Job {
 	var found Job
 	for _, candidate := range s.jobs {
 		if candidate.RegistrationID != registrationID ||
-			!(candidate.Active() || candidate.ChallengeCiphertext != "") {
+			(!candidate.Active() && candidate.ChallengeCiphertext == "") {
 			continue
 		}
 		if found.ID == "" || candidate.ChallengeCiphertext != "" && found.ChallengeCiphertext == "" ||

@@ -124,7 +124,9 @@ function submit() {
     expected_workspace_id: workspaceID.value.trim() || undefined,
   }))
   const request = createAuthorizationGuardImportRequest(
-    entries, props.options ?? { name: name.value.trim() || 'OpenAI OAuth' }, clientRequestID,
+    entries,
+    { concurrency: 20, ...(props.options ?? { name: name.value.trim() || 'OpenAI OAuth' }) },
+    clientRequestID,
   )
   clientRequestID = request.client_request_id
   emit('submit', request)

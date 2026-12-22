@@ -50,7 +50,9 @@ func TestAccountFromService_Effective429Cooldowns(t *testing.T) {
 	require.Equal(t, true, enabled["rate_limit_ignored"])
 	require.Equal(t, true, enabled["temp_unschedulable_ignored"])
 	require.Equal(t, []any{"quota", "rule"}, enabled["ignored_model_rate_limits"])
-	require.Equal(t, models, enabled["extra"].(map[string]any)[domain.ModelRateLimitsKey])
+	extra, ok := enabled["extra"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, models, extra[domain.ModelRateLimitsKey])
 
 	delete(src.Extra, domain.CodexPrewarmContinuationExtraKey)
 	codexsimulation.SetPrewarmContinuationEnabled(true)

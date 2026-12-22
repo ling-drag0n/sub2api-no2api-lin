@@ -60,3 +60,36 @@
 用户确认的目标是验证后将 `origin/main` 与 `origin/dev-custom` 同步至同一提交。
 只普通、非强制推送 origin，不向 upstream 推送；推送前再次 fetch 并检查祖先关系。
 其他工作树的本地分支和未提交文件不作改写。本轮不部署，也不执行真实账号 OAuth。
+
+## 后续 CI 收口与默认并发（2026-12-23）
+
+`50d8e2352` 已推送不代表远端 CI 全绿。复核 GitHub 的
+[CI 运行](https://github.com/ling-drag0n/sub2api-no2api-lin/actions/runs/51132917858)
+和 [Docker 运行](https://github.com/ling-drag0n/sub2api-no2api-lin/actions/runs/51132919332) 后确认：
+
+- 两个前端分片、后端单测、race 和安全检查通过。
+- Go lint 因未检查的类型断言、资源关闭返回值、无效赋值和布尔表达式失败。
+  修正源码与测试，不关闭规则；完整扫描同时处理先前每类输出上限隐藏的同类问题。
+- 仓储集成中授权守护 fixture 留下两个代理，污染后续代理分配和列表断言。
+  在删除 fixture 账号后，按本 fixture 的唯一前缀删除代理，并增加清理后的直接断言。
+  不更改代理业务算法、不放宽列表数量断言、不连接或清理业务库。
+- shell 作业被 GitHub 标注为 hosted runner 多次未分配；不是脚本测试失败。
+  镜像及文档发布因前置 CI 未通过而跳过，不是镜像编译失败。
+- 用户追加要求：账号管理原默认 10 的新建及其 OAuth/RT/session/PAT/账密导入改为 20，
+  授权守护独立批量导入同为 20。手动指定值、导入文件中的配置与已有账号不改；
+  CPA 每凭据并发不是该账号默认值，不作调整。
+
+修复后本地验证：
+
+- Go 1.26.12/Linux + golangci-lint 2.9.0，全量扫描且不截断同类问题：`0 issues`。
+  日志 `artifacts/ci-20261223-golangci-lint-final.log`。
+- 独立 PostgreSQL 18.1 / Redis 8.4 的整个仓储集成包通过：899 组、含子用例
+  2163 项通过，10 项按原测试条件跳过；代理分配、健康迁移、空池及代理列表回归均通过。
+  日志 `artifacts/ci-20261223-repository-full-final.jsonl`。本轮容器、网络及匿名卷已清理。
+- 首次并行全包验证发生已有规模测试 SQL 语句超时，网关已有取消测试出现瞬态 nil；
+  未修改这些测试或放宽业务超时。串行仓储全包复验通过，账号/网关/DTO 定向回归
+  `-count=2` 通过，其他已修改包通过；保留失败日志，不把失败覆盖成首次通过。
+- 创建表单、模块门禁、授权守护及动态翻译回归共 120 项通过，ESLint、typecheck 通过。
+  日志 `artifacts/ci-20261223-frontend-final.log`。
+
+远端 CI 状态需以补丁提交对应的新运行验收，不沿用上一轮定向测试作为完整 CI 证据。

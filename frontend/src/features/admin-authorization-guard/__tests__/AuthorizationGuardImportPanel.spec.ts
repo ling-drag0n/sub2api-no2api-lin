@@ -19,6 +19,7 @@ describe('AuthorizationGuardImportPanel', () => {
     const requests = wrapper.emitted('submit')!.map(([request]) => request as ReturnType<typeof createAuthorizationGuardImportRequest>)
     expect(requests[0].client_request_id).toBe(requests[1].client_request_id)
     expect(requests[0].entries[0].password).toBe(' password ')
+    expect(requests[0].options.concurrency).toBe(20)
     await wrapper.get('textarea').setValue('user@example.com\tnew password\tJBSWY3DPEHPK3PXP')
     await wrapper.get('button').trigger('click')
     const changed = wrapper.emitted('submit')![2][0] as ReturnType<typeof createAuthorizationGuardImportRequest>
@@ -33,11 +34,13 @@ describe('AuthorizationGuardImportPanel', () => {
     const wrapper = mount(AuthorizationGuardImportPanel, { props: { options: { name: 'first' } } })
     await wrapper.get('textarea').setValue('user@example.com\tpassword\tJBSWY3DPEHPK3PXP')
     await wrapper.get('button').trigger('click')
-    await wrapper.setProps({ options: { name: 'second' } })
+    await wrapper.setProps({ options: { name: 'second', concurrency: 7 } })
     await wrapper.get('button').trigger('click')
     const requests = wrapper.emitted('submit')!.map(([request]) => request as ReturnType<typeof createAuthorizationGuardImportRequest>)
     expect(requests[1].client_request_id).not.toBe(requests[0].client_request_id)
     expect(requests[1].options.name).toBe('second')
+    expect(requests[0].options.concurrency).toBe(20)
+    expect(requests[1].options.concurrency).toBe(7)
     wrapper.unmount()
   })
 

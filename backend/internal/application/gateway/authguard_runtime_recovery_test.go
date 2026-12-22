@@ -150,7 +150,9 @@ func TestAuthGuardRuntimeRecoveryKeepsLatestFailureVersion(t *testing.T) {
 			service.ClearRecoveredAuthorizationBlock(authGuardRuntimeAccount(9006, 11))
 			until, hasBlock := service.openaiAccountRuntimeBlockUntil.Load(int64(9006))
 			require.True(t, hasBlock)
-			require.False(t, until.(time.Time).Before(initialUntil))
+			blockedUntil, ok := until.(time.Time)
+			require.True(t, ok)
+			require.False(t, blockedUntil.Before(initialUntil))
 			require.True(t, service.IsOpenAIAccountRuntimeBlocked(authGuardRuntimeAccount(9006, 11)))
 
 			service.ClearRecoveredAuthorizationBlock(authGuardRuntimeAccount(9006, 12))

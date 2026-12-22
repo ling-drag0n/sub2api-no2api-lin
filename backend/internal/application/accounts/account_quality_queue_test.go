@@ -67,7 +67,8 @@ func TestNewQualityProbeUsesSavedPolicyWithoutReplacingFullRun(t *testing.T) {
 	settings.Effort, settings.FailureThreshold = "high", 1
 	_, err := svc.UpdateSettings(t.Context(), &settings)
 	require.NoError(t, err)
-	store := svc.settingRepo.(*inspectionSettingRepoStub)
+	store, ok := svc.settingRepo.(*inspectionSettingRepoStub)
+	require.True(t, ok)
 	const previousRun = `{"run_id":"previous","status":"succeeded"}`
 	store.values[accountQualityStateKey] = previousRun
 	probe.responses = []string{"5"}
@@ -119,7 +120,8 @@ func TestQualityProbeWorkerRetainsPendingAccountWhileDisabled(t *testing.T) {
 		require.NoError(t, err)
 		last, err := json.Marshal(map[string]any{"status": "succeeded", "last_run_at": time.Now()})
 		require.NoError(t, err)
-		store := svc.settingRepo.(*inspectionSettingRepoStub)
+		store, ok := svc.settingRepo.(*inspectionSettingRepoStub)
+		require.True(t, ok)
 		store.values[accountQualityStateKey] = string(last)
 		ScheduleNewAccountProbe(t.Context(), q, &repo.accounts[0])
 		require.NoError(t, svc.runQueuedProbes())
@@ -162,7 +164,9 @@ func TestQualityProbeDisableCancelsScheduledRoundButNotManual(t *testing.T) {
 		require.Empty(t, probe.prompts)
 		require.Zero(t, svc.pendingQualityRuns())
 		require.False(t, svc.running.Load())
-		require.NotContains(t, svc.settingRepo.(*inspectionSettingRepoStub).values, accountQualityStateKey)
+		store, ok := svc.settingRepo.(*inspectionSettingRepoStub)
+		require.True(t, ok)
+		require.NotContains(t, store.values, accountQualityStateKey)
 
 		_, err = svc.RunNow(t.Context(), "manual")
 		require.NoError(t, err)
@@ -290,7 +294,8 @@ func TestQualityProbeWorkerPicksUpNewAccountBetweenFullRuns(t *testing.T) {
 		svc, repo, probe, _, q := queuedProbeFixture(t)
 		last, err := json.Marshal(map[string]any{"status": "succeeded", "last_run_at": time.Now()})
 		require.NoError(t, err)
-		store := svc.settingRepo.(*inspectionSettingRepoStub)
+		store, ok := svc.settingRepo.(*inspectionSettingRepoStub)
+		require.True(t, ok)
 		store.values[accountQualityStateKey] = string(last)
 		probe.responses = []string{"21"}
 		svc.Start()

@@ -213,6 +213,20 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     return wrapper
   }
 
+  function concurrencyInput(wrapper: ReturnType<typeof mountModal>) {
+    const input = wrapper.findAll('input[type="number"]').find(candidate =>
+      candidate.element.parentElement?.textContent?.includes('admin.accounts.concurrency'),
+    )
+    expect(input).toBeDefined()
+    return input!
+  }
+
+  it('defaults new accounts to concurrency 20', async () => {
+    const wrapper = await fillPasswordTotp()
+    expect((concurrencyInput(wrapper).element as HTMLInputElement).value).toBe('20')
+    wrapper.unmount()
+  })
+
   it('submits password/TOTP as OAuth without requiring an API key', async () => {
     const wrapper = await fillPasswordTotp()
     expect(wrapper.find('#create-account-api-key').exists()).toBe(false)
@@ -223,9 +237,19 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(importAuthorizationGuardMock.mock.calls[0][0].entries[0]).toMatchObject({
       email: 'user@example.com', password: ' password with spaces ', totp_secret: 'JBSWY3DPEHPK3PXP',
     })
+    expect(importAuthorizationGuardMock.mock.calls[0][0].options.concurrency).toBe(20)
     expect(createAccountMock).not.toHaveBeenCalled()
     expect(wrapper.emitted('created')).toHaveLength(1)
     expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('uses the manually entered concurrency for password/TOTP imports', async () => {
+    const wrapper = await fillPasswordTotp()
+    await concurrencyInput(wrapper).setValue('7')
+    await wrapper.get('#create-account-form').trigger('submit')
+    await flushPromises()
+    expect(importAuthorizationGuardMock.mock.calls[0][0].options.concurrency).toBe(7)
     wrapper.unmount()
   })
 

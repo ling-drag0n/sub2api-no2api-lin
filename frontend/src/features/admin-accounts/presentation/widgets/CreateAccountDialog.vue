@@ -734,7 +734,7 @@ const form = reactive({
   type: 'oauth' as AccountType, // Will be 'oauth', 'setup-token', or 'apikey'
   credentials: {} as Record<string, unknown>,
   proxy_id: null as number | null,
-  concurrency: 10,
+  concurrency: 20,
   load_factor: null as number | null,
   priority: 1,
   rate_multiplier: 1,

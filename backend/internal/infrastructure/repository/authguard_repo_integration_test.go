@@ -81,11 +81,31 @@ func newAuthGuardIntegrationFixture(t *testing.T, withAccount bool) *authGuardIn
 		_, _ = integrationDB.ExecContext(cleanupCtx, `
 			DELETE FROM accounts WHERE name LIKE $1
 		`, fixture.prefix+"%")
+		// Proxy selection tests share this database; remove only this fixture's
+		// proxies after their referencing accounts have been deleted.
+		_, err := integrationDB.ExecContext(cleanupCtx, `
+			DELETE FROM proxies WHERE name LIKE $1
+		`, fixture.prefix+"%")
+		require.NoError(t, err)
 		_, _ = integrationDB.ExecContext(cleanupCtx, `
 			DELETE FROM users WHERE id = $1
 		`, fixture.user.ID)
 	})
 	return fixture
+}
+
+func TestAuthorizationGuardIntegration_FixtureCleansProxies(t *testing.T) {
+	var proxyID int64
+	t.Run("bound proxy", func(t *testing.T) {
+		f := newAuthGuardIntegrationFixture(t, true)
+		proxy := mustCreateProxy(t, f.client, &service.Proxy{Name: f.prefix + "proxy"})
+		proxyID = proxy.ID
+		require.NoError(t, f.client.Account.UpdateOneID(f.account.ID).SetProxyID(proxyID).Exec(f.ctx))
+	})
+	var remaining int
+	require.NoError(t, integrationDB.QueryRowContext(t.Context(),
+		`SELECT COUNT(*) FROM proxies WHERE id=$1`, proxyID).Scan(&remaining))
+	require.Zero(t, remaining, "authorization guard fixtures must not affect later proxy selection tests")
 }
 
 func (f *authGuardIntegrationFixture) createRegistration(

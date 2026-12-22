@@ -151,7 +151,7 @@ func (r *authorizationGuardStore) SaveSettings(
 		current.AllowPrivate != next.AllowPrivate ||
 		current.Enabled != next.Enabled ||
 		current.KeyCiphertext != next.KeyCiphertext
-	if next.Enabled == false || trustChanged {
+	if !next.Enabled || trustChanged {
 		if err := cancelJobsSQL(tx.ctx, tx.sql, false); err != nil {
 			return authguard.StoredSettings{}, err
 		}
@@ -268,7 +268,7 @@ func (r *authorizationGuardStore) ListRegistrations(ctx context.Context, filter 
 	if err != nil {
 		return authguard.RegistrationPage{}, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	items := make([]authguard.Registration, 0, filter.PageSize)
 	ids := make([]string, 0, filter.PageSize)
 	indexByID := make(map[string]int, filter.PageSize)
@@ -300,7 +300,7 @@ func (r *authorizationGuardStore) ListRegistrations(ctx context.Context, filter 
 		if err != nil {
 			return authguard.RegistrationPage{}, err
 		}
-		defer jobRows.Close()
+		defer func() { _ = jobRows.Close() }()
 		for jobRows.Next() {
 			job, err := scanJobRow(jobRows)
 			if err != nil {

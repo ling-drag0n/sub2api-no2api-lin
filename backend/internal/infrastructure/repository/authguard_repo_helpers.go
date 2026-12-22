@@ -84,7 +84,7 @@ func scanRegistrationQuery(ctx context.Context, q sqlQueryer, query string, args
 	if err != nil {
 		return authguard.Registration{}, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	if !rows.Next() {
 		if err := rows.Err(); err != nil {
 			return authguard.Registration{}, err
@@ -149,7 +149,7 @@ func scanJobQuery(ctx context.Context, q sqlQueryer, query string, args ...any) 
 	if err != nil {
 		return authguard.Job{}, err
 	}
-	defer rows.Close()
+	defer func() { _ = rows.Close() }()
 	if !rows.Next() {
 		if err := rows.Err(); err != nil {
 			return authguard.Job{}, err

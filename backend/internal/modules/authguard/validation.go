@@ -27,7 +27,7 @@ func NormalizeEndpointURL(raw string, allowPrivate bool) (string, error) {
 		u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
 		return "", fmt.Errorf("invalid_authorizer_url")
 	}
-	if u.Scheme != "https" && !(allowPrivate && u.Scheme == "http") {
+	if u.Scheme != "https" && (!allowPrivate || u.Scheme != "http") {
 		return "", fmt.Errorf("authorizer_https_required")
 	}
 	if strings.ContainsAny(u.Host, "\\\r\n\t ") || strings.Contains(u.Path, "\\") || u.RawPath != "" {

@@ -108,7 +108,8 @@ func TestSparkPushSnapshotKeepsOnlySparkAndItsAbsoluteReset(t *testing.T) {
 	}
 	require.NoError(t, persistUsagePushSnapshot(t.Context(), repo, target, usage))
 	updates := repo.updates[43]
-	snapshot := updates[openAIQuotaRateLimitSnapshotKey].(*OpenAIRateLimitSnapshot)
+	snapshot, ok := updates[openAIQuotaRateLimitSnapshotKey].(*OpenAIRateLimitSnapshot)
+	require.True(t, ok)
 	require.Len(t, snapshot.RateLimitsByLimitID, 1)
 	require.Contains(t, snapshot.RateLimitsByLimitID, "codex_bengalfox")
 	require.EqualValues(t, 72, updates["codex_5h_used_percent"])

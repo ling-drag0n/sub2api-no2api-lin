@@ -244,7 +244,7 @@ func (r *authorizationGuardStore) Complete(
 	}
 
 	resumed := false
-	accountID := plan.Account.ID
+	var accountID int64
 	if reg.AccountID != nil {
 		accountID = *reg.AccountID
 		if plan.Expected == nil || plan.Expected.ID != accountID {

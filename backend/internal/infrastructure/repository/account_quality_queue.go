@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"strconv"
 	"time"
@@ -65,7 +66,11 @@ func (q *qualityProbeQueue) Due(ctx context.Context, now time.Time, limit int) (
 	}
 	due := make([]appaccounts.QualityProbeDue, len(rows))
 	for i, row := range rows {
-		id, err := strconv.ParseInt(row.Member.(string), 10, 64)
+		member, ok := row.Member.(string)
+		if !ok {
+			return nil, fmt.Errorf("quality probe queue: expected string member, got %T", row.Member)
+		}
+		id, err := strconv.ParseInt(member, 10, 64)
 		if err != nil {
 			return nil, err
 		}
