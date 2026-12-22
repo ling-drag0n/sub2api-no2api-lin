@@ -123,8 +123,7 @@ const mountPage = () =>
         DataTable: DataTableStub,
         Pagination: true,
         ConfirmDialog: true,
-        AccountTableActions: { template: '<div><slot name="after" /></div>' },
-        AccountTableFilters: true,
+        AccountTableFilters: { template: '<div data-test="account-filters"><slot name="pagination" /></div>' },
         AccountActionMenu: true,
         AccountInspectorDrawer: {
           props: ['show', 'account'],
@@ -201,6 +200,34 @@ describe('AccountsPage P0-P3 optimizations', () => {
     await all.setValue(true)
     expect(first.element.checked).toBe(true)
     expect(all.element.checked).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('keeps the original toolbar and adds batch actions between the filters and the table', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+
+    const toolbar = wrapper.get('[data-test="accounts-toolbar"]')
+    const buttons = toolbar.findAll('button').map(button => button.element)
+    expect(buttons).toHaveLength(5)
+    const expectSameToolbar = () => {
+      const current = wrapper.get('[data-test="accounts-toolbar"]').findAll('button')
+      expect(current).toHaveLength(buttons.length)
+      current.forEach((button, i) => expect(button.element).toBe(buttons[i]))
+      expect(toolbar.get('[data-test="account-tools-trigger"]').text()).toContain('admin.accounts.moreActions')
+    }
+
+    await wrapper.get('[data-test="row-11"] input').setValue(true)
+    expectSameToolbar()
+    const filters = wrapper.get('[data-test="account-filters"]').element
+    const bulk = wrapper.get('[data-test="account-bulk-actions-dock"]').element
+    const table = wrapper.get('[data-test="data-table"]').element
+    expect(filters.compareDocumentPosition(bulk) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(bulk.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+
+    await wrapper.get('[data-test="bulk-clear-selection"]').trigger('click')
+    expect(wrapper.find('[data-test="account-bulk-actions-dock"]').exists()).toBe(false)
+    expectSameToolbar()
     wrapper.unmount()
   })
 

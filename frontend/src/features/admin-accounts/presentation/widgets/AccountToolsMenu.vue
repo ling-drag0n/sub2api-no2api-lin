@@ -7,15 +7,12 @@
       class="btn btn-secondary px-2 md:px-3"
       :title="t('admin.accounts.moreActions')"
       :aria-label="t('admin.accounts.moreActions')"
-      :disabled="selectingAll"
       :aria-expanded="show"
       @click="$emit('toggle')"
     >
-      <Icon name="more" size="sm" :class="{ 'md:mr-1.5': !selectedCount }" />
-      <template v-if="!selectedCount">
-        <span class="hidden md:inline">{{ t('admin.accounts.moreActions') }}</span>
-        <Icon name="chevronDown" size="xs" class="ml-1 hidden md:inline" />
-      </template>
+      <Icon name="more" size="sm" class="md:mr-1.5" />
+      <span class="hidden md:inline">{{ t('admin.accounts.moreActions') }}</span>
+      <Icon name="chevronDown" size="xs" class="ml-1 hidden md:inline" />
     </button>
     <Teleport to="body">
       <div
@@ -54,7 +51,12 @@
             </span>
             <span class="flex-1 text-left">{{ t('admin.accounts.dataImport') }}</span>
           </button>
-          <button type="button" class="account-tools-menu-item" @click="$emit('export-data')">
+          <button
+            type="button"
+            class="account-tools-menu-item disabled:cursor-not-allowed disabled:opacity-50"
+            :disabled="selectingAll"
+            @click="$emit('export-data')"
+          >
             <span class="account-tools-menu-icon bg-violet-50 text-violet-600 dark:bg-violet-900/30 dark:text-violet-300">
               <Icon name="download" size="sm" />
             </span>

@@ -1,12 +1,12 @@
 <template>
   <div class="account-actions relative flex w-full flex-wrap items-center gap-3 md:w-auto">
     <slot name="before"></slot>
-    <button v-if="!batchActive" type="button" @click="$emit('refresh')" :disabled="loading" :aria-label="t('common.refresh')" class="btn btn-secondary">
+    <button type="button" @click="$emit('refresh')" :disabled="loading" :aria-label="t('common.refresh')" class="btn btn-secondary">
       <Icon name="refresh" size="md" :class="[loading ? 'animate-spin' : '']" />
     </button>
     <slot name="after"></slot>
     <slot name="beforeCreate"></slot>
-    <button v-if="!batchActive" type="button" @click="$emit('create')" class="btn btn-primary">{{ t('admin.accounts.createAccount') }}</button>
+    <button type="button" @click="$emit('create')" class="btn btn-primary">{{ t('admin.accounts.createAccount') }}</button>
     <slot name="afterCreate"></slot>
   </div>
 </template>
@@ -15,7 +15,7 @@
 import { useI18n } from 'vue-i18n'
 import Icon from '@/common/widgets/icons/Icon.vue'
 
-defineProps<{ loading?: boolean; batchActive?: boolean }>()
+defineProps<{ loading?: boolean }>()
 defineEmits(['refresh', 'create'])
 
 const { t } = useI18n()

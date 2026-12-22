@@ -293,13 +293,6 @@ const toolbarMenus = useAccountToolbarMenus({
   onOpenBulkEditFiltered: () => bulkActions.openBulkEditFiltered()
 })
 
-// 工具栏切换时关闭旧浮层（含挂到 body 的更多操作菜单）。
-watch(() => selectedSet.value.size > 0, () => {
-  autoRefresh.showAutoRefreshDropdown.value = false
-  toolbarMenus.showViewSettingsPopover.value = false
-  toolbarMenus.showAccountToolsDropdown.value = false
-})
-
 const rowActions = useAccountsRowActions({
   accounts,
   pagination,

@@ -367,8 +367,7 @@ watch(() => props.selectedIds, () => closeGroup())
 
 <style scoped>
 .bulk-bar {
-  @apply relative z-20 flex min-w-0 flex-1 items-center gap-2 rounded-xl bg-slate-900 px-2 py-1 text-xs text-white dark:bg-dark-950;
-  min-height: 2.625rem;
+  @apply relative z-20 flex min-w-0 items-center gap-2 rounded-xl bg-slate-900 px-2 py-1 text-xs text-white dark:bg-dark-950;
   font-variant-numeric: tabular-nums;
 }
 .bulk-bar :deep(button:focus-visible) {

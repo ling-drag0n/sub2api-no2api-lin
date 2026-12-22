@@ -14,91 +14,56 @@
     </template>
 
     <template #filters>
-      <div class="mb-3 flex items-center gap-2" data-test="accounts-toolbar">
-        <AccountBulkActionsBar
-          ref="bulkBar"
-          :page-count="table.accounts.value.length"
-          :page-selected="pageSelected"
-          :page-loading="toolbar.loading.value"
-          :selected-ids="selection.selIds.value"
-          :total-results="table.pagination.total"
-          :selecting-all="selection.selectingAllResults.value"
-          :all-results-selected="selection.allResultsSelected.value"
-          :copying-emails="bulk.copyingEmails.value"
-          @copy-emails="bulk.handleCopyEmails"
-          @proxy-balance="bulk.openProxyBalance"
-          :querying-upstream-quota="bulk.bulkQueryingUpstreamQuota.value"
-          :querying-openai-quota="bulk.bulkQueryingOpenAIQuota.value"
-          :resetting-openai-quota="bulk.bulkResettingOpenAIQuota.value"
-          :syncing-upstream-models="bulk.syncingUpstreamModels.value"
-          @delete="bulk.handleBulkDelete"
-          @reset-status="bulk.handleBulkResetStatus"
-          @refresh-token="bulk.handleBulkRefreshToken"
-          @sync-upstream-models="bulk.handleBulkSyncUpstreamModels"
-          @query-upstream-quota="bulk.handleBulkQueryUpstreamQuota"
-          @query-openai-quota="bulk.handleBulkQueryOpenAIQuota"
-          @reset-openai-quota="bulk.handleBulkResetOpenAIQuota"
-          @probe-upstream-billing="bulk.handleBulkProbeUpstreamBilling"
-          @edit-selected="bulk.openBulkEditSelected"
-          @edit-filtered="bulk.openBulkEditFiltered"
-          @clear="clearFromBar"
-          @select-only-page="selection.selectOnlyPage"
-          @select-page="selection.selectPage"
-          @select-all-results="selection.handleSelectAllResults"
-          @toggle-schedulable="bulk.handleBulkToggleSchedulable"
-        />
-        <AccountTableActions
-          :loading="toolbar.loading.value"
-          :batch-active="inlineBatch"
-          @refresh="toolbar.handleManualRefresh"
-          @create="toolbar.openCreate"
-        >
-          <template #after>
-            <AccountAutoRefreshMenu
-              v-if="!inlineBatch"
-              :ref="bindAutoRefreshRef"
-              :show="toolbar.showAutoRefreshDropdown.value"
-              :enabled="toolbar.autoRefreshEnabled.value"
-              :countdown="toolbar.autoRefreshCountdown.value"
-              :intervals="toolbar.autoRefreshIntervals"
-              :interval-seconds="toolbar.autoRefreshIntervalSeconds.value"
-              :interval-label="toolbar.autoRefreshIntervalLabel"
-              @toggle="toggleAutoRefreshDropdown"
-              @update:enabled="toolbar.setAutoRefreshEnabled"
-              @update:interval="toolbar.setAutoRefreshInterval"
-            />
-            <AccountViewSettingsPopover
-              v-if="!inlineBatch"
-              :ref="bindViewSettingsRef"
-              :show="toolbar.showViewSettingsPopover.value"
-              :active-preset="toolbar.activeViewPreset.value"
-              :density="toolbar.rowDensity.value"
-              :toggleable-columns="toolbar.toggleableColumns.value"
-              :is-column-visible="toolbar.isColumnVisible"
-              @toggle="toolbar.toggleViewSettingsPopover"
-              @apply-preset="toolbar.applyViewPreset"
-              @update:density="toolbar.setRowDensity"
-              @toggle-column="toolbar.toggleColumn"
-              @reset="toolbar.resetColumnPreferences"
-            />
-            <AccountToolsMenu
-              :ref="bindToolsMenuRef"
-              :show="toolbar.showAccountToolsDropdown.value"
-              :selected-count="selection.selIds.value.length"
-              :selecting-all="selection.selectingAllResults.value"
-              :dropdown-style="toolbar.accountToolsDropdownStyle.value"
-              :max-height="toolbar.accountToolsDropdownPosition.maxHeight"
-              @toggle="toolbar.toggleAccountToolsDropdown"
-              @edit-filtered="toolbar.openBulkEditFilteredFromMenu"
-              @sync-crs="toolbar.openSyncFromCrs"
-              @import-data="toolbar.openImportData"
-              @export-data="toolbar.openExportDataDialogFromMenu"
-              @error-passthrough="toolbar.openErrorPassthrough"
-              @tls-profiles="toolbar.openTLSFingerprintProfiles"
-            />
-          </template>
-        </AccountTableActions>
-      </div>
+      <AccountTableActions
+        class="accounts-toolbar mb-3"
+        data-test="accounts-toolbar"
+        :loading="toolbar.loading.value"
+        @refresh="toolbar.handleManualRefresh"
+        @create="toolbar.openCreate"
+      >
+        <template #after>
+          <AccountAutoRefreshMenu
+            :ref="bindAutoRefreshRef"
+            :show="toolbar.showAutoRefreshDropdown.value"
+            :enabled="toolbar.autoRefreshEnabled.value"
+            :countdown="toolbar.autoRefreshCountdown.value"
+            :intervals="toolbar.autoRefreshIntervals"
+            :interval-seconds="toolbar.autoRefreshIntervalSeconds.value"
+            :interval-label="toolbar.autoRefreshIntervalLabel"
+            @toggle="toggleAutoRefreshDropdown"
+            @update:enabled="toolbar.setAutoRefreshEnabled"
+            @update:interval="toolbar.setAutoRefreshInterval"
+          />
+          <AccountViewSettingsPopover
+            :ref="bindViewSettingsRef"
+            :show="toolbar.showViewSettingsPopover.value"
+            :active-preset="toolbar.activeViewPreset.value"
+            :density="toolbar.rowDensity.value"
+            :toggleable-columns="toolbar.toggleableColumns.value"
+            :is-column-visible="toolbar.isColumnVisible"
+            @toggle="toolbar.toggleViewSettingsPopover"
+            @apply-preset="toolbar.applyViewPreset"
+            @update:density="toolbar.setRowDensity"
+            @toggle-column="toolbar.toggleColumn"
+            @reset="toolbar.resetColumnPreferences"
+          />
+          <AccountToolsMenu
+            :ref="bindToolsMenuRef"
+            :show="toolbar.showAccountToolsDropdown.value"
+            :selected-count="selection.selIds.value.length"
+            :selecting-all="selection.selectingAllResults.value"
+            :dropdown-style="toolbar.accountToolsDropdownStyle.value"
+            :max-height="toolbar.accountToolsDropdownPosition.maxHeight"
+            @toggle="toolbar.toggleAccountToolsDropdown"
+            @edit-filtered="toolbar.openBulkEditFilteredFromMenu"
+            @sync-crs="toolbar.openSyncFromCrs"
+            @import-data="toolbar.openImportData"
+            @export-data="toolbar.openExportDataDialogFromMenu"
+            @error-passthrough="toolbar.openErrorPassthrough"
+            @tls-profiles="toolbar.openTLSFingerprintProfiles"
+          />
+        </template>
+      </AccountTableActions>
       <AccountTableFilters
         v-model:searchQuery="filters.params.search"
         :filters="filters.params"
@@ -133,6 +98,39 @@
           {{ t('admin.accounts.listPendingSyncAction') }}
         </button>
       </div>
+      <AccountBulkActionsBar
+        ref="bulkBar"
+        class="md:mt-1.5"
+        :page-count="table.accounts.value.length"
+        :page-selected="pageSelected"
+        :page-loading="toolbar.loading.value"
+        :selected-ids="selection.selIds.value"
+        :total-results="table.pagination.total"
+        :selecting-all="selection.selectingAllResults.value"
+        :all-results-selected="selection.allResultsSelected.value"
+        :copying-emails="bulk.copyingEmails.value"
+        @copy-emails="bulk.handleCopyEmails"
+        @proxy-balance="bulk.openProxyBalance"
+        :querying-upstream-quota="bulk.bulkQueryingUpstreamQuota.value"
+        :querying-openai-quota="bulk.bulkQueryingOpenAIQuota.value"
+        :resetting-openai-quota="bulk.bulkResettingOpenAIQuota.value"
+        :syncing-upstream-models="bulk.syncingUpstreamModels.value"
+        @delete="bulk.handleBulkDelete"
+        @reset-status="bulk.handleBulkResetStatus"
+        @refresh-token="bulk.handleBulkRefreshToken"
+        @sync-upstream-models="bulk.handleBulkSyncUpstreamModels"
+        @query-upstream-quota="bulk.handleBulkQueryUpstreamQuota"
+        @query-openai-quota="bulk.handleBulkQueryOpenAIQuota"
+        @reset-openai-quota="bulk.handleBulkResetOpenAIQuota"
+        @probe-upstream-billing="bulk.handleBulkProbeUpstreamBilling"
+        @edit-selected="bulk.openBulkEditSelected"
+        @edit-filtered="bulk.openBulkEditFiltered"
+        @clear="clearFromBar"
+        @select-only-page="selection.selectOnlyPage"
+        @select-page="selection.selectPage"
+        @select-all-results="selection.handleSelectAllResults"
+        @toggle-schedulable="bulk.handleBulkToggleSchedulable"
+      />
     </template>
 
     <template #table>
@@ -562,7 +560,6 @@ const {
 // 与 DataTable 的卡片断点保持一致。
 const desktop = useMediaQuery('(min-width: 768px)')
 const hasSelection = computed(() => selection.selIds.value.length > 0)
-const inlineBatch = computed(() => desktop.value && hasSelection.value)
 const { pageSelected } = selection
 const bulkBar = ref<InstanceType<typeof AccountBulkActionsBar> | null>(null)
 const headerCheck = ref<HTMLInputElement | null>(null)
@@ -638,16 +635,24 @@ const handleRowClick = (row: Account) => {
 /* 只滚动表体，筛选、批量操作和页码不会随账号行滚走。 */
 @media (min-width: 768px) {
   .accounts-layout.table-page-layout {
-    @apply min-h-0 flex-1;
+    @apply min-h-0 flex-1 gap-0;
+    --section-gap: 1rem;
     container: accounts / inline-size;
   }
-  .accounts-layout.table-page-layout:not(.density-compact) {
-    @apply gap-4;
+  .accounts-layout.table-page-layout.density-compact {
+    --section-gap: 0.75rem;
+  }
+  .accounts-toolbar {
+    margin-top: var(--section-gap);
   }
 
   /* 共享布局在 1024px 才切桌面，账号表从 768px 就是表格。 */
   .accounts-layout.table-page-layout :deep(.layout-section-scrollable) {
     @apply min-h-48 flex-1;
+    margin-top: var(--section-gap);
+  }
+  .accounts-layout.has-selection :deep(.layout-section-scrollable) {
+    @apply mt-1.5;
   }
   .accounts-layout.mobile-mode :deep(.table-scroll-container) {
     @apply h-full overflow-hidden border border-solid bg-white dark:bg-dark-800;
