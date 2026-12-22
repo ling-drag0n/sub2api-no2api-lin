@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"fmt"
 	"math"
 	"slices"
 	"time"
@@ -242,17 +241,17 @@ func parseOpenAIUpstreamBillingScheduleTime(value any) (parsedTime time.Time, pr
 }
 
 func OpenAIQuotaHeadroomFactor(account *domain.Account, now time.Time) float64 {
-	if account == nil || len(account.Extra) == 0 || openAIQuotaHeadroomSnapshotStale(account.Extra, now) {
+	if account == nil || len(account.Extra) == 0 || openAIQuotaHeadroomSnapshotStale(account.Extra, "7d", now) {
 		return appsettings.OpenAIQuotaHeadroomNeutralFactor
 	}
-	window5h, window7d := openAICanonicalQuotaWindows(account.Extra, now)
-	if !window7d.hasUsed || window7d.reset {
+	window5h, window7d := OpenAICanonicalQuotaWindows(account.Extra)
+	if !window7d.Active(now) {
 		return appsettings.OpenAIQuotaHeadroomNeutralFactor
 	}
 
-	factor := 1 - Clamp01(window7d.usedPercent/100)
-	if window5h.hasUsed && !window5h.reset {
-		remaining := 1 - Clamp01(window5h.usedPercent/100)
+	factor := 1 - Clamp01(window7d.UsedPercent/100)
+	if window5h.Active(now) && !openAIQuotaHeadroomSnapshotStale(account.Extra, "5h", now) {
+		remaining := 1 - Clamp01(window5h.UsedPercent/100)
 		if remaining < appsettings.OpenAIQuotaHeadroomSecondaryLowRemain {
 			factor *= appsettings.OpenAIQuotaHeadroomNeutralFactor
 		}
@@ -260,20 +259,25 @@ func OpenAIQuotaHeadroomFactor(account *domain.Account, now time.Time) float64 {
 	return factor
 }
 
-type openAICanonicalQuotaWindow struct {
-	usedPercent float64
-	hasUsed     bool
-	reset       bool
+type CodexQuotaWindow struct {
+	UsedPercent float64
+	HasUsed     bool
+	ResetAt     time.Time
 }
 
-func openAICanonicalQuotaWindows(extra map[string]any, now time.Time) (window5h, window7d openAICanonicalQuotaWindow) {
-	if used, ok := ResolveAccountExtraNumber(extra, "codex_5h_used_percent"); ok {
-		window5h = openAICanonicalQuotaWindow{usedPercent: used, hasUsed: true, reset: OpenAIQuotaWindowReset(extra, "5h", now)}
+func (w CodexQuotaWindow) Active(now time.Time) bool {
+	return w.HasUsed && (w.ResetAt.IsZero() || now.Before(w.ResetAt))
+}
+
+// 规范窗口与原始响应头是同一次观测的两种表示，不是四个独立的额度桶。
+func OpenAICanonicalQuotaWindows(extra map[string]any) (window5h, window7d CodexQuotaWindow) {
+	read := func(window string) CodexQuotaWindow {
+		used, ok := ResolveAccountExtraNumber(extra, "codex_"+window+"_used_percent")
+		reset, _ := OpenAICodexWindowResetAt(extra, window)
+		return CodexQuotaWindow{UsedPercent: used, HasUsed: ok, ResetAt: reset}
 	}
-	if used, ok := ResolveAccountExtraNumber(extra, "codex_7d_used_percent"); ok {
-		window7d = openAICanonicalQuotaWindow{usedPercent: used, hasUsed: true, reset: OpenAIQuotaWindowReset(extra, "7d", now)}
-	}
-	if window5h.hasUsed && window7d.hasUsed {
+	window5h, window7d = read("5h"), read("7d")
+	if window5h.HasUsed && window7d.HasUsed {
 		return window5h, window7d
 	}
 
@@ -294,20 +298,20 @@ func openAICanonicalQuotaWindows(extra map[string]any, now time.Time) (window5h,
 	if normalized == nil {
 		return window5h, window7d
 	}
-	fromRaw := func(used *float64) openAICanonicalQuotaWindow {
+	fromRaw := func(used *float64) CodexQuotaWindow {
 		if used == nil {
-			return openAICanonicalQuotaWindow{}
+			return CodexQuotaWindow{}
 		}
 		window := "secondary"
 		if used == snapshot.PrimaryUsedPercent {
 			window = "primary"
 		}
-		return openAICanonicalQuotaWindow{usedPercent: *used, hasUsed: true, reset: OpenAIQuotaWindowReset(extra, window, now)}
+		return read(window)
 	}
-	if !window5h.hasUsed {
+	if !window5h.HasUsed {
 		window5h = fromRaw(normalized.Used5hPercent)
 	}
-	if !window7d.hasUsed {
+	if !window7d.HasUsed {
 		window7d = fromRaw(normalized.Used7dPercent)
 	}
 	return window5h, window7d
@@ -326,16 +330,9 @@ func OpenAISchedulingResetWindowEnd(account *domain.Account, now time.Time) (tim
 	return time.Time{}, false
 }
 
-func openAIQuotaHeadroomSnapshotStale(extra map[string]any, now time.Time) bool {
-	updatedRaw, ok := extra["codex_usage_updated_at"]
-	if !ok {
-		return true
-	}
-	updatedAt, err := ParseTime(fmt.Sprint(updatedRaw))
-	if err != nil {
-		return true
-	}
-	return now.Sub(updatedAt) >= appsettings.OpenAIQuotaHeadroomSnapshotStaleAfter
+func openAIQuotaHeadroomSnapshotStale(extra map[string]any, window string, now time.Time) bool {
+	observed, ok := OpenAICodexWindowObservedAt(extra, window)
+	return !ok || now.Sub(observed) >= appsettings.OpenAIQuotaHeadroomSnapshotStaleAfter
 }
 
 func Clamp01(value float64) float64 {

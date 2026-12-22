@@ -329,6 +329,12 @@ func TestOpenAIUsageResetBoundariesAndSocketURL(t *testing.T) {
 	now := time.Unix(1_800_000_000, 0)
 	quota := &gatewayprotocol.OpenAIQuotaUsage{RateLimit: &gatewayprotocol.OpenAIRateLimit{PrimaryWindow: &gatewayprotocol.OpenAIRateLimitWindow{ResetAt: now.Add(time.Hour).Unix()}}, SpendControl: json.RawMessage(fmt.Sprintf(`{"individual_limit":{"reset_at":%d}}`, now.Add(time.Minute).Unix()))}
 	require.Equal(t, time.Minute+time.Second, nextUsageResetDelay(quota, now))
+	quota = &gatewayprotocol.OpenAIQuotaUsage{FetchedAt: now.Unix(), RateLimit: &gatewayprotocol.OpenAIRateLimit{
+		PrimaryWindow: &gatewayprotocol.OpenAIRateLimitWindow{ResetAt: now.Unix()},
+	}}
+	require.Equal(t, 24*time.Hour, nextUsageResetDelay(quota, now), "空闲窗口不应每秒循环刷新")
+	quota.RateLimit.PrimaryWindow.ResetAt = now.Add(time.Second).Unix()
+	require.Zero(t, nextUsageResetDelay(quota, now.Add(3*time.Second)), "建连期间错过重置点，立即复查")
 	for _, value := range []string{"ws://ws.chatgpt.com", "wss://evil.example", "wss://chatgpt.com.evil.example", "wss://127.0.0.1", "wss://user:pass@chatgpt.com", "wss://ws.chatgpt.com:8080"} {
 		require.False(t, ValidUsageWebSocketURL(value), value)
 	}

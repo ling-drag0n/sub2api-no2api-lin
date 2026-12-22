@@ -1540,66 +1540,22 @@ func (s *AccountUsageService) GetTodayStatsBatch(ctx context.Context, accountIDs
 }
 
 func buildCodexUsageProgressFromExtra(extra map[string]any, window string, now time.Time) *domain.UsageProgress {
-	if len(extra) == 0 {
+	if window != "5h" && window != "7d" {
 		return nil
 	}
-
-	var (
-		usedPercentKey string
-		resetAfterKey  string
-		resetAtKey     string
-	)
-
-	switch window {
-	case "5h":
-		usedPercentKey = "codex_5h_used_percent"
-		resetAfterKey = "codex_5h_reset_after_seconds"
-		resetAtKey = "codex_5h_reset_at"
-	case "7d":
-		usedPercentKey = "codex_7d_used_percent"
-		resetAfterKey = "codex_7d_reset_after_seconds"
-		resetAtKey = "codex_7d_reset_at"
-	default:
-		return nil
-	}
-
-	usedRaw, ok := extra[usedPercentKey]
+	used, ok := gatewayprotocol.ResolveAccountExtraNumber(extra, "codex_"+window+"_used_percent")
 	if !ok {
 		return nil
 	}
-
-	progress := &domain.UsageProgress{Utilization: domain.ParseExtraFloat64(usedRaw)}
-	if resetAtRaw, ok := extra[resetAtKey]; ok {
-		if resetAt, err := gatewayprotocol.ParseTime(fmt.Sprint(resetAtRaw)); err == nil {
-			progress.ResetsAt = &resetAt
-			progress.RemainingSeconds = int(time.Until(resetAt).Seconds())
-			if progress.RemainingSeconds < 0 {
-				progress.RemainingSeconds = 0
-			}
+	progress := &domain.UsageProgress{Utilization: used}
+	if reset, ok := gatewayprotocol.OpenAICodexWindowResetAt(extra, window); ok {
+		progress.ResetsAt = &reset
+		progress.RemainingSeconds = max(0, int(reset.Sub(now).Seconds()))
+		// 只在返回的进度中归零，保留已过期的截止时间，不写成新的上游观测。
+		if !now.Before(reset) {
+			progress.Utilization = 0
 		}
 	}
-	if progress.ResetsAt == nil {
-		if resetAfterSeconds := domain.ParseExtraInt(extra[resetAfterKey]); resetAfterSeconds > 0 {
-			base := now
-			if updatedAtRaw, ok := extra["codex_usage_updated_at"]; ok {
-				if updatedAt, err := gatewayprotocol.ParseTime(fmt.Sprint(updatedAtRaw)); err == nil {
-					base = updatedAt
-				}
-			}
-			resetAt := base.Add(time.Duration(resetAfterSeconds) * time.Second)
-			progress.ResetsAt = &resetAt
-			progress.RemainingSeconds = int(time.Until(resetAt).Seconds())
-			if progress.RemainingSeconds < 0 {
-				progress.RemainingSeconds = 0
-			}
-		}
-	}
-
-	// 窗口已过期（resetAt 在 now 之前）→ 额度已重置，归零
-	if progress.ResetsAt != nil && !now.Before(*progress.ResetsAt) {
-		progress.Utilization = 0
-	}
-
 	return progress
 }
 

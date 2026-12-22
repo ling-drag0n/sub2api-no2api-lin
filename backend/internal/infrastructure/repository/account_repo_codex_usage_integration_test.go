@@ -149,6 +149,83 @@ func (s *AccountRepoSuite) TestCodexUsageOlderQueryDoesNotReplaceFreshWindows() 
 	s.EqualValues(2, got.Extra["codex_5h_used_percent"])
 }
 
+func (s *AccountRepoSuite) TestCodexUsagePartialSamplesAreOrderedPerWindow() {
+	a := s.newProbeOAuthAccount("usage-partial")
+	target := gatewayprotocol.OpenAIUsageSnapshotTarget{AccountID: a.ID, OwnerID: a.ID, Workspace: "same-workspace"}
+	at := time.Now().UTC().Truncate(time.Second)
+	short, long, zero, full, reset := 300, 10080, 0.0, 100.0, 3600
+	header := gatewayprotocol.BuildCodexUsageExtraUpdates(&gatewayprotocol.OpenAICodexUsageSnapshot{
+		PrimaryUsedPercent: &zero, PrimaryWindowMinutes: &short, PrimaryResetAfterSeconds: &reset,
+	}, at)
+	s.Require().NoError(s.repo.UpdateExtra(s.ctx, a.ID, header))
+	applied, err := s.repo.SaveOpenAIUsageSnapshot(s.ctx, target, map[string]any{
+		"codex_rate_limit_snapshot": map[string]any{"fetched_at": at.Unix()},
+		"codex_credits_snapshot":    map[string]any{"fetched_at": at.Unix(), "balance": 12},
+	})
+	s.Require().NoError(err)
+	s.Require().True(applied)
+	older := at.Add(-time.Minute)
+	frame := gatewayprotocol.BuildCodexUsageExtraUpdates(&gatewayprotocol.OpenAICodexUsageSnapshot{
+		PrimaryUsedPercent: &full, PrimaryWindowMinutes: &short, PrimaryResetAfterSeconds: &reset,
+		SecondaryUsedPercent: &full, SecondaryWindowMinutes: &long, SecondaryResetAfterSeconds: &reset,
+	}, older)
+	frame["codex_rate_limit_snapshot"] = map[string]any{"fetched_at": older.Unix()}
+	frame["codex_credits_snapshot"] = map[string]any{"fetched_at": older.Unix(), "balance": 70}
+	applied, err = s.repo.SaveOpenAIUsageSnapshot(s.ctx, target, frame)
+	s.Require().NoError(err)
+	s.True(applied)
+	late := gatewayprotocol.BuildCodexUsageExtraUpdates(&gatewayprotocol.OpenAICodexUsageSnapshot{
+		PrimaryUsedPercent: &zero, PrimaryWindowMinutes: &long,
+	}, older.Add(-time.Minute))
+	s.Require().NoError(s.repo.UpdateExtra(s.ctx, a.ID, late))
+	got, err := s.repo.GetByID(s.ctx, a.ID)
+	s.Require().NoError(err)
+	s.EqualValues(0, got.Extra["codex_5h_used_percent"])
+	s.EqualValues(100, got.Extra["codex_7d_used_percent"])
+	s.EqualValues(at.Unix(), got.Extra["codex_rate_limit_snapshot"].(map[string]any)["fetched_at"])
+	s.EqualValues(12, got.Extra["codex_credits_snapshot"].(map[string]any)["balance"])
+	s.Equal(at.Format(time.RFC3339), got.Extra["codex_5h_observed_at"])
+	s.Equal(older.Format(time.RFC3339), got.Extra["codex_7d_observed_at"])
+	s.Equal(at.Format(time.RFC3339), got.Extra["codex_usage_updated_at"])
+}
+
+func (s *AccountRepoSuite) TestCodexUsageOldRelativeWindowKeepsOriginalTime() {
+	a := s.newProbeOAuthAccount("legacy-relative")
+	old := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+	s.Require().NoError(s.repo.UpdateExtra(s.ctx, a.ID, map[string]any{
+		"codex_7d_used_percent": 100, "codex_7d_reset_after_seconds": 120, "codex_usage_updated_at": old,
+	}))
+	used, minutes := 3.0, 300
+	header := gatewayprotocol.BuildCodexUsageExtraUpdates(&gatewayprotocol.OpenAICodexUsageSnapshot{
+		PrimaryUsedPercent: &used, PrimaryWindowMinutes: &minutes,
+	}, time.Now())
+	s.NotContains(header, "codex_7d_observed_at")
+	s.Require().NoError(s.repo.UpdateExtra(s.ctx, a.ID, header))
+	got, err := s.repo.GetByID(s.ctx, a.ID)
+	s.Require().NoError(err)
+	s.Equal(old, got.Extra["codex_7d_observed_at"])
+	s.True(gatewayprotocol.OpenAIQuotaWindowReset(got.Extra, "7d", time.Now()))
+}
+
+func (s *AccountRepoSuite) TestInspectionPausePreservesConcurrentManualPause() {
+	manual := s.newProbeOAuthAccount("inspection-manual")
+	health := s.newProbeOAuthAccount("inspection-health")
+	off := false
+	_, err := s.repo.BulkUpdate(s.ctx, []int64{manual.ID}, domain.AccountBulkUpdate{Schedulable: &off, ManualPause: true})
+	s.Require().NoError(err)
+	n, err := s.repo.BulkUpdate(s.ctx, []int64{manual.ID, health.ID}, domain.AccountBulkUpdate{Schedulable: &off, InspectionPause: true})
+	s.Require().NoError(err)
+	s.EqualValues(1, n)
+	got, err := s.repo.GetByID(s.ctx, manual.ID)
+	s.Require().NoError(err)
+	s.True(got.ManuallyPaused())
+	got, err = s.repo.GetByID(s.ctx, health.ID)
+	s.Require().NoError(err)
+	s.False(got.Schedulable)
+	s.Equal(domain.AccountAutoEnableSourceInspection, got.Extra[domain.AccountAutoEnableSourceExtraKey])
+	s.NotEmpty(got.SchedulingDisabledReason())
+}
+
 func (s *AccountRepoSuite) TestCodexUsageShadowWaitsForOwnerReauthorization() {
 	client := testEntClient(s.T())
 	parent := mustCreateAccount(s.T(), client, &domain.Account{

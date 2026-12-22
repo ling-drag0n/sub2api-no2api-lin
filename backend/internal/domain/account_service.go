@@ -16,6 +16,7 @@ type AccountBulkUpdate struct {
 	Status                 *string
 	Schedulable            *bool
 	ManualPause            bool // 仅管理端明确关闭调度时设置，健康巡检等系统操作不设置。
+	InspectionPause        bool // 只接管仍处于 active 且可调度的账号。
 	Credentials            map[string]any
 	CredentialKeysToDelete []string
 	Extra                  map[string]any

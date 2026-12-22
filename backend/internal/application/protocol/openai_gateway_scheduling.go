@@ -44,10 +44,19 @@ func ResolveAccountExtraNumber(extra map[string]any, keys ...string) (float64, b
 	return 0, false
 }
 
-// openAIQuotaWindowReset reports whether the Codex usage window's reset time has
-// already passed relative to now. It prefers the absolute codex_<window>_reset_at
-// timestamp and falls back to codex_<window>_reset_after_seconds anchored at
-// codex_usage_updated_at, mirroring AccountUsageService's window-progress logic.
+// 单窗响应不能延长另一窗的寿命。只有旧数据共用整包时间。
+func OpenAICodexWindowObservedAt(extra map[string]any, window string) (time.Time, bool) {
+	raw, ok := extra["codex_"+window+"_observed_at"].(string)
+	if !ok && extra["codex_5h_observed_at"] == nil && extra["codex_7d_observed_at"] == nil {
+		raw, _ = extra["codex_usage_updated_at"].(string)
+	}
+	if raw == "" {
+		return time.Time{}, false
+	}
+	at, err := ParseTime(raw)
+	return at, err == nil && !at.IsZero()
+}
+
 func OpenAIQuotaWindowReset(extra map[string]any, window string, now time.Time) bool {
 	resetAt, ok := OpenAICodexWindowResetAt(extra, window)
 	return ok && !now.Before(resetAt)
@@ -68,8 +77,8 @@ func OpenAICodexWindowResetAt(extra map[string]any, window string) (time.Time, b
 	if resetAfter <= 0 {
 		return time.Time{}, false
 	}
-	updatedAt, err := ParseTime(fmt.Sprint(extra["codex_usage_updated_at"]))
-	if err != nil {
+	updatedAt, ok := OpenAICodexWindowObservedAt(extra, window)
+	if !ok {
 		return time.Time{}, false
 	}
 	return updatedAt.Add(time.Duration(resetAfter) * time.Second), true

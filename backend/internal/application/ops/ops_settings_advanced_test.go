@@ -284,6 +284,22 @@ func TestUpdateOpsAdvancedSettings_LegacyClientPreservesStoredUserRequestLogRete
 	}
 }
 
+func TestQuotaPauseUsesInspectionOnlyWhenEnforced(t *testing.T) {
+	repo := testutil.NewRuntimeSettingRepoStub()
+	svc := appsettings.NewSettingService(repo, &config.Config{})
+	for raw, want := range map[string]bool{
+		`{"enabled":true}`:                                   true,
+		`{"enabled":true,"auto_disable":false}`:              false,
+		`{"enabled":true,"oauth_quota_check_enabled":false}`: false,
+		`{"enabled":false}`:                                  false,
+	} {
+		repo.Values[domain.SettingKeyAccountInspectionSettings] = raw
+		if got := svc.WarmOpenAIQuotaAutoPauseSettings(context.Background()); got.PauseExhaustedOAuth != want {
+			t.Errorf("inspection %s: got %+v, want quota pause %t", raw, got, want)
+		}
+	}
+}
+
 func TestGetOpenAIQuotaAutoPauseSettings_ReadsDefaultsFromOpsAdvancedSettings(t *testing.T) {
 	repo := testutil.NewRuntimeSettingRepoStub()
 	repo.Values[domain.SettingKeyOpsAdvancedSettings] = `{"openai_account_quota_auto_pause":{"default_threshold_5h":0.95,"default_threshold_7d":0.9}}`

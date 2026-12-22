@@ -170,6 +170,15 @@ func ResolveOpenAIQuotaAutoPauseThresholds(ctx context.Context, account *domain.
 	if threshold7d <= 0 {
 		threshold7d = gatewayprotocol.Clamp01(settings.DefaultThreshold7d)
 	}
+	// 巡检满额策略只补缺省阈值，不覆盖已有阈值、显式豁免或无截止时间的观测。
+	if settings.PauseExhaustedOAuth && account.IsOpenAIOAuth() {
+		if _, ok := gatewayprotocol.OpenAICodexWindowResetAt(account.Extra, "5h"); threshold5h == 0 && ok {
+			threshold5h = 1
+		}
+		if _, ok := gatewayprotocol.OpenAICodexWindowResetAt(account.Extra, "7d"); threshold7d == 0 && ok {
+			threshold7d = 1
+		}
+	}
 	return threshold5h, threshold7d
 }
 
@@ -190,37 +199,12 @@ func ResolveOpenAIQuotaUtilization(extra map[string]any, window string, now time
 	}
 	// 快照过于陈旧且没有明确的未来重置时间时，不再据此暂停。放行后下一次响应头
 	// 会刷新快照实现自愈，避免账号在错误/过期的 used% 上被永久跳过（issue #2994）。
-	if openAICodexSnapshotStaleForPause(extra, now) && !openAIQuotaWindowResetPending(extra, window, now) {
-		return 0, false
+	if observed, ok := gatewayprotocol.OpenAICodexWindowObservedAt(extra, window); ok && now.Sub(observed) >= appsettings.OpenAICodexAutoPauseStaleAfter {
+		if _, hasReset := gatewayprotocol.OpenAICodexWindowResetAt(extra, window); !hasReset {
+			return 0, false
+		}
 	}
 	return usedPercent / 100, true
-}
-
-func openAIQuotaWindowResetPending(extra map[string]any, window string, now time.Time) bool {
-	resetAt, ok := gatewayprotocol.OpenAICodexWindowResetAt(extra, window)
-	return ok && now.Before(resetAt)
-}
-
-// openAICodexSnapshotStaleForPause reports whether the Codex usage snapshot is stale
-// enough that it should no longer keep an account auto-paused. It anchors on
-// codex_usage_updated_at (always written by buildCodexUsageExtraUpdates). A missing or
-// unparseable timestamp returns false (treated as fresh, so the account stays paused) —
-// this is deliberate: it prevents any snapshot without a write time from silently escaping
-// auto-pause, and a genuinely-exhausted account that is actively served refreshes the
-// timestamp on every response so it never crosses the staleness bound.
-func openAICodexSnapshotStaleForPause(extra map[string]any, now time.Time) bool {
-	if len(extra) == 0 {
-		return false
-	}
-	updatedRaw, ok := extra["codex_usage_updated_at"]
-	if !ok {
-		return false
-	}
-	updatedAt, err := gatewayprotocol.ParseTime(fmt.Sprint(updatedRaw))
-	if err != nil {
-		return false
-	}
-	return now.Sub(updatedAt) >= appsettings.OpenAICodexAutoPauseStaleAfter
 }
 
 func ReadOpenAIQuotaUsedPercent(extra map[string]any, window string) float64 {

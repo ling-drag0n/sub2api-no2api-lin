@@ -921,6 +921,22 @@ func (s *AccountRepoSuite) TestListWithOAuthQuotaFilterSupportsQuotaModes() {
 		Name: "openai-legacy-7d", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
 		Extra: map[string]any{"codex_primary_used_percent": 100.0, "codex_primary_reset_after_seconds": 3600.0, "codex_usage_updated_at": now.Format(time.RFC3339)},
 	})
+	fullBucket := map[string]any{"primary": map[string]any{"used_percent": 100, "window_duration_mins": 300, "resets_at": now.Add(time.Hour).Unix()}}
+	mustCreateAccount(s.T(), client, &service.Account{
+		Name: "openai-recovered", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Extra: map[string]any{
+			"codex_5h_used_percent": 0, "codex_5h_observed_at": now.Format(time.RFC3339),
+			"codex_7d_used_percent": 100, "codex_7d_observed_at": pastReset, "codex_7d_reset_after_seconds": 10,
+			"codex_usage_updated_at": now.Format(time.RFC3339), "codex_primary_used_percent": 100,
+			"codex_rate_limit_snapshot": map[string]any{
+				"fetched_at": now.Add(-time.Minute).Unix(), "rate_limits_by_limit_id": map[string]any{"codex": fullBucket},
+			},
+		},
+	})
+	mustCreateAccount(s.T(), client, &service.Account{
+		Name: "openai-auxiliary-only", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Extra: map[string]any{"codex_rate_limit_snapshot": map[string]any{"rate_limits_by_limit_id": map[string]any{"codex_bengalfox": fullBucket}}},
+	})
 
 	listNames := func(filter string) ([]string, int64) {
 		accounts, page, err := repo.ListWithOAuthQuotaFilter(
@@ -940,7 +956,7 @@ func (s *AccountRepoSuite) TestListWithOAuthQuotaFilterSupportsQuotaModes() {
 		filter string
 		names  []string
 	}{
-		{service.AccountOAuthQuotaFilterHasQuota, []string{"openai-has-quota", "openai-with-reset", "openai-expired-reset-credit", "openai-expired-full", "anthropic-has-quota"}},
+		{service.AccountOAuthQuotaFilterHasQuota, []string{"openai-has-quota", "openai-with-reset", "openai-expired-reset-credit", "openai-expired-full", "anthropic-has-quota", "openai-recovered"}},
 		{service.AccountOAuthQuotaFilterWithReset, []string{"openai-with-reset"}},
 		{service.AccountOAuthQuotaFilter5hExhausted, []string{"openai-5h-full", "openai-both-full", "openai-active-5h", "openai-legacy-5h"}},
 		{service.AccountOAuthQuotaFilter7dExhausted, []string{"openai-7d-full", "openai-both-full", "openai-active-7d", "openai-legacy-7d"}},

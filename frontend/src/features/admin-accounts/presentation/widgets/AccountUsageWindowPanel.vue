@@ -11,6 +11,7 @@
       :color="window.color"
       :window-stats="getLocalStats(window.label)"
       :estimated-total-cost="getEstimatedTotalCost(window)"
+      hide-expired-usage
       show-now-when-idle
       stretch
     />

@@ -32,6 +32,8 @@ type OpsAdvancedSettings struct {
 type OpsOpenAIAccountQuotaAutoPauseSettings struct {
 	DefaultThreshold5h float64 `json:"default_threshold_5h"`
 	DefaultThreshold7d float64 `json:"default_threshold_7d"`
+	// 仅运行时从健康巡检策略派生，不是独立配置。
+	PauseExhaustedOAuth bool `json:"-"`
 }
 
 type OpsDataRetentionSettings struct {

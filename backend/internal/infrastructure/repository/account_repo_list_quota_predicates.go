@@ -2,6 +2,7 @@ package repository
 
 import (
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -14,74 +15,29 @@ import (
 	entsql "entgo.io/ent/dialect/sql"
 )
 
-// oauthQuotaExhaustedPredicate matches persisted OAuth quota observations.
-// OpenAI/Codex stores percentages in the 0..100 range, while Anthropic's
-// passive windows store utilization as a 0..1 ratio. jsonb_path_exists keeps
-// malformed or string-valued custom extra fields from causing a numeric cast
-// error and naturally treats missing observations as unknown (not exhausted).
-func oauthQuotaExhaustedPredicate() dbpredicate.Account {
+// 同一窗只能有一个判断结果。NULL 表示没有观测，过期值是 false 而不是仍然满额。
+func oauthQuotaPredicate(available bool) dbpredicate.Account {
 	return dbpredicate.Account(func(s *entsql.Selector) {
 		extra := s.C(dbaccount.FieldExtra)
-		s.Where(entsql.ExprP(oauthQuotaExhaustedExpression(extra, s.C(dbaccount.FieldSessionWindowEnd))))
-	})
-}
-
-func oauthQuotaExhaustedExpression(extra, sessionWindowEnd string) string {
-	branches := []string{
-		jsonQuotaWindowPredicate(extra, "codex_5h_used_percent", 100, jsonQuotaWindowActivePredicate(extra, "codex_5h_reset_at", "codex_5h_reset_after_seconds")),
-		jsonQuotaWindowPredicate(extra, "codex_7d_used_percent", 100, jsonQuotaWindowActivePredicate(extra, "codex_7d_reset_at", "codex_7d_reset_after_seconds")),
-		jsonQuotaWindowPredicate(extra, "codex_primary_used_percent", 100, jsonQuotaWindowActivePredicate(extra, "codex_primary_reset_at", "codex_primary_reset_after_seconds")),
-		jsonQuotaWindowPredicate(extra, "codex_secondary_used_percent", 100, jsonQuotaWindowActivePredicate(extra, "codex_secondary_reset_at", "codex_secondary_reset_after_seconds")),
-		jsonQuotaWindowPredicate(extra, "session_window_utilization", 1, "("+sessionWindowEnd+" IS NULL OR "+sessionWindowEnd+" > NOW())"),
-		jsonQuotaWindowPredicate(extra, "passive_usage_7d_utilization", 1, jsonFutureUnixPredicate(extra, "passive_usage_7d_reset")),
-		jsonQuotaWindowPredicate(extra, "passive_usage_7d_oi_utilization", 1, jsonFutureUnixPredicate(extra, "passive_usage_7d_oi_reset")),
-		jsonQuotaWindowPredicate(extra, "grok_billing_snapshot.usage_percent", 100, grokBillingWindowActivePredicate(extra)),
-		jsonQuotaWindowPredicate(extra, "grok_billing_snapshot.used_percent", 100, grokBillingWindowActivePredicate(extra)),
-		// The active App Server snapshot stores epoch reset times below dynamic
-		// limit IDs. These branches cover it without treating an expired window
-		// as exhausted.
-		jsonSnapshotWindowExhaustedPredicate(extra, "primary"),
-		jsonSnapshotWindowExhaustedPredicate(extra, "secondary"),
-		jsonSnapshotFlatWindowExhaustedPredicate(extra),
-		jsonLegacySnapshotWindowExhaustedPredicate(extra, "primary_window"),
-		jsonLegacySnapshotWindowExhaustedPredicate(extra, "secondary_window"),
-	}
-	return "(" + strings.Join(branches, " OR ") + ")"
-}
-
-func oauthQuotaKnownExpression(extra string) string {
-	paths := []string{
-		"codex_5h_used_percent",
-		"codex_7d_used_percent",
-		"codex_primary_used_percent",
-		"codex_secondary_used_percent",
-		"session_window_utilization",
-		"passive_usage_7d_utilization",
-		"passive_usage_7d_oi_utilization",
-		"grok_billing_snapshot.usage_percent",
-		"grok_billing_snapshot.used_percent",
-		"codex_rate_limit_snapshot.rate_limits_by_limit_id.*.primary.used_percent",
-		"codex_rate_limit_snapshot.rate_limits_by_limit_id.*.secondary.used_percent",
-		"codex_rate_limit_snapshot.rate_limits_by_limit_id.*.used_percent",
-		"codex_rate_limit_snapshot.rate_limit.primary_window.used_percent",
-		"codex_rate_limit_snapshot.rate_limit.secondary_window.used_percent",
-	}
-	known := make([]string, 0, len(paths))
-	for _, path := range paths {
-		known = append(known, jsonNumericPathExists(extra, path, ">=", 0))
-	}
-	return "(" + strings.Join(known, " OR ") + ")"
-}
-
-func oauthQuotaHasQuotaPredicate() dbpredicate.Account {
-	return dbpredicate.Account(func(s *entsql.Selector) {
-		extra := s.C(dbaccount.FieldExtra)
-		known := oauthQuotaKnownExpression(extra)
-		exhausted := oauthQuotaExhaustedExpression(extra, s.C(dbaccount.FieldSessionWindowEnd))
-		// A row is available only when it has a known supported snapshot and no
-		// currently active window is full. Expired windows are therefore usable
-		// again, while unknown snapshots stay out of this filter.
-		s.Where(entsql.ExprP("(" + known + " AND NOT " + exhausted + ")"))
+		five, week := codexWindowState(s, "5h"), codexWindowState(s, "7d")
+		sessionEnd := s.C(dbaccount.FieldSessionWindowEnd)
+		exhausted := []string{
+			"COALESCE(" + five + ", false)", "COALESCE(" + week + ", false)",
+			jsonQuotaWindowPredicate(extra, "session_window_utilization", 1, "("+sessionEnd+" IS NULL OR "+sessionEnd+" > NOW())"),
+			jsonQuotaWindowPredicate(extra, "passive_usage_7d_utilization", 1, jsonFutureUnixPredicate(extra, "passive_usage_7d_reset")),
+			jsonQuotaWindowPredicate(extra, "passive_usage_7d_oi_utilization", 1, jsonFutureUnixPredicate(extra, "passive_usage_7d_oi_reset")),
+			jsonQuotaWindowPredicate(extra, "grok_billing_snapshot.usage_percent", 100, grokBillingWindowActivePredicate(extra)),
+			jsonQuotaWindowPredicate(extra, "grok_billing_snapshot.used_percent", 100, grokBillingWindowActivePredicate(extra)),
+		}
+		match := "(" + strings.Join(exhausted, " OR ") + ")"
+		if available {
+			known := []string{five + " IS NOT NULL", week + " IS NOT NULL"}
+			for _, key := range []string{"session_window_utilization", "passive_usage_7d_utilization", "passive_usage_7d_oi_utilization", "grok_billing_snapshot.usage_percent", "grok_billing_snapshot.used_percent"} {
+				known = append(known, jsonNumericPathExists(extra, key, ">=", 0))
+			}
+			match = "((" + strings.Join(known, " OR ") + ") AND NOT " + match + ")"
+		}
+		s.Where(entsql.ExprP(match))
 	})
 }
 
@@ -94,46 +50,60 @@ func openAIQuotaWithResetPredicate() dbpredicate.Account {
 
 func openAIQuotaWindowExhaustedPredicate(window string) dbpredicate.Account {
 	return dbpredicate.Account(func(s *entsql.Selector) {
-		extra := s.C(dbaccount.FieldExtra)
-		var branches []string
-		switch window {
-		case "5h":
-			branches = []string{
-				jsonQuotaWindowPredicate(extra, "codex_5h_used_percent", 100, jsonQuotaWindowActivePredicate(extra, "codex_5h_reset_at", "codex_5h_reset_after_seconds")),
-				jsonLegacyCodexWindowExhaustedPredicate(extra, "primary", 240, 360),
-				jsonLegacyCodexWindowExhaustedPredicate(extra, "secondary", 240, 360),
-				jsonLegacyCodexWindowExhaustedWithoutDurationPredicate(extra, "secondary"),
-				jsonSnapshotWindowExhaustedPredicateForDuration(extra, "primary", 240, 360),
-				jsonSnapshotWindowExhaustedPredicateForDuration(extra, "secondary", 240, 360),
-				jsonSnapshotFlatWindowExhaustedPredicateForDuration(extra, 240, 360),
-				jsonLegacySnapshotWindowExhaustedPredicateForDuration(extra, "primary_window", 10800, 21600),
-				jsonLegacySnapshotWindowExhaustedPredicateForDuration(extra, "secondary_window", 10800, 21600),
-			}
-		case "7d":
-			branches = []string{
-				jsonQuotaWindowPredicate(extra, "codex_7d_used_percent", 100, jsonQuotaWindowActivePredicate(extra, "codex_7d_reset_at", "codex_7d_reset_after_seconds")),
-				jsonLegacyCodexWindowExhaustedPredicate(extra, "primary", 10000, 10160),
-				jsonLegacyCodexWindowExhaustedPredicate(extra, "secondary", 10000, 10160),
-				jsonLegacyCodexWindowExhaustedWithoutDurationPredicate(extra, "primary"),
-				jsonSnapshotWindowExhaustedPredicateForDuration(extra, "primary", 10000, 10160),
-				jsonSnapshotWindowExhaustedPredicateForDuration(extra, "secondary", 10000, 10160),
-				jsonSnapshotFlatWindowExhaustedPredicateForDuration(extra, 10000, 10160),
-				jsonLegacySnapshotWindowExhaustedPredicateForDuration(extra, "primary_window", 604000, 605600),
-				jsonLegacySnapshotWindowExhaustedPredicateForDuration(extra, "secondary_window", 604000, 605600),
-			}
-		}
-		if len(branches) > 0 {
-			s.Where(entsql.ExprP("(" + strings.Join(branches, " OR ") + ")"))
-		}
+		s.Where(entsql.ExprP(codexWindowState(s, window)))
 	})
+}
+
+// 新写入的规范字段已经按窗择新。无规范值的历史账号才读取所属桶或原始响应头，
+// 不能把母账号的 Spark、代码审查等辅助额度当作主额度。
+func codexWindowState(s *entsql.Selector, window string) string {
+	extra := s.C(dbaccount.FieldExtra)
+	parent := s.C(dbaccount.FieldParentAccountID)
+	minMinutes, maxMinutes, fallback := 240, 360, "secondary"
+	if window == "7d" {
+		minMinutes, maxMinutes, fallback = 10000, 10160, "primary"
+	}
+	// SQL 的 CASE 短路：常规账号不需要展开完整快照。
+	key := "codex_" + window
+	known := jsonNumericPathExists(extra, key+"_used_percent", ">=", 0)
+	full := jsonQuotaWindowPredicate(extra, key+"_used_percent", 100, jsonQuotaWindowActivePredicate(extra, key+"_reset_at", key+"_reset_after_seconds"))
+	legacy := []string{}
+	for _, alias := range []string{"primary", "secondary"} {
+		prefix := "codex_" + alias
+		duration := jsonPathExists(extra, fmt.Sprintf("$.%s_window_minutes ? (@ >= %d && @ <= %d)", prefix, minMinutes, maxMinutes))
+		if alias == fallback {
+			duration = "(" + duration + " OR NOT " + jsonPathExists(extra, "$."+prefix+"_window_minutes") + ")"
+		}
+		legacy = append(legacy, "WHEN "+duration+" AND "+jsonNumericPathExists(extra, prefix+"_used_percent", ">=", 0)+" THEN "+
+			jsonQuotaWindowPredicate(extra, prefix+"_used_percent", 100, jsonQuotaWindowActivePredicate(extra, prefix+"_reset_at", prefix+"_reset_after_seconds")))
+	}
+	snapshot := codexSnapshotWindowState(extra, parent, minMinutes, maxMinutes)
+	return "(CASE WHEN " + known + " THEN " + full + " ELSE COALESCE(" + snapshot + ", (CASE " + strings.Join(legacy, " ") + " END)) END)"
+}
+
+func codexSnapshotWindowState(extra, parent string, minMinutes, maxMinutes int) string {
+	return fmt.Sprintf(`(WITH source AS (
+		SELECT %[1]s->'codex_rate_limit_snapshot' AS snap,
+		       %[1]s #> '{codex_rate_limit_snapshot,rate_limits_by_limit_id}' AS limits
+	), main AS (
+		SELECT CASE WHEN %[2]s IS NOT NULL THEN COALESCE(
+			jsonb_path_query_first(snap, '$.additional_rate_limits[*] ? (@.metered_feature == "codex_bengalfox").rate_limit'),
+			limits->'codex_bengalfox')
+			WHEN limits ? 'codex' THEN limits->'codex'
+			WHEN limits IS NULL OR limits = '{}'::jsonb OR snap #>> '{rate_limit,limit_id}' = 'codex' THEN snap->'rate_limit'
+		END AS b FROM source
+	), sample AS (
+		SELECT jsonb_path_query_first(jsonb_build_array(b->'primary', b->'secondary', b->'primary_window', b->'secondary_window', b),
+			'$[*] ? (@.used_percent >= 0 && ((@.window_duration_mins >= %[3]d && @.window_duration_mins <= %[4]d)
+			|| (@.limit_window_seconds >= %[5]d && @.limit_window_seconds <= %[6]d)))') AS w FROM main
+	)
+	SELECT w->'used_percent' >= '100'::jsonb AND
+		COALESCE(COALESCE(w->'resets_at', w->'reset_at') > to_jsonb(EXTRACT(EPOCH FROM NOW())), true)
+	FROM sample)`, extra, parent, minMinutes, maxMinutes, minMinutes*60, maxMinutes*60)
 }
 
 func jsonPathExists(extra, path string) string {
 	return "jsonb_path_exists(" + extra + ", '" + path + "')"
-}
-
-func jsonPathExistsWithNow(extra, path string) string {
-	return "jsonb_path_exists(" + extra + ", '" + path + "', jsonb_build_object('now', EXTRACT(EPOCH FROM NOW())))"
 }
 
 func jsonNumericPathExists(extra, path, operator string, threshold float64) string {
@@ -146,19 +116,13 @@ func jsonQuotaWindowPredicate(extra, key string, threshold float64, activePredic
 }
 
 func jsonQuotaWindowActivePredicate(extra, resetAtKey, resetAfterKey string) string {
-	resetAtValue := extra + " #> '{" + resetAtKey + "}'"
-	resetAtText := extra + " #>> '{" + resetAtKey + "}'"
-	if resetAfterKey == "" {
-		return "(CASE WHEN jsonb_typeof(" + resetAtValue + ") = 'string' AND " + resetAtText + " ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' THEN (" + resetAtText + ")::timestamptz > NOW() ELSE TRUE END)"
-	}
-	resetAfterValue := extra + " #> '{" + resetAfterKey + "}'"
-	resetAfterText := extra + " #>> '{" + resetAfterKey + "}'"
-	updatedAtValue := extra + " #> '{codex_usage_updated_at}'"
-	updatedAtText := extra + " #>> '{codex_usage_updated_at}'"
-	return "(CASE " +
-		"WHEN jsonb_typeof(" + resetAtValue + ") = 'string' AND " + resetAtText + " ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' THEN (" + resetAtText + ")::timestamptz > NOW() " +
-		"WHEN jsonb_typeof(" + resetAfterValue + ") = 'number' AND jsonb_typeof(" + updatedAtValue + ") = 'string' AND " + updatedAtText + " ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' THEN (" + updatedAtText + ")::timestamptz + (" + resetAfterText + ")::double precision * INTERVAL '1 second' > NOW() " +
-		"ELSE TRUE END)"
+	prefix := strings.TrimSuffix(resetAtKey, "_reset_at")
+	observed := "COALESCE(" + extra + "->>'" + prefix + "_observed_at', CASE WHEN NOT " + extra +
+		" ?| ARRAY['codex_5h_observed_at','codex_7d_observed_at'] THEN " + extra + "->>'codex_usage_updated_at' END)"
+	reset := codexTimestampSQL(extra + "->>'" + resetAtKey + "'")
+	relative := "CASE WHEN jsonb_typeof(" + extra + "->'" + resetAfterKey + "') = 'number' THEN " +
+		codexTimestampSQL(observed) + " + (" + extra + "->>'" + resetAfterKey + "')::double precision * INTERVAL '1 second' END"
+	return "COALESCE(" + reset + " > NOW(), " + relative + " > NOW(), true)"
 }
 
 func jsonResetCreditAvailablePredicate(extra string) string {
@@ -171,45 +135,6 @@ func jsonResetCreditAvailablePredicate(extra string) string {
 		"CASE WHEN jsonb_typeof(" + credits + ") = 'array' THEN " + credits + " ELSE '[]'::jsonb END" +
 		") AS credit WHERE " + expiresAt + " <> '' AND CASE WHEN " + expiresAt +
 		" ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T' THEN (" + expiresAt + ")::timestamptz > NOW() ELSE TRUE END))"
-}
-
-func jsonLegacyCodexWindowExhaustedPredicate(extra, window string, minMinutes, maxMinutes int) string {
-	return "(" +
-		jsonNumericPathExists(extra, "codex_"+window+"_used_percent", ">=", 100) + " AND " +
-		jsonNumericPathExists(extra, "codex_"+window+"_window_minutes", ">=", float64(minMinutes)) + " AND " +
-		jsonNumericPathExists(extra, "codex_"+window+"_window_minutes", "<=", float64(maxMinutes)) + " AND " +
-		jsonQuotaWindowActivePredicate(extra, "codex_"+window+"_reset_at", "codex_"+window+"_reset_after_seconds") + ")"
-}
-
-func jsonLegacyCodexWindowExhaustedWithoutDurationPredicate(extra, window string) string {
-	return "(" +
-		jsonNumericPathExists(extra, "codex_"+window+"_used_percent", ">=", 100) + " AND NOT " +
-		jsonPathExists(extra, "$.codex_"+window+"_window_minutes") + " AND " +
-		jsonQuotaWindowActivePredicate(extra, "codex_"+window+"_reset_at", "codex_"+window+"_reset_after_seconds") + ")"
-}
-
-func jsonSnapshotWindowExhaustedPredicate(extra, window string) string {
-	return jsonPathExistsWithNow(extra, "$.codex_rate_limit_snapshot.rate_limits_by_limit_id.*."+window+" ? (@.used_percent >= 100 && (!exists(@.resets_at) || @.resets_at > $now))")
-}
-
-func jsonSnapshotFlatWindowExhaustedPredicate(extra string) string {
-	return jsonPathExistsWithNow(extra, "$.codex_rate_limit_snapshot.rate_limits_by_limit_id.* ? (@.used_percent >= 100 && (!exists(@.resets_at) || @.resets_at > $now))")
-}
-
-func jsonSnapshotWindowExhaustedPredicateForDuration(extra, window string, minMinutes, maxMinutes int) string {
-	return jsonPathExistsWithNow(extra, "$.codex_rate_limit_snapshot.rate_limits_by_limit_id.*."+window+" ? (@.used_percent >= 100 && @.window_duration_mins >= "+strconv.Itoa(minMinutes)+" && @.window_duration_mins <= "+strconv.Itoa(maxMinutes)+" && (!exists(@.resets_at) || @.resets_at > $now))")
-}
-
-func jsonSnapshotFlatWindowExhaustedPredicateForDuration(extra string, minMinutes, maxMinutes int) string {
-	return jsonPathExistsWithNow(extra, "$.codex_rate_limit_snapshot.rate_limits_by_limit_id.* ? (@.used_percent >= 100 && @.window_duration_mins >= "+strconv.Itoa(minMinutes)+" && @.window_duration_mins <= "+strconv.Itoa(maxMinutes)+" && (!exists(@.resets_at) || @.resets_at > $now))")
-}
-
-func jsonLegacySnapshotWindowExhaustedPredicate(extra, window string) string {
-	return jsonPathExistsWithNow(extra, "$.codex_rate_limit_snapshot.rate_limit."+window+" ? (@.used_percent >= 100 && (!exists(@.reset_at) || @.reset_at > $now))")
-}
-
-func jsonLegacySnapshotWindowExhaustedPredicateForDuration(extra, window string, minSeconds, maxSeconds int) string {
-	return jsonPathExistsWithNow(extra, "$.codex_rate_limit_snapshot.rate_limit."+window+" ? (@.used_percent >= 100 && @.limit_window_seconds >= "+strconv.Itoa(minSeconds)+" && @.limit_window_seconds <= "+strconv.Itoa(maxSeconds)+" && (!exists(@.reset_at) || @.reset_at > $now))")
 }
 
 func grokBillingWindowActivePredicate(extra string) string {
@@ -246,12 +171,12 @@ func applyOAuthQuotaFilter(q *dbent.AccountQuery, filter string) (*dbent.Account
 		// explicit non-OAuth type in the UI correctly yields an empty result.
 		return q.Where(
 			dbaccount.TypeEQ(domain.AccountTypeOAuth),
-			oauthQuotaExhaustedPredicate(),
+			oauthQuotaPredicate(false),
 		), nil
 	case appaccounts.AccountOAuthQuotaFilterHasQuota:
 		return q.Where(
 			dbaccount.TypeEQ(domain.AccountTypeOAuth),
-			oauthQuotaHasQuotaPredicate(),
+			oauthQuotaPredicate(true),
 		), nil
 	case appaccounts.AccountOAuthQuotaFilterWithReset:
 		return q.Where(

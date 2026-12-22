@@ -359,26 +359,19 @@ describe('AccountUsageCell', () => {
             codex_7d_reset_at: '2026-03-13T12:00:00Z'
           }
         })
-      },
-      global: {
-        stubs: {
-          UsageProgressBar: {
-            props: ['label', 'utilization', 'resetsAt', 'windowStats', 'color'],
-            template: '<div class="usage-bar" :data-testid="`usage-bar-${label}`">{{ label }}|{{ utilization }}|{{ windowStats?.tokens }}|{{ windowStats?.requests }}|{{ windowStats?.cost }}</div>'
-          },
-          AccountQuotaInfo: true
-        }
       }
     })
 
     await flushPromises()
 
     expect(getUsage).toHaveBeenCalledWith(2000, 'passive')
-    expect(wrapper.findAll('.usage-bar')).toHaveLength(2)
-    expect(wrapper.text()).toContain('5h|0')
-    expect(wrapper.text()).toContain('7d|0')
-    expectLocalWindow(wrapper, '5h', 3, '300', '$0.03')
-    expectLocalWindow(wrapper, '7d', 3, '300', '$0.03')
+    for (const label of ['5h', '7d']) {
+      const row = wrapper.get(`[data-testid="openai-rate-limit-codex-${label}"]`).text()
+      expect(row).toContain(`${label}—usage.resetPending`)
+      expect(row).toContain('3 req')
+      expect(row).toContain('300')
+      expect(row).toContain('A $0.03')
+    }
     expect(wrapper.find('[data-test="estimated-total-cost"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('admin.accounts.usageWindow.passiveSampled')
   })

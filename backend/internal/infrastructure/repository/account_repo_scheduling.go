@@ -807,6 +807,11 @@ func (r *accountRepository) SetSchedulableWithReasonAndAutoEnable(
 				updated_at = NOW()
 			WHERE a.id = $8
 				AND a.deleted_at IS NULL
+				-- 请求返回时账号可能已被人工或其他策略停调。熔断只可首次停调或续写自己的暂停。
+				AND ($6 <> '`+domain.AccountAutoEnableSourceOpenAIOAuthFailure+`' OR (
+					a.platform = 'openai' AND a.type = 'oauth' AND a.status = 'active'
+					AND (a.schedulable OR a.extra ->> $4 = $6)
+				))
 			RETURNING a.id
 		), guard_revoked AS (
 			UPDATE external_authorization_registrations AS guard
@@ -837,6 +842,9 @@ func (r *accountRepository) SetSchedulableWithReasonAndAutoEnable(
 		return err
 	}
 	if affected == 0 {
+		if autoEnableSource == domain.AccountAutoEnableSourceOpenAIOAuthFailure {
+			return domain.ErrAccountPauseSuperseded
+		}
 		return domain.ErrAccountNotFound
 	}
 	r.syncSchedulerAccountSnapshotDetached(ctx, id)

@@ -124,6 +124,42 @@ describe('accountMatchesFilters', () => {
 
   it('stops treating an expired quota snapshot as exhausted', () => {
     expect(accountMatchesFilters(account, { oauth_quota: 'exhausted' }, Date.parse('2026-08-29T00:00:00Z'))).toBe(false)
+    expect(accountMatchesFilters(account, { oauth_quota: 'has_quota' }, Date.parse('2026-08-29T00:00:00Z'))).toBe(true)
+  })
+
+  it('按窗口采用最新的观测，旧桶、旧别名及额外桶不能把已恢复的账号再次选为耗尽', () => {
+    const row = { ...account, extra: {
+      codex_5h_used_percent: 0, codex_5h_observed_at: new Date(now).toISOString(),
+      codex_secondary_used_percent: 100, codex_7d_used_percent: 100,
+      codex_7d_observed_at: new Date(now - 2000).toISOString(),
+      codex_rate_limit_snapshot: {
+        fetched_at: now / 1000 - 1, rate_limits_by_limit_id: {
+          codex: {
+            primary: { used_percent: 100, window_duration_mins: 300 },
+            secondary: { used_percent: 28, window_duration_mins: 10080 },
+          },
+          codex_bengalfox: { primary: { used_percent: 100, window_duration_mins: 300 } },
+        },
+      },
+    } }
+    expect(accountMatchesFilters(row, { oauth_quota: 'has_quota' }, now)).toBe(true)
+    for (const oauth_quota of ['5h_exhausted', '7d_exhausted', 'exhausted']) {
+      expect(accountMatchesFilters(row, { oauth_quota }, now)).toBe(false)
+    }
+    const shadow = { ...account, parent_account_id: 1, extra: { codex_rate_limit_snapshot: row.extra.codex_rate_limit_snapshot } }
+    expect(accountMatchesFilters(shadow, { oauth_quota: '5h_exhausted' }, now)).toBe(true)
+    expect(accountMatchesFilters(shadow, { oauth_quota: '7d_exhausted' }, now)).toBe(false)
+  })
+
+  it('只收到辅助桶不意味着主账号有额度或已耗尽', () => {
+    const row = { ...account, extra: { codex_rate_limit_snapshot: {
+      fetched_at: 1,
+      rate_limits_by_limit_id: { other: { primary: { used_percent: 100, window_duration_mins: 300 } } },
+      rate_limit: { limit_id: 'other', primary_window: { used_percent: 100, limit_window_seconds: 18000 } },
+    } } }
+    for (const oauth_quota of ['has_quota', '5h_exhausted', 'exhausted']) {
+      expect(accountMatchesFilters(row, { oauth_quota }, now)).toBe(false)
+    }
   })
 
   it('matches OpenAI quota modes against the corresponding window', () => {

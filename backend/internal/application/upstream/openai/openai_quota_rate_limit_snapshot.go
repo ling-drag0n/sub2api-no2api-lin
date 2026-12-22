@@ -24,6 +24,7 @@ func CodexUsageExtraKeys() []string {
 	return []string{
 		openAIQuotaRateLimitSnapshotKey, openAIQuotaResetCreditsKey, OpenAIQuotaCreditsSnapshotKey,
 		"codex_usage_updated_at", "codex_primary_over_secondary_percent",
+		"codex_5h_observed_at", "codex_7d_observed_at",
 		"codex_primary_used_percent", "codex_primary_reset_after_seconds", "codex_primary_window_minutes",
 		"codex_secondary_used_percent", "codex_secondary_reset_after_seconds", "codex_secondary_window_minutes",
 		"codex_5h_used_percent", "codex_5h_reset_after_seconds", "codex_5h_window_minutes", "codex_5h_reset_at",

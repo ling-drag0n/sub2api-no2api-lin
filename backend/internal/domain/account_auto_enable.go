@@ -1,6 +1,10 @@
 // Package protocol provides business logic and domain services for the application.
 package domain
 
+import "errors"
+
+var ErrAccountPauseSuperseded = errors.New("account no longer eligible for automatic pause")
+
 const (
 	// AccountAutoEnableSourceExtraKey marks a persistent scheduling pause that
 	// may be reversed by a narrowly scoped automatic recovery policy.
@@ -12,6 +16,7 @@ const (
 	// 旧版无来源的停调也可能来自余额或健康巡检，不能按人工操作处理。
 	AccountAutoEnableSourceManual       = "manual"
 	AccountAutoEnableSourceQualityProbe = "account_quality"
+	AccountAutoEnableSourceInspection   = "account_inspection"
 	AccountQualityAnswerStreakExtraKey  = "account_quality_answer_streak"
 	AccountQualityLastCheckedExtraKey   = "account_quality_last_checked_at"
 	AccountQualityHistoryExtraKey       = "account_quality_history"

@@ -484,7 +484,59 @@ func (s *AccountInspectionService) execute(ctx context.Context, trigger string) 
 	} else if previousState != nil {
 		state.InspectionLastRunAt = previousState.InspectionLastRunAt
 	}
-	quotaDistribution := summarizeAccountInspectionQuotaDistribution(results)
+	flaggedIDs := make([]int64, 0)
+	for i := range results {
+		result := &results[i]
+		if !runHealth || !settings.AutoDisable || !result.Schedulable || result.Status != "flagged" {
+			continue
+		}
+		// 额度耗尽由实时调度策略按窗判断；只有独立的健康问题才关闭开关。
+		if result.Platform == domain.PlatformOpenAI && result.Type == domain.AccountTypeOAuth &&
+			len(result.Reasons) == 1 && strings.HasPrefix(result.Reasons[0], "oauth_quota_exhausted:") {
+			continue
+		}
+		flaggedIDs = append(flaggedIDs, result.AccountID)
+	}
+	if len(flaggedIDs) > 0 {
+		falseValue := false
+		if _, err := s.accountRepo.BulkUpdate(ctx, flaggedIDs, domain.AccountBulkUpdate{Schedulable: &falseValue, InspectionPause: true}); err != nil {
+			return s.failState(ctx, state, err)
+		}
+		updated, getErr := s.accountRepo.GetByIDs(ctx, flaggedIDs)
+		if getErr != nil {
+			return s.failState(ctx, state, getErr)
+		}
+		updatedByID := make(map[int64]*domain.Account, len(flaggedIDs))
+		for _, id := range flaggedIDs {
+			updatedByID[id] = nil
+		}
+		for _, account := range updated {
+			if account != nil {
+				updatedByID[account.ID] = account
+			}
+		}
+		for i := range results {
+			result := &results[i]
+			account, found := updatedByID[result.AccountID]
+			if !found {
+				continue
+			}
+			switch {
+			case account == nil || account.Schedulable:
+				result.Action = appsettings.AccountInspectionActionError
+				result.Reasons = append(result.Reasons, "disable_update_not_confirmed")
+				continue
+			case account.Extra[domain.AccountAutoEnableSourceExtraKey] != domain.AccountAutoEnableSourceInspection:
+				result.Action = appsettings.AccountInspectionActionAlreadyDisabled
+			default:
+				result.Action = appsettings.AccountInspectionActionDisabled
+			}
+			result.Schedulable = false
+		}
+	}
+	// 存储上限只约束结果展示，不能截掉待处理账号和汇总计数。
+	state.Summary = summarizeInspectionResults(results)
+	state.Summary.QuotaUsageDistribution = summarizeAccountInspectionQuotaDistribution(results)
 	sort.SliceStable(results, func(i, j int) bool {
 		leftFlagged, rightFlagged := len(results[i].Reasons) > 0, len(results[j].Reasons) > 0
 		if leftFlagged != rightFlagged {
@@ -496,54 +548,7 @@ func (s *AccountInspectionService) execute(ctx context.Context, trigger string) 
 		results = results[:appsettings.AccountInspectionMaxStoredResults]
 		state.ResultsTruncated = true
 	}
-	flaggedIDs := make([]int64, 0)
-	for i := range results {
-		if runHealth && len(results[i].Reasons) > 0 && settings.AutoDisable && results[i].Schedulable {
-			flaggedIDs = append(flaggedIDs, results[i].AccountID)
-		}
-	}
-	if len(flaggedIDs) > 0 {
-		falseValue := false
-		if _, err := s.accountRepo.BulkUpdate(ctx, flaggedIDs, domain.AccountBulkUpdate{Schedulable: &falseValue}); err != nil {
-			return s.failState(ctx, state, err)
-		}
-		updated, getErr := s.accountRepo.GetByIDs(ctx, flaggedIDs)
-		if getErr != nil {
-			return s.failState(ctx, state, getErr)
-		}
-		updatedByID := make(map[int64]domain.Account, len(updated))
-		for _, account := range updated {
-			if account != nil {
-				updatedByID[account.ID] = *account
-			}
-		}
-		selectedByID := make(map[int64]struct{}, len(flaggedIDs))
-		for _, id := range flaggedIDs {
-			selectedByID[id] = struct{}{}
-		}
-		for i := range results {
-			if _, selected := selectedByID[results[i].AccountID]; !selected {
-				continue
-			}
-			updatedAccount, found := updatedByID[results[i].AccountID]
-			if !found || !updatedAccount.Schedulable {
-				if !found {
-					results[i].Action = appsettings.AccountInspectionActionError
-					results[i].Reasons = append(results[i].Reasons, "disable_update_not_confirmed")
-					continue
-				}
-				results[i].Action = appsettings.AccountInspectionActionDisabled
-				results[i].Schedulable = false
-			} else {
-				results[i].Action = appsettings.AccountInspectionActionError
-				results[i].Reasons = append(results[i].Reasons, "disable_update_not_confirmed")
-			}
-		}
-	}
 	state.Results = results
-	state.Summary = summarizeInspectionResults(results)
-	state.Summary.Inspected = len(eligible)
-	state.Summary.QuotaUsageDistribution = quotaDistribution
 	completed := time.Now().UTC()
 	state.Status = appsettings.AccountInspectionStatusSucceeded
 	state.CompletedAt = &completed
@@ -848,22 +853,13 @@ func accountInspectionOAuthQuotaWindows(account *domain.Account, now time.Time) 
 		return nil
 	}
 	extra := account.Extra
-	windows := make([]accountInspectionQuotaWindow, 0, 8)
-	percentWindows := []struct{ usage, reset, name string }{
-		{"codex_5h_used_percent", "codex_5h_reset_at", "5h"},
-		{"codex_7d_used_percent", "codex_7d_reset_at", "7d"},
-		{"codex_primary_used_percent", "codex_primary_reset_at", "primary"},
-		{"codex_secondary_used_percent", "codex_secondary_reset_at", "secondary"},
+	windows := make([]accountInspectionQuotaWindow, 0, 6)
+	five, week := gatewayprotocol.OpenAICanonicalQuotaWindows(extra)
+	if five.Active(now) {
+		windows = append(windows, accountInspectionQuotaWindow{dimension: "5h", percent: max(0, five.UsedPercent)})
 	}
-	for _, window := range percentWindows {
-		usage, ok := gatewayprotocol.ResolveAccountExtraNumber(extra, window.usage)
-		if !ok || !inspectionResetActive(extra[window.reset], false, now) {
-			continue
-		}
-		if usage < 0 {
-			usage = 0
-		}
-		windows = append(windows, accountInspectionQuotaWindow{dimension: window.name, percent: usage})
+	if week.Active(now) {
+		windows = append(windows, accountInspectionQuotaWindow{dimension: "7d", percent: max(0, week.UsedPercent)})
 	}
 	ratioWindows := []struct {
 		usage, reset, name string

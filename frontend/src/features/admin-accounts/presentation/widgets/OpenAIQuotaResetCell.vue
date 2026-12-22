@@ -159,6 +159,7 @@
             :utilization="window.usedPercent"
             :resets-at="window.resetsAt"
             :color="window.color"
+            hide-expired-usage
             show-now-when-idle
             stretch
           />
@@ -269,7 +270,6 @@ import {
   resetOpenAIQuota
 } from '@/features/admin-accounts/data/datasources/adminAccountsDatasource'
 import type {
-  OpenAIAppServerRateLimitBucket,
   OpenAIQuotaRefreshResult,
   OpenAIQuotaUsage,
   OpenAIQuotaResetResult
@@ -281,7 +281,7 @@ import UsageProgressBar from './UsageProgressBar.vue'
 import OpenAICreditsBadge from './OpenAICreditsBadge.vue'
 import { useAutoResetCreditSwitch } from '../composables/useAutoResetCreditSwitch'
 import { selectMainRateLimitWindows } from './usageWindowDisplay'
-import type { RateLimitColor, RateLimitDisplayWindow } from './usageWindowDisplay'
+import { formatWindowDuration, readPersistedQuotaSnapshot, resolveCodexWindows, selectQuotaWindows } from '../codexWindowObservation'
 
 const props = defineProps<{
   account: Account
@@ -320,7 +320,6 @@ const autoNeedsAttention = computed(() => {
 // Visible only for OpenAI OAuth accounts.
 const visible = computed(() => props.account.platform === 'openai' && props.account.type === 'oauth')
 const isShadow = computed(() => props.account.parent_account_id != null)
-const sparkID = 'codex_bengalfox'
 
 const loading = ref(false)
 const resetting = ref(false)
@@ -349,19 +348,6 @@ const liveLabel = computed(() => {
   }
 })
 
-// 与后端 BuildCodexSparkWindowExtraUpdates 一致：显式计量项优先，绝不借用母账号的主桶。
-function selectQuotaWindows(quota: OpenAIQuotaUsage): OpenAIQuotaUsage {
-  if (!isShadow.value) return quota
-  const limit = quota.additional_rate_limits?.find(item => item.metered_feature === sparkID)?.rate_limit
-  const bucket = (quota.rate_limits_by_limit_id ?? quota.rateLimitsByLimitId)?.[sparkID]
-  return {
-    ...quota,
-    rate_limit: limit, rateLimit: undefined,
-    rate_limits_by_limit_id: !limit && bucket != null ? { [sparkID]: bucket } : undefined,
-    rateLimitsByLimitId: undefined,
-  }
-}
-
 // 额度采样只有秒精度。同秒内按推送顺序更新；手查只能替换发起时看到的快照。
 function applyQuota(
   quota: OpenAIQuotaUsage,
@@ -370,7 +356,8 @@ function applyQuota(
 ) {
   const current = data.value
   const preferEqual = origin === 'live' || current === atStart
-  let next: OpenAIQuotaUsage = { ...selectQuotaWindows(quota), source: 'active' }
+  const selected = origin === 'list' ? quota : selectQuotaWindows(quota, isShadow.value)
+  let next: OpenAIQuotaUsage = { ...selected, source: 'active' }
   if (current?.source === 'active' && (quota.fetched_at < current.fetched_at ||
     (quota.fetched_at === current.fetched_at && !preferEqual))) {
     // 同秒列表可能只更新了独立的卡片快照；用卡成功也必须废弃消费前的卡数。
@@ -388,18 +375,6 @@ function applyQuota(
   error.value = null
   quotaRefreshFailed.value = false
   emit('quota-updated', next)
-}
-
-const quotaNumber = (value: unknown): number | null => {
-  if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return null
-  const parsed = typeof value === 'number' ? value : Number(value)
-  return Number.isFinite(parsed) ? parsed : null
-}
-
-const quotaResetUnixSeconds = (value: unknown): number | undefined => {
-  if (typeof value !== 'string' || value.trim() === '') return undefined
-  const milliseconds = Date.parse(value)
-  return Number.isNaN(milliseconds) ? undefined : Math.floor(milliseconds / 1000)
 }
 
 const readCachedResetCredits = (account: Account): OpenAIQuotaUsage | null => {
@@ -437,75 +412,6 @@ const readCachedResetCredits = (account: Account): OpenAIQuotaUsage | null => {
   }
 }
 
-const readPersistedQuotaSnapshot = (account: Account): OpenAIQuotaUsage | null => {
-  const raw = account.extra?.codex_rate_limit_snapshot
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
-
-  const snapshot = raw as Record<string, unknown>
-  const rateLimits = snapshot.rate_limits_by_limit_id ?? snapshot.rateLimitsByLimitId
-  const rateLimit = snapshot.rate_limit ?? snapshot.rateLimit
-  const hasBuckets = rateLimits && typeof rateLimits === 'object' && !Array.isArray(rateLimits) && Object.keys(rateLimits).length > 0
-  const hasLegacyBucket = rateLimit && typeof rateLimit === 'object' && !Array.isArray(rateLimit)
-  const additional = Array.isArray(snapshot.additional_rate_limits) ? snapshot.additional_rate_limits : undefined
-  if (!hasBuckets && !hasLegacyBucket && !additional?.length) return null
-
-  const fetchedAt = Number(snapshot.fetched_at ?? snapshot.fetchedAt ?? 0)
-  const quota: OpenAIQuotaUsage = {
-    // 持久化的是额度桶，不是积分查询结果。积分使用独立的 codex_credits_snapshot。
-    fetched_at: Number.isFinite(fetchedAt) ? fetchedAt : 0,
-    additional_rate_limits: additional,
-    rate_limits_by_limit_id: hasBuckets
-      ? rateLimits as OpenAIQuotaUsage['rate_limits_by_limit_id']
-      : undefined,
-    rate_limit: hasLegacyBucket ? rateLimit as OpenAIQuotaUsage['rate_limit'] : undefined
-  }
-  // 旧影子快照可能只有母账号额度。这时退回影子行自己的规范化字段。
-  if (isShadow.value) {
-    const { rate_limit, rate_limits_by_limit_id } = selectQuotaWindows(quota)
-    if (!rate_limit && !rate_limits_by_limit_id) return null
-  }
-  return quota
-}
-
-const readPassiveQuotaSnapshot = (account: Account): OpenAIQuotaUsage | null => {
-  const extra = account.extra
-  if (!extra) return null
-
-  const fiveHourUsed = quotaNumber(extra.codex_5h_used_percent)
-  const sevenDayUsed = quotaNumber(extra.codex_7d_used_percent)
-  if (fiveHourUsed == null && sevenDayUsed == null) return null
-
-  const fiveHourMinutes = quotaNumber(extra.codex_5h_window_minutes) ?? 300
-  const sevenDayMinutes = quotaNumber(extra.codex_7d_window_minutes) ?? 10080
-  const fiveHourReset = quotaResetUnixSeconds(extra.codex_5h_reset_at)
-  const sevenDayReset = quotaResetUnixSeconds(extra.codex_7d_reset_at)
-  const nowSeconds = Math.floor(Date.now() / 1000)
-  const primary = sevenDayUsed == null ? undefined : {
-    used_percent: sevenDayReset != null && sevenDayReset <= nowSeconds ? 0 : sevenDayUsed,
-    window_duration_mins: sevenDayMinutes,
-    resets_at: sevenDayReset
-  }
-  const secondary = fiveHourUsed == null ? undefined : {
-    used_percent: fiveHourReset != null && fiveHourReset <= nowSeconds ? 0 : fiveHourUsed,
-    window_duration_mins: fiveHourMinutes,
-    resets_at: fiveHourReset
-  }
-  return {
-    source: 'passive',
-    fetched_at: typeof extra.codex_usage_updated_at === 'string'
-      ? quotaResetUnixSeconds(extra.codex_usage_updated_at) ?? 0
-      : 0,
-    rate_limits_by_limit_id: {
-      codex: {
-        limit_id: 'codex',
-        limit_name: 'codex',
-        primary,
-        secondary
-      }
-    }
-  }
-}
-
 const syncAccountQuota = (creditsChanged = true) => {
   const snapshot = readPersistedQuotaSnapshot(props.account)
   const credits = creditsChanged || data.value?.source !== 'active' ? readCachedResetCredits(props.account) : null
@@ -514,21 +420,12 @@ const syncAccountQuota = (creditsChanged = true) => {
     applyQuota(snapshot, 'list')
     return
   }
-  if (data.value?.source !== 'active') data.value = readPassiveQuotaSnapshot(props.account)
-  if (credits) data.value = data.value ? { ...data.value, rate_limit_reset_credits: credits.rate_limit_reset_credits } : credits
+  if (data.value?.source !== 'active') data.value = credits
+  else if (credits) data.value = { ...data.value, rate_limit_reset_credits: credits.rate_limit_reset_credits }
 }
 
 syncAccountQuota()
 
-const quotaSource = computed(() => data.value?.source === 'passive'
-  ? t('admin.accounts.usageWindow.passiveSampled')
-  : t('admin.accounts.openaiQuotaReset.upstream'))
-const quotaObservedAt = computed(() => {
-  const seconds = data.value?.fetched_at
-  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds <= 0) return null
-  const observedAt = new Date(seconds * 1000)
-  return Number.isNaN(observedAt.getTime()) ? null : observedAt.toISOString()
-})
 // 只有卡片快照本身能证明数量；额度条、积分和本地统计都不等于 0 张卡。
 const resetCreditExpirations = computed(() => {
   const entries = data.value?.rate_limit_reset_credits?.credits ?? []
@@ -555,198 +452,20 @@ const expiringSoon = computed(() => {
 })
 const canReset = computed(() => (availableResetCount.value ?? 0) > 0 && !isShadow.value)
 
-const unixSecondsToISO = (value: unknown): string | null => {
-  const number = quotaNumber(value)
-  if (number == null || number <= 0) return null
-  // App Server documents Unix seconds; accepting milliseconds costs nothing
-  // and makes the display tolerant of a few proxy implementations.
-  const milliseconds = number > 1e12 ? number : number * 1000
-  const date = new Date(milliseconds)
-  return Number.isNaN(date.getTime()) ? null : date.toISOString()
-}
-
-const formatWindowDuration = (minutes: number): string => {
-  if (minutes >= 10080 && minutes % 10080 === 0) return `${minutes / 1440}d`
-  if (minutes >= 1440 && minutes % 1440 === 0) return `${minutes / 1440}d`
-  if (minutes >= 60 && minutes % 60 === 0) return `${minutes / 60}h`
-  return `${minutes}m`
-}
-
-const formatRateLimitWindowLabel = (
-  limitID: string,
-  limitName: string,
-  windowDurationMins: number
-): string => {
-  // The documented `codex` bucket is the normal 5h/7d account window.
-  // Map this known field directly to the human window label instead of
-  // rendering the redundant "codex 7d" form.
-  const normalizedID = limitID.trim().toLowerCase()
-  const normalizedName = limitName.trim().toLowerCase()
-  if (isShadow.value || normalizedID === 'codex' || normalizedName === 'codex') {
-    return formatWindowDuration(windowDurationMins)
-  }
-  return `${limitName} ${formatWindowDuration(windowDurationMins)}`
-}
-
 const formatServerCount = (value: number): string => formatCompactNumber(value)
-
-const formatRawValue = (value: unknown): string => {
-  if (typeof value === 'string') return value
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
-  if (value == null) return 'null'
-  try {
-    return JSON.stringify(value)
-  } catch {
-    return String(value)
-  }
-}
-
-const formatRawBucketDetails = (key: string, bucket: OpenAIAppServerRateLimitBucket): string => {
-  if (bucket.raw_value !== undefined) return formatRawValue(bucket.raw_value)
-  const fields = bucket.raw_fields ?? Object.fromEntries(
-    Object.entries(bucket).filter(([field]) => !field.startsWith('raw_'))
-  )
-  if (fields && Object.keys(fields).length > 0) {
-    return Object.entries(fields)
-      .map(([field, value]) => `${field}: ${formatRawValue(value)}`)
-      .join(', ')
-  }
-  return `${key}: unparsed bucket`
-}
 
 const serverTokenUsage = computed(() => data.value?.server_token_usage ?? null)
 
-const rateLimitWindows = computed<RateLimitDisplayWindow[]>(() => {
-  const buckets = data.value?.rate_limits_by_limit_id ?? data.value?.rateLimitsByLimitId
-
-  const colors: RateLimitColor[] = ['indigo', 'emerald', 'purple', 'amber']
-  const entries = buckets && typeof buckets === 'object' && !Array.isArray(buckets)
-    ? Object.entries(buckets)
-      .filter(([, bucket]) => bucket != null)
-      .sort(([left], [right]) => left.localeCompare(right))
-    : []
-
-  const windows: RateLimitDisplayWindow[] = []
-  entries.forEach(([key, rawBucket], bucketIndex) => {
-    const windowsBeforeBucket = windows.length
-    const bucket = rawBucket && typeof rawBucket === 'object'
-      ? rawBucket as OpenAIAppServerRateLimitBucket
-      : { limit_id: key, raw_value: rawBucket } as OpenAIAppServerRateLimitBucket
-    const limitID = String(bucket.limit_id ?? bucket.limitId ?? key).trim() || key
-    const limitName = String(bucket.limit_name ?? bucket.limitName ?? limitID).trim() || limitID
-    const bucketWindows: Array<{
-      kind: 'primary' | 'secondary'
-      usedPercent: unknown
-      windowDurationMins: unknown
-      resetsAt: unknown
-    }> = []
-
-    if (bucket.primary && typeof bucket.primary === 'object') {
-      bucketWindows.push({
-        kind: 'primary',
-        usedPercent: bucket.primary.used_percent ?? bucket.primary.usedPercent,
-        windowDurationMins: bucket.primary.window_duration_mins ?? bucket.primary.windowDurationMins,
-        resetsAt: bucket.primary.resets_at ?? bucket.primary.resetsAt
-      })
-    }
-    if (bucket.secondary && typeof bucket.secondary === 'object') {
-      bucketWindows.push({
-        kind: 'secondary',
-        usedPercent: bucket.secondary.used_percent ?? bucket.secondary.usedPercent,
-        windowDurationMins: bucket.secondary.window_duration_mins ?? bucket.secondary.windowDurationMins,
-        resetsAt: bucket.secondary.resets_at ?? bucket.secondary.resetsAt
-      })
-    }
-    // Some early ChatGPT responses flattened one window directly on the
-    // bucket. Only use it when no nested window is present.
-    if (bucketWindows.length === 0 && (
-      bucket.used_percent != null ||
-      bucket.usedPercent != null ||
-      bucket.window_duration_mins != null ||
-      bucket.windowDurationMins != null ||
-      bucket.resets_at != null ||
-      bucket.resetsAt != null
-    )) {
-      bucketWindows.push({
-        kind: 'primary',
-        usedPercent: bucket.used_percent ?? bucket.usedPercent,
-        windowDurationMins: bucket.window_duration_mins ?? bucket.windowDurationMins,
-        resetsAt: bucket.resets_at ?? bucket.resetsAt
-      })
-    }
-
-    bucketWindows.forEach((window, windowIndex) => {
-      const usedPercent = quotaNumber(window.usedPercent)
-      const rawWindowDurationMins = quotaNumber(window.windowDurationMins)
-      const windowDurationMins = rawWindowDurationMins == null
-        ? 0
-        : Math.max(0, Math.round(rawWindowDurationMins))
-      if (usedPercent == null || windowDurationMins <= 0) return
-      windows.push({
-        key: `${key}-${window.kind}-${windowIndex}`,
-        label: formatRateLimitWindowLabel(limitID, limitName, windowDurationMins),
-        usedPercent,
-        windowDurationMins,
-        resetsAt: unixSecondsToISO(window.resetsAt),
-        color: colors[(bucketIndex + windowIndex) % colors.length]
-      })
-    })
-
-    if (windows.length === windowsBeforeBucket) {
-      windows.push({
-        key: `${key}-raw`,
-        label: limitName,
-        usedPercent: 0,
-        windowDurationMins: 0,
-        resetsAt: null,
-        color: colors[bucketIndex % colors.length],
-        rawDetails: formatRawBucketDetails(key, bucket)
-      })
-    }
-  })
-
-  // Legacy /wham/usage responses expose only `rate_limit.primary_window` and
-  // `secondary_window`. Use them only when the keyed view did not yield a
-  // usable window, avoiding a duplicate mirror of the codex bucket.
-  if (windows.length === 0) {
-    const legacy = data.value?.rate_limit ?? data.value?.rateLimit
-    if (legacy) {
-      const legacyWindows = [
-        { kind: 'primary', window: legacy.primary_window ?? legacy.primary },
-        { kind: 'secondary', window: legacy.secondary_window ?? legacy.secondary }
-      ] as const
-      const legacyLabel = String(
-        legacy.limit_name ?? legacy.limitName ?? legacy.limit_id ?? legacy.limitId ?? 'codex'
-      ).trim() || 'codex'
-      legacyWindows.forEach(({ kind, window }, index) => {
-        if (!window) return
-        const usedPercent = quotaNumber(window.used_percent ?? window.usedPercent)
-        const durationMinutes = window.window_duration_mins ?? window.windowDurationMins
-        const rawDuration = quotaNumber(
-          window.limit_window_seconds ?? (durationMinutes != null ? durationMinutes * 60 : null)
-        )
-        const windowDurationMins = rawDuration == null ? 0 : Math.max(0, Math.round(rawDuration / 60))
-        if (usedPercent == null || windowDurationMins <= 0) return
-        windows.push({
-          key: `legacy-${kind}-${index}`,
-          label: formatRateLimitWindowLabel(
-            String(legacy.limit_id ?? legacy.limitId ?? 'codex'),
-            legacyLabel,
-            windowDurationMins
-          ),
-          usedPercent,
-          windowDurationMins,
-          resetsAt: unixSecondsToISO(window.reset_at ?? window.resets_at ?? window.resetsAt),
-          color: colors[index % colors.length]
-        })
-      })
-    }
-  }
-  for (const window of windows) {
-    if (window.label === '5h') window.color = 'indigo'
-    if (window.label === '7d') window.color = 'emerald'
-  }
-  return windows
+const quotaDisplay = computed(() => resolveCodexWindows(props.account, data.value))
+const rateLimitWindows = computed(() => quotaDisplay.value.windows)
+const quotaObservedAt = computed(() => quotaDisplay.value.observedAt > 0
+  ? new Date(quotaDisplay.value.observedAt).toJSON() : null)
+const quotaSource = computed(() => {
+  const { windows, passiveCount } = quotaDisplay.value
+  const sources = []
+  if (windows.length > passiveCount) sources.push(t('admin.accounts.openaiQuotaReset.upstream'))
+  if (passiveCount) sources.push(t('admin.accounts.usageWindow.passiveSampled'))
+  return sources.join(' · ')
 })
 
 // primary / secondary 不代表固定时长。优先真实 Codex 窗口，其他桶及原始字段保留在详情。
@@ -949,13 +668,6 @@ watch(
     // 卡片快照没有采样时间，列表刷新时按内容区分旧副本和实际变化。
     () => JSON.stringify(props.account.extra?.codex_reset_credit_snapshot),
     () => props.account.extra?.codex_rate_limit_snapshot,
-    () => props.account.extra?.codex_usage_updated_at,
-    () => props.account.extra?.codex_5h_used_percent,
-    () => props.account.extra?.codex_5h_window_minutes,
-    () => props.account.extra?.codex_5h_reset_at,
-    () => props.account.extra?.codex_7d_used_percent,
-    () => props.account.extra?.codex_7d_window_minutes,
-    () => props.account.extra?.codex_7d_reset_at
   ],
   ([identity, credits], [previousIdentity, previousCredits]) => {
     if (identity !== previousIdentity) {

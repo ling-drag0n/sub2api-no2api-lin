@@ -2,6 +2,7 @@ import type { Account } from '@/types'
 import { ACCOUNT_OAUTH_QUOTA_FILTER } from '@/features/admin-accounts/data/dtos/accountQuotaFilters'
 import { ACCOUNT_OAUTH_PLAN_FILTER } from '@/features/admin-accounts/data/dtos/accountPlanFilters'
 import { accountCooldownWindows } from '../accountFailureDisplay'
+import { quotaNumber as readQuotaNumber, resolveCodexWindows } from '../codexWindowObservation'
 
 interface AccountIDRow {
   id: number
@@ -35,15 +36,6 @@ export interface AccountSelectionFilters {
   search?: string
 }
 
-const readQuotaNumber = (value: unknown): number | null => {
-  if (typeof value === 'number' && Number.isFinite(value)) return value
-  if (typeof value === 'string' && value.trim() !== '') {
-    const parsed = Number(value)
-    return Number.isFinite(parsed) ? parsed : null
-  }
-  return null
-}
-
 const normalizePlanType = (value: unknown): string =>
   typeof value === 'string' ? value.trim().toLowerCase().replace(/[\s_-]+/g, '') : ''
 
@@ -66,126 +58,20 @@ const quotaResetIsActive = (value: unknown, now: number, unixSeconds = false): b
   return Number.isNaN(timestamp) || timestamp > now
 }
 
-const quotaWindowIsActive = (
-  extra: Record<string, unknown>,
-  resetAtKey: string,
-  resetAfterKey: string,
-  now: number
-): boolean => {
-  if (extra[resetAtKey] != null && extra[resetAtKey] !== '') {
-    return quotaResetIsActive(extra[resetAtKey], now)
-  }
-  const resetAfter = readQuotaNumber(extra[resetAfterKey])
-  if (resetAfter != null) {
-    const updatedAt = typeof extra.codex_usage_updated_at === 'string'
-      ? Date.parse(extra.codex_usage_updated_at)
-      : Number.NaN
-    if (Number.isFinite(updatedAt)) return updatedAt + resetAfter * 1000 > now
-  }
-  return true
-}
-
-interface OpenAIQuotaSnapshotWindow {
-  used: unknown
-  durationMinutes: unknown
-  resetAt: unknown
-}
-
 const snapshotObject = (value: unknown): Record<string, unknown> | null => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   return value as Record<string, unknown>
 }
 
-const openAIQuotaSnapshotWindows = (account: Account): OpenAIQuotaSnapshotWindow[] => {
-  const extra = snapshotObject(account.extra?.codex_rate_limit_snapshot)
-  if (!extra) return []
-  const windows: OpenAIQuotaSnapshotWindow[] = []
-  const buckets = snapshotObject(extra.rate_limits_by_limit_id ?? extra.rateLimitsByLimitId)
-  if (buckets) {
-    Object.values(buckets).forEach((rawBucket) => {
-      const bucket = snapshotObject(rawBucket)
-      if (!bucket) return
-      const nested = ['primary', 'secondary']
-        .map(key => snapshotObject(bucket[key]))
-        .filter((window): window is Record<string, unknown> => window != null)
-      if (nested.length > 0) {
-        nested.forEach(window => windows.push({
-          used: window.used_percent ?? window.usedPercent,
-          durationMinutes: window.window_duration_mins ?? window.windowDurationMins,
-          resetAt: window.resets_at ?? window.resetsAt
-        }))
-        return
-      }
-      if (bucket.used_percent != null || bucket.usedPercent != null) {
-        windows.push({
-          used: bucket.used_percent ?? bucket.usedPercent,
-          durationMinutes: bucket.window_duration_mins ?? bucket.windowDurationMins,
-          resetAt: bucket.resets_at ?? bucket.resetsAt
-        })
-      }
-    })
-  }
-  const legacy = snapshotObject(extra.rate_limit ?? extra.rateLimit)
-  if (legacy) {
-    const legacyWindowKeys = ['primary_window', 'secondary_window', 'primary', 'secondary']
-    legacyWindowKeys.forEach(key => {
-      const window = snapshotObject(legacy[key])
-      if (!window) return
-      windows.push({
-        used: window.used_percent ?? window.usedPercent,
-        durationMinutes: window.window_duration_mins ?? window.windowDurationMins ?? (
-          readQuotaNumber(window.limit_window_seconds) != null
-            ? readQuotaNumber(window.limit_window_seconds)! / 60
-            : undefined
-        ),
-        resetAt: window.reset_at ?? window.resets_at ?? window.resetsAt
-      })
-    })
-  }
-  return windows
-}
-
-const openAIQuotaWindowMatches = (
-  account: Account,
-  window: '5h' | '7d',
-  now: number,
-  exhausted: boolean
-): boolean => {
-  if (account.platform !== 'openai' || account.type !== 'oauth' || !account.extra) return false
-  const extra = account.extra as Record<string, unknown>
-  const canonical = window === '5h'
-    ? { used: 'codex_5h_used_percent', resetAt: 'codex_5h_reset_at', resetAfter: 'codex_5h_reset_after_seconds' }
-    : { used: 'codex_7d_used_percent', resetAt: 'codex_7d_reset_at', resetAfter: 'codex_7d_reset_after_seconds' }
-  const canonicalUsed = readQuotaNumber(extra[canonical.used])
-  if (canonicalUsed != null && (exhausted ? canonicalUsed >= 100 : canonicalUsed < 100) &&
-    quotaWindowIsActive(extra, canonical.resetAt, canonical.resetAfter, now)) return true
-
-  const legacyWindows = [
-    { name: 'primary', defaultWindow: '7d' },
-    { name: 'secondary', defaultWindow: '5h' }
-  ] as const
-  if (legacyWindows.some(candidate => {
-    const used = readQuotaNumber(extra[`codex_${candidate.name}_used_percent`])
-    const durationKey = `codex_${candidate.name}_window_minutes`
-    const duration = readQuotaNumber(extra[durationKey])
-    const matchesWindow = duration == null
-      ? !Object.prototype.hasOwnProperty.call(extra, durationKey) && candidate.defaultWindow === window
-      : window === '5h' ? duration >= 240 && duration <= 360 : duration >= 10000 && duration <= 10160
-    return used != null && matchesWindow && (exhausted ? used >= 100 : used < 100) && quotaWindowIsActive(
-      extra,
-      `codex_${candidate.name}_reset_at`,
-      `codex_${candidate.name}_reset_after_seconds`,
-      now
-    )
-  })) return true
-
-  return openAIQuotaSnapshotWindows(account).some(snapshot => {
-    const duration = readQuotaNumber(snapshot.durationMinutes)
-    const used = readQuotaNumber(snapshot.used)
-    if (duration == null || used == null) return false
-    const inWindow = window === '5h' ? duration >= 240 && duration <= 360 : duration >= 10000 && duration <= 10160
-    return inWindow && (exhausted ? used >= 100 : used < 100) && quotaResetIsActive(snapshot.resetAt, now, true)
-  })
+const openAIQuotaMatches = (account: Account, filter: string, now: number): boolean => {
+  if (account.type !== 'oauth') return false
+  const { windows } = resolveCodexWindows(account)
+  const label = filter === ACCOUNT_OAUTH_QUOTA_FILTER.fiveHourExhausted ? '5h'
+    : filter === ACCOUNT_OAUTH_QUOTA_FILTER.sevenDayExhausted ? '7d' : null
+  const main = windows.filter(window => window.rawDetails == null &&
+    (label ? window.label === label : window.label === '5h' || window.label === '7d'))
+  const exhausted = main.some(window => window.usedPercent >= 100 && quotaResetIsActive(window.resetsAt, now))
+  return filter === ACCOUNT_OAUTH_QUOTA_FILTER.hasQuota ? main.length > 0 && !exhausted : exhausted
 }
 
 const accountHasOpenAIQuotaReset = (account: Account, now: number): boolean => {
@@ -207,29 +93,16 @@ const accountHasKnownOAuthQuota = (account: Account): boolean => {
   if (account.type !== 'oauth' || !account.extra) return false
   const extra = account.extra as Record<string, unknown>
   const knownKeys = [
-    'codex_5h_used_percent', 'codex_7d_used_percent',
-    'codex_primary_used_percent', 'codex_secondary_used_percent',
     'session_window_utilization', 'passive_usage_7d_utilization',
     'passive_usage_7d_oi_utilization'
   ]
   if (knownKeys.some(key => readQuotaNumber(extra[key]) != null)) return true
   const billing = snapshotObject(extra.grok_billing_snapshot)
-  if (billing && ['usage_percent', 'used_percent'].some(key => readQuotaNumber(billing[key]) != null)) return true
-  return openAIQuotaSnapshotWindows(account).some(window => readQuotaNumber(window.used) != null)
+  return !!billing && ['usage_percent', 'used_percent'].some(key => readQuotaNumber(billing[key]) != null)
 }
 
 const accountHasExhaustedOAuthQuota = (account: Account, now: number): boolean => {
   if (account.type !== 'oauth' || !account.extra) return false
-  const extra = account.extra as Record<string, unknown>
-  const percentWindows = [
-    ['codex_5h_used_percent', 'codex_5h_reset_at', 'codex_5h_reset_after_seconds'],
-    ['codex_7d_used_percent', 'codex_7d_reset_at', 'codex_7d_reset_after_seconds'],
-    ['codex_primary_used_percent', 'codex_primary_reset_at', 'codex_primary_reset_after_seconds'],
-    ['codex_secondary_used_percent', 'codex_secondary_reset_at', 'codex_secondary_reset_after_seconds']
-  ]
-  if (percentWindows.some(([usageKey, resetKey, resetAfterKey]) =>
-    (readQuotaNumber(extra[usageKey]) ?? -1) >= 100 && quotaWindowIsActive(extra, resetKey, resetAfterKey, now)
-  )) return true
   const ratioWindows = [
     ['session_window_utilization', 'session_window_end'],
     ['passive_usage_7d_utilization', 'passive_usage_7d_reset'],
@@ -245,9 +118,7 @@ const accountHasExhaustedOAuthQuota = (account: Account, now: number): boolean =
     const billingWindowActive = quotaResetIsActive(snapshot.period_end, now) && quotaResetIsActive(snapshot.billing_period_end, now)
     if (billingWindowActive && ['usage_percent', 'used_percent'].some(key => (readQuotaNumber(snapshot[key]) ?? -1) >= 100)) return true
   }
-  return openAIQuotaSnapshotWindows(account).some(window =>
-    (readQuotaNumber(window.used) ?? -1) >= 100 && quotaResetIsActive(window.resetAt, now, true)
-  )
+  return false
 }
 
 export function accountMatchesFilters(account: Account, filters: AccountSelectionFilters, now = Date.now()): boolean {
@@ -269,12 +140,16 @@ export function accountMatchesFilters(account: Account, filters: AccountSelectio
   }
   const quotaFilter = filters.oauth_quota ?? ''
   if (filters.plan_type && !accountMatchesOAuthPlan(account, filters.plan_type)) return false
-  if (quotaFilter === ACCOUNT_OAUTH_QUOTA_FILTER.exhausted && !accountHasExhaustedOAuthQuota(account, now)) return false
-  if (quotaFilter === ACCOUNT_OAUTH_QUOTA_FILTER.hasQuota &&
-    (!accountHasKnownOAuthQuota(account) || accountHasExhaustedOAuthQuota(account, now))) return false
-  if (quotaFilter === ACCOUNT_OAUTH_QUOTA_FILTER.withReset && !accountHasOpenAIQuotaReset(account, now)) return false
-  if (quotaFilter === ACCOUNT_OAUTH_QUOTA_FILTER.fiveHourExhausted && !openAIQuotaWindowMatches(account, '5h', now, true)) return false
-  if (quotaFilter === ACCOUNT_OAUTH_QUOTA_FILTER.sevenDayExhausted && !openAIQuotaWindowMatches(account, '7d', now, true)) return false
+  if (quotaFilter === ACCOUNT_OAUTH_QUOTA_FILTER.withReset) {
+    if (!accountHasOpenAIQuotaReset(account, now)) return false
+  } else if (quotaFilter && account.platform === 'openai') {
+    if (!openAIQuotaMatches(account, quotaFilter, now)) return false
+  } else {
+    if (quotaFilter === ACCOUNT_OAUTH_QUOTA_FILTER.fiveHourExhausted || quotaFilter === ACCOUNT_OAUTH_QUOTA_FILTER.sevenDayExhausted) return false
+    if (quotaFilter === ACCOUNT_OAUTH_QUOTA_FILTER.exhausted && !accountHasExhaustedOAuthQuota(account, now)) return false
+    if (quotaFilter === ACCOUNT_OAUTH_QUOTA_FILTER.hasQuota &&
+      (!accountHasKnownOAuthQuota(account) || accountHasExhaustedOAuthQuota(account, now))) return false
+  }
   if (filters.status) {
     const active = (until: string | null) => !!until && Date.parse(until) > now
     const windows = accountCooldownWindows(account)

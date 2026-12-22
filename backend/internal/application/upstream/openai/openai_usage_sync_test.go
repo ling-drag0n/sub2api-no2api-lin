@@ -112,7 +112,7 @@ func TestOpenAIUsageBackgroundHandshakeLimitAndNoObserverCap(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	workers := make(map[int64]*openAIUsageSyncWorker)
-	svc.reconcile(ctx, workers, make(chan struct{}, svc.opts.handshakes))
+	svc.reconcile(ctx, workers, make(chan struct{}, svc.opts.handshakes), nil)
 	require.Len(t, workers, 1001, "accounts beyond the handshake limit must wait in the queue")
 	require.Eventually(t, func() bool { return peak.Load() == 1000 }, 15*time.Second, 10*time.Millisecond)
 	require.LessOrEqual(t, peak.Load(), int64(1000))
@@ -257,6 +257,7 @@ type usageSyncFixture struct {
 	disconnect     chan struct{}
 	discoveryFails atomic.Bool
 	httpCalls      atomic.Int64
+	firstResetSoon atomic.Bool
 }
 
 func (f *usageSyncFixture) storedPercent() float64 {
@@ -329,6 +330,10 @@ func newUsageSyncFixture(t *testing.T) *usageSyncFixture {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/backend-api/wham/usage":
+			if f.firstResetSoon.Swap(false) {
+				_, _ = io.WriteString(w, `{"user_id":"user-41","account_id":"acct-41","plan_type":"plus","rate_limit":{"primary_window":{"used_percent":100,"limit_window_seconds":18000,"reset_after_seconds":1}}}`)
+				return
+			}
 			_, _ = io.WriteString(w, `{"user_id":"user-41","account_id":"acct-41","plan_type":"plus","rate_limit":{"allowed":true,"primary_window":{"used_percent":10,"limit_window_seconds":18000,"reset_at":1900000000}}}`)
 		case "/backend-api/wham/rate-limit-reset-credits":
 			_, _ = io.WriteString(w, `{"available_count":0,"credits":[]}`)
