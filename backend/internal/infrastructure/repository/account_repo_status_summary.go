@@ -16,10 +16,11 @@ func accountListStatusPredicates(status string, now time.Time) []dbpredicate.Acc
 	switch status {
 	case "":
 		return nil
-	case domain.StatusActive:
+	case domain.StatusActive, "unschedulable":
 		return []dbpredicate.Account{
-			dbaccount.StatusEQ(status),
-			dbaccount.SchedulableEQ(true),
+			dbaccount.StatusEQ(domain.StatusActive),
+			dbaccount.SchedulableEQ(status == domain.StatusActive),
+			dbaccount.Or(dbaccount.OverloadUntilIsNil(), dbaccount.OverloadUntilLTE(now)),
 			schedulableRateLimitPredicate(now),
 			schedulableTempUnschedulablePredicate(),
 		}
@@ -31,16 +32,13 @@ func accountListStatusPredicates(status string, now time.Time) []dbpredicate.Acc
 			schedulableTempUnschedulablePredicate(),
 		}
 	case "temp_unschedulable":
+		// 显式临时停调优先于 429，单独过载也归入临时停调，避免一个账号计入两栏。
 		return []dbpredicate.Account{
 			dbaccount.StatusEQ(domain.StatusActive),
-			activeHardTempUnschedulablePredicate(),
-		}
-	case "unschedulable":
-		return []dbpredicate.Account{
-			dbaccount.StatusEQ(domain.StatusActive),
-			dbaccount.SchedulableEQ(false),
-			schedulableRateLimitPredicate(now),
-			schedulableTempUnschedulablePredicate(),
+			dbaccount.Or(
+				activeHardTempUnschedulablePredicate(),
+				dbaccount.And(dbaccount.OverloadUntilGT(now), schedulableRateLimitPredicate(now)),
+			),
 		}
 	default:
 		return []dbpredicate.Account{

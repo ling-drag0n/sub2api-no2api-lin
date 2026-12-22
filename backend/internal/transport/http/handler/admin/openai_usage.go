@@ -113,6 +113,11 @@ func (h *OpenAIOAuthHandler) StreamUsage(c *gin.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			// 管理连接定期重新认证。显式发出正常关闭，避免客户端把到期当成上游断线。
+			if ctx.Err() == context.DeadlineExceeded {
+				closeFrame := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "reauthenticate")
+				_ = conn.WriteControl(websocket.CloseMessage, closeFrame, time.Now().Add(5*time.Second))
+			}
 			return
 		case <-heartbeat.C:
 			if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)); err != nil {

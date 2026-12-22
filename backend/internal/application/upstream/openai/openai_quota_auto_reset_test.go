@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/idempotency"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
-	"github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/testutil"
@@ -134,9 +133,11 @@ type autoResetTestQuota struct {
 	enterOnce    sync.Once
 	mu           sync.Mutex
 	resetArgs    [][2]string
+	resetCode    string
 	failFirst    bool
 	queryCalls   atomic.Int32
 	queryErr     error
+	snapshotErr  error
 	onQueryUsage func()
 }
 
@@ -157,7 +158,7 @@ func (q *autoResetTestQuota) CacheResetCreditsSnapshot(context.Context, int64, *
 }
 
 func (q *autoResetTestQuota) CacheRateLimitSnapshot(context.Context, int64, *gatewayprotocol.OpenAIQuotaUsage) error {
-	return nil
+	return q.snapshotErr
 }
 
 func (q *autoResetTestQuota) ResetCreditTargeted(_ context.Context, _ int64, creditID, redeemRequestID string) (*domain.OpenAIQuotaResetResult, error) {
@@ -177,13 +178,81 @@ func (q *autoResetTestQuota) ResetCreditTargeted(_ context.Context, _ int64, cre
 	if q.releaseReset != nil {
 		<-q.releaseReset
 	}
+	if q.resetCode != "" {
+		return &domain.OpenAIQuotaResetResult{Code: q.resetCode}, nil
+	}
 	return &domain.OpenAIQuotaResetResult{Code: "ok", WindowsReset: 2}, nil
 }
 
-type autoResetTestRecoverer struct{}
+type autoResetTestRecoverer struct {
+	observe func(*gatewayprotocol.OpenAIQuotaUsage)
+}
 
-func (autoResetTestRecoverer) RecoverAccountState(context.Context, int64, scheduler.AccountRecoveryOptions) (*scheduler.SuccessfulTestRecoveryResult, error) {
-	return &scheduler.SuccessfulTestRecoveryResult{ClearedRateLimit: true}, nil
+func (r autoResetTestRecoverer) MaybeAutoEnableOpenAIAccountAfterQuotaQuery(_ context.Context, _ int64, usage *gatewayprotocol.OpenAIQuotaUsage) (*domain.Account, bool, error) {
+	if r.observe != nil {
+		r.observe(usage)
+	}
+	return nil, false, nil
+}
+
+func TestOpenAIQuotaAutoResetService_ReconcilesOnlyAfterQuotaRead(t *testing.T) {
+	svc, _, quota := newResetThresholdTestFixture(t, nil, 1)
+	var observed *gatewayprotocol.OpenAIQuotaUsage
+	svc.recoverer = autoResetTestRecoverer{observe: func(usage *gatewayprotocol.OpenAIQuotaUsage) { observed = usage }}
+	quota.queryErr = errors.New("read failed")
+	post := svc.postReset(t.Context(), 501)
+	require.Equal(t, "reset_credit_cache_refresh_failed", post.WarningCode)
+	require.Nil(t, observed)
+
+	quota.queryErr = nil
+	quota.usage.snapshot = &gatewayprotocol.OpenAIQuotaUsage{FetchedAt: time.Now().Unix(), RateLimit: &gatewayprotocol.OpenAIRateLimit{Allowed: true}}
+	post = svc.postReset(t.Context(), 501)
+	require.Empty(t, post.WarningCode)
+	require.Same(t, quota.usage.snapshot, observed)
+	require.Equal(t, int32(2), quota.queryCalls.Load())
+}
+
+func TestOpenAIQuotaAutoResetService_RejectsUnconfirmedCredit(t *testing.T) {
+	for _, code := range []string{"no_credit", "unknown"} {
+		t.Run(code, func(t *testing.T) {
+			svc, repo, quota := newResetThresholdTestFixture(t, nil, 1)
+			quota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{{ID: "first", ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}}
+			quota.resetCode = code
+			err := svc.evaluateAccount(t.Context(), 501)
+			if code == "no_credit" {
+				require.NoError(t, err)
+				require.Equal(t, domain.OpenAIAutoResetStatusNoCredit, repo.stateForTest().Status)
+			} else {
+				require.Error(t, err)
+				require.Equal(t, "OPENAI_QUOTA_RESET_UNCONFIRMED", repo.stateForTest().ErrorCode)
+			}
+			require.Equal(t, int32(1), quota.queryCalls.Load(), "只有兑换前的额度查询")
+			require.Equal(t, int32(1), quota.resetCalls.Load())
+		})
+	}
+}
+
+func TestOpenAIQuotaAutoResetService_PostResetFailureDoesNotConsumeAgain(t *testing.T) {
+	svc, repo, quota := newResetThresholdTestFixture(t, nil, 1)
+	quota.usage.autoResetCandidates = []openAIAutoResetCreditCandidate{{ID: "first", ExpiresAt: time.Now().Add(time.Hour).UTC().Format(time.RFC3339)}}
+	var observed *gatewayprotocol.OpenAIQuotaUsage
+	svc.recoverer = autoResetTestRecoverer{observe: func(usage *gatewayprotocol.OpenAIQuotaUsage) { observed = usage }}
+	quota.snapshotErr = errors.New("cache failed")
+	require.Error(t, svc.evaluateAccount(t.Context(), 501))
+	require.Equal(t, "reset_credit_cache_refresh_failed", repo.stateForTest().ErrorCode)
+	require.NotEmpty(t, repo.stateForTest().AttemptCreditHash)
+	quota.snapshotErr = nil
+	// 重试前的资格查询仍是同一用卡周期；只有幂等回放后的回读才换成新额度。
+	quota.onQueryUsage = func() {
+		if quota.queryCalls.Load() == 4 {
+			quota.usage.snapshot = &gatewayprotocol.OpenAIQuotaUsage{RateLimit: &gatewayprotocol.OpenAIRateLimit{LimitReached: true}}
+		}
+	}
+	require.NoError(t, svc.evaluateAccount(t.Context(), 501))
+	require.Equal(t, int32(1), quota.resetCalls.Load())
+	require.Equal(t, int32(4), quota.queryCalls.Load())
+	require.Same(t, quota.usage.snapshot, observed, "回放只复用兑换结果，不复用上轮额度")
+	require.Equal(t, domain.OpenAIAutoResetStatusSuccess, repo.stateForTest().Status)
 }
 
 func TestOpenAIQuotaAutoResetService_ConcurrentInstancesConsumeOnce(t *testing.T) {

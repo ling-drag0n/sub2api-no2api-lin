@@ -2,6 +2,7 @@ package accounts
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -47,9 +48,12 @@ const (
 	accountQualityStatusExtraKey      = "account_quality_status"
 	accountQualityFailuresExtraKey    = "account_quality_consecutive_failures"
 	accountQualityPassesExtraKey      = "account_quality_consecutive_passes"
-	accountQualityLastCheckedExtraKey = "account_quality_last_checked_at"
+	accountQualityLastCheckedExtraKey = domain.AccountQualityLastCheckedExtraKey
 	accountQualityHistoryExtraKey     = domain.AccountQualityHistoryExtraKey
 )
+
+// 已排队但尚未发题，账号进入冷却或失去资格，不生成一次虚假的失败记录。
+var errQualityProbeDeferred = errors.New("quality probe deferred")
 
 // qualityStageOutcome separates answer failures from operational errors.
 type qualityStageOutcome struct {
@@ -67,44 +71,26 @@ type qualityStageOutcome struct {
 	detail            domain.AccountQualityStageDetail
 }
 
-// qualityStageContext bounds the initial wait for a drawing response. Once a
-// streamed content/image event arrives, the upstream request is allowed to
-// finish without the short probe timeout; the outer quality-run context still
-// provides the worker's hard safety budget.
+type qualityFirstOutputTimerKey struct{}
+
+// 绘图仅约束首个有效输出，收到内容后仍受整轮超时约束。
 func qualityStageContext(ctx context.Context, stage string, timeoutSeconds int) (context.Context, func()) {
+	timeout := time.Duration(timeoutSeconds) * time.Second
 	if stage != "stage2" {
-		return context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
+		return context.WithTimeout(ctx, timeout)
 	}
-	probeCtx, cancel := context.WithCancel(ctx)
-	probeCtx, signal := withQualityProbeOutputSignal(probeCtx)
-	timer := time.NewTimer(time.Duration(timeoutSeconds) * time.Second)
-	timerDone := make(chan struct{})
-	go func() {
-		defer close(timerDone)
-		select {
-		case <-signal.done:
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-		case <-timer.C:
-			cancel()
-		case <-probeCtx.Done():
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-		}
-	}()
-	cleanup := func() {
-		cancel()
-		<-timerDone
+	probeCtx, cancel := context.WithCancelCause(ctx)
+	timer := time.AfterFunc(timeout, func() { cancel(context.DeadlineExceeded) })
+	return context.WithValue(probeCtx, qualityFirstOutputTimerKey{}, timer), func() {
+		timer.Stop()
+		cancel(nil)
 	}
-	return probeCtx, cleanup
+}
+
+func markQualityProbeOutput(ctx context.Context) {
+	if timer, ok := ctx.Value(qualityFirstOutputTimerKey{}).(*time.Timer); ok {
+		timer.Stop()
+	}
 }
 
 func (s *AccountQualityMonitoringService) runQualityStage(ctx context.Context, account domain.Account, settings AccountQualitySettings, stage, prompt, injectedTurnState string, beforeRender ...func()) (outcome qualityStageOutcome) {
@@ -114,6 +100,10 @@ func (s *AccountQualityMonitoringService) runQualityStage(ctx context.Context, a
 	started := time.Now().UTC()
 	defer func() { outcome.detail.Status = outcome.status }()
 	probe, err := s.accountTestSvc.RunQualityTestBackground(probeCtx, account.ID, strings.TrimSpace(settings.Model), prompt, settings.Effort)
+	if errors.Is(err, errQualityProbeDeferred) {
+		outcome.status = "skipped"
+		return
+	}
 	outcome.status, outcome.operational = "error", true
 	if err != nil {
 		outcome.errorMessage = err.Error()
@@ -192,14 +182,8 @@ func (s *AccountQualityMonitoringService) runQualityStage(ctx context.Context, a
 
 // runQualityProbeQueue performs enabled stages in order; disabling either
 // stage skips its upstream request.
-func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Context, queue []qualityProbeTarget, results []appsettings.AccountInspectionAccountResult, previous *appsettings.AccountQualityRunState, settings AccountQualitySettings, progress func(int, string, bool)) error {
+func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Context, queue []QualityProbeTarget, results []appsettings.AccountInspectionAccountResult, settings AccountQualitySettings, progress func(int, string, bool)) error {
 	runtimeConfig := s.loadQualityRuntimeConfig(ctx)
-	previousByID := make(map[int64]appsettings.AccountInspectionAccountResult)
-	if previous != nil {
-		for _, result := range previous.Results {
-			previousByID[result.AccountID] = result
-		}
-	}
 	turnStateSettings := appsettings.CodexSimulationSettings{}
 	if settings.InjectTurnState {
 		turnStateSettings = s.loadAccountQualityTurnStateSettings(ctx)
@@ -229,7 +213,8 @@ func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Conte
 			defer wg.Done()
 			defer func() { <-sem }()
 			target := &queue[index]
-			account := &target.account
+			account := &target.Account
+			probeCtx := context.WithValue(ctx, qualityProbeTargetKey{}, target)
 			result := &results[index]
 			notify := func(stage string, done bool) {
 				result.QualityPhase = stage
@@ -241,6 +226,7 @@ func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Conte
 					progress(index, stage, done)
 				}
 			}
+			// 运行报告包含仅入历史或保存失败的答卷；只有账号已提交的判定能延续到下一轮。
 			failures, passes, status := qualityCounters(account.Extra)
 			streakKey := settings.streakKey(target)
 			oldKey := qualityStreakKey(account.Extra)
@@ -251,9 +237,8 @@ func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Conte
 				status = "degraded"
 			} else if oldKey != "" && oldKey != streakKey {
 				status = "healthy"
-			} else if prior, ok := previousByID[account.ID]; ok && prior.QualityStatus == "degraded" && account.Extra[accountQualityStatusExtraKey] == nil {
-				status = "degraded"
 			}
+			result.QualityConsecutiveFailures, result.QualityConsecutivePasses = failures, passes
 			result.QualityStage1Status, result.QualityStage2Status = "disabled", "disabled"
 			if !settings.Stage1Enabled && !settings.Stage2Enabled {
 				result.QualityStatus = "disabled"
@@ -304,8 +289,16 @@ func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Conte
 			if settings.Stage1Enabled {
 				result.QualityStage1Status = "running"
 				notify("stage1", false)
-				stage := s.runQualityStage(ctx, *account, settings, "stage1", settings.Stage1Prompt, stageTurnState())
+				stage := s.runQualityStage(probeCtx, *account, settings, "stage1", settings.Stage1Prompt, stageTurnState())
 				result.QualityStage1Status, result.QualityReasoningTokens = stage.status, stage.reasoningTokens
+				if stage.status == "skipped" {
+					if settings.Stage2Enabled {
+						result.QualityStage2Status = "skipped"
+					}
+					result.QualityStatus = "skipped"
+					notify("skipped", true)
+					return
+				}
 				result.QualityAnswerOutcome = stage.answerOutcome
 				if result.QualityAnswerOutcome == "" {
 					result.QualityAnswerOutcome = "error"
@@ -314,11 +307,19 @@ func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Conte
 				recordTurnState(stage)
 				observe("stage1", stage)
 			}
-			if settings.Stage2Enabled {
+			if settings.Stage2Enabled && operational {
+				// 请求已经失败，不对同一账号再发一条绘图请求。答错不属于请求失败。
+				result.QualityStage2Status = "skipped"
+			} else if settings.Stage2Enabled {
 				result.QualityStage2Status = "running"
 				notify("stage2", false)
-				stage := s.runQualityStage(ctx, *account, settings, "stage2", settings.Stage2Prompt, stageTurnState(), func() { notify("rendering", false) })
+				stage := s.runQualityStage(probeCtx, *account, settings, "stage2", settings.Stage2Prompt, stageTurnState(), func() { notify("rendering", false) })
 				result.QualityStage2Status = stage.status
+				if stage.status == "skipped" && !settings.Stage1Enabled {
+					result.QualityStatus = "skipped"
+					notify("skipped", true)
+					return
+				}
 				result.QualityCodeMatch = stage.detail.CodeMatch
 				details.Stage2, artifact = &stage.detail, stage.artifact
 				recordTurnState(stage)
@@ -335,15 +336,22 @@ func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Conte
 				uncertain = true
 			}
 			result.QualityError = strings.Join(stageErrors, "; ")
+			// 绘图遇冷却不重复计入已完成的答题；连续请求失败回到普通巡检，避免短周期重试。
+			if settings.Stage1Enabled && result.QualityAnswerOutcome != "error" ||
+				target.targeted && latestQualityEntry(account.Extra)["outcome"] == "error" {
+				target.retryAt = time.Time{}
+			}
 			// 先确定本轮处置依据，再统一更新结果页、账号持久状态和连续次数。
 			outcome := "passed"
 			switch {
 			case settings.ActionMode == qualityActionPause:
 				outcome = result.QualityAnswerOutcome
-			case wrong:
-				outcome = "wrong"
 			case operational:
 				outcome = "error"
+			case result.QualityStage2Status == "skipped":
+				outcome = "uncertain"
+			case wrong:
+				outcome = "wrong"
 			case uncertain:
 				outcome = "uncertain"
 			}
@@ -363,11 +371,34 @@ func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Conte
 			default:
 				result.QualityStatus = outcome
 			}
-			result.QualityConsecutiveFailures, result.QualityConsecutivePasses = failures, passes
 			if status == "degraded" {
 				result.Reasons = appendUniqueReason(result.Reasons, "quality_probe_degraded")
 			}
 			notify("saving", false)
+			next := qualityVerdict{outcome: outcome, status: status, failures: failures, passes: passes}
+			entry := map[string]any{"stage1_status": result.QualityStage1Status, "stage2_status": result.QualityStage2Status}
+			if target.targeted {
+				entry["targeted"] = true
+			}
+			if details.Stage1 != nil {
+				settings.recordAnswer(entry, result.QualityAnswerOutcome, details.Stage1.Answer)
+			}
+			if result.QualityReasoningTokens != nil {
+				entry["reasoning_tokens"] = *result.QualityReasoningTokens
+			}
+			updates := next.extraUpdate(account.Extra, started, result.QualityError, entry)
+			// 计数仍由账号上的连续成功/失败字段持有。旧策略没有指纹时从零开始。
+			updates[domain.AccountQualityAnswerStreakExtraKey] = map[string]any{"policy_key": streakKey}
+			err := s.saveQualityResult(ctx, target, settings, updates, next, result)
+			if errors.Is(err, errQualityProbeDeferred) {
+				// 旧目标的答卷不进入运行汇总、异常导出或公开对话。
+				*result = neutralAccountInspectionResult(account, result.ObservedAt)
+				result.QualityStatus = "skipped"
+				result.QualityStage1Status, result.QualityStage2Status = "skipped", "skipped"
+				notify("skipped", true)
+				return
+			}
+			recordErr(err)
 			if s.qualityArtifacts != nil {
 				run := &domain.AccountQualityRun{AccountID: account.ID, Model: strings.TrimSpace(settings.Model), Effort: settings.Effort, Status: outcome, StartedAt: started, FinishedAt: time.Now().UTC(), LatencyMs: result.QualityLatencyMs, Details: details, Error: result.QualityError}
 				if outcome == "passed" {
@@ -383,24 +414,20 @@ func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Conte
 					result.QualityRunID = run.ID
 				}
 			}
-			updates := qualityExtraUpdate(account.Extra, status, failures, passes, started, outcome, result.QualityError)
-			if history, ok := updates[accountQualityHistoryExtraKey].([]map[string]any); ok && len(history) > 0 {
-				entry := history[len(history)-1]
-				entry["stage1_status"], entry["stage2_status"] = result.QualityStage1Status, result.QualityStage2Status
-				if details.Stage1 != nil {
-					settings.recordAnswer(entry, result.QualityAnswerOutcome, details.Stage1.Answer)
-				}
-				if result.QualityReasoningTokens != nil {
-					entry["reasoning_tokens"] = *result.QualityReasoningTokens
-				}
-			}
-			// 计数仍由账号上的连续成功/失败字段持有。旧策略没有指纹时从零开始。
-			updates[domain.AccountQualityAnswerStreakExtraKey] = map[string]any{"policy_key": streakKey}
-			recordErr(s.saveQualityResult(ctx, account, settings, updates, outcome, result))
 			notify("complete", true)
 		}(i)
 	}
 	wg.Wait()
+	if settings.Enabled && s.probeQueue != nil {
+		var held []QualityProbeDue
+		now := time.Now().UTC()
+		for i := range queue {
+			if !queue[i].retryAt.IsZero() {
+				held = append(held, qualityRecheck(queue[i].Account.ID, queue[i].retryAt, now))
+			}
+		}
+		s.scheduleRechecks(ctx, held)
+	}
 	return firstErr
 }
 
@@ -417,8 +444,15 @@ func appendUniqueTurnState(values []string, value string) []string {
 	return append(values, value)
 }
 
-func qualityExtraUpdate(extra map[string]any, status string, failures, passes int, checkedAt time.Time, outcome, errorMessage string) map[string]any {
-	history := make([]map[string]any, 0, 24)
+// 本轮候选判定用于生成写入内容和阈值动作。结果行只公布仓储确认生效的计数。
+type qualityVerdict struct {
+	outcome, status  string
+	failures, passes int
+}
+
+func (v qualityVerdict) extraUpdate(extra map[string]any, checkedAt time.Time, errorMessage string, entry map[string]any) map[string]any {
+	const limit = 24
+	history := make([]map[string]any, 0, 2*limit+1)
 	if raw, ok := extra[accountQualityHistoryExtraKey].([]any); ok {
 		for _, value := range raw {
 			if item, ok := value.(map[string]any); ok {
@@ -429,15 +463,33 @@ func qualityExtraUpdate(extra map[string]any, status string, failures, passes in
 	if raw, ok := extra[accountQualityHistoryExtraKey].([]map[string]any); ok {
 		history = append(history, raw...)
 	}
-	entry := map[string]any{"checked_at": checkedAt.UTC().Format(time.RFC3339Nano), "outcome": outcome}
+	checked := checkedAt.UTC().Format(time.RFC3339Nano)
+	entry["checked_at"], entry["outcome"] = checked, v.outcome
 	if strings.TrimSpace(errorMessage) != "" {
 		entry["error"] = truncateQualityError(strings.TrimSpace(errorMessage))
 	}
 	history = append(history, entry)
-	if len(history) > 24 {
-		history = history[len(history)-24:]
+	// 最近 24 次尝试供故障诊断；更早的记录只补足 24 个明确答题点，不推断旧版综合结论。
+	write, answers := len(history), 0
+	for i := len(history) - 1; i >= 0; i-- {
+		answer, _ := history[i]["answer_outcome"].(string)
+		definite := answer == "passed" || answer == "wrong"
+		if i < len(history)-limit && (!definite || answers >= limit) {
+			continue
+		}
+		if definite {
+			answers++
+		}
+		write--
+		history[write] = history[i]
 	}
-	return map[string]any{accountQualityStatusExtraKey: status, accountQualityFailuresExtraKey: failures, accountQualityPassesExtraKey: passes, accountQualityLastCheckedExtraKey: checkedAt.UTC().Format(time.RFC3339Nano), accountQualityHistoryExtraKey: history}
+	return map[string]any{
+		accountQualityStatusExtraKey:      v.status,
+		accountQualityFailuresExtraKey:    v.failures,
+		accountQualityPassesExtraKey:      v.passes,
+		accountQualityLastCheckedExtraKey: checked,
+		accountQualityHistoryExtraKey:     history[write:],
+	}
 }
 
 func truncateQualityError(value string) string {
@@ -528,7 +580,8 @@ func appendUniqueReason(reasons []string, reason string) []string {
 	return append(reasons, reason)
 }
 
-func (s *AccountQualityMonitoringService) applyQualityRouting(ctx context.Context, account *domain.Account, settings AccountQualitySettings, outcome string, result *appsettings.AccountInspectionAccountResult) error {
+func (s *AccountQualityMonitoringService) applyQualityRouting(ctx context.Context, target *QualityProbeTarget, settings AccountQualitySettings, outcome string, result *appsettings.AccountInspectionAccountResult) error {
+	account := &target.Account
 	switchGroup := outcome == "wrong" && result.QualityConsecutiveFailures >= settings.FailureThreshold
 	restore := outcome == "passed" && result.QualityConsecutivePasses >= settings.RecoveryThreshold &&
 		(inQualityRecoveryGroup(account, settings.DegradedGroupID) || account.Extra[domain.AccountQualityRoutingGroupExtraKey] != nil)
@@ -539,9 +592,9 @@ func (s *AccountQualityMonitoringService) applyQualityRouting(ctx context.Contex
 		return err
 	}
 	if switchGroup {
-		return s.switchQualityGroup(ctx, account, settings.DegradedGroupID, result)
+		return s.switchQualityGroup(ctx, target, settings.DegradedGroupID, result)
 	}
-	return s.restoreQualityGroups(ctx, account, settings.SourceGroupID, settings.DegradedGroupID, result)
+	return s.restoreQualityGroups(ctx, target, settings.SourceGroupID, settings.DegradedGroupID, result)
 }
 
 func qualityRoutingChanged(account *domain.Account) bool {
@@ -549,11 +602,11 @@ func qualityRoutingChanged(account *domain.Account) bool {
 	return ok && target > 0 && !sameGroupIDs(account.GroupIDs, []int64{int64(target)})
 }
 
-func (s *AccountQualityMonitoringService) bindQualityGroups(ctx context.Context, account *domain.Account, ids []int64, markers map[string]any, result *appsettings.AccountInspectionAccountResult, action string) error {
-	changed, err := s.accountRepo.BindQualityGroups(ctx, account, ids, markers)
+func (s *AccountQualityMonitoringService) bindQualityGroups(ctx context.Context, probe *QualityProbeTarget, ids []int64, markers map[string]any, result *appsettings.AccountInspectionAccountResult, action string) error {
+	changed, err := s.accountRepo.BindQualityGroups(ctx, probe, ids, markers)
 	if err != nil {
 		result.QualityAction = "group_switch_failed"
-		return fmt.Errorf("update quality groups for account %d: %w", account.ID, err)
+		return fmt.Errorf("update quality groups for account %d: %w", probe.Account.ID, err)
 	}
 	if !changed {
 		result.QualityAction = "manual_group_change_preserved"
@@ -563,7 +616,8 @@ func (s *AccountQualityMonitoringService) bindQualityGroups(ctx context.Context,
 	return nil
 }
 
-func (s *AccountQualityMonitoringService) switchQualityGroup(ctx context.Context, account *domain.Account, targetID *int64, result *appsettings.AccountInspectionAccountResult) error {
+func (s *AccountQualityMonitoringService) switchQualityGroup(ctx context.Context, probe *QualityProbeTarget, targetID *int64, result *appsettings.AccountInspectionAccountResult) error {
+	account := &probe.Account
 	if targetID == nil || *targetID <= 0 || s.groupRepo == nil {
 		result.QualityAction = "degraded"
 		return nil
@@ -591,14 +645,11 @@ func (s *AccountQualityMonitoringService) switchQualityGroup(ctx context.Context
 	if account.Extra[domain.AccountQualityOriginalGroupsExtraKey] == nil {
 		markers[domain.AccountQualityOriginalGroupsExtraKey] = append([]int64{}, account.GroupIDs...)
 	}
-	return s.bindQualityGroups(ctx, account, []int64{*targetID}, markers, result, "switched_group")
+	return s.bindQualityGroups(ctx, probe, []int64{*targetID}, markers, result, "switched_group")
 }
 
-func (s *AccountQualityMonitoringService) restoreQualityGroups(ctx context.Context, account *domain.Account, sourceGroupID, degradedGroupID *int64, result *appsettings.AccountInspectionAccountResult) error {
-	if account == nil {
-		result.QualityAction = "healthy"
-		return nil
-	}
+func (s *AccountQualityMonitoringService) restoreQualityGroups(ctx context.Context, probe *QualityProbeTarget, sourceGroupID, degradedGroupID *int64, result *appsettings.AccountInspectionAccountResult) error {
+	account := &probe.Account
 	if qualityRoutingChanged(account) {
 		result.QualityAction = "manual_group_change_preserved"
 		return nil
@@ -626,7 +677,7 @@ func (s *AccountQualityMonitoringService) restoreQualityGroups(ctx context.Conte
 	default:
 		return fmt.Errorf("invalid original quality groups for account %d", account.ID)
 	}
-	return s.bindQualityGroups(ctx, account, original, nil, result, "restored_group")
+	return s.bindQualityGroups(ctx, probe, original, nil, result, "restored_group")
 }
 
 func sameGroupIDs(left, right []int64) bool {

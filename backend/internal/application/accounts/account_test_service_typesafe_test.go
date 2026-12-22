@@ -141,9 +141,8 @@ func TestOllamaClefManualTestAndQualityProbe(t *testing.T) {
 			settings := AccountQualitySettings{AccountScope: "all", Model: tc.requested}
 			require.Empty(t, settings.probeQueue([]domain.Account{*account}, time.Now()))
 			result, err := svc.RunQualityTestBackground(t.Context(), account.ID, tc.requested, "question", "default")
-			require.NoError(t, err)
-			require.Equal(t, "failed", result.Status)
-			require.Contains(t, result.ErrorMessage, "supported text model")
+			require.ErrorIs(t, err, errQualityProbeDeferred)
+			require.Nil(t, result)
 			require.Empty(t, *requests)
 			require.Zero(t, repo.errorCalls)
 
@@ -169,7 +168,7 @@ func TestOllamaQualityProbeUsesMappedTextModel(t *testing.T) {
 	settings := AccountQualitySettings{AccountScope: "all", Model: "clef-2"}
 	queue := settings.probeQueue([]domain.Account{*account}, time.Now())
 	require.Len(t, queue, 1)
-	require.Equal(t, "clef-chat", queue[0].mappedModel)
+	require.Equal(t, "clef-chat", queue[0].MappedModel)
 
 	result, err := svc.RunQualityTestBackground(t.Context(), account.ID, settings.Model, "question", "default")
 	require.NoError(t, err)

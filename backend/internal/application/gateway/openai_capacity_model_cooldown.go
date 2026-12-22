@@ -47,7 +47,7 @@ func (s *OpenAIGatewayService) applyOpenAICapacityModelCooldown(ctx context.Cont
 	}
 	stateCtx, cancel := gatewayprotocol.OpenAIAccountStateContext(ctx)
 	defer cancel()
-	return s.rateLimitService.HandleTempUnschedulable(stateCtx, account, status, body, model)
+	return s.rateLimitService.HandleTempUnschedulable(stateCtx, account, status, nil, body, model)
 }
 
 func (s *OpenAIGatewayService) applyOpenAICapacityModelCooldownForRequest(c *gin.Context, account *domain.Account, payload []byte, model string) bool {

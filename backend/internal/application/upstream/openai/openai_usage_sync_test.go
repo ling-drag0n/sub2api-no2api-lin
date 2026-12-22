@@ -14,10 +14,12 @@ import (
 	"testing"
 	"time"
 
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 
 	ports "github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	"github.com/gorilla/websocket"
+	"github.com/imroc/req/v3"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/sjson"
 )
@@ -87,19 +89,24 @@ func TestOpenAIUsageBackgroundHandshakeLimitAndNoObserverCap(t *testing.T) {
 		repo.accounts[id] = a
 	}
 	var inflight, peak atomic.Int64
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		n := inflight.Add(1)
-		defer inflight.Add(-1)
-		for prior := peak.Load(); n > prior && !peak.CompareAndSwap(prior, n); prior = peak.Load() {
+	// 在真实 HTTP 请求的 RoundTrip 边界阻塞，测试后台握手信号量，而不是宿主机
+	// 能同时接受多少个回环 TCP 连接。其余额度测试仍通过本地 HTTP/WS 服务验证协议。
+	client := req.C().WrapRoundTripFunc(func(req.RoundTripper) req.RoundTripFunc {
+		return func(r *req.Request) (*req.Response, error) {
+			n := inflight.Add(1)
+			defer inflight.Add(-1)
+			for prior := peak.Load(); n > prior && !peak.CompareAndSwap(prior, n); prior = peak.Load() {
+			}
+			<-r.Context().Done()
+			return nil, r.Context().Err()
 		}
-		<-r.Context().Done()
-	}))
-	defer api.Close()
+	})
 	tokens := make(map[string]string, len(repo.accounts))
 	for _, account := range repo.accounts {
 		tokens[domain.OpenAITokenCacheKey(account)] = "fixture-token"
 	}
-	quota := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, &stubQuotaTokenCache{tokens: tokens}, nil), newQuotaRedirectingFactory(api))
+	factory := func(context.Context, string) (*req.Client, error) { return client, nil }
+	quota := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, &stubQuotaTokenCache{tokens: tokens}, nil), factory)
 	svc := NewOpenAIUsageSyncService(quota, nil)
 	require.Equal(t, 1000, svc.opts.handshakes)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -166,11 +173,22 @@ func TestOpenAIUsageBackgroundSingleOwnerStopsOnLeaseLoss(t *testing.T) {
 	require.Eventually(t, func() bool { return a.storedPercent() == 25 }, 2*time.Second, 10*time.Millisecond)
 	b.syncer.Start()
 	require.Never(t, func() bool { return b.connCount.Load() != 0 }, 100*time.Millisecond, 10*time.Millisecond)
+	events, release, err := a.quota.SubscribeUsage(t.Context(), 41)
+	require.NoError(t, err)
+	defer release()
 	lease.mu.Lock()
 	lease.rejected = lease.owner
 	lease.owner = ""
 	lease.mu.Unlock()
 	require.Eventually(t, func() bool { return a.closed.Load() >= 1 }, 2*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool {
+		select {
+		case event := <-events:
+			return event.Type == "fallback" && event.Reason == ""
+		default:
+			return false
+		}
+	}, time.Second, 10*time.Millisecond, "失去后台租约时通知浏览器退出实时态，不误报上游故障")
 	require.Eventually(t, func() bool { return b.storedPercent() == 25 || a.connCount.Load() > 1 }, 2*time.Second, 10*time.Millisecond)
 	a.syncer.Stop()
 	b.syncer.Stop()
@@ -194,6 +212,11 @@ type usageSyncRepository struct {
 	mu       sync.Mutex
 	accounts map[int64]*domain.Account
 	writes   atomic.Int64
+}
+
+func (r *usageSyncRepository) SaveOpenAIUsageSnapshot(ctx context.Context, target gatewayprotocol.OpenAIUsageSnapshotTarget, updates map[string]any) (bool, error) {
+	err := r.UpdateExtra(ctx, target.AccountID, updates)
+	return err == nil, err
 }
 
 func (r *usageSyncRepository) UpdateExtra(_ context.Context, id int64, updates map[string]any) error {

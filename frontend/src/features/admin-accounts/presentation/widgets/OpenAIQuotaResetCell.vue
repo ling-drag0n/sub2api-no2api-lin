@@ -6,14 +6,16 @@
         :fallback="rateLimitWindows.length ? quotaSource : t('admin.accounts.openaiQuotaReset.noSnapshot')"
       />
       <span
-        v-if="displayedLiveTransport !== 'polling'"
+        v-if="liveLabel"
         data-testid="openai-live-status"
         class="inline-flex shrink-0 items-center"
-        :class="displayedLiveTransport === 'websocket' ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'"
+        :class="displayedLiveTransport === 'websocket' ? 'text-emerald-600 dark:text-emerald-400'
+          : displayedLiveTransport === 'connecting' ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500 dark:text-gray-400'"
         :title="liveLabel"
       >
         <svg width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" viewBox="0 0 16 16" aria-hidden="true">
           <path d="M2 11V9m4 2V6m4 5V3m4 8V1" stroke-linecap="round" />
+          <path v-if="displayedLiveTransport === 'timeout' || displayedLiveTransport === 'failed'" d="M1 1l14 14" stroke-linecap="round" />
         </svg>
         <span class="sr-only">{{ liveLabel }}</span>
       </span>
@@ -113,7 +115,7 @@
     >
       <div class="quota-line">
         <span>{{ t('admin.accounts.openaiQuotaReset.source') }}</span>
-        <span>{{ rateLimitWindows.length ? quotaSource : t('admin.accounts.openaiQuotaReset.noSnapshot') }}<template v-if="displayedLiveTransport !== 'polling'"> · {{ liveLabel }}</template></span>
+        <span>{{ rateLimitWindows.length ? quotaSource : t('admin.accounts.openaiQuotaReset.noSnapshot') }}<template v-if="liveLabel"> · {{ liveLabel }}</template></span>
       </div>
       <div v-if="rateLimitWindows.length" class="quota-line tabular-nums" data-testid="openai-quota-observed-at">
         <span>{{ t('admin.accounts.usageWindow.quotaObservedAt') }}</span>
@@ -260,6 +262,7 @@ import AccountUsageWindowPanel from './AccountUsageWindowPanel.vue'
 import { ref, computed, watch, useId, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { extractApiErrorCode, extractApiErrorMetadata } from '@/core/utils/apiError'
+import { openAIUsageIdentity } from '@/core/utils/accountUsageRefresh'
 import type { Account, WindowStats } from '@/types'
 import {
   refreshOpenAIQuota,
@@ -276,17 +279,11 @@ import ConfirmDialog from '@/common/widgets/feedback/ConfirmDialog.vue'
 import { formatCompactNumber, formatDateTime } from '@/core/utils/format'
 import UsageProgressBar from './UsageProgressBar.vue'
 import OpenAICreditsBadge from './OpenAICreditsBadge.vue'
-import { useOpenAIUsagePush } from '../composables/useOpenAIUsagePush'
 import { useAutoResetCreditSwitch } from '../composables/useAutoResetCreditSwitch'
 import { selectMainRateLimitWindows } from './usageWindowDisplay'
 import type { RateLimitColor, RateLimitDisplayWindow } from './usageWindowDisplay'
 
-// Account rows are replaced by the admin auto-refresh list. Keep the last
-// explicit App Server result outside the row component so a reactive row
-// replacement does not erase the queried percentage within a few seconds.
-const openAIQuotaSnapshotCache = new Map<number, OpenAIQuotaUsage>()
-
-const props = withDefaults(defineProps<{
+const props = defineProps<{
   account: Account
   now?: number
   localWindowStats?: {
@@ -298,8 +295,7 @@ const props = withDefaults(defineProps<{
   externalQuotaResult?: OpenAIQuotaRefreshResult | null
   liveQuotaResult?: OpenAIQuotaUsage | null
   liveTransport?: OpenAIUsageLiveTransport
-  liveEnabled?: boolean
-}>(), { liveEnabled: true })
+}>()
 
 const emit = defineEmits<{
   'account-updated': [account: Account]
@@ -323,6 +319,8 @@ const autoNeedsAttention = computed(() => {
 
 // Visible only for OpenAI OAuth accounts.
 const visible = computed(() => props.account.platform === 'openai' && props.account.type === 'oauth')
+const isShadow = computed(() => props.account.parent_account_id != null)
+const sparkID = 'codex_bengalfox'
 
 const loading = ref(false)
 const resetting = ref(false)
@@ -334,45 +332,59 @@ const resetClock = computed(() => Math.max(props.now ?? Date.now(), resetChecked
 let awaitingCreditRefresh = false
 let quotaQueryVersion = 0
 onBeforeUnmount(() => { quotaQueryVersion++ })
-watch(() => props.account.id, () => {
-  quotaQueryVersion++
-  detailsOpen.value = false
-  loading.value = false
-  resetting.value = false
-  resetCheckedAt.value = 0
-  awaitingCreditRefresh = false
-  showResetConfirm.value = false
-})
+const usageIdentity = computed(() => openAIUsageIdentity(props.account))
 const data = ref<OpenAIQuotaUsage | null>(null)
 const resetMessage = ref<string | null>(null)
 const resetWarning = ref<string | null>(null)
 const showResetConfirm = ref(false)
 
-const { transport: liveTransport } = useOpenAIUsagePush(
-  () => props.account,
-  () => props.liveEnabled !== false,
-  applyLiveQuota
-)
-
-const displayedLiveTransport = computed(() => props.liveTransport ?? liveTransport.value)
-const liveLabel = computed(() => displayedLiveTransport.value === 'websocket'
-  ? t('admin.accounts.upstreamUsage.live')
-  : t('admin.accounts.upstreamUsage.connecting'))
-
-function applyLiveQuota(quota: OpenAIQuotaUsage | null | undefined) {
-  if (!quota || quota.fetched_at < (data.value?.fetched_at ?? 0)) return
-  if (quota.rate_limit_reset_credits) awaitingCreditRefresh = false
-  const next = {
-    ...quota,
-    // 只推送额度条时不要抹掉已知卡数；显式 null 则表示未知。
-    rate_limit_reset_credits: quota.rate_limit_reset_credits === undefined
-      ? data.value?.rate_limit_reset_credits
-      : quota.rate_limit_reset_credits,
-    server_token_usage: quota.server_token_usage ?? data.value?.server_token_usage,
-    source: 'active' as const
+const displayedLiveTransport = computed(() => props.liveTransport ?? 'polling')
+const liveLabel = computed(() => {
+  switch (displayedLiveTransport.value) {
+    case 'websocket': return t('admin.accounts.upstreamUsage.live')
+    case 'connecting': return t('admin.accounts.upstreamUsage.connecting')
+    case 'timeout': return t('admin.accounts.upstreamUsage.connectionTimeout')
+    case 'failed': return t('admin.accounts.upstreamUsage.connectionFailed')
+    default: return ''
   }
-  openAIQuotaSnapshotCache.set(props.account.id, next)
+})
+
+// 与后端 BuildCodexSparkWindowExtraUpdates 一致：显式计量项优先，绝不借用母账号的主桶。
+function selectQuotaWindows(quota: OpenAIQuotaUsage): OpenAIQuotaUsage {
+  if (!isShadow.value) return quota
+  const limit = quota.additional_rate_limits?.find(item => item.metered_feature === sparkID)?.rate_limit
+  const bucket = (quota.rate_limits_by_limit_id ?? quota.rateLimitsByLimitId)?.[sparkID]
+  return {
+    ...quota,
+    rate_limit: limit, rateLimit: undefined,
+    rate_limits_by_limit_id: !limit && bucket != null ? { [sparkID]: bucket } : undefined,
+    rateLimitsByLimitId: undefined,
+  }
+}
+
+// 额度采样只有秒精度。同秒内按推送顺序更新；手查只能替换发起时看到的快照。
+function applyQuota(
+  quota: OpenAIQuotaUsage,
+  origin: 'live' | 'batch' | 'query' | 'reset' | 'list',
+  atStart?: OpenAIQuotaUsage | null,
+) {
+  const current = data.value
+  const preferEqual = origin === 'live' || current === atStart
+  let next: OpenAIQuotaUsage = { ...selectQuotaWindows(quota), source: 'active' }
+  if (current?.source === 'active' && (quota.fetched_at < current.fetched_at ||
+    (quota.fetched_at === current.fetched_at && !preferEqual))) {
+    // 同秒列表可能只更新了独立的卡片快照；用卡成功也必须废弃消费前的卡数。
+    const cardsChanged = origin === 'list' && quota.fetched_at === current.fetched_at && quota.rate_limit_reset_credits
+    if (origin !== 'reset' && !cardsChanged) return
+    next = { ...current, rate_limit_reset_credits: quota.rate_limit_reset_credits }
+  } else if (origin === 'live' || origin === 'list') {
+    // 仅推送额度条时保留已知卡数；显式 null 表示未知。
+    if (quota.rate_limit_reset_credits === undefined) next.rate_limit_reset_credits = current?.rate_limit_reset_credits
+    next.server_token_usage ??= current?.server_token_usage
+  }
   data.value = next
+  if (origin === 'list') return
+  if (quota.rate_limit_reset_credits) awaitingCreditRefresh = false
   error.value = null
   quotaRefreshFailed.value = false
   emit('quota-updated', next)
@@ -425,9 +437,6 @@ const readCachedResetCredits = (account: Account): OpenAIQuotaUsage | null => {
   }
 }
 
-const cachedQuotaSnapshot = (account: Account): OpenAIQuotaUsage | null =>
-  openAIQuotaSnapshotCache.get(account.id) ?? null
-
 const readPersistedQuotaSnapshot = (account: Account): OpenAIQuotaUsage | null => {
   const raw = account.extra?.codex_rate_limit_snapshot
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
@@ -437,17 +446,25 @@ const readPersistedQuotaSnapshot = (account: Account): OpenAIQuotaUsage | null =
   const rateLimit = snapshot.rate_limit ?? snapshot.rateLimit
   const hasBuckets = rateLimits && typeof rateLimits === 'object' && !Array.isArray(rateLimits) && Object.keys(rateLimits).length > 0
   const hasLegacyBucket = rateLimit && typeof rateLimit === 'object' && !Array.isArray(rateLimit)
-  if (!hasBuckets && !hasLegacyBucket) return null
+  const additional = Array.isArray(snapshot.additional_rate_limits) ? snapshot.additional_rate_limits : undefined
+  if (!hasBuckets && !hasLegacyBucket && !additional?.length) return null
 
   const fetchedAt = Number(snapshot.fetched_at ?? snapshot.fetchedAt ?? 0)
-  return {
+  const quota: OpenAIQuotaUsage = {
     // 持久化的是额度桶，不是积分查询结果。积分使用独立的 codex_credits_snapshot。
     fetched_at: Number.isFinite(fetchedAt) ? fetchedAt : 0,
+    additional_rate_limits: additional,
     rate_limits_by_limit_id: hasBuckets
       ? rateLimits as OpenAIQuotaUsage['rate_limits_by_limit_id']
       : undefined,
     rate_limit: hasLegacyBucket ? rateLimit as OpenAIQuotaUsage['rate_limit'] : undefined
   }
+  // 旧影子快照可能只有母账号额度。这时退回影子行自己的规范化字段。
+  if (isShadow.value) {
+    const { rate_limit, rate_limits_by_limit_id } = selectQuotaWindows(quota)
+    if (!rate_limit && !rate_limits_by_limit_id) return null
+  }
+  return quota
 }
 
 const readPassiveQuotaSnapshot = (account: Account): OpenAIQuotaUsage | null => {
@@ -489,22 +506,19 @@ const readPassiveQuotaSnapshot = (account: Account): OpenAIQuotaUsage | null => 
   }
 }
 
-const quotaDataForAccount = (account: Account): OpenAIQuotaUsage | null => {
-  const cached = cachedQuotaSnapshot(account)
-  const snapshot = cached ?? readPersistedQuotaSnapshot(account) ?? readPassiveQuotaSnapshot(account)
-  const credits = readCachedResetCredits(account)
-  if (!snapshot) return credits
-  return {
-    ...snapshot,
-    rate_limit_reset_credits: credits?.rate_limit_reset_credits ?? cached?.rate_limit_reset_credits
+const syncAccountQuota = (creditsChanged = true) => {
+  const snapshot = readPersistedQuotaSnapshot(props.account)
+  const credits = creditsChanged || data.value?.source !== 'active' ? readCachedResetCredits(props.account) : null
+  if (snapshot) {
+    snapshot.rate_limit_reset_credits = credits?.rate_limit_reset_credits
+    applyQuota(snapshot, 'list')
+    return
   }
+  if (data.value?.source !== 'active') data.value = readPassiveQuotaSnapshot(props.account)
+  if (credits) data.value = data.value ? { ...data.value, rate_limit_reset_credits: credits.rate_limit_reset_credits } : credits
 }
 
-data.value = quotaDataForAccount(props.account)
-
-// 影子账号的额度查询会 resolve 到母账号,但影子本身不支持重置(后端返回 409);
-// 重置必须在母账号上进行。前端据此禁用影子的重置入口(外审 F6)。
-const isShadow = computed(() => props.account.parent_account_id != null)
+syncAccountQuota()
 
 const quotaSource = computed(() => data.value?.source === 'passive'
   ? t('admin.accounts.usageWindow.passiveSampled')
@@ -568,7 +582,7 @@ const formatRateLimitWindowLabel = (
   // rendering the redundant "codex 7d" form.
   const normalizedID = limitID.trim().toLowerCase()
   const normalizedName = limitName.trim().toLowerCase()
-  if (normalizedID === 'codex' || normalizedName === 'codex') {
+  if (isShadow.value || normalizedID === 'codex' || normalizedName === 'codex') {
     return formatWindowDuration(windowDurationMins)
   }
   return `${limitName} ${formatWindowDuration(windowDurationMins)}`
@@ -823,6 +837,7 @@ const handleQuery = async () => {
   if (busy.value) return
   const request = ++quotaQueryVersion
   const accountID = props.account.id
+  const atStart = data.value
   loading.value = true
   error.value = null
   quotaRefreshFailed.value = false
@@ -836,11 +851,7 @@ const handleQuery = async () => {
     const result = await quotaPromise
     await localPromise
     if (request !== quotaQueryVersion || props.account.id !== accountID) return
-    const activeResult = { ...result, source: 'active' as const }
-    if (result.rate_limit_reset_credits) awaitingCreditRefresh = false
-    openAIQuotaSnapshotCache.set(accountID, activeResult)
-    data.value = activeResult
-    emit('quota-updated', activeResult)
+    applyQuota(result, 'query', atStart)
     if (result.account_auto_enabled && result.account) {
       emit('account-updated', result.account)
     }
@@ -864,8 +875,8 @@ const handleQuery = async () => {
 }
 
 const clearQuotaSnapshot = () => {
-  openAIQuotaSnapshotCache.delete(props.account.id)
-  data.value = quotaDataForAccount(props.account)
+  data.value = null
+  syncAccountQuota()
 }
 
 defineExpose({ query: handleQuery, clear: clearQuotaSnapshot })
@@ -892,6 +903,7 @@ const confirmReset = async () => {
   resetting.value = true
   const accountID = props.account.id
   const request = ++quotaQueryVersion
+  const atStart = data.value
   error.value = null
   quotaRefreshFailed.value = false
   resetMessage.value = null
@@ -902,14 +914,14 @@ const confirmReset = async () => {
     // 用卡已成功但快照回读失败时，不能再把用卡前的列表缓存当作可用余额。
     awaitingCreditRefresh = !result.cache_refreshed || !result.quota?.rate_limit_reset_credits
     if (result.cache_refreshed && result.quota) {
-      const quota = { ...result.quota, source: 'active' as const }
-      openAIQuotaSnapshotCache.set(props.account.id, quota)
-      data.value = quota
-      emit('quota-updated', quota)
+      applyQuota(result.quota, 'reset', atStart)
     } else {
-      openAIQuotaSnapshotCache.delete(props.account.id)
-      data.value = null
-      emit('quota-updated', { fetched_at: 0 })
+      // 回读失败只让消费前的数据失效，保留在请求期间收到的新窗口。
+      const current = data.value
+      data.value = current !== atStart && current?.source === 'active'
+        ? { ...current, rate_limit_reset_credits: null }
+        : null
+      emit('quota-updated', data.value ?? { fetched_at: 0 })
     }
     if (result.account) emit('account-updated', result.account)
 
@@ -933,7 +945,7 @@ const confirmReset = async () => {
 
 watch(
   [
-    () => props.account.id,
+    usageIdentity,
     // 卡片快照没有采样时间，列表刷新时按内容区分旧副本和实际变化。
     () => JSON.stringify(props.account.extra?.codex_reset_credit_snapshot),
     () => props.account.extra?.codex_rate_limit_snapshot,
@@ -945,37 +957,33 @@ watch(
     () => props.account.extra?.codex_7d_window_minutes,
     () => props.account.extra?.codex_7d_reset_at
   ],
-  ([id, credits], [previousId, previousCredits]) => {
-    const next = quotaDataForAccount(props.account)
-    if (id === previousId && credits === previousCredits && next) {
-      next.rate_limit_reset_credits = data.value?.rate_limit_reset_credits
+  ([identity, credits], [previousIdentity, previousCredits]) => {
+    if (identity !== previousIdentity) {
+      quotaQueryVersion++
+      data.value = null
+      detailsOpen.value = false
+      loading.value = false
+      resetting.value = false
+      resetCheckedAt.value = 0
+      awaitingCreditRefresh = false
+      showResetConfirm.value = false
+      error.value = null
+      quotaRefreshFailed.value = false
+      resetMessage.value = null
+      resetWarning.value = null
     }
-    data.value = next
-    if (id === previousId) return
-    error.value = null
-    quotaRefreshFailed.value = false
-    resetMessage.value = null
-    resetWarning.value = null
+    syncAccountQuota(identity !== previousIdentity || credits !== previousCredits)
   }
 )
 
 watch(
   () => props.externalQuotaResult,
-  (result) => {
-    if (!result || result.fetched_at < (data.value?.fetched_at ?? 0)) return
-    if (result.rate_limit_reset_credits) awaitingCreditRefresh = false
-    const activeResult = { ...result, source: 'active' as const }
-    openAIQuotaSnapshotCache.set(props.account.id, activeResult)
-    data.value = activeResult
-    error.value = null
-    quotaRefreshFailed.value = false
-    emit('quota-updated', activeResult)
-  },
+  result => { if (result) applyQuota(result, 'batch') },
   { immediate: true }
 )
 
 // 首屏已有推送时，在持久化快照和批量结果之后应用，避免被初始化覆盖。
-watch(() => props.liveQuotaResult, applyLiveQuota, { immediate: true })
+watch(() => props.liveQuotaResult, result => { if (result) applyQuota(result, 'live') }, { immediate: true })
 </script>
 
 <style scoped>

@@ -1,14 +1,18 @@
-import { describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { enableAutoUnmount, mount } from '@vue/test-utils'
 import AccountStatusIndicator from '@/features/admin-accounts/presentation/widgets/AccountStatusIndicator.vue'
 import type { Account } from '@/types'
+
+enableAutoUnmount(afterEach)
+afterEach(() => { vi.useRealTimers() })
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   return {
     ...actual,
     useI18n: () => ({
-      t: (key: string) => key
+      t: (key: string, params?: { code?: string; time?: string }) =>
+        [key, params?.code, params?.time].filter(Boolean).join(' ')
     })
   }
 })
@@ -51,7 +55,208 @@ function makeAccount(overrides: Partial<Account>): Account {
 }
 
 describe('AccountStatusIndicator', () => {
-  it('shows the persistent reason for an automatically paused account', () => {
+  it.each([
+    ['Token revoked (401): private-details', '401', 'tokenRevoked'],
+    ['Workspace deactivated (402): private-details', '402', 'workspaceDeactivated'],
+    ['Authentication failed (401): private-details', '401', 'authFailed'],
+    ['Payment required (402): private-details', '402', 'paymentRequired'],
+    ['HTTP status 401: token_expired', '401', 'tokenExpired'],
+    ['OAuth 401: token_revoked', '401', 'tokenRevoked'],
+  ])('uses only the current account error for %s and drops it on recovery', async (error, code, reason) => {
+    const account = makeAccount({
+      platform: 'openai', status: 'error', error_message: error,
+      rate_limit_reset_at: '2099-03-15T01:00:00Z',
+      extra: { account_quality_history: [{ answer_outcome: 'error', error: 'API returned 401: token_revoked' }] },
+    })
+    const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { stubs: { Icon: true } } })
+    expect(wrapper.get('.badge-danger').text()).toContain(code)
+    expect(wrapper.text()).toContain(`admin.accounts.status.${reason}`)
+    expect(wrapper.html()).not.toContain('private-details')
+    expect(wrapper.text()).not.toContain('429')
+    await wrapper.setProps({ account: { ...account, status: 'active', rate_limit_reset_at: null } })
+    expect(wrapper.text()).toContain('admin.accounts.status.active')
+    expect(wrapper.text()).not.toMatch(/401|402/)
+  })
+
+  it.each([
+    ['API returned 402: deactivated_workspace', '402', 'workspaceDeactivated'],
+    ['API returned 429: usage_limit_reached', '429', 'quotaExhausted'],
+    ['API returned 429: rate_limit_exceeded', '429', 'rateLimited'],
+    ['API returned 400: The model is not supported', '400', 'unsupportedModel'],
+    ['API returned 401: insufficient_scope', '401', 'insufficientScope'],
+    ['Chat Completions API (/v1/chat/completions) returned 401: token_expired', '401', 'tokenExpired'],
+    ['API returned 401: ip_not_authorized', '401', 'ipDenied'],
+    ['API returned 529: overloaded', '529', 'overloaded'],
+    ['context deadline exceeded', '', 'requestTimeout'],
+  ])('shows the current HTTP failure category without the upstream body: %s', (error, code, reason) => {
+    const account = makeAccount({ status: 'error', error_message: `${error} private-details` })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    expect(wrapper.get('.badge-danger').text()).toBe(code ? `admin.accounts.status.errorWithCode ${code}` : 'admin.accounts.status.error')
+    expect(wrapper.text()).toContain(`admin.accounts.status.${reason}`)
+    expect(wrapper.html()).not.toContain('private-details')
+  })
+
+  it('distinguishes accounts that cannot refresh from temporary authentication errors', () => {
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({ status: 'error', error_message: 'Authentication failed (401): refresh_token missing' }) },
+    })
+    expect(wrapper.text()).toContain('admin.accounts.needsReauth')
+    expect(wrapper.text()).not.toContain('refresh_token')
+  })
+
+  it.each([
+    'account (401) failed',
+    'account id 401 failed',
+    'response body mentions account (401)',
+  ])('does not treat an unprefixed account number as an HTTP status: %s', (error) => {
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({ status: 'error', error_message: error }) },
+    })
+    expect(wrapper.get('.badge-danger').text()).toBe('admin.accounts.status.error')
+    expect(wrapper.text()).not.toContain('401')
+  })
+
+  it('reads a legacy OAuth cooldown prefix but ignores OAuth codes quoted in unrelated text', async () => {
+    const account = makeAccount({
+      temp_unschedulable_until: '2099-03-15T01:00:00Z',
+      temp_unschedulable_reason: 'OAuth 401: authentication failed',
+    })
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    expect(wrapper.get('button').text()).toContain('401')
+    await wrapper.setProps({ account: { ...account, temp_unschedulable_reason: 'failure text mentions OAuth 401' } })
+    expect(wrapper.get('button').text()).not.toContain('401')
+  })
+
+  it('updates cooling accounts together, retains manual pauses and releases the shared clock', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-21T12:00:00Z'))
+    const until = '2026-12-21T12:00:02Z'
+    const account = makeAccount({
+      temp_unschedulable_until: until, schedulable: false,
+      temp_unschedulable_reason: JSON.stringify({ status_code: 401, error_message: 'private-details' }),
+    })
+    const before = vi.getTimerCount()
+    const wrapper = mount(AccountStatusIndicator, { props: { account } })
+    const timers = vi.getTimerCount()
+    const limited = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({ rate_limit_reset_at: until }) }, global: { stubs: { Icon: true } },
+    })
+    const overloaded = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({ overload_until: until }) }, global: { stubs: { Icon: true } },
+    })
+    expect(vi.getTimerCount()).toBe(timers)
+    expect(wrapper.get('time').attributes('datetime')).toBe(until)
+    expect(wrapper.get('time').text()).toContain('admin.accounts.status.cooldownEndsAt')
+    expect(wrapper.get('time').text()).toMatch(/\d{2}:\d{2}/)
+    expect(wrapper.get('button').text()).toContain('401')
+    expect(wrapper.html()).not.toContain('private-details')
+    await wrapper.get('button').trigger('click')
+    expect(wrapper.emitted('show-temp-unsched')?.[0]).toEqual([account])
+    expect(limited.text()).toContain('429')
+    expect(overloaded.text()).toContain('529')
+    expect(limited.text()).toContain('2s')
+    expect(overloaded.text()).toContain('2s')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(limited.text()).toContain('1s')
+    expect(overloaded.text()).toContain('1s')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(wrapper.find('button').exists()).toBe(false)
+    expect(wrapper.text()).toContain('admin.accounts.status.paused')
+    expect(wrapper.text()).not.toContain('401')
+    expect(limited.text()).toContain('admin.accounts.status.active')
+    expect(overloaded.text()).toContain('admin.accounts.status.active')
+    wrapper.unmount()
+    limited.unmount()
+    overloaded.unmount()
+    expect(vi.getTimerCount()).toBe(before)
+  })
+
+  it('ignores non-blocking 429 windows while keeping 401, 529, manual pauses and expiry visible', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-21T12:00:00Z'))
+    const until = '2026-12-21T12:00:02Z'
+    const account = makeAccount({
+      platform: 'openai', rate_limit_reset_at: until, rate_limit_ignored: true,
+      temp_unschedulable_until: until, temp_unschedulable_reason: '{"status_code":429}', temp_unschedulable_ignored: true,
+    })
+    const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { stubs: { Icon: true } } })
+    expect(wrapper.text()).toBe('admin.accounts.status.active')
+    await wrapper.setProps({ account: { ...account, schedulable: false } })
+    expect(wrapper.text()).toBe('admin.accounts.status.paused')
+    await wrapper.setProps({ account: { ...account, overload_until: until } })
+    expect(wrapper.text()).toContain('529')
+    expect(wrapper.text()).not.toContain('429')
+    await wrapper.setProps({ account: {
+      ...account, temp_unschedulable_ignored: false, temp_unschedulable_reason: '{"status_code":401}',
+    } })
+    expect(wrapper.get('button').text()).toContain('401')
+    expect(wrapper.text()).not.toContain('429')
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(wrapper.text()).toBe('admin.accounts.status.active')
+  })
+
+  it('模型级 429 不阻断时，仍显示同账号独立生效的模型限制', () => {
+    const window = { rate_limited_at: '2026-01-01T00:00:00Z', rate_limit_reset_at: '2099-01-01T00:00:00Z' }
+    const account = makeAccount({
+      platform: 'openai', ignored_model_rate_limits: ['gpt-5.4'],
+      extra: { model_rate_limits: { 'gpt-5.4': window, 'gpt-5.3': window } },
+    })
+    const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { stubs: { Icon: true } } })
+    expect(wrapper.text()).not.toContain('gpt-5.4')
+    expect(wrapper.text()).toContain('gpt-5.3')
+    wrapper.unmount()
+  })
+
+  it('does not report stale cooldowns on inactive accounts', () => {
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({ status: 'inactive', temp_unschedulable_until: '2099-03-15T01:00:00Z' }) },
+    })
+    expect(wrapper.text()).toBe('admin.accounts.status.inactive')
+  })
+
+  it('keeps a temporary 401 clickable during overlapping limits, then falls back to the remaining limit', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-21T12:00:00Z'))
+    const account = makeAccount({
+      platform: 'openai',
+      temp_unschedulable_until: '2026-12-21T12:00:02Z',
+      temp_unschedulable_reason: '{"status_code":401}',
+      rate_limit_reset_at: '2026-12-21T12:00:05Z',
+      overload_until: '2026-12-21T12:00:04Z',
+    })
+    const wrapper = mount(AccountStatusIndicator, { props: { account }, global: { stubs: { Icon: true } } })
+    expect(wrapper.get('button').text()).toContain('401')
+    expect(wrapper.text()).toContain('429')
+    expect(wrapper.text()).toContain('529')
+    await wrapper.get('button').trigger('click')
+    expect(wrapper.emitted('show-temp-unsched')?.[0]).toEqual([account])
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(wrapper.find('button').exists()).toBe(false)
+    expect(wrapper.text()).toContain('admin.accounts.status.rateLimitedAutoResume')
+    expect(wrapper.text()).toContain('3s')
+  })
+
+  it('keeps limit details out of the table and opens the matching tooltip on focus', async () => {
+    const until = '2099-03-15T01:00:00Z'
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({ rate_limit_reset_at: until, overload_until: until }) },
+      global: { stubs: { Icon: true } },
+    })
+    expect(wrapper.text()).not.toContain('admin.accounts.status.overloadedUntil')
+    const triggers = wrapper.findAll('[tabindex="0"]')
+    const visibleTips = () => Array.from(document.body.querySelectorAll<HTMLElement>('[role="tooltip"]'))
+      .filter(tip => tip.style.display !== 'none')
+    expect(visibleTips()).toHaveLength(0)
+    for (const [index, key] of ['rateLimitedUntil', 'overloadedUntil'].entries()) {
+      await triggers[index].trigger('focusin')
+      expect(visibleTips()).toHaveLength(1)
+      expect(visibleTips()[0].textContent).toContain(`admin.accounts.status.${key}`)
+      await triggers[index].trigger('focusout')
+      expect(visibleTips()).toHaveLength(0)
+    }
+  })
+
+  it('shows the persistent reason for an automatically paused account', async () => {
     const reason = 'Automatically paused after 3 consecutive OpenAI OAuth upstream 429/502 failures'
     const wrapper = mount(AccountStatusIndicator, {
       props: {
@@ -69,7 +274,8 @@ describe('AccountStatusIndicator', () => {
     })
 
     expect(wrapper.text()).toContain('admin.accounts.status.paused')
-    expect(wrapper.text()).toContain(reason)
+    await wrapper.get('[tabindex="0"]').trigger('focusin')
+    expect(document.body.querySelector('[role="tooltip"]')?.textContent).toContain(reason)
     expect(wrapper.find('.badge-gray').attributes('title')).toBe(reason)
   })
 

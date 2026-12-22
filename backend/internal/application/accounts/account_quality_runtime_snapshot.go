@@ -52,9 +52,9 @@ func (s *AccountQualityMonitoringService) loadQualityRuntimeConfig(ctx context.C
 	return config
 }
 
-func qualityRuntimeSnapshot(target *qualityProbeTarget, config accountQualityRuntimeConfig) *domain.AccountQualityRuntimeSnapshot {
-	account := &target.account
-	mappedModel := strings.TrimSpace(target.mappedModel)
+func qualityRuntimeSnapshot(target *QualityProbeTarget, config accountQualityRuntimeConfig) *domain.AccountQualityRuntimeSnapshot {
+	account := &target.Account
+	mappedModel := strings.TrimSpace(target.MappedModel)
 	upstreamModel := mappedModel
 	if account.IsOpenAIOAuth() {
 		upstreamModel = domain.NormalizeOpenAIModelForUpstream(account, mappedModel)
@@ -64,7 +64,7 @@ func qualityRuntimeSnapshot(target *qualityProbeTarget, config accountQualityRun
 	cLevelActive := codexAccount && config.simulation.CLevelSimulationEnabled
 	accountLimitActive := codexAccount && config.accountRateLimitEnabled
 	snapshot := &domain.AccountQualityRuntimeSnapshot{
-		RequestedModel:                 strings.TrimSpace(target.requestedModel),
+		RequestedModel:                 strings.TrimSpace(target.RequestedModel),
 		MappedModel:                    mappedModel,
 		UpstreamModel:                  upstreamModel,
 		ProbeTransport:                 "http_sse",

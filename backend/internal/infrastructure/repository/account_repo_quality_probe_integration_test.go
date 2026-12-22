@@ -223,6 +223,7 @@ func (s *AccountRepoSuite) TestQualityProbeManualPauseDuringFirstRetestWins() {
 	s.Require().NoError(probe.hookErr)
 	s.Require().Len(state.Results, 1)
 	s.Require().Empty(state.Results[0].QualityAction)
+	s.Require().Zero(state.Results[0].QualityConsecutivePasses, "再次人工接管时本轮只记历史")
 	got, err := s.repo.GetByID(s.ctx, a.ID)
 	s.Require().NoError(err)
 	s.Require().True(got.ManuallyPaused())
@@ -325,7 +326,7 @@ func (s *AccountRepoSuite) TestQualityProbeConcurrentPausesKeepOneAccount() {
 	s.Require().NoError(scanSingleRow(ctx, tx, "SELECT pg_backend_pid()", nil, &pid))
 	pause := true
 	updates := map[string]any{"account_quality_status": "degraded"}
-	saved, err := repo.SaveQualityProbeResult(dbent.NewTxContext(ctx, tx), first, updates, &pause)
+	saved, err := repo.SaveQualityProbeResult(dbent.NewTxContext(ctx, tx), &appaccounts.QualityProbeTarget{Account: *first}, updates, &pause)
 	s.Require().NoError(err)
 	s.Require().Equal(appaccounts.QualityProbeSaved, saved)
 	done := make(chan struct{})
@@ -333,7 +334,7 @@ func (s *AccountRepoSuite) TestQualityProbeConcurrentPausesKeepOneAccount() {
 	var secondErr error
 	go func() {
 		defer close(done)
-		secondResult, secondErr = repo.SaveQualityProbeResult(ctx, second, updates, &pause)
+		secondResult, secondErr = repo.SaveQualityProbeResult(ctx, &appaccounts.QualityProbeTarget{Account: *second}, updates, &pause)
 	}()
 	blocked := waitForBlockingPID(ctx, integrationDB, pid)
 	s.Require().NoError(tx.Commit())
@@ -400,7 +401,7 @@ func (s *AccountRepoSuite) TestQualityProbeSnapshotFollowsOuterTransaction() {
 		})
 		pause := true
 		updates := map[string]any{"account_quality_status": "degraded"}
-		saved, err := repo.SaveQualityProbeResult(ctx, a, updates, &pause)
+		saved, err := repo.SaveQualityProbeResult(ctx, &appaccounts.QualityProbeTarget{Account: *a}, updates, &pause)
 		s.Require().NoError(err)
 		s.Require().Equal(appaccounts.QualityProbeSaved, saved)
 		s.Require().Empty(cache.setAccounts, "提交前不能发布停调快照")
@@ -480,6 +481,7 @@ func (s *AccountRepoSuite) TestQualityProbeManualResumeDuringRetestStartsFreshSt
 	s.Require().NoError(probe.hookErr)
 	s.Require().Len(state.Results, 1)
 	s.Require().Equal("wrong", state.Results[0].QualityAnswerOutcome)
+	s.Require().Zero(state.Results[0].QualityConsecutiveFailures, "人工恢复时计数重置，不能带回上轮失败次数")
 	resumed, err := s.repo.GetByID(s.ctx, a.ID)
 	s.Require().NoError(err)
 	s.Require().True(resumed.Schedulable)
@@ -502,6 +504,26 @@ func (s *AccountRepoSuite) TestQualityProbeManualResumeDuringRetestStartsFreshSt
 	s.Require().Equal("4", retest["expected_answer"])
 	s.Require().Equal("5", retest["actual_answer"])
 	s.Require().Equal("6", history[3].(map[string]any)["actual_answer"])
+}
+
+func (s *AccountRepoSuite) TestQualityProbeSuppressedPauseKeepsSavedStreak() {
+	// 恢复时间由其他策略持有，允许记录判定但不能接管调度。
+	a := mustCreateAccount(s.T(), s.client, &domain.Account{
+		Name: "other-recovery", Platform: domain.PlatformOpenAI,
+		Extra: map[string]any{domain.AccountAutoEnableAtExtraKey: time.Now().Add(time.Hour).Unix()},
+	})
+	svc, _ := s.newQualityProbeForAccount(a.ID, "auto_pause", nil)
+	for i := 1; i <= 2; i++ {
+		state, err := svc.RunNow(s.ctx, "manual")
+		s.Require().NoError(err)
+		s.Require().Len(state.Results, 1)
+		s.Require().Equal(i, state.Results[0].QualityConsecutiveFailures)
+		s.Require().Empty(state.Results[0].QualityAction)
+	}
+	got, err := s.repo.GetByID(s.ctx, a.ID)
+	s.Require().NoError(err)
+	s.Require().True(got.Schedulable)
+	s.Require().EqualValues(2, got.Extra["account_quality_consecutive_failures"])
 }
 
 func (s *AccountRepoSuite) TestQualityProbeGroupRoundTripRestoresOriginalBindings() {

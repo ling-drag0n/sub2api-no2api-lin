@@ -161,12 +161,12 @@ func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *domain
 		// 池模式只跳过默认账号状态处理；管理员显式配置的临时不可调度规则仍应生效。
 		// 401 只在非凭据级且命中显式模型级规则时由规则处理，其余保留现有认证错误语义。
 		if TempUnschedRulesApply(account, statusCode, responseBody, TempUnschedulableModel(ctx, nil)) &&
-			s.TryTempUnschedulable(ctx, account, statusCode, responseBody) {
+			s.TryTempUnschedulable(ctx, account, statusCode, nil, responseBody) {
 			return ErrorPolicyTempUnscheduled
 		}
 		return ErrorPolicySkipped
 	}
-	if s.TryTempUnschedulable(ctx, account, statusCode, responseBody, FirstRequestedModel(requestedModel)) {
+	if s.TryTempUnschedulable(ctx, account, statusCode, nil, responseBody, FirstRequestedModel(requestedModel)) {
 		return ErrorPolicyTempUnscheduled
 	}
 	return ErrorPolicyNone
@@ -195,7 +195,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *dom
 	// 401 只在非凭据级且命中显式模型级规则时由规则处理，其余保留池模式现有的认证处理。
 	if account.IsPoolMode() && !customErrorCodesEnabled {
 		if TempUnschedRulesApply(account, statusCode, responseBody, TempUnschedulableModel(ctx, nil)) &&
-			s.TryTempUnschedulable(ctx, account, statusCode, responseBody) {
+			s.TryTempUnschedulable(ctx, account, statusCode, headers, responseBody) {
 			return true
 		}
 		slog.Info("pool_mode_error_skipped", "account_id", account.ID, "status_code", statusCode)
@@ -232,7 +232,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *dom
 	// 先尝试临时不可调度规则（401 仅限非凭据级且命中显式模型级规则）
 	// 如果匹配成功，直接返回，不执行后续禁用逻辑
 	if TempUnschedRulesApply(account, statusCode, responseBody, TempUnschedulableModel(ctx, requestedModel)) {
-		if s.TryTempUnschedulable(ctx, account, statusCode, responseBody, FirstRequestedModel(requestedModel)) {
+		if s.TryTempUnschedulable(ctx, account, statusCode, headers, responseBody, FirstRequestedModel(requestedModel)) {
 			return true
 		}
 	}
@@ -349,14 +349,12 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *dom
 				shouldDisable = true
 				break
 			}
-			cooldownMinutes := s.cfg.RateLimit.OAuth401CooldownMinutes
-			if cooldownMinutes <= 0 {
-				cooldownMinutes = 10
-			}
-			until := time.Now().Add(time.Duration(cooldownMinutes) * time.Minute)
+			until, reason := s.oauth401Cooldown(msg)
 			s.notifyAccountSchedulingBlocked(authAccount, until, "oauth_401")
-			if err := s.accountRepo.SetTempUnschedulable(ctx, authAccount.ID, until, msg); err != nil {
+			if err := s.accountRepo.SetTempUnschedulable(ctx, authAccount.ID, until, reason); err != nil {
 				slog.Warn("oauth_401_set_temp_unschedulable_failed", "account_id", authAccount.ID, "error", err)
+			} else {
+				s.invalidateTempUnschedCache(ctx, authAccount.ID)
 			}
 			shouldDisable = true
 		} else {
@@ -419,6 +417,21 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *dom
 	}
 
 	return shouldDisable
+}
+
+// 网关和探针使用同一种详情格式。RuleIndex=-1 表示系统冷却，不是管理员配置的第一条规则。
+func (s *RateLimitService) oauth401Cooldown(message string) (time.Time, string) {
+	minutes := s.cfg.RateLimit.OAuth401CooldownMinutes
+	if minutes <= 0 {
+		minutes = 10
+	}
+	now := time.Now()
+	until := now.Add(time.Duration(minutes) * time.Minute)
+	reason, _ := json.Marshal(domain.TempUnschedState{
+		TriggeredAtUnix: now.Unix(), UntilUnix: until.Unix(), StatusCode: http.StatusUnauthorized,
+		RuleIndex: -1, Scope: domain.TempUnschedScopeAccount, ErrorMessage: message,
+	})
+	return until, string(reason)
 }
 
 func (s *RateLimitService) HandleUpstreamInsufficientBalance(ctx context.Context, account *domain.Account, statusCode int, responseBody []byte) bool {
@@ -679,6 +692,20 @@ func FirstRequestedModel(models []string) string {
 // handle529 处理529过载错误
 // 根据配置决定是否暂停账号调度及冷却时长
 func (s *RateLimitService) Handle529(ctx context.Context, account *domain.Account) {
+	until := s.overloadUntil(ctx, account)
+	if until.IsZero() {
+		return
+	}
+	s.notifyAccountSchedulingBlocked(account, until, "529")
+	if err := s.accountRepo.SetOverloaded(ctx, account.ID, until); err != nil {
+		slog.Warn("overload_set_failed", "account_id", account.ID, "error", err)
+		return
+	}
+
+	slog.Info("account_overloaded", "account_id", account.ID, "until", until)
+}
+
+func (s *RateLimitService) overloadUntil(ctx context.Context, account *domain.Account) time.Time {
 	var settings *domain.OverloadCooldownSettings
 	if s.settingService != nil {
 		var err error
@@ -699,7 +726,7 @@ func (s *RateLimitService) Handle529(ctx context.Context, account *domain.Accoun
 
 	if !settings.Enabled {
 		slog.Info("account_529_ignored", "account_id", account.ID, "reason", "overload_cooldown_disabled")
-		return
+		return time.Time{}
 	}
 
 	cooldownMinutes := settings.CooldownMinutes
@@ -707,14 +734,7 @@ func (s *RateLimitService) Handle529(ctx context.Context, account *domain.Accoun
 		cooldownMinutes = 10
 	}
 
-	until := time.Now().Add(time.Duration(cooldownMinutes) * time.Minute)
-	s.notifyAccountSchedulingBlocked(account, until, "529")
-	if err := s.accountRepo.SetOverloaded(ctx, account.ID, until); err != nil {
-		slog.Warn("overload_set_failed", "account_id", account.ID, "error", err)
-		return
-	}
-
-	slog.Info("account_overloaded", "account_id", account.ID, "until", until)
+	return time.Now().Add(time.Duration(cooldownMinutes) * time.Minute)
 }
 
 // HandleAuthError exposes the existing account credential error policy.

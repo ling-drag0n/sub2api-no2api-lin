@@ -72,7 +72,7 @@ func (r *openAIStreamRuleState) apply(s *OpenAIGatewayService, c *gin.Context, a
 	var blocked bool
 	if account.IsTempUnschedulableEnabled() && scheduler.TempUnschedRulesApply(account, status, body, model) {
 		stateCtx, cancel := gatewayprotocol.OpenAIAccountStateContext(ctx)
-		blocked = s.rateLimitService.TryTempUnschedulable(stateCtx, account, status, body, model)
+		blocked = s.rateLimitService.TryTempUnschedulable(stateCtx, account, status, nil, body, model)
 		cancel()
 	}
 	if !blocked && builtin && s.rateLimitService.HasAccountRepository() {

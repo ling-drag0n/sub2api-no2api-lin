@@ -1,6 +1,7 @@
 import type { Account } from '@/types'
 import { ACCOUNT_OAUTH_QUOTA_FILTER } from '@/features/admin-accounts/data/dtos/accountQuotaFilters'
 import { ACCOUNT_OAUTH_PLAN_FILTER } from '@/features/admin-accounts/data/dtos/accountPlanFilters'
+import { accountCooldownWindows } from '../accountFailureDisplay'
 
 interface AccountIDRow {
   id: number
@@ -275,10 +276,10 @@ export function accountMatchesFilters(account: Account, filters: AccountSelectio
   if (quotaFilter === ACCOUNT_OAUTH_QUOTA_FILTER.fiveHourExhausted && !openAIQuotaWindowMatches(account, '5h', now, true)) return false
   if (quotaFilter === ACCOUNT_OAUTH_QUOTA_FILTER.sevenDayExhausted && !openAIQuotaWindowMatches(account, '7d', now, true)) return false
   if (filters.status) {
-    const rateLimitResetAt = account.rate_limit_reset_at ? new Date(account.rate_limit_reset_at).getTime() : Number.NaN
-    const isRateLimited = Number.isFinite(rateLimitResetAt) && rateLimitResetAt > now
-    const tempUnschedUntil = account.temp_unschedulable_until ? new Date(account.temp_unschedulable_until).getTime() : Number.NaN
-    const isTempUnschedulable = Number.isFinite(tempUnschedUntil) && tempUnschedUntil > now
+    const active = (until: string | null) => !!until && Date.parse(until) > now
+    const windows = accountCooldownWindows(account)
+    const isRateLimited = active(windows.rateLimit)
+    const isTempUnschedulable = active(windows.temporary) || (!isRateLimited && active(windows.overload))
 
     if (filters.status === 'active') {
       if (account.status !== 'active' || isRateLimited || isTempUnschedulable || !account.schedulable) return false

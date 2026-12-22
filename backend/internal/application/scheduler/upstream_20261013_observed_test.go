@@ -39,6 +39,6 @@ func TestUpstream20261013ObservedBehavior(t *testing.T) {
 	repo := &testutil.ModelNotFoundAccountRepoStub{}
 	svc := &RateLimitService{accountRepo: repo}
 	ruleAccount := &domain.Account{ID: 123, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey, Credentials: map[string]any{"temp_unschedulable_enabled": true, "temp_unschedulable_rules": []any{map[string]any{"error_code": 502, "keywords": []any{"temporary failure"}, "duration_minutes": 1, "scope": "account"}}}}
-	svc.HandleTempUnschedulable(context.Background(), ruleAccount, 502, []byte("temporary failure"), "model-a")
+	svc.HandleTempUnschedulable(context.Background(), ruleAccount, 502, nil, []byte("temporary failure"), "model-a")
 	fmt.Printf("EXPLICIT_ACCOUNT_SCOPE account_writes=%d model_writes=%d\n", repo.TempCalls, len(repo.ModelRateLimitCalls))
 }

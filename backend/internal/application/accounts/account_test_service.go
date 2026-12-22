@@ -11,6 +11,7 @@ import (
 	fmt "fmt"
 	io "io"
 	log "log"
+	"maps"
 	http "net/http"
 	httptest "net/http/httptest"
 	"net/url"
@@ -78,6 +79,7 @@ type AccountTestService struct {
 	agentIdentityWS           ports.AgentIdentityWSConnectionInvalidator
 	oauthGatewayLimiter       AccountOAuthGatewayLimiter
 	settingService            AccountTestSettingsReader
+	probeHealth               QualityProbeHealth
 }
 
 // SetSettingService wires the persisted gateway settings used by OpenAI OAuth
@@ -216,7 +218,7 @@ func createTestPayload(modelID string) (map[string]any, error) {
 // modelID is optional - if empty, defaults to claude.DefaultTestModel
 // mode is optional. OpenAI tests can follow account routing or explicitly probe
 // /responses, /chat/completions, or /responses/compact.
-func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int64, modelID string, prompt string, mode string) error {
+func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int64, modelID string, prompt string, mode string) (err error) {
 	initAccountTestLogger(c, accountID, modelID, mode)
 	ctx := c.Request.Context()
 
@@ -228,14 +230,34 @@ func (s *AccountTestService) TestAccountConnection(c *gin.Context, accountID int
 	bindAccountTestPlatform(c, account)
 	// 排队后账号配置可能改变，按本次实际读取的通道与模型复核，避免发送固定题或生图。
 	if isQualityProbeRequest(ctx) {
-		if !qualityProbeAccountActive(account, time.Now()) {
-			return s.sendErrorAndEnd(c, "Quality probe requires an active, unexpired account")
+		requested, mapped, ok := qualityTextProbeModel(account, modelID)
+		now := time.Now()
+		if !ok || !qualityProbeAccountActive(account, now) {
+			return errQualityProbeDeferred
 		}
-		requested, _, ok := qualityTextProbeModel(account, modelID)
-		if !ok {
-			return s.sendErrorAndEnd(c, "Quality probe requires a supported text model and account")
+		target, _ := ctx.Value(qualityProbeTargetKey{}).(*QualityProbeTarget)
+		if target != nil && (mapped != target.MappedModel || !sameUpstreamProtocolIdentity(&target.Account, account)) {
+			return errQualityProbeDeferred
+		}
+		if until := qualityProbeCooldown(ctx, account, requested, now); !until.IsZero() {
+			if target != nil {
+				target.retryAt = until
+			}
+			return errQualityProbeDeferred
 		}
 		modelID = requested
+		// 在统一出口处理协议错误，不改各平台的路由，也不把本地错误当作账号故障。
+		if s.probeHealth != nil {
+			defer func() {
+				var failure *gatewayprotocol.ProbeUpstreamError
+				if errors.As(err, &failure) {
+					until := s.probeHealth.HandleQualityProbeError(ctx, account, modelID, failure)
+					if target != nil {
+						target.retryAt = until
+					}
+				}
+			}()
+		}
 	}
 
 	// Synthetic UI load-test accounts exercise the real SSE parsing and modal
@@ -581,6 +603,9 @@ func (s *AccountTestService) TestOpenAIAccountConnection(c *gin.Context, account
 		return s.testSystemOneAccountConnection(c, account, requestedModel, prompt)
 	}
 	if account.IsOpenCodeGo() && gatewaycore.IsOpenCodeUnsupportedModel(testModelID) {
+		if quality {
+			return s.sendErrorAndEnd(c, "Unsupported model on OpenCode standard gateway")
+		}
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Model %q is not supported on OpenCode standard gateway; use its native Gemini or System One endpoint", testModelID))
 	}
 	if mode == gatewaycore.AccountTestModeCompact {
@@ -761,16 +786,24 @@ func (s *AccountTestService) TestOpenAIAccountConnection(c *gin.Context, account
 	defer func() { _ = resp.Body.Close() }()
 	captureAccountTestTurnState(ctx, resp.Header)
 
-	// 质量探针的请求异常只记入巡检结果，避免连接测试的错误处理改变账号状态或恢复资格。
+	// 质量探针将结构化故障交给专用健康策略，不执行人工连接测试的恢复和强制停调。
 	if quality && resp.StatusCode != http.StatusOK {
-		body := openaiupstream.RedactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, credentialAccount, accountProbeErrorBody(resp.Body))
-		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
+		return gatewayprotocol.NewProbeUpstreamError(resp.StatusCode, resp.Header, accountProbeErrorBody(resp.Body))
 	}
 
 	if isOAuth && s.accountRepo != nil {
 		if updates, err := extractOpenAICodexProbeUpdates(resp); err == nil && len(updates) > 0 {
-			_ = s.accountRepo.UpdateExtra(ctx, account.ID, updates)
-			mergeAccountExtra(account, updates)
+			if target, _ := ctx.Value(qualityProbeTargetKey{}).(*QualityProbeTarget); target != nil {
+				// 文字和绘图可能各返回一个额度窗口。按字段合并，随答卷校验身份后写入。
+				if target.UsageUpdates == nil {
+					target.UsageUpdates = updates
+				} else {
+					maps.Copy(target.UsageUpdates, updates)
+				}
+			} else if !quality {
+				_ = s.accountRepo.UpdateExtra(ctx, account.ID, updates)
+				mergeAccountExtra(account, updates)
+			}
 		}
 	}
 
@@ -856,14 +889,15 @@ func (s *AccountTestService) testOpenAIChatCompletionsConnection(
 
 	if resp.StatusCode != http.StatusOK {
 		body := accountProbeErrorBody(resp.Body)
-		if !isQualityProbeRequest(ctx) {
-			if resp.StatusCode == http.StatusTooManyRequests {
-				s.reconcileOpenAI429State(ctx, account, resp.Header, body)
-			}
-			if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil {
-				errMsg := fmt.Sprintf("Chat Completions authentication failed (401): %s", string(body))
-				_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
-			}
+		if isQualityProbeRequest(ctx) {
+			return gatewayprotocol.NewProbeUpstreamError(resp.StatusCode, resp.Header, body)
+		}
+		if resp.StatusCode == http.StatusTooManyRequests {
+			s.reconcileOpenAI429State(ctx, account, resp.Header, body)
+		}
+		if resp.StatusCode == http.StatusUnauthorized && s.accountRepo != nil {
+			errMsg := fmt.Sprintf("Chat Completions authentication failed (401): %s", string(body))
+			_ = s.accountRepo.SetError(ctx, account.ID, errMsg)
 		}
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Chat Completions API (/v1/chat/completions) returned %d: %s", resp.StatusCode, string(body)))
 	}
@@ -1045,41 +1079,6 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	return nil
 }
 
-func (s *AccountTestService) reconcileOpenAI429State(ctx context.Context, account *domain.Account, headers http.Header, body []byte) {
-	if s == nil || s.accountRepo == nil || account == nil {
-		return
-	}
-
-	appscheduler.PersistOpenAI429PlanType(ctx, s.accountRepo, account, body)
-
-	var resetAt *time.Time
-	if calculated := gatewayprotocol.CalculateOpenAI429ResetTime(headers); calculated != nil {
-		resetAt = calculated
-	} else if unixTs := gatewayprotocol.ParseOpenAIRateLimitResetTime(body); unixTs != nil {
-		t := time.Unix(*unixTs, 0)
-		resetAt = &t
-	}
-	if resetAt == nil {
-		return
-	}
-
-	if err := s.accountRepo.SetRateLimited(ctx, account.ID, *resetAt); err != nil {
-		return
-	}
-
-	now := time.Now()
-	account.RateLimitedAt = &now
-	account.RateLimitResetAt = resetAt
-
-	if account.Status == domain.StatusError {
-		if err := s.accountRepo.ClearError(ctx, account.ID); err != nil {
-			return
-		}
-		account.Status = domain.StatusActive
-		account.ErrorMessage = ""
-	}
-}
-
 // geminiDefaultTestModel preserves the legacy Google One probe model.
 func geminiDefaultTestModel(account *domain.Account) string {
 	if account != nil && account.Platform == domain.PlatformGemini && account.Type == domain.AccountTypeOAuth &&
@@ -1143,6 +1142,9 @@ func (s *AccountTestService) testGeminiAccountConnection(c *gin.Context, account
 
 	if resp.StatusCode != http.StatusOK {
 		body := accountProbeErrorBody(resp.Body)
+		if isQualityProbeRequest(ctx) {
+			return gatewayprotocol.NewProbeUpstreamError(resp.StatusCode, resp.Header, body)
+		}
 		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
 	}
 
@@ -1452,9 +1454,6 @@ func (s *AccountTestService) processGeminiStream(c *gin.Context, body io.Reader)
 					if parts, ok := content["parts"].([]any); ok {
 						for _, part := range parts {
 							if partMap, ok := part.(map[string]any); ok {
-								if text, ok := partMap["text"].(string); ok && text != "" {
-									markQualityProbeOutputForContext(c)
-								}
 								if thought, _ := partMap["thought"].(bool); thought {
 									continue
 								}
@@ -1492,6 +1491,9 @@ func (s *AccountTestService) processGeminiStream(c *gin.Context, body io.Reader)
 
 		// Handle errors
 		if errData, ok := data["error"].(map[string]any); ok {
+			if quality {
+				return gatewayprotocol.NewProbeStreamError(jsonStr)
+			}
 			errorMsg := "Unknown error"
 			if msg, ok := errData["message"].(string); ok {
 				errorMsg = msg
@@ -1665,6 +1667,9 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 		}
 
 		if errData, ok := data["error"].(map[string]any); ok {
+			if quality {
+				return gatewayprotocol.NewProbeStreamError(jsonStr)
+			}
 			errorMsg := "Chat Completions API (/v1/chat/completions) returned an error"
 			if msg, ok := errData["message"].(string); ok && msg != "" {
 				errorMsg = msg
@@ -1682,21 +1687,12 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 				continue
 			}
 			if delta, ok := choice["delta"].(map[string]any); ok {
-				if len(delta) > 0 {
-					for _, value := range delta {
-						if text, ok := value.(string); ok && text != "" {
-							markQualityProbeOutputForContext(c)
-							break
-						}
-					}
-				}
 				if text, ok := delta["content"].(string); ok && text != "" {
 					s.sendEvent(c, domain.TestEvent{Type: "content", Text: text})
 				}
 			}
 			if message, ok := choice["message"].(map[string]any); ok {
 				if text, ok := message["content"].(string); ok && text != "" {
-					markQualityProbeOutputForContext(c)
 					s.sendEvent(c, domain.TestEvent{Type: "content", Text: text})
 				}
 			}
@@ -1748,10 +1744,9 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 		}
 
 		eventType, _ := data["type"].(string)
-		if strings.HasSuffix(eventType, ".delta") {
-			markQualityProbeOutputForContext(c)
+		if quality && (eventType == "response.failed" || eventType == "error" || data["error"] != nil) {
+			return gatewayprotocol.NewProbeStreamError(jsonStr)
 		}
-
 		switch eventType {
 		case "response.output_text.delta":
 			// OpenAI Responses API uses "delta" field for text content
@@ -1760,6 +1755,9 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 			}
 		case "response.completed", "response.done":
 			if quality && qualityResponseIncomplete(data) {
+				if response, ok := data["response"].(map[string]any); ok && response["error"] != nil {
+					return gatewayprotocol.NewProbeStreamError(jsonStr)
+				}
 				return s.sendErrorAndEnd(c, "Incomplete Responses answer")
 			}
 			s.sendEvent(c, domain.TestEvent{Type: "test_complete", Success: true, ReasoningTokens: reasoningTokens})
@@ -1791,7 +1789,8 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 }
 
 func (s *AccountTestService) sendEvent(c *gin.Context, event domain.TestEvent) {
-	if c != nil && c.Request != nil && (event.Type == "content" || event.Type == "image") {
+	// 各协议在此统一判定首个可见输出，角色、思考、工具参数和心跳不解除绘图超时。
+	if c.Request != nil && ((event.Type == "content" && strings.TrimSpace(event.Text) != "") || event.Type == "image") {
 		markQualityProbeOutput(c.Request.Context())
 	}
 	eventJSON, _ := json.Marshal(event)
@@ -1804,6 +1803,9 @@ func (s *AccountTestService) sendEvent(c *gin.Context, event domain.TestEvent) {
 
 // sendErrorAndEnd sends an error event and ends the stream
 func (s *AccountTestService) sendErrorAndEnd(c *gin.Context, errorMsg string) error {
+	if c.Request != nil && isQualityProbeRequest(c.Request.Context()) {
+		errorMsg = qualityProbeLocalError(c.Request.Context(), errorMsg)
+	}
 	logAccountTestError(c, errorMsg)
 	s.sendEvent(c, domain.TestEvent{Type: "error", Error: errorMsg})
 	return fmt.Errorf("%s", errorMsg)
@@ -1833,6 +1835,9 @@ func (s *AccountTestService) runTestBackground(ctx context.Context, accountID in
 	ginCtx.Set(accountTestBackgroundKey, true)
 
 	testErr := s.TestAccountConnection(ginCtx, accountID, modelID, prompt, gatewaycore.AccountTestModeDefault)
+	if errors.Is(testErr, errQualityProbeDeferred) {
+		return nil, testErr
+	}
 
 	finishedAt := time.Now()
 	body := w.Body.String()
@@ -1894,7 +1899,7 @@ type AccountTestGateway interface {
 }
 
 // ConfigureGatewayRuntime retains the original composition and setting order.
-func (s *AccountTestService) ConfigureGatewayRuntime(gateway AccountTestGateway, settings AccountTestSettingsReader, capabilities ports.CustomModelCapabilityResolver) {
+func (s *AccountTestService) ConfigureGatewayRuntime(gateway AccountTestGateway, settings AccountTestSettingsReader, capabilities ports.CustomModelCapabilityResolver, health QualityProbeHealth) {
 	s.agentIdentityWS = gateway
 	s.oauthGatewayLimiter = nilcontract.Normalize[AccountOAuthGatewayLimiter](gateway)
 	if nilcontract.Normalize(gateway) != nil {
@@ -1902,6 +1907,7 @@ func (s *AccountTestService) ConfigureGatewayRuntime(gateway AccountTestGateway,
 	}
 	s.openAIModelsManifest = gateway
 	s.customModelCapabilities = capabilities
+	s.probeHealth = nilcontract.Normalize(health)
 }
 
 // SetUpstreamModelsCacheInvalidator connects the shared model cache after wiring.

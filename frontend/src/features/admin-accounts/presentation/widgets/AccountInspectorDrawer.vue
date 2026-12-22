@@ -165,6 +165,7 @@ import Icon from '@/common/widgets/icons/Icon.vue'
 import PlatformTypeBadge from '@/common/widgets/icons/PlatformTypeBadge.vue'
 import AccountStatusIndicator from './AccountStatusIndicator.vue'
 import AccountInspectorSections from './AccountInspectorSections.vue'
+import { useAccountRecoverableState } from '../composables/useAccountStatusNow'
 import type { Account } from '@/types'
 import type { AccountTableViewContext } from '@/features/admin-accounts/presentation/accountTableViewContext'
 
@@ -202,16 +203,7 @@ const inspectorSubscriptionExpiresAt = computed<string | undefined>(() => {
   return typeof value === 'string' && value ? value : undefined
 })
 
-const canRecoverState = computed(() => {
-  const acc = props.account
-  if (!acc) return false
-  return Boolean(
-    acc.status === 'error' ||
-    acc.rate_limit_reset_at ||
-    acc.overload_until ||
-    acc.temp_unschedulable_until
-  )
-})
+const canRecoverState = useAccountRecoverableState(() => props.account)
 
 const handleKeydown = (event: KeyboardEvent) => {
   if (event.key !== 'Escape') return

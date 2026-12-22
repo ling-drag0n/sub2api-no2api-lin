@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -12,11 +13,16 @@ import (
 
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
-	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	platformegress "github.com/DR-lin-eng/sub2api-no2api/internal/platform/egress"
 )
 
 const OpenAIUsagePushTopic = "codex-work-usage-push-v1"
+
+var errUsageOwnerChanged = errors.New("usage account identity changed")
+
+type usageSnapshotRepository interface {
+	SaveOpenAIUsageSnapshot(ctx context.Context, target gatewayprotocol.OpenAIUsageSnapshotTarget, updates map[string]any) (bool, error)
+}
 
 type openAIUsageSnapshotState struct {
 	stream           string
@@ -106,25 +112,21 @@ func (s *OpenAIQuotaService) registerUsagePush(ctx context.Context, accountID in
 	if id := account.GetCredential("account_user_id"); id != "" && id != result.AccountUserID {
 		return 0, 0, fmt.Errorf("usage subscription identity mismatch")
 	}
-	principal := account.GetCredential("chatgpt_account_id")
-	if principal == "" {
-		principal = account.GetCredential("organization_id")
-	}
-	if principal != expected.AccountID {
-		return 0, 0, fmt.Errorf("usage account changed")
+	if !strings.EqualFold(quotaWorkspaceID(account), expected.AccountID) {
+		return 0, 0, errUsageOwnerChanged
 	}
 	watermark, _ := strconv.ParseInt(headers.Get("X-OpenAI-Codex-Initial-Snapshot-At-Ms"), 10, 64)
 	return min(time.Duration(result.RenewalSeconds)*time.Second*9/10, 5*time.Minute), watermark, nil
 }
 
-func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, accountID int64, emit func(OpenAIUsagePushEvent)) error {
+func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewayprotocol.OpenAIUsageSnapshotTarget, emit func(OpenAIUsagePushEvent)) error {
+	accountID := target.AccountID
 	setupCtx, setupCancel := context.WithTimeout(ctx, 35*time.Second)
 	defer setupCancel()
-	requested, err := s.accountRepo.GetByID(setupCtx, accountID)
-	if err != nil || requested == nil || requested.Status != domain.StatusActive || !requested.IsOpenAIOAuth() {
-		return fmt.Errorf("usage account is not active")
+	repo, ok := s.accountRepo.(usageSnapshotRepository)
+	if !ok {
+		return errors.New("usage snapshot repository is not configured")
 	}
-	shadow := requested.IsShadow()
 	// Retain the existing HTTP read as a baseline while the first push is
 	// pending, and establish the authoritative account/user/plan identity.
 	baseline, err := s.QueryUsage(setupCtx, accountID)
@@ -134,9 +136,13 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, accountID int64, 
 	if baseline.UserID == "" || baseline.AccountID == "" || baseline.PlanType == "" {
 		return fmt.Errorf("usage push identity unavailable")
 	}
+	// 旧导入账号可能只有工作区；此时以首次响应锁定流内用户，写库仍精确匹配原凭据字段。
+	if !strings.EqualFold(target.Workspace, baseline.AccountID) || target.User != "" && target.User != baseline.UserID {
+		return errUsageOwnerChanged
+	}
 	// Persist the HTTP baseline even when discovery/WS is unavailable. The
 	// background retry then keeps quota available without a browser request.
-	if err := s.persistUsagePushSnapshot(setupCtx, accountID, shadow, baseline); err != nil {
+	if err := persistUsagePushSnapshot(setupCtx, repo, target, baseline); err != nil {
 		return err
 	}
 	emit(OpenAIUsagePushEvent{Type: "quota", Transport: "polling", Quota: baseline})
@@ -210,18 +216,24 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, accountID int64, 
 	lastPresence := time.Now()
 	requestID := 3
 	state := &openAIUsageSnapshotState{}
-	var latest *gatewayprotocol.OpenAIQuotaUsage
-	var lastSaved time.Time
-	dirty := false
-	persist := func() {
-		if latest != nil && dirty {
-			if s.persistUsagePushSnapshot(ctx, accountID, shadow, latest) == nil {
-				dirty = false
-			}
-			lastSaved = time.Now()
+	var pending *gatewayprotocol.OpenAIQuotaUsage
+	persist := func() error {
+		if pending == nil {
+			return nil
 		}
+		err := persistUsagePushSnapshot(ctx, repo, target, pending)
+		if err != nil && err != errUsageOwnerChanged {
+			return nil // 临时写入失败留到下一轮合并，不断开正常流。
+		}
+		pending = nil
+		return err
 	}
-	defer persist()
+	defer func() {
+		// 主动换流或失去租约后不再补写，避免覆盖接管方的快照。
+		if ctx.Err() == nil {
+			_ = persist()
+		}
+	}()
 	heartbeat := time.NewTicker(10 * time.Second)
 	defer heartbeat.Stop()
 	flush := time.NewTicker(5 * time.Second)
@@ -244,9 +256,9 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, accountID int64, 
 			// Once initialized, use the lifetime context, not the setup deadline.
 			setupCtx = context.Background()
 		case <-flush.C:
-			// The ticker already batches writes. Comparing against lastSaved
-			// can skip the first tick and delay a pending snapshot for ten seconds.
-			persist()
+			if err := persist(); err != nil {
+				return err
+			}
 		case <-heartbeat.C:
 			if time.Since(lastPresence) > 35*time.Second {
 				return fmt.Errorf("usage push presence lost")
@@ -264,8 +276,8 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, accountID int64, 
 			if _, _, _, _, err := s.prepareUpstreamCall(ctx, accountID, &freshRoute); err != nil {
 				return err
 			}
-			if fresh.GetCredential("chatgpt_account_id") != account.GetCredential("chatgpt_account_id") || fresh.GetChatGPTUserID() != account.GetChatGPTUserID() || fmt.Sprint(freshRoute) != fmt.Sprint(route) {
-				return fmt.Errorf("usage push identity or route changed")
+			if !strings.EqualFold(quotaWorkspaceID(fresh), quotaWorkspaceID(account)) || fresh.GetChatGPTUserID() != account.GetChatGPTUserID() || fmt.Sprint(freshRoute) != fmt.Sprint(route) {
+				return errUsageOwnerChanged
 			}
 			delay, _, err := s.registerUsagePush(ctx, accountID, baseline)
 			if err != nil {
@@ -278,11 +290,12 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, accountID int64, 
 				return fmt.Errorf("usage reset refresh failed")
 			}
 			if usage.UserID != baseline.UserID || usage.AccountID != baseline.AccountID || usage.PlanType != baseline.PlanType {
-				return fmt.Errorf("usage identity changed")
+				return errUsageOwnerChanged
 			}
-			latest = usage
-			dirty = true
-			persist()
+			pending = usage
+			if err := persist(); err != nil {
+				return err
+			}
 			emit(OpenAIUsagePushEvent{Type: "quota", Transport: "websocket", Quota: usage})
 			resetTimer(usage)
 		case frame := <-frames:
@@ -358,16 +371,15 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, accountID int64, 
 				if usage == nil {
 					continue
 				}
-				hasSnapshot = true
-				setupCancel()
-				setupCtx = context.Background()
-				if usage.RateLimitResetCredits == nil {
-					usage.RateLimitResetCredits = baseline.RateLimitResetCredits
-				}
-				latest = usage
-				dirty = true
-				if lastSaved.IsZero() {
-					persist()
+				// 窗口推送未带卡数时保持缺省，不能把握手前的余额标成最新采样。
+				pending = usage
+				if !hasSnapshot {
+					hasSnapshot = true
+					setupCancel()
+					setupCtx = context.Background()
+					if err := persist(); err != nil {
+						return err
+					}
 				}
 				emit(OpenAIUsagePushEvent{Type: "quota", Transport: "websocket", Quota: usage})
 				resetTimer(usage)
@@ -416,57 +428,20 @@ func nextUsageResetDelay(usage *gatewayprotocol.OpenAIQuotaUsage, now time.Time)
 	return next
 }
 
-func (s *OpenAIQuotaService) persistUsagePushSnapshot(ctx context.Context, accountID int64, shadow bool, usage *gatewayprotocol.OpenAIQuotaUsage) error {
+func persistUsagePushSnapshot(ctx context.Context, repo usageSnapshotRepository, target gatewayprotocol.OpenAIUsageSnapshotTarget, usage *gatewayprotocol.OpenAIQuotaUsage) error {
 	writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	account, err := s.accountRepo.GetByID(writeCtx, accountID)
-	if err != nil || account == nil || account.Status != domain.StatusActive {
-		return fmt.Errorf("usage account is not active")
-	}
-	if shadow {
-		account, err = s.quotaCredentialAccount(writeCtx, accountID)
-		if err != nil {
-			return err
-		}
-	}
-	principal := account.GetCredential("chatgpt_account_id")
-	if principal == "" {
-		principal = account.GetCredential("organization_id")
-	}
-	if principal != usage.AccountID || account.GetChatGPTUserID() != "" && account.GetChatGPTUserID() != usage.UserID {
-		return fmt.Errorf("usage account identity changed")
-	}
-	updates := make(map[string]any)
-	if snapshot := rateLimitSnapshotFromUsage(usage); snapshot != nil {
-		updates[openAIQuotaRateLimitSnapshotKey] = snapshot
-	}
-	now := time.Now()
-	if shadow {
-		for key, value := range BuildCodexSparkWindowExtraUpdates(usage, now) {
-			updates[key] = value
-		}
-	} else if limit := usage.RateLimit; limit != nil {
-		snapshot := &gatewayprotocol.OpenAICodexUsageSnapshot{UpdatedAt: now.Format(time.RFC3339)}
-		for i, window := range []*gatewayprotocol.OpenAIRateLimitWindow{limit.PrimaryWindow, limit.SecondaryWindow} {
-			if window == nil {
-				continue
-			}
-			percent, minutes, seconds := window.UsedPercent, int(window.LimitWindowSeconds/60), int(window.ResetAfterSeconds)
-			if window.ResetAt > 0 {
-				seconds = max(0, int(window.ResetAt-now.Unix()))
-			}
-			if i == 0 {
-				snapshot.PrimaryUsedPercent, snapshot.PrimaryWindowMinutes, snapshot.PrimaryResetAfterSeconds = &percent, &minutes, &seconds
-			} else {
-				snapshot.SecondaryUsedPercent, snapshot.SecondaryWindowMinutes, snapshot.SecondaryResetAfterSeconds = &percent, &minutes, &seconds
-			}
-		}
-		for key, value := range gatewayprotocol.BuildCodexUsageExtraUpdates(snapshot, now) {
-			updates[key] = value
-		}
-	}
-	if len(updates) == 0 {
+	snapshot, updates := projectCodexUsage(target, usage)
+	if snapshot == nil {
 		return nil
 	}
-	return s.accountRepo.UpdateExtra(writeCtx, accountID, updates)
+	if updates == nil {
+		updates = make(map[string]any)
+	}
+	updates[openAIQuotaRateLimitSnapshotKey] = snapshot
+	applied, err := repo.SaveOpenAIUsageSnapshot(writeCtx, target, updates)
+	if err == nil && !applied {
+		return errUsageOwnerChanged
+	}
+	return err
 }

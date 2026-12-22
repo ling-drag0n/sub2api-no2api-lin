@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
@@ -27,6 +28,92 @@ func (r *openAIQuotaCacheRepo) UpdateExtra(_ context.Context, id int64, updates 
 	}
 	r.updates[id] = updates
 	return nil
+}
+
+func (r *openAIQuotaCacheRepo) SaveOpenAIUsageSnapshot(ctx context.Context, target gatewayprotocol.OpenAIUsageSnapshotTarget, updates map[string]any) (bool, error) {
+	return true, r.UpdateExtra(ctx, target.AccountID, updates)
+}
+
+func TestCacheRateLimitSnapshotProjectsOnlySelectedWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		shadow   bool
+		hasSpark bool
+		want     float64
+	}{
+		{"parent", false, true, 14},
+		{"spark", true, true, 75},
+		{"missing spark", true, false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &openAIQuotaCacheRepo{}
+			svc := &OpenAIQuotaService{accountRepo: repo}
+			at := time.Now().Unix()
+			usage := &gatewayprotocol.OpenAIQuotaUsage{
+				FetchedAt: at,
+				RateLimit: &gatewayprotocol.OpenAIRateLimit{PrimaryWindow: &gatewayprotocol.OpenAIRateLimitWindow{
+					LimitWindowSeconds: 18000, ResetAt: at + 600, UsedPercent: 14,
+				}},
+			}
+			if tc.hasSpark {
+				usage.AdditionalRateLimits = []gatewayprotocol.OpenAIAdditionalRateLimit{{
+					MeteredFeature: "codex_bengalfox",
+					RateLimit: &gatewayprotocol.OpenAIRateLimit{PrimaryWindow: &gatewayprotocol.OpenAIRateLimitWindow{
+						LimitWindowSeconds: 18000, ResetAfterSeconds: 60, UsedPercent: 75,
+					}},
+				}}
+			}
+			id := int64(42)
+			if tc.shadow {
+				id = 43
+			}
+			usage.SnapshotTarget = gatewayprotocol.OpenAIUsageSnapshotTarget{AccountID: id, OwnerID: 42, Workspace: "private-workspace"}
+			raw, err := json.Marshal(usage)
+			require.NoError(t, err)
+			require.NotContains(t, string(raw), "private-workspace")
+			require.NoError(t, svc.CacheRateLimitSnapshot(t.Context(), id, usage))
+			updates := repo.updates[id]
+			if tc.want == 0 {
+				require.NotContains(t, updates, "codex_5h_used_percent")
+				require.Nil(t, updates[openAIQuotaRateLimitSnapshotKey])
+			} else {
+				require.EqualValues(t, tc.want, updates["codex_5h_used_percent"])
+				require.Equal(t, time.Unix(at, 0).UTC().Format(time.RFC3339), updates["codex_usage_updated_at"])
+				if tc.shadow {
+					raw, err := json.Marshal(updates[openAIQuotaRateLimitSnapshotKey])
+					require.NoError(t, err)
+					var replay gatewayprotocol.OpenAIQuotaUsage
+					require.NoError(t, json.Unmarshal(raw, &replay))
+					require.Nil(t, replay.RateLimit)
+					require.Equal(t, usage.AdditionalRateLimits, replay.AdditionalRateLimits)
+				}
+			}
+			require.NotContains(t, updates, "model_rate_limits")
+		})
+	}
+}
+
+func TestSparkPushSnapshotKeepsOnlySparkAndItsAbsoluteReset(t *testing.T) {
+	repo := &openAIQuotaCacheRepo{}
+	target := gatewayprotocol.OpenAIUsageSnapshotTarget{AccountID: 43, OwnerID: 42}
+	now := time.Now().Unix()
+	usage := &gatewayprotocol.OpenAIQuotaUsage{
+		FetchedAt: now,
+		RateLimitsByLimitID: map[string]gatewayprotocol.OpenAIAppServerRateLimitBucket{
+			"codex": {LimitID: "codex"},
+			"codex_bengalfox": {LimitID: "codex_bengalfox", Primary: &gatewayprotocol.OpenAIAppServerRateLimitWindow{
+				UsedPercent: 72, WindowDurationMins: 300, ResetsAt: now + 600,
+			}},
+		},
+	}
+	require.NoError(t, persistUsagePushSnapshot(t.Context(), repo, target, usage))
+	updates := repo.updates[43]
+	snapshot := updates[openAIQuotaRateLimitSnapshotKey].(*OpenAIRateLimitSnapshot)
+	require.Len(t, snapshot.RateLimitsByLimitID, 1)
+	require.Contains(t, snapshot.RateLimitsByLimitID, "codex_bengalfox")
+	require.EqualValues(t, 72, updates["codex_5h_used_percent"])
+	require.EqualValues(t, 600, updates["codex_5h_reset_after_seconds"])
+	require.Len(t, usage.RateLimitsByLimitID, 2)
 }
 
 func TestCacheResetCreditsSnapshot(t *testing.T) {
@@ -82,11 +169,13 @@ func TestCacheResetCreditsSnapshot(t *testing.T) {
 }
 
 func TestCacheRateLimitSnapshot(t *testing.T) {
-	t.Run("persists only the rate-limit fields", func(t *testing.T) {
+	target := gatewayprotocol.OpenAIUsageSnapshotTarget{AccountID: 42, OwnerID: 42}
+	t.Run("persists the main bucket and scheduling window without token history", func(t *testing.T) {
 		repo := &openAIQuotaCacheRepo{}
 		svc := &OpenAIQuotaService{accountRepo: repo}
 		usage := &gatewayprotocol.OpenAIQuotaUsage{
-			FetchedAt: 123,
+			SnapshotTarget: target,
+			FetchedAt:      123,
 			RateLimitsByLimitID: map[string]gatewayprotocol.OpenAIAppServerRateLimitBucket{
 				"codex": {
 					LimitID: "codex",
@@ -101,13 +190,14 @@ func TestCacheRateLimitSnapshot(t *testing.T) {
 		require.True(t, ok)
 		require.Equal(t, int64(123), got.FetchedAt)
 		require.Equal(t, float64(77), got.RateLimitsByLimitID["codex"].Primary.UsedPercent)
+		require.EqualValues(t, 77, repo.updates[42]["codex_7d_used_percent"])
 	})
 
 	t.Run("clears an old snapshot when no bucket is returned", func(t *testing.T) {
 		repo := &openAIQuotaCacheRepo{}
 		svc := &OpenAIQuotaService{accountRepo: repo}
 
-		require.NoError(t, svc.CacheRateLimitSnapshot(context.Background(), 42, &gatewayprotocol.OpenAIQuotaUsage{}))
+		require.NoError(t, svc.CacheRateLimitSnapshot(context.Background(), 42, &gatewayprotocol.OpenAIQuotaUsage{SnapshotTarget: target}))
 		value, exists := repo.updates[42][openAIQuotaRateLimitSnapshotKey]
 		require.True(t, exists)
 		require.Nil(t, value)
@@ -119,6 +209,7 @@ func TestCacheRateLimitSnapshot(t *testing.T) {
 		svc := &OpenAIQuotaService{accountRepo: repo}
 
 		err := svc.CacheRateLimitSnapshot(context.Background(), 42, &gatewayprotocol.OpenAIQuotaUsage{
+			SnapshotTarget: target,
 			RateLimitsByLimitID: map[string]gatewayprotocol.OpenAIAppServerRateLimitBucket{
 				"codex": {LimitID: "codex"},
 			},
@@ -143,7 +234,7 @@ func TestCacheRateLimitSnapshotStoresCreditsBalance(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := &openAIQuotaCacheRepo{}
 			svc := &OpenAIQuotaService{accountRepo: repo}
-			usage := &gatewayprotocol.OpenAIQuotaUsage{FetchedAt: 1700000000}
+			usage := &gatewayprotocol.OpenAIQuotaUsage{FetchedAt: 1700000000, SnapshotTarget: gatewayprotocol.OpenAIUsageSnapshotTarget{AccountID: 42, OwnerID: 42}}
 			if tc.raw != "" {
 				usage.Credits = json.RawMessage(tc.raw)
 			}

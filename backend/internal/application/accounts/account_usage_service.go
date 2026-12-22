@@ -970,7 +970,6 @@ func (s *AccountUsageService) persistOpenAICodexProbeSnapshot(accountID int64, u
 		defer updateCancel()
 		_ = s.accountRepo.UpdateExtra(updateCtx, accountID, updates)
 	}()
-	gatewaycore.MaybeRecoverOpenAICodexQuotaModelRateLimits(context.Background(), s.accountRepo, accountID, updates)
 }
 
 func extractOpenAICodexProbeUpdates(resp *http.Response) (map[string]any, error) {

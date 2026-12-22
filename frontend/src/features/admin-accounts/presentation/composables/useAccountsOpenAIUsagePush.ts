@@ -1,24 +1,25 @@
 import { onMounted, onUnmounted, reactive, watch } from 'vue'
+import { openAIUsageIdentity } from '@/core/utils/accountUsageRefresh'
 import type { Account } from '@/types'
 import type { OpenAIQuotaUsage } from '../../data/dtos/openAIQuotaDtos'
 import { openOpenAIUsageSocket, type OpenAIUsagePushEvent } from '../../data/datasources/openAIUsageDatasource'
 
-export type OpenAIUsageLiveTransport = 'connecting' | 'websocket' | 'polling'
+export type OpenAIUsageLiveTransport = 'connecting' | 'websocket' | 'polling' | 'timeout' | 'failed'
+
+const HANDSHAKE_TIMEOUT_MS = 10_000
 
 interface UsagePushEntry {
-  account: Account
+  id: number
   identity: string
   socket: WebSocket | null
-  retryTimer: ReturnType<typeof setTimeout> | undefined
-  generation: number
+  deadline: number
   attempts: number
-  fallbackScheduled: boolean
+  lastFetchedAt: number
 }
 
 interface AccountsOpenAIUsagePushOptions {
   getAccounts: () => Account[]
   onQuota: (accountID: number, quota: OpenAIQuotaUsage) => void
-  onTransport: (accountID: number, transport: OpenAIUsageLiveTransport) => void
   onStopped?: (accountID: number) => void
 }
 
@@ -28,114 +29,134 @@ function isNormalOpenAIAccount(account: Account): boolean {
   return account.status === 'active' && account.platform === 'openai' && account.type === 'oauth'
 }
 
-function accountIdentity(account: Account): string {
-  return JSON.stringify([
-    account.id,
-    account.status,
-    account.platform,
-    account.type,
-    account.parent_account_id,
-    account.proxy_id,
-    account.egress_mode,
-    account.credentials,
-    account.credentials_status
-  ])
-}
-
 /** Maintains one WS for every normal OpenAI OAuth account in the current list. */
 export function useAccountsOpenAIUsagePush(options: AccountsOpenAIUsagePushOptions) {
   const transports = reactive(new Map<number, OpenAIUsageLiveTransport>())
   const entries = new Map<number, UsagePushEntry>()
   let mounted = false
   let disposed = false
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let wakeAt = Infinity
 
-  const stopEntry = (accountID: number, entry: UsagePushEntry) => {
-    entry.generation += 1
-    clearTimeout(entry.retryTimer)
-    entry.retryTimer = undefined
+  const setTransport = (entry: UsagePushEntry, transport: OpenAIUsageLiveTransport) => {
+    if (transports.get(entry.id) === transport) return
+    transports.set(entry.id, transport)
+  }
+
+  const closeSocket = (entry: UsagePushEntry) => {
     const socket = entry.socket
     entry.socket = null
-    if (socket) {
-      socket.onopen = null
-      socket.onmessage = null
-      socket.onerror = null
-      socket.onclose = null
-      socket.close()
+    if (!socket) return
+    socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null
+    socket.close()
+  }
+
+  const stopEntry = (entry: UsagePushEntry) => {
+    closeSocket(entry)
+    entries.delete(entry.id)
+    if (!entries.size) {
+      clearTimeout(timer)
+      wakeAt = Infinity
     }
-    entries.delete(accountID)
-    transports.delete(accountID)
-    options.onStopped?.(accountID)
+    transports.delete(entry.id)
+    options.onStopped?.(entry.id)
+  }
+
+  // 同一页的握手超时与退避重试共用一个定时器。观察中（包括无快照）的连接不轮询。
+  const wakeAtDeadline = (at: number) => {
+    if (at >= wakeAt) return
+    clearTimeout(timer)
+    wakeAt = at
+    timer = setTimeout(() => {
+      wakeAt = Infinity
+      const now = Date.now()
+      for (const entry of entries.values()) {
+        if (entry.deadline > now) wakeAtDeadline(entry.deadline)
+        else if (entry.socket) retry(entry, 'timeout')
+        else connect(entry)
+      }
+    }, Math.max(0, at - Date.now()))
+  }
+
+  const retry = (entry: UsagePushEntry, reason: 'polling' | 'timeout' | 'failed') => {
+    closeSocket(entry)
+    setTransport(entry, reason)
+    entry.deadline = Date.now() + Math.min(300_000, 60_000 * 2 ** Math.min(entry.attempts++, 3))
+    wakeAtDeadline(entry.deadline)
   }
 
   const connect = (entry: UsagePushEntry) => {
-    if (disposed || document.hidden || entries.get(entry.account.id) !== entry || entry.socket) return
-    const generation = ++entry.generation
-    const fallback = () => {
-      if (disposed || entry.generation !== generation || entry.fallbackScheduled) return
-      entry.fallbackScheduled = true
-      entry.socket?.close()
-      entry.socket = null
-      transports.set(entry.account.id, 'polling')
-      options.onTransport(entry.account.id, 'polling')
-      const delay = Math.min(300_000, 60_000 * 2 ** Math.min(entry.attempts++, 3))
-      entry.retryTimer = setTimeout(() => {
-        if (disposed || entries.get(entry.account.id) !== entry) return
-        entry.retryTimer = undefined
-        entry.fallbackScheduled = false
-        connect(entry)
-      }, delay)
-    }
+    if (disposed || document.hidden || entry.socket) return
     try {
-      const socket = openOpenAIUsageSocket(entry.account.id)
-      if (!socket) { fallback(); return }
+      const socket = openOpenAIUsageSocket(entry.id)
+      if (!socket) { retry(entry, 'polling'); return }
       entry.socket = socket
-      transports.set(entry.account.id, 'connecting')
-      options.onTransport(entry.account.id, 'connecting')
-      socket.onerror = fallback
-      socket.onclose = fallback
+      setTransport(entry, 'connecting')
+      entry.deadline = Date.now() + HANDSHAKE_TIMEOUT_MS
+      wakeAtDeadline(entry.deadline)
+      socket.onopen = () => {
+        if (entry.socket !== socket) return
+        // 握手完成仅表示已在观察。空闲账号可能一直没有快照，不等首帧才灭黄灯。
+        entry.deadline = Infinity
+        setTransport(entry, 'polling')
+      }
+      socket.onerror = () => { if (entry.socket === socket) retry(entry, 'failed') }
+      socket.onclose = event => {
+        if (entry.socket !== socket) return
+        // 管理端连接到期后用当前登录凭据重新握手，不进入故障退避。
+        if (event.code === 1000 && event.reason === 'reauthenticate') {
+          entry.socket = null
+          connect(entry)
+          return
+        }
+        retry(entry, 'failed')
+      }
       socket.onmessage = (event) => {
-        if (disposed || generation !== entry.generation || entries.get(entry.account.id) !== entry) return
+        if (entry.socket !== socket) return
         try {
           const message = JSON.parse(event.data) as OpenAIUsagePushEvent
-          if (message.type === 'fallback') { fallback(); return }
-          if (message.type !== 'quota' || !message.quota || typeof message.quota.fetched_at !== 'number') { fallback(); return }
-          if (message.transport !== 'websocket' && message.transport !== 'polling') { fallback(); return }
-          transports.set(entry.account.id, message.transport)
-          options.onTransport(entry.account.id, message.transport)
+          if (message.type === 'fallback') {
+            retry(entry, message.reason === 'upstream_unavailable' ? 'failed' : 'polling')
+            return
+          }
+          if (message.type !== 'quota' || !message.quota || !Number.isFinite(message.quota.fetched_at) || message.quota.fetched_at <= 0 ||
+              (message.transport !== 'websocket' && message.transport !== 'polling')) {
+            retry(entry, 'failed')
+            return
+          }
+          entry.deadline = Infinity
+          setTransport(entry, message.transport)
           if (message.transport === 'websocket') entry.attempts = 0
-          options.onQuota(entry.account.id, message.quota)
-        } catch { fallback() }
+          // 页面快照也供新挂载的表格行和抽屉使用，重连后的旧样本不能回填。
+          if (message.quota.fetched_at < entry.lastFetchedAt) return
+          entry.lastFetchedAt = message.quota.fetched_at
+          options.onQuota(entry.id, message.quota)
+        } catch { retry(entry, 'failed') }
       }
-    } catch { fallback() }
+    } catch { retry(entry, 'failed') }
   }
 
-  const reconcile = () => {
+  const desiredAccounts = () => options.getAccounts().filter(isNormalOpenAIAccount).map(account => [account.id, openAIUsageIdentity(account)] as const)
+  const reconcile = (accounts = desiredAccounts()) => {
     if (!mounted || disposed || document.hidden) return
-    const desired = new Map<number, { account: Account; identity: string }>()
-    for (const account of options.getAccounts()) {
-      if (isNormalOpenAIAccount(account)) desired.set(account.id, { account, identity: accountIdentity(account) })
+    const desired = new Map(accounts)
+    for (const entry of entries.values()) {
+      if (desired.get(entry.id) !== entry.identity) stopEntry(entry)
     }
-    for (const [accountID, entry] of entries) {
-      const next = desired.get(accountID)
-      if (!next || next.identity !== entry.identity) stopEntry(accountID, entry)
-      else entry.account = next.account
-    }
-    for (const [accountID, next] of desired) {
-      if (entries.has(accountID)) continue
-      const entry: UsagePushEntry = {
-        account: next.account, identity: next.identity, socket: null, retryTimer: undefined,
-        generation: 0, attempts: 0, fallbackScheduled: false
-      }
-      entries.set(accountID, entry)
-      transports.set(accountID, 'connecting')
+    for (const [id, identity] of desired) {
+      if (entries.has(id)) continue
+      const entry: UsagePushEntry = { id, identity, socket: null, deadline: Infinity, attempts: 0, lastFetchedAt: 0 }
+      entries.set(id, entry)
       connect(entry)
     }
   }
 
-  const stopAll = () => { for (const [accountID, entry] of [...entries]) stopEntry(accountID, entry) }
+  const stopAll = () => {
+    for (const entry of entries.values()) stopEntry(entry)
+  }
   const handleVisibility = () => { if (document.hidden) stopAll(); else reconcile() }
 
-  watch(() => options.getAccounts().map(account => [account.id, accountIdentity(account)]), reconcile, { deep: true })
+  watch(desiredAccounts, reconcile)
   onMounted(() => {
     mounted = true
     document.addEventListener('visibilitychange', handleVisibility)

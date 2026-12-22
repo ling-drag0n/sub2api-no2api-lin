@@ -4,9 +4,13 @@
 
 `account_proxy_intent.go` 让账号编辑、状态变更和 CRS 同步区分「未编辑代理」和「主动更换或清除代理」。部分更新交由仓储按锁定行合并，避免用旧账号对象撤销并发均分。
 
-质量巡检由 `account_quality_monitoring.go` 编排；`account_quality_capability.go` 筛选可答题的通道，`account_quality_probe.go` 管理预置题、独立判题和自动停调/恢复。`account_quality_monitor.go` 保留综合判定与分组切换；账号列表只用答题结果判色。详见[质量巡检链路](../../../../docs/REQUEST_LIFECYCLES.md#账号级质量监控与降智分组切换)。
+质量巡检由 `account_quality_monitoring.go` 编排；`account_quality_capability.go` 筛选可答题的通道，`account_quality_probe.go` 管理预置题、独立判题和自动停调/恢复。`account_quality_monitor.go` 保留综合判定与分组切换；账号列表只用答题结果判色。连续次数和跨轮判定以账号已保存的状态为准，运行报告只用于展示。详见[质量巡检链路](../../../../docs/REQUEST_LIFECYCLES.md#账号级质量监控与降智分组切换)。
 
-跨域仓储契约在 `internal/ports`，共享账号模型和巡检结果在 `internal/domain`。质量巡检只依赖 `account_quality_probe.go` 的 `AccountQualityProbeRepository`，通过 Wire 显式注入查询、条件保存和切组能力，不在运行时断言通用仓储。上游令牌、额度、TLS、设置、恢复状态和网关图片测试通过消费方接口接入；`ConfigureGatewayRuntime` 保留原启动配置顺序，不复制网关的连接、缓存或锁。
+调度开关和有时限的冷却分开判断：前者允许复测，后者到期再入队。`account_test_health.go` 的 `QualityProbeHealth` 接收本次 HTTP 或流式协议错误；判题器不解析响应正文、不开关账号健康状态。文字请求失败不继续画图，发题前失去资格的 `skipped` 不写答题历史。画图阶段只在收到非空白正文或图片后解除首输出超时，角色、思考和工具参数帧不算输出。
+
+`account_quality_queue.go` 处理新账号首测与错过检测后的到期补测。队列只保存账号 ID 和复核时刻；取出后按最新配置读取账号、复核范围和冷却，复用全量巡检的并发、锁、判题、计数与归属检查。单号任务不覆盖全量报告。额外保留最近 24 个明确答题点，请求故障不挤占点位。
+
+跨域仓储契约在 `internal/ports`，共享账号模型和巡检结果在 `internal/domain`。质量巡检通过 `AccountQualityProbeRepository` 查询、条件保存和切组，账号测试通过 `QualityProbeHealth` 处理探针上游故障。两者由 Wire 显式注入，不在运行时断言通用仓储。上游令牌、额度、TLS、设置、恢复状态和网关图片测试通过消费方接口接入；`ConfigureGatewayRuntime` 保留原启动配置顺序，不复制网关的连接、缓存或锁。
 
 `account_quality_capability.go` 从路由模型目录生成 `probe_platforms`，并在排队和发送前校验实际账号及模型。`account_test_reasoning.go` 使用 `context.Context` 区分质量探针和普通测试，强度在模型映射后适配。`default` 只省略强度参数，不关闭流完整性检查和用量采集。
 

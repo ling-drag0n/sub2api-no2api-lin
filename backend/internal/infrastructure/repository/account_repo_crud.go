@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -15,6 +16,7 @@ import (
 	gatewaycore "github.com/DR-lin-eng/sub2api-no2api/internal/application/gateway"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
+	openaiupstream "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/openai"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/modelcatalog"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/logger"
@@ -578,20 +580,20 @@ func lockAndMergeAccountProbeExtra(
 	explicitRateSyncEnabled := settings.RateSyncEnabled
 	explicitGroupSyncEnabled := settings.GroupSyncEnabled
 	// 未提交代理字段时，同一行上的新出口及已刷新的计费/用量快照均应保留。
-	rows, err := client.QueryContext(ctx, `
+	query := `
 		SELECT
 			platform = $2
 			AND type = $3
 			AND credentials = $4::jsonb
 			AND ($5::bigint IS NULL OR COALESCE(proxy_id, 0) = $5),
 			COALESCE(
-				platform IN (`+ollamaCloudUsagePlatformsSQL+`)
-					AND $2 IN (`+ollamaCloudUsagePlatformsSQL+`)
+				platform IN (` + ollamaCloudUsagePlatformsSQL + `)
+					AND $2 IN (` + ollamaCloudUsagePlatformsSQL + `)
 					AND type = 'apikey'
 					AND $3 = 'apikey'
 					AND credentials -> 'api_key' IS NOT DISTINCT FROM $4::jsonb -> 'api_key'
-					AND `+ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'")+`
-					AND `+ollamaCloudBaseURLMatchesSQL("$4::jsonb ->> 'base_url'")+`,
+					AND ` + ollamaCloudBaseURLMatchesSQL("credentials ->> 'base_url'") + `
+					AND ` + ollamaCloudBaseURLMatchesSQL("$4::jsonb ->> 'base_url'") + `,
 				false
 			),
 			$5::bigint IS NULL OR COALESCE(proxy_id, 0) = $5,
@@ -607,24 +609,19 @@ func lockAndMergeAccountProbeExtra(
 			extra -> 'openai_lenovo_attribution',
 			extra -> 'codex_auto_reset_credit_state',
 			schedulable,
+			platform = 'openai' AND type = 'oauth' AND (
+				$2 <> 'openai' OR $3 <> 'oauth' OR parent_account_id IS DISTINCT FROM $7::bigint
+				OR (parent_account_id IS NULL AND ` + codexOwnerChangedSQL("credentials", "$4::jsonb") + `)
+			),
 			(SELECT jsonb_object_agg(key, value)
 			 FROM jsonb_each(CASE WHEN jsonb_typeof(extra) = 'object' THEN extra ELSE '{}'::jsonb END)
 			 WHERE starts_with(key, 'account_quality_')
+				OR (platform = 'openai' AND type = 'oauth' AND key = ANY($6::text[]))
 				OR key IN ('account_auto_enable_source', 'account_auto_enable_at', 'account_scheduling_disabled_reason'))
 		FROM accounts
 		WHERE id = $1 AND deleted_at IS NULL
 		FOR NO KEY UPDATE
-	`, account.ID, account.Platform, account.Type, string(credentials), settings.ProxyID)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	if !rows.Next() {
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-		return nil, domain.ErrAccountNotFound
-	}
+	`
 
 	var (
 		identityUnchanged            bool
@@ -642,9 +639,11 @@ func lockAndMergeAccountProbeExtra(
 		currentLenovoAttribution     []byte
 		currentAutoResetState        []byte
 		currentSchedulable           bool
-		currentQualityState          []byte
+		codexOwnerChanged            bool
+		currentManagedExtra          []byte
 	)
-	if err := rows.Scan(
+	err = scanSingleRow(ctx, client, query,
+		[]any{account.ID, account.Platform, account.Type, string(credentials), settings.ProxyID, codexUsageKeys, account.ParentAccountID},
 		&identityUnchanged,
 		&ollamaGroupIdentityUnchanged,
 		&ollamaProxyIdentityUnchanged,
@@ -660,19 +659,38 @@ func lockAndMergeAccountProbeExtra(
 		&currentLenovoAttribution,
 		&currentAutoResetState,
 		&currentSchedulable,
-		&currentQualityState,
-	); err != nil {
-		return nil, err
+		&codexOwnerChanged,
+		&currentManagedExtra,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, domain.ErrAccountNotFound
 	}
-	if err := rows.Err(); err != nil {
+	if err != nil {
 		return nil, err
 	}
 
 	extra := copyJSONMap(normalizeJSONMap(account.Extra))
 	// 旧编辑表单既不能回滚探针历史/连续计数，也不能把手动停调重新标成探针停调。
 	var current map[string]any
-	if len(currentQualityState) > 0 {
-		if err := json.Unmarshal(currentQualityState, &current); err != nil {
+	if len(currentManagedExtra) > 0 {
+		if err := json.Unmarshal(currentManagedExtra, &current); err != nil {
+			return nil, err
+		}
+	}
+	// 旧编辑表单不拥有额度。主体未变就保留库里的最新采样，换绑则连同影子一起清除。
+	if account.IsOpenAIOAuth() || codexOwnerChanged {
+		for _, key := range openaiupstream.CodexUsageExtraKeys() {
+			delete(extra, key)
+			if codexOwnerChanged {
+				delete(current, key)
+			}
+		}
+	}
+	if codexOwnerChanged && !account.IsShadow() {
+		if _, err := client.ExecContext(ctx, `
+			WITH cleared AS (`+clearCodexShadowUsageSQL("$1", "$2")+`)
+			INSERT INTO scheduler_outbox (event_type, account_id) SELECT $3, id FROM cleared
+		`, account.ID, codexUsageKeys, domain.SchedulerOutboxEventAccountChanged); err != nil {
 			return nil, err
 		}
 	}
@@ -861,10 +879,20 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 		}
 	}
 	result, err := client.ExecContext(ctx, `
+		WITH locked AS (
+			SELECT id, platform = 'openai' AND type = 'oauth' AND parent_account_id IS NULL
+				AND `+codexOwnerChangedSQL("credentials", "$1::jsonb")+` AS switched
+			FROM accounts WHERE id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE
+		), cleared AS (
+			`+clearCodexShadowUsageSQL("(SELECT id FROM locked WHERE switched)", "$3")+`
+		), notified AS (
+			INSERT INTO scheduler_outbox (event_type, account_id) SELECT $4, id FROM cleared
+		)
 		UPDATE accounts
 		SET
 			credentials = $1::jsonb,
 			extra = CASE
+				WHEN locked.switched THEN extra - $3::text[]
 				-- 凭证整体未变化 ⇒ Ollama 组身份必然未变化；顶层 DISTINCT 守卫防止
 				-- 非 Ollama 账号的无变化持久化误清探测快照或重写 NULL extra。
 				WHEN platform IN (`+ollamaCloudUsagePlatformsSQL+`)
@@ -888,8 +916,8 @@ func (r *accountRepository) UpdateCredentials(ctx context.Context, id int64, cre
 				ELSE extra
 			END,
 			updated_at = NOW()
-		WHERE id = $2 AND deleted_at IS NULL
-	`, string(payload), id)
+		FROM locked WHERE accounts.id = locked.id
+	`, string(payload), id, codexUsageKeys, domain.SchedulerOutboxEventAccountChanged)
 	if err != nil {
 		return err
 	}

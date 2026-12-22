@@ -80,9 +80,9 @@ func TestLockAndMergeAccountProbeExtraUsesCurrentDatabaseSnapshot(t *testing.T) 
 			t.Cleanup(func() { _ = client.Close() })
 
 			mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT")+`.*`+regexp.QuoteMeta("FOR NO KEY UPDATE")).
-				WithArgs(int64(27), service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"sk-test"}`, nil).
-				WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync", "group_sync", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot", "model_metadata", "location_offset", "lenovo_attribution", "auto_reset_state", "schedulable", "quality_state"}).
-					AddRow(tt.identityUnchanged, false, true, tt.databaseEnabled, nil, nil, tt.databaseSnapshot, nil, nil, nil, nil, nil, nil, nil, true, nil))
+				WithArgs(int64(27), service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"sk-test"}`, nil, codexUsageKeys, nil).
+				WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync", "group_sync", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot", "model_metadata", "location_offset", "lenovo_attribution", "auto_reset_state", "schedulable", "codex_owner_changed", "managed_extra"}).
+					AddRow(tt.identityUnchanged, false, true, tt.databaseEnabled, nil, nil, tt.databaseSnapshot, nil, nil, nil, nil, nil, nil, nil, true, false, nil))
 
 			account := &service.Account{
 				ID:          27,
@@ -114,9 +114,9 @@ func TestLockAndMergeAccountProbeExtraProtectsOllamaManagedFields(t *testing.T) 
 			t.Cleanup(func() { _ = client.Close() })
 
 			mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT")+`.*`+regexp.QuoteMeta("FOR NO KEY UPDATE")).
-				WithArgs(int64(29), service.PlatformAnthropic, service.AccountTypeAPIKey, `{"api_key":"key","base_url":"https://ollama.com"}`, nil).
-				WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync", "group_sync", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot", "model_metadata", "location_offset", "lenovo_attribution", "auto_reset_state", "schedulable", "quality_state"}).
-					AddRow(identityUnchanged, identityUnchanged, true, nil, nil, nil, nil, []byte(`"local-ciphertext"`), []byte(`true`), []byte(`{"status":"ok"}`), nil, nil, nil, nil, true, nil))
+				WithArgs(int64(29), service.PlatformAnthropic, service.AccountTypeAPIKey, `{"api_key":"key","base_url":"https://ollama.com"}`, nil, codexUsageKeys, nil).
+				WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync", "group_sync", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot", "model_metadata", "location_offset", "lenovo_attribution", "auto_reset_state", "schedulable", "codex_owner_changed", "managed_extra"}).
+					AddRow(identityUnchanged, identityUnchanged, true, nil, nil, nil, nil, []byte(`"local-ciphertext"`), []byte(`true`), []byte(`{"status":"ok"}`), nil, nil, nil, nil, true, false, nil))
 
 			account := &service.Account{
 				ID: 29, Platform: service.PlatformAnthropic, Type: service.AccountTypeAPIKey,
@@ -303,7 +303,7 @@ func TestUpdateCredentialsAtomicallyClearsProbeForOpenAIAPIKeyIdentityChange(t *
 
 	mock.ExpectBegin()
 	mock.ExpectExec(`(?s)UPDATE accounts.*credentials IS DISTINCT FROM \$1::jsonb.*- 'upstream_billing_probe'`).
-		WithArgs(`{"api_key":"sk-new"}`, int64(27)).
+		WithArgs(`{"api_key":"sk-new"}`, int64(27), codexUsageKeys, service.SchedulerOutboxEventAccountChanged).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).
 		WithArgs(service.SchedulerOutboxEventAccountChanged, int64(27), nil, nil, sqlmock.AnyArg()).
@@ -326,9 +326,9 @@ func TestUpdateWithUpstreamBillingProbeEnabledRollsBackWhenOutboxFails(t *testin
 
 	mock.ExpectBegin()
 	mock.ExpectQuery(`(?s)`+regexp.QuoteMeta("SELECT")+`.*`+regexp.QuoteMeta("FOR NO KEY UPDATE")).
-		WithArgs(int64(27), service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"sk-test"}`, nil).
-		WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync", "group_sync", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot", "model_metadata", "location_offset", "lenovo_attribution", "auto_reset_state", "schedulable", "quality_state"}).
-			AddRow(true, false, true, []byte(`true`), nil, nil, []byte(`{"status":"ok"}`), nil, nil, nil, nil, nil, nil, nil, true, nil))
+		WithArgs(int64(27), service.PlatformOpenAI, service.AccountTypeAPIKey, `{"api_key":"sk-test"}`, nil, codexUsageKeys, nil).
+		WillReturnRows(sqlmock.NewRows([]string{"identity_unchanged", "ollama_group_unchanged", "ollama_proxy_unchanged", "enabled", "rate_sync", "group_sync", "snapshot", "ollama_session", "ollama_auto", "ollama_snapshot", "model_metadata", "location_offset", "lenovo_attribution", "auto_reset_state", "schedulable", "codex_owner_changed", "managed_extra"}).
+			AddRow(true, false, true, []byte(`true`), nil, nil, []byte(`{"status":"ok"}`), nil, nil, nil, nil, nil, nil, nil, true, false, nil))
 	mock.ExpectExec(`(?s)UPDATE .*accounts.*SET.*WHERE .*id.*`).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectQuery(`(?s)SELECT .* FROM "accounts" WHERE "id" = \$1`).
@@ -392,7 +392,7 @@ func TestUpdateCredentialsRollsBackWhenOutboxFails(t *testing.T) {
 
 	mock.ExpectBegin()
 	mock.ExpectExec(`(?s)UPDATE accounts.*credentials IS DISTINCT FROM \$1::jsonb.*- 'upstream_billing_probe'`).
-		WithArgs(`{"api_key":"sk-new"}`, int64(27)).
+		WithArgs(`{"api_key":"sk-new"}`, int64(27), codexUsageKeys, service.SchedulerOutboxEventAccountChanged).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO scheduler_outbox")).WillReturnError(errors.New("outbox failed"))
 	mock.ExpectRollback()

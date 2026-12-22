@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,38 +20,32 @@ const (
 	AnthropicFableRateLimitKey = "claude-fable-5"
 )
 
-// isRateLimitActiveForKey 检查指定 key 的限流是否生效
-func (a *Account) isRateLimitActiveForKey(key string) bool {
+func (a *Account) activeRateLimitUntil(key string, now time.Time) time.Time {
 	resetAt, reason := a.modelRateLimitState(key)
-	if a.bypassesLocalOpenAI429ModelRateLimit(reason) {
-		return false
+	if resetAt == nil || !resetAt.After(now) || a.bypassesLocalOpenAI429ModelRateLimit(reason) {
+		return time.Time{}
 	}
-	return resetAt != nil && time.Now().Before(*resetAt)
-}
-
-// getRateLimitRemainingForKey 获取指定 key 的限流剩余时间，0 表示未限流或已过期
-func (a *Account) getRateLimitRemainingForKey(key string) time.Duration {
-	resetAt, reason := a.modelRateLimitState(key)
-	if a.bypassesLocalOpenAI429ModelRateLimit(reason) {
-		return 0
-	}
-	if resetAt == nil {
-		return 0
-	}
-	remaining := time.Until(*resetAt)
-	if remaining > 0 {
-		return remaining
-	}
-	return 0
+	return *resetAt
 }
 
 func (a *Account) IsModelRateLimitedWithContext(ctx context.Context, requestedModel string) bool {
+	return a.IsModelRateLimitedAt(ctx, requestedModel, time.Now())
+}
+
+// IsModelRateLimitedAt 让批量筛选共用与账号冷却相同的时间点。
+func (a *Account) IsModelRateLimitedAt(ctx context.Context, requestedModel string, now time.Time) bool {
+	return !a.ModelRateLimitUntil(ctx, requestedModel, now).IsZero()
+}
+
+// ModelRateLimitUntil 使用实际请求覆盖的模型键和家族键，不受其他模型限流影响。
+func (a *Account) ModelRateLimitUntil(ctx context.Context, requestedModel string, now time.Time) time.Time {
+	var until time.Time
 	for _, key := range a.modelRateLimitKeysForRequest(ctx, requestedModel) {
-		if a.isRateLimitActiveForKey(key) {
-			return true
+		if t := a.activeRateLimitUntil(key, now); t.After(until) {
+			until = t
 		}
 	}
-	return false
+	return until
 }
 
 // GetModelRateLimitRemainingTime 获取模型限流剩余时间
@@ -60,13 +55,8 @@ func (a *Account) GetModelRateLimitRemainingTime(requestedModel string) time.Dur
 }
 
 func (a *Account) GetModelRateLimitRemainingTimeWithContext(ctx context.Context, requestedModel string) time.Duration {
-	remaining := time.Duration(0)
-	for _, key := range a.modelRateLimitKeysForRequest(ctx, requestedModel) {
-		if keyRemaining := a.getRateLimitRemainingForKey(key); keyRemaining > remaining {
-			remaining = keyRemaining
-		}
-	}
-	return remaining
+	now := time.Now()
+	return max(0, a.ModelRateLimitUntil(ctx, requestedModel, now).Sub(now))
 }
 
 const (
@@ -94,8 +84,9 @@ func (a *Account) ActiveModelRateLimitDiagnostic(ctx context.Context, requestedM
 	}
 	best := modelRateLimitDiagnostic{}
 	found := false
+	now := time.Now()
 	for _, key := range a.modelRateLimitKeysForRequest(ctx, requestedModel) {
-		remaining := a.getRateLimitRemainingForKey(key)
+		remaining := a.activeRateLimitUntil(key, now).Sub(now)
 		if remaining <= 0 {
 			continue
 		}
@@ -137,7 +128,18 @@ func NormalizeModelRateLimitDiagnosticReason(raw string) string {
 	return ModelRateLimitDiagnosticOtherReason
 }
 
+// 调度热路径在没有限流记录时无需映射或归一化模型。
 func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedModel string) []string {
+	if a != nil {
+		if limits, _ := a.Extra[ModelRateLimitsKey].(map[string]any); len(limits) > 0 {
+			return a.ModelRateLimitScopes(ctx, requestedModel)
+		}
+	}
+	return nil
+}
+
+// ModelRateLimitScopes 返回本次请求受约束的全部模型键。写入前复核也要包含起初没有记录的键。
+func (a *Account) ModelRateLimitScopes(ctx context.Context, requestedModel string) []string {
 	if a == nil {
 		return nil
 	}
@@ -157,12 +159,9 @@ func (a *Account) modelRateLimitKeysForRequest(ctx context.Context, requestedMod
 		keys = AntigravityModelRateLimitKeys(a, modelKey)
 	case PlatformOpenAI:
 		// Keep legacy mapped keys while also honoring the model Forward sends.
-		// Avoid model normalization work for the common no-cooldown snapshot.
-		if limits, _ := a.Extra[ModelRateLimitsKey].(map[string]any); len(limits) > 0 {
-			upstreamModel := ResolveOpenAIAccountUpstreamModelForRequest(a, requestedModel, false)
-			if upstreamModel != "" && upstreamModel != modelKey {
-				keys = append(keys, upstreamModel)
-			}
+		upstreamModel := ResolveOpenAIAccountUpstreamModelForRequest(a, requestedModel, false)
+		if upstreamModel != "" && upstreamModel != modelKey {
+			keys = append(keys, upstreamModel)
 		}
 		if openAIImageGenerationRateLimitApplies(ctx, requestedModel, modelKey) && modelKey != OpenAIImageGenerationRateLimitKey {
 			keys = append(keys, OpenAIImageGenerationRateLimitKey)
@@ -250,6 +249,21 @@ func (a *Account) modelRateLimitState(scope string) (*time.Time, string) {
 		return nil, reason
 	}
 	return &resetAt, reason
+}
+
+// IgnoredModelRateLimits 只返回策略忽略的模型键，保留原始诊断记录。稳定顺序避免列表 ETag 抖动。
+func (a *Account) IgnoredModelRateLimits() []string {
+	limits, _ := a.Extra[ModelRateLimitsKey].(map[string]any)
+	var ignored []string
+	for scope, raw := range limits {
+		entry, _ := raw.(map[string]any)
+		reason, _ := entry["reason"].(string)
+		if a.bypassesLocalOpenAI429ModelRateLimit(reason) {
+			ignored = append(ignored, scope)
+		}
+	}
+	slices.Sort(ignored)
+	return ignored
 }
 
 func (a *Account) bypassesLocalOpenAI429ModelRateLimit(reason string) bool {

@@ -24,7 +24,7 @@ type OpenAIOAuthHandler struct {
 	openaiOAuthService *openaiupstream.OpenAIOAuthService
 	adminService       appadmin.AdminService
 	quotaService       openAIQuotaService
-	rateLimitService   openAIAccountStateRecoverer
+	rateLimitService   openAIQuotaAccountAutoEnabler
 }
 
 func oauthPlatformFromPath(c *gin.Context) string {

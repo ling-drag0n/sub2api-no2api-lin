@@ -456,6 +456,9 @@ export interface Account {
   schedulable: boolean
   quality_auto_paused?: boolean
   scheduling_disabled_reason?: string | null
+  rate_limit_ignored?: boolean
+  temp_unschedulable_ignored?: boolean
+  ignored_model_rate_limits?: string[]
   rate_limited_at: string | null
   rate_limit_reset_at: string | null
   overload_until: string | null

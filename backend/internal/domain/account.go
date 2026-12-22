@@ -216,19 +216,33 @@ func (a *Account) isSchedulable(ignoreSwitch bool) bool {
 	if a.AutoPauseOnExpired && a.ExpiresAt != nil && !now.Before(*a.ExpiresAt) {
 		return false
 	}
-	if a.OverloadUntil != nil && now.Before(*a.OverloadUntil) {
-		return false
-	}
-	if a.RateLimitResetAt != nil && now.Before(*a.RateLimitResetAt) && !a.BypassesLocalOpenAI429SchedulingBlocks() {
-		return false
-	}
-	if a.TempUnschedulableUntil != nil && now.Before(*a.TempUnschedulableUntil) && !a.BypassesLocalOpenAI429TempUnschedulable() {
+	if a.InSchedulingCooldown(now) {
 		return false
 	}
 	if a.SupportsAccountQuota() && a.IsQuotaExceeded() {
 		return false
 	}
 	return true
+}
+
+// InSchedulingCooldown 只判断有截止时间的账号冷却。停调账号可以复测，但不应在冷却期内反复发题。
+func (a *Account) InSchedulingCooldown(now time.Time) bool {
+	return !a.SchedulingCooldownUntil(now).IsZero()
+}
+
+// SchedulingCooldownUntil 返回当前生效的最晚截止时间；多个窗口重叠时不能只等第一个。
+func (a *Account) SchedulingCooldownUntil(now time.Time) time.Time {
+	var until time.Time
+	if t := a.OverloadUntil; t != nil && t.After(now) {
+		until = *t
+	}
+	if t := a.RateLimitResetAt; t != nil && t.After(now) && t.After(until) && !a.BypassesLocalOpenAI429SchedulingBlocks() {
+		until = *t
+	}
+	if t := a.TempUnschedulableUntil; t != nil && t.After(now) && t.After(until) && !a.BypassesLocalOpenAI429TempUnschedulable() {
+		until = *t
+	}
+	return until
 }
 
 // IsCredentialUsableForShadow 报告本账号(作为某 spark 影子的母账号)的凭据/传输是否可被影子透传使用。

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	dbent "github.com/DR-lin-eng/sub2api-no2api/ent"
+	appaccounts "github.com/DR-lin-eng/sub2api-no2api/internal/application/accounts"
 	gatewaycore "github.com/DR-lin-eng/sub2api-no2api/internal/application/gateway"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/identity"
 	routing "github.com/DR-lin-eng/sub2api-no2api/internal/application/routing"
@@ -667,6 +668,7 @@ type adminServiceImpl struct {
 	groupRepo               ports.GroupRepository
 	groupDuplicateRepo      ports.GroupDuplicateRepository
 	accountRepo             ports.AccountRepository
+	qualityQueue            appaccounts.QualityProbeQueue
 	accountDuplicateRepo    ports.AccountDuplicateRepository
 	accountBillingRepo      ports.AccountBillingSettingsRepository
 	proxyRepo               ports.ProxyRepository

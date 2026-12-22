@@ -1,7 +1,8 @@
 export default {
   title: 'Upstream usage details',
   description: 'ChatGPT model usage, thread costs and allowance history. Its reporting scope may differ from local records.',
-  expand: 'View details', collapse: 'Collapse', live: 'Live quota connected', connecting: 'Connecting live quota…',
+  expand: 'View details', collapse: 'Collapse', live: 'Live quota connected', connecting: 'Connecting to quota updates…',
+  connectionTimeout: 'Quota connection timed out. Retrying automatically.', connectionFailed: 'Quota connection failed. Retrying automatically.',
   tabs: { daily: 'Daily model usage', billing: 'Workspace balance and monthly cap', threads: 'Thread usage', plan_history: 'Plan usage history', balance_history: 'Remaining allowance' },
   scope: 'Scope', personal: 'Personal', workspace: 'Workspace', startDate: 'Start date', endDate: 'End date',
   resource: 'Resource', remainingBalance: 'Workspace remaining balance', monthly: 'Current user monthly allowance',

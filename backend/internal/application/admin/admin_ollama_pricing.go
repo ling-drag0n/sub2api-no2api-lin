@@ -3,6 +3,7 @@ package admin
 import (
 	"fmt"
 	dbent "github.com/DR-lin-eng/sub2api-no2api/ent"
+	appaccounts "github.com/DR-lin-eng/sub2api-no2api/internal/application/accounts"
 	appbilling "github.com/DR-lin-eng/sub2api-no2api/internal/application/billing"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/identity"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
@@ -80,11 +81,13 @@ func ProvideAdminService(
 	userPlatformQuotaRepo ports.UserPlatformQuotaRepository,
 	cfg *config.Config,
 	pricing *appbilling.BillingService,
+	qualityQueue appaccounts.QualityProbeQueue,
 ) AdminService {
 	service, ok := NewAdminService(userRepo, groupRepo, accountRepo, proxyRepo, apiKeyRepo, redeemCodeRepo, userGroupRateRepo, userRPMCache, billingCacheService, proxyProber, proxyLatencyCache, authCacheInvalidator, channelCacheInvalidator, entClient, settingService, defaultSubAssigner, userSubRepo, privacyClientFactory, runtimeBlocker, affiliateService, runtimeStateCleaner, compositeRouteRepo, compositeResolver, userPlatformQuotaRepo, cfg).(*adminServiceImpl)
 	if !ok {
 		panic("unexpected admin service implementation")
 	}
 	service.ollamaModelPricing = pricing
+	service.qualityQueue = qualityQueue
 	return service
 }

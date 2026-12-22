@@ -196,24 +196,28 @@ data: {"type":"response.completed","response":{"usage":{"output_tokens_details":
 
 func TestQualityProbeRechecksAccountBeforeDispatch(t *testing.T) {
 	expired := time.Now().Add(-time.Minute)
+	future := time.Now().Add(time.Hour)
 	for _, tc := range []struct {
-		status    string
-		expiresAt *time.Time
+		status        string
+		expiresAt     *time.Time
+		cooldownUntil *time.Time
 	}{
-		{domain.StatusError, nil},
-		{domain.StatusDisabled, nil},
-		{domain.StatusActive, &expired},
+		{domain.StatusError, nil, nil},
+		{domain.StatusDisabled, nil, nil},
+		{domain.StatusActive, &expired, nil},
+		{domain.StatusActive, nil, &future},
 	} {
 		account := &domain.Account{
 			ID: 91, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
 			Status: tc.status, ExpiresAt: tc.expiresAt, Credentials: map[string]any{"access_token": "test-token"},
+			TempUnschedulableUntil: tc.cooldownUntil,
 		}
 		repo := &openAIAccountTestRepo{MockAccountRepoForGemini: testutil.MockAccountRepoForGemini{AccountsByID: map[int64]*domain.Account{account.ID: account}}}
 		upstream := &queuedHTTPUpstream{}
 		svc := &AccountTestService{accountRepo: repo, httpUpstream: upstream}
 		result, err := svc.RunQualityTestBackground(t.Context(), account.ID, "gpt-5.4", "question", "default")
-		require.NoError(t, err)
-		require.Equal(t, "failed", result.Status)
+		require.ErrorIs(t, err, errQualityProbeDeferred)
+		require.Nil(t, result)
 		require.Empty(t, upstream.requests, "status=%s", tc.status)
 	}
 }
@@ -354,39 +358,6 @@ func TestAccountTestService_QualityProbeAPIKeyRoutes(t *testing.T) {
 				require.Equal(t, tc.target, gjson.GetBytes(upstream.bodies[0], "model").String())
 			}
 		})
-	}
-}
-
-func TestAccountTestService_QualityErrorsDoNotChangeAccountHealth(t *testing.T) {
-	for _, route := range []string{"responses", "chat", "oauth"} {
-		for _, code := range []int{http.StatusUnauthorized, http.StatusTooManyRequests} {
-			t.Run(fmt.Sprintf("%s/%d", route, code), func(t *testing.T) {
-				account := &domain.Account{
-					ID: 99, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey, Status: domain.StatusActive, Schedulable: true,
-					Credentials: map[string]any{"api_key": "test", "base_url": "https://upstream.example"},
-					Extra:       map[string]any{openai_compat.ExtraKeyResponsesSupported: route == "responses"},
-				}
-				if route == "oauth" {
-					account.Type = domain.AccountTypeOAuth
-					account.Credentials = map[string]any{"access_token": "test-token"}
-				}
-				repo := &openAIAccountTestRepo{MockAccountRepoForGemini: testutil.MockAccountRepoForGemini{AccountsByID: map[int64]*domain.Account{account.ID: account}}}
-				resp := newJSONResponse(code, `{"error":{"type":"usage_limit_reached","resets_at":2147483647}}`)
-				resp.Header.Set("x-codex-primary-used-percent", "100")
-				resp.Header.Set("x-codex-primary-reset-after-seconds", "60")
-				resp.Header.Set("x-codex-primary-window-minutes", "300")
-				svc := &AccountTestService{accountRepo: repo, httpUpstream: &queuedHTTPUpstream{responses: []*http.Response{resp}}, cfg: &config.Config{}}
-				result, err := svc.RunQualityTestBackground(context.Background(), account.ID, "gpt-5.4", "test", "medium")
-				require.NoError(t, err)
-				require.Equal(t, "failed", result.Status)
-				require.Contains(t, result.ErrorMessage, fmt.Sprint(code))
-				require.Zero(t, repo.setErrorID)
-				require.Zero(t, repo.rateLimitedID)
-				require.Zero(t, repo.clearedErrorID)
-				require.Empty(t, repo.updatedExtra)
-				require.Nil(t, account.RateLimitResetAt)
-			})
-		}
 	}
 }
 
@@ -558,7 +529,7 @@ func TestAccountTestService_OpenAI429PersistsSnapshotAndRateLimitState(t *testin
 	gin.SetMode(gin.TestMode)
 	ctx, _ := newTestContext()
 
-	resp := newJSONResponse(http.StatusTooManyRequests, `{"error":{"type":"usage_limit_reached","message":"limit reached","resets_at":1777283883}}`)
+	resp := newJSONResponse(http.StatusTooManyRequests, `{"error":{"type":"usage_limit_reached","message":"limit reached","resets_in_seconds":3600}}`)
 	resp.Header.Set("x-codex-primary-used-percent", "100")
 	resp.Header.Set("x-codex-primary-reset-after-seconds", "604800")
 	resp.Header.Set("x-codex-primary-window-minutes", "10080")
@@ -594,7 +565,8 @@ func TestAccountTestService_OpenAI429BodyOnlyPersistsRateLimitAndClearsStaleErro
 	gin.SetMode(gin.TestMode)
 	ctx, _ := newTestContext()
 
-	resp := newJSONResponse(http.StatusTooManyRequests, `{"error":{"type":"usage_limit_reached","message":"limit reached","resets_at":"1777283883"}}`)
+	resetUnix := time.Now().Add(time.Hour).Unix()
+	resp := newJSONResponse(http.StatusTooManyRequests, fmt.Sprintf(`{"error":{"type":"usage_limit_reached","message":"limit reached","resets_at":"%d"}}`, resetUnix))
 
 	repo := &openAIAccountTestRepo{}
 	upstream := &queuedHTTPUpstream{responses: []*http.Response{resp}}
@@ -617,14 +589,30 @@ func TestAccountTestService_OpenAI429BodyOnlyPersistsRateLimitAndClearsStaleErro
 	require.Equal(t, domain.StatusActive, account.Status)
 	require.Empty(t, account.ErrorMessage)
 	require.NotNil(t, account.RateLimitResetAt)
+	require.Equal(t, resetUnix, account.RateLimitResetAt.Unix())
 	require.Empty(t, repo.updatedExtra)
+}
+
+func TestAccountTestService_OpenAI429RetryAfterAlonePreservesError(t *testing.T) {
+	repo := &openAIAccountTestRepo{}
+	svc := &AccountTestService{accountRepo: repo}
+	account := &domain.Account{ID: 82, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusError, ErrorMessage: "stale 403"}
+	svc.reconcileOpenAI429State(t.Context(), account, http.Header{"Retry-After": {"120"}}, nil)
+
+	require.Equal(t, account.ID, repo.rateLimitedID)
+	require.NotNil(t, account.RateLimitResetAt)
+	require.WithinDuration(t, time.Now().Add(120*time.Second), *account.RateLimitResetAt, time.Second)
+	require.Zero(t, repo.clearedErrorID)
+	require.Equal(t, domain.StatusError, account.Status)
+	require.Equal(t, "stale 403", account.ErrorMessage)
 }
 
 func TestAccountTestService_OpenAI429SyncsObservedPlanType(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, _ := newTestContext()
 
-	resp := newJSONResponse(http.StatusTooManyRequests, `{"error":{"type":"usage_limit_reached","message":"limit reached","plan_type":"free","resets_at":1777283883}}`)
+	resetUnix := time.Now().Add(time.Hour).Unix()
+	resp := newJSONResponse(http.StatusTooManyRequests, fmt.Sprintf(`{"error":{"type":"usage_limit_reached","message":"limit reached","plan_type":"free","resets_at":%d}}`, resetUnix))
 
 	repo := &openAIAccountTestRepo{}
 	upstream := &queuedHTTPUpstream{responses: []*http.Response{resp}}
@@ -645,6 +633,7 @@ func TestAccountTestService_OpenAI429SyncsObservedPlanType(t *testing.T) {
 	require.Equal(t, "free", account.Credentials["plan_type"])
 	require.Equal(t, account.ID, repo.rateLimitedID)
 	require.NotNil(t, account.RateLimitResetAt)
+	require.Equal(t, resetUnix, account.RateLimitResetAt.Unix())
 }
 
 func TestAccountTestService_OpenAI429ActiveAccountDoesNotClearError(t *testing.T) {

@@ -1014,8 +1014,6 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, acc
 	if !s.getCodexSnapshotThrottle().Allow(accountID, now) {
 		return
 	}
-	MaybeRecoverOpenAICodexQuotaModelRateLimits(ctx, s.accountRepo, accountID, updates)
-
 	go func() {
 		updateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

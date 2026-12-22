@@ -6,7 +6,7 @@ import (
 
 const (
 	// creditsExhaustedKey 是 model_rate_limits 中标记积分耗尽的特殊 key。
-	// 与普通模型限流完全同构：通过 SetModelRateLimit / isRateLimitActiveForKey 读写。
+	// 与普通模型限流完全同构：通过 SetModelRateLimit / activeRateLimitUntil 读写。
 	CreditsExhaustedKey      = "AICredits"
 	CreditsExhaustedDuration = 5 * time.Hour
 )
@@ -16,5 +16,5 @@ func (a *Account) IsCreditsExhausted() bool {
 	if a == nil {
 		return false
 	}
-	return a.isRateLimitActiveForKey(CreditsExhaustedKey)
+	return !a.activeRateLimitUntil(CreditsExhaustedKey, time.Now()).IsZero()
 }

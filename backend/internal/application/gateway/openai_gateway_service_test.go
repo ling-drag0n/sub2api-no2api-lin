@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/accounttransport"
@@ -2934,94 +2935,34 @@ func TestOpenAIUpdateCodexUsageSnapshotFromHeaders(t *testing.T) {
 	}
 }
 
-func TestOpenAIUpdateCodexUsageSnapshotFromHeadersClearsStaleQuotaModelLimits(t *testing.T) {
-	repo := &snapshotUpdateAccountRepo{
-		stubOpenAIAccountRepo: stubOpenAIAccountRepo{
-			accounts: []domain.Account{
-				{
-					ID:       223,
-					Platform: domain.PlatformOpenAI,
-					Extra: map[string]any{
-						domain.ModelRateLimitsKey: map[string]any{
+func TestOpenAIUsageHeadersNeverOverwriteModelCooldowns(t *testing.T) {
+	for _, used := range []string{"1", "100"} {
+		t.Run(used, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				repo := &snapshotUpdateAccountRepo{
+					stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []domain.Account{{
+						ID: 223, Platform: domain.PlatformOpenAI,
+						Extra: map[string]any{domain.ModelRateLimitsKey: map[string]any{
 							"gpt-5.5": map[string]any{
 								"reason":              domain.OpenAIModelRateLimitReason,
-								"rate_limit_reset_at": "2026-07-13T20:21:48Z",
+								"rate_limit_reset_at": time.Now().Add(time.Hour).Format(time.RFC3339),
 							},
-							"gpt-5.6-luna": map[string]any{
-								"reason":              domain.UpstreamModelNotFoundReason,
-								"rate_limit_reset_at": "2026-07-10T22:40:35Z",
-							},
-						},
-					},
-				},
-			},
-		},
-		updateExtraCalls: make(chan map[string]any, 2),
-	}
-	svc := &OpenAIGatewayService{accountRepo: repo}
-	headers := http.Header{}
-	headers.Set("x-codex-primary-used-percent", "0")
-	headers.Set("x-codex-secondary-used-percent", "1")
-	headers.Set("x-codex-primary-window-minutes", "10080")
-	headers.Set("x-codex-secondary-window-minutes", "300")
-
-	svc.UpdateCodexUsageSnapshotFromHeaders(context.Background(), 223, headers)
-
-	var recovered map[string]any
-	deadline := time.After(2 * time.Second)
-	for recovered == nil {
-		select {
-		case updates := <-repo.updateExtraCalls:
-			if raw, ok := updates[domain.ModelRateLimitsKey].(map[string]any); ok {
-				recovered = raw
-			}
-		case <-deadline:
-			t.Fatal("expected stale quota model cooldowns to be cleared")
-		}
-	}
-	require.NotContains(t, recovered, "gpt-5.5")
-	require.Contains(t, recovered, "gpt-5.6-luna")
-}
-
-func TestOpenAIUpdateCodexUsageSnapshotFromHeadersKeepsQuotaLimitsWhenWindowExhausted(t *testing.T) {
-	repo := &snapshotUpdateAccountRepo{
-		stubOpenAIAccountRepo: stubOpenAIAccountRepo{
-			accounts: []domain.Account{
-				{
-					ID:       323,
-					Platform: domain.PlatformOpenAI,
-					Extra: map[string]any{
-						domain.ModelRateLimitsKey: map[string]any{
-							"gpt-5.5": map[string]any{
-								"reason":              domain.OpenAIModelRateLimitReason,
-								"rate_limit_reset_at": "2026-07-13T20:21:48Z",
-							},
-						},
-					},
-				},
-			},
-		},
-		updateExtraCalls: make(chan map[string]any, 2),
-	}
-	svc := &OpenAIGatewayService{accountRepo: repo}
-	headers := http.Header{}
-	headers.Set("x-codex-primary-used-percent", "100")
-	headers.Set("x-codex-secondary-used-percent", "0")
-	headers.Set("x-codex-primary-window-minutes", "10080")
-	headers.Set("x-codex-secondary-window-minutes", "300")
-
-	svc.UpdateCodexUsageSnapshotFromHeaders(context.Background(), 323, headers)
-
-	select {
-	case updates := <-repo.updateExtraCalls:
-		require.NotContains(t, updates, domain.ModelRateLimitsKey)
-	case <-time.After(2 * time.Second):
-		t.Fatal("expected snapshot UpdateExtra call")
-	}
-	select {
-	case updates := <-repo.updateExtraCalls:
-		require.NotContains(t, updates, domain.ModelRateLimitsKey, "exhausted windows must not clear quota model cooldowns")
-	case <-time.After(150 * time.Millisecond):
+						}},
+					}}},
+					updateExtraCalls: make(chan map[string]any, 2),
+				}
+				svc := &OpenAIGatewayService{accountRepo: repo, codexSnapshotThrottle: NewAccountWriteThrottle(time.Minute)}
+				headers := http.Header{}
+				headers.Set("x-codex-primary-used-percent", used)
+				headers.Set("x-codex-primary-window-minutes", "300")
+				svc.UpdateCodexUsageSnapshotFromHeaders(t.Context(), 223, headers)
+				synctest.Wait()
+				require.Len(t, repo.updateExtraCalls, 1, "额度头只更新用量，不得清理模型冷却")
+				updates := <-repo.updateExtraCalls
+				require.Contains(t, updates, "codex_5h_used_percent")
+				require.NotContains(t, updates, domain.ModelRateLimitsKey)
+			})
+		})
 	}
 }
 

@@ -308,35 +308,28 @@ func (r *accountRepository) ListModelAvailabilityCandidates(
 }
 
 func (r *accountRepository) SetRateLimited(ctx context.Context, id int64, resetAt time.Time) error {
-	now := time.Now()
-	_, err := r.client.Account.Update().
-		Where(dbaccount.IDEQ(id)).
-		SetRateLimitedAt(now).
-		SetRateLimitResetAt(resetAt).
-		Save(ctx)
-	if err != nil {
-		return err
-	}
-	if err := enqueueSchedulerOutbox(ctx, r.sql, domain.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {
-		logger.LegacyPrintf("repository.account", "[SchedulerOutbox] enqueue rate limit failed: account=%d err=%v", id, err)
-	}
-	r.syncSchedulerAccountSnapshot(ctx, id)
-	return nil
+	// 网关和人工连接测试均可能后返回较短的 429。OpenAI 只延长当前窗口，其他平台保持原语义。
+	return r.setRateLimited(ctx, id, resetAt, dbaccount.Or(
+		dbaccount.PlatformNEQ(domain.PlatformOpenAI),
+		dbaccount.RateLimitResetAtIsNil(),
+		dbaccount.RateLimitResetAtLT(resetAt),
+	))
 }
 
 // SetRateLimitedIfLater atomically extends an account-level rate limit. Grok
 // requests may finish concurrently, so an older response must not overwrite a
 // later reset boundary observed by another request or instance.
 func (r *accountRepository) SetRateLimitedIfLater(ctx context.Context, id int64, resetAt time.Time) error {
+	return r.setRateLimited(ctx, id, resetAt, dbaccount.Or(
+		dbaccount.RateLimitResetAtIsNil(),
+		dbaccount.RateLimitResetAtLT(resetAt),
+	))
+}
+
+func (r *accountRepository) setRateLimited(ctx context.Context, id int64, resetAt time.Time, guard dbpredicate.Account) error {
 	now := time.Now()
 	updated, err := r.client.Account.Update().
-		Where(
-			dbaccount.IDEQ(id),
-			dbaccount.Or(
-				dbaccount.RateLimitResetAtIsNil(),
-				dbaccount.RateLimitResetAtLT(resetAt),
-			),
-		).
+		Where(dbaccount.IDEQ(id), guard).
 		SetRateLimitedAt(now).
 		SetRateLimitResetAt(resetAt).
 		Save(ctx)
@@ -385,33 +378,52 @@ func (r *accountRepository) ClearRateLimitIfObserved(ctx context.Context, id int
 	return true, nil
 }
 
-func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time, reason ...string) error {
-	if scope == "" {
-		return nil
-	}
+func modelRateLimitPayload(resetAt time.Time, reason ...string) ([]byte, error) {
 	now := time.Now().UTC()
+	// JSONB 条件恢复按原始起止时间匹配，不截短 Retry-After，也不合并同秒的不同冷却。
 	payload := map[string]string{
-		"rate_limited_at":     now.Format(time.RFC3339),
-		"rate_limit_reset_at": resetAt.UTC().Format(time.RFC3339),
+		"rate_limited_at":     now.Format(time.RFC3339Nano),
+		"rate_limit_reset_at": resetAt.UTC().Format(time.RFC3339Nano),
 	}
 	if len(reason) > 0 {
 		if value := strings.TrimSpace(reason[0]); value != "" {
 			payload["reason"] = value
 		}
 	}
-	raw, err := json.Marshal(payload)
+	return json.Marshal(payload)
+}
+
+func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time, reason ...string) error {
+	if scope == "" {
+		return nil
+	}
+	raw, err := modelRateLimitPayload(resetAt, reason...)
 	if err != nil {
 		return err
+	}
+
+	// 同模型的明确 429 只能被更晚的明确期限替代。兜底不得覆盖尚未到期的上游指令。
+	var keepAfter *time.Time
+	if len(reason) > 0 && domain.IsOpenAIQuotaModelRateLimitReason(reason[0]) {
+		cutoff := resetAt
+		if reason[0] != domain.OpenAIModelRateLimitReason {
+			cutoff = time.Now()
+		}
+		keepAfter = &cutoff
 	}
 
 	client := clientFromContext(ctx, r.client)
 	result, err := client.ExecContext(
 		ctx,
-		`UPDATE accounts SET 
+		`UPDATE accounts SET
 			extra = jsonb_set(
 				jsonb_set(COALESCE(extra, '{}'::jsonb), '{model_rate_limits}'::text[], COALESCE(extra->'model_rate_limits', '{}'::jsonb), true),
 				ARRAY['model_rate_limits', $1]::text[],
-				$2::jsonb,
+				CASE WHEN $4::timestamptz IS NOT NULL AND extra->'model_rate_limits'->$1->>'reason' = $5
+					AND (jsonb_path_query_first_tz(to_jsonb(replace(replace(regexp_replace(
+						extra->'model_rate_limits'->$1->>'rate_limit_reset_at', '(\.[0-9]{6})[0-9]+', '\1'),
+						'T', ' '), 'Z', '+00:00')), '$.datetime()', '{}', true) #>> '{}')::timestamptz >= $4
+					THEN extra->'model_rate_limits'->$1 ELSE $2::jsonb END,
 				true
 			),
 			updated_at = NOW()
@@ -419,6 +431,8 @@ func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, sco
 		scope,
 		raw,
 		id,
+		keepAfter,
+		domain.OpenAIModelRateLimitReason,
 	)
 	if err != nil {
 		return err
@@ -881,6 +895,7 @@ func (r *accountRepository) setQualityProbePaused(ctx context.Context, observed 
 // AutoEnableOpenAIOAuthAccountIfMarked restores one account only while the
 // OAuth failure-circuit marker is still present. A concurrent manual pause
 // clears that marker and therefore wins this compare-and-set race.
+// 额度恢复仅解除熔断停调，独立的 429 冷却仍按自身截止时间生效。
 func (r *accountRepository) AutoEnableOpenAIOAuthAccountIfMarked(ctx context.Context, id int64) (bool, error) {
 	if r == nil || r.sql == nil {
 		return false, fmt.Errorf("account repository SQL executor is unavailable")
@@ -889,8 +904,6 @@ func (r *accountRepository) AutoEnableOpenAIOAuthAccountIfMarked(ctx context.Con
 		WITH updated AS (
 			UPDATE accounts AS a
 			SET schedulable = TRUE,
-				rate_limited_at = NULL,
-				rate_limit_reset_at = NULL,
 				extra = COALESCE(a.extra, '{}'::jsonb) - $1 - $2 - $3,
 				updated_at = NOW()
 			WHERE a.id = $4
@@ -932,6 +945,7 @@ func (r *accountRepository) AutoEnableOpenAIOAuthAccountIfMarked(ctx context.Con
 
 // AutoEnableOpenAIOAuthAccountsAfterQuotaReset restores a bounded batch whose
 // upstream-confirmed quota reset deadline has elapsed.
+// 锁定本轮已到期的标记；正在重新熔断或被人工接管的账号留给下一轮复核。
 func (r *accountRepository) AutoEnableOpenAIOAuthAccountsAfterQuotaReset(ctx context.Context, now time.Time, limit int) ([]int64, error) {
 	if r == nil || r.sql == nil {
 		return nil, fmt.Errorf("account repository SQL executor is unavailable")
@@ -958,18 +972,14 @@ func (r *accountRepository) AutoEnableOpenAIOAuthAccountsAfterQuotaReset(ctx con
 				END
 			ORDER BY a.id
 			LIMIT $8
+			FOR UPDATE SKIP LOCKED
 		), updated AS (
 			UPDATE accounts AS a
 			SET schedulable = TRUE,
-				rate_limited_at = NULL,
-				rate_limit_reset_at = NULL,
 				extra = COALESCE(a.extra, '{}'::jsonb) - $9 - $4 - $6,
 				updated_at = NOW()
 			FROM candidates
 			WHERE a.id = candidates.id
-				AND a.schedulable = FALSE
-				AND a.extra ->> $4 = $5
-				AND (a.auto_pause_on_expired IS NOT TRUE OR a.expires_at IS NULL OR a.expires_at > $7)
 			RETURNING a.id
 		), outboxed AS (
 			INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)

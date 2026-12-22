@@ -175,7 +175,10 @@ func (s *OpenAIQuotaService) queryUsage(ctx context.Context, accountID int64, in
 
 	callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 	defer cancel()
-	owner, _ := s.quotaCredentialAccount(ctx, accountID)
+	owner, err := s.quotaCredentialAccount(ctx, accountID)
+	if err != nil {
+		return nil, err
+	}
 	agentIdentity := owner.IsOpenAIAgentIdentity()
 
 	var payload gatewayprotocol.OpenAIQuotaUsage
@@ -207,6 +210,7 @@ func (s *OpenAIQuotaService) queryUsage(ctx context.Context, accountID int64, in
 	}
 
 	payload.FetchedAt = time.Now().Unix()
+	payload.SnapshotTarget = usageSnapshotTarget(accountID, owner)
 	if includeResetCredits {
 		details := s.queryResetCreditDetails(callCtx, client, accessToken, chatGPTAccountID, fedRAMP, accountID)
 		if details != nil {
@@ -660,93 +664,13 @@ func generateRedeemRequestID() (string, error) {
 	return fmt.Sprintf("%s-%s-%s-%s-%s", hexStr[0:8], hexStr[8:12], hexStr[12:16], hexStr[16:20], hexStr[20:]), nil
 }
 
-// buildCodexSparkWindowExtraUpdates extracts Codex Spark usage windows from the
-// /wham/usage response body's additional_rate_limits, matching the entry with
-// MeteredFeature == "codex_bengalfox". It produces plain codex_* keys (NOT the
-// Method-Z "codex_spark_" prefix) so that a spark shadow account's extra map
-// is populated with the same key names used by the scheduling / frontend layers.
-// Returns nil when no codex_bengalfox entry is present or when the RateLimit
-// yields no window data.
+// BuildCodexSparkWindowExtraUpdates 将影子账号的 Spark 额度投影到通用的 5h/7d 窗口。
 func BuildCodexSparkWindowExtraUpdates(usage *gatewayprotocol.OpenAIQuotaUsage, now time.Time) map[string]any {
 	if usage == nil {
 		return nil
 	}
-	var spark *gatewayprotocol.OpenAIRateLimit
-	for i := range usage.AdditionalRateLimits {
-		a := usage.AdditionalRateLimits[i]
-		if a.MeteredFeature == "codex_bengalfox" {
-			spark = a.RateLimit
-			break
-		}
-	}
-	// Newer ChatGPT/App Server payloads may move the Spark bucket into the
-	// multi-bucket view instead of additional_rate_limits. Keep the explicit
-	// metered id narrow: selecting an arbitrary unknown bucket would assign a
-	// model-specific quota to the wrong shadow account.
-	if spark == nil {
-		if bucket, ok := usage.RateLimitsByLimitID["codex_bengalfox"]; ok {
-			spark = gatewayprotocol.AppServerRateLimitBucketToLegacy(&bucket)
-		}
-	}
-	if spark == nil {
-		return nil
-	}
-
-	// Reuse OpenAICodexUsageSnapshot / Normalize to map primary/secondary windows
-	// to canonical 5h/7d buckets (same logic as probeOpenAICodexSnapshot).
-	snap := &gatewayprotocol.OpenAICodexUsageSnapshot{}
-	if w := spark.PrimaryWindow; w != nil {
-		p := w.UsedPercent
-		snap.PrimaryUsedPercent = &p
-		ra := int(w.ResetAfterSeconds)
-		snap.PrimaryResetAfterSeconds = &ra
-		wm := int(w.LimitWindowSeconds / 60)
-		snap.PrimaryWindowMinutes = &wm
-	}
-	if w := spark.SecondaryWindow; w != nil {
-		p := w.UsedPercent
-		snap.SecondaryUsedPercent = &p
-		ra := int(w.ResetAfterSeconds)
-		snap.SecondaryResetAfterSeconds = &ra
-		wm := int(w.LimitWindowSeconds / 60)
-		snap.SecondaryWindowMinutes = &wm
-	}
-
-	normalized := snap.Normalize()
-	if normalized == nil {
-		return nil
-	}
-
-	updates := make(map[string]any)
-	if normalized.Used5hPercent != nil {
-		updates["codex_5h_used_percent"] = *normalized.Used5hPercent
-	}
-	if normalized.Reset5hSeconds != nil {
-		updates["codex_5h_reset_after_seconds"] = *normalized.Reset5hSeconds
-	}
-	if normalized.Window5hMinutes != nil {
-		updates["codex_5h_window_minutes"] = *normalized.Window5hMinutes
-	}
-	if normalized.Used7dPercent != nil {
-		updates["codex_7d_used_percent"] = *normalized.Used7dPercent
-	}
-	if normalized.Reset7dSeconds != nil {
-		updates["codex_7d_reset_after_seconds"] = *normalized.Reset7dSeconds
-	}
-	if normalized.Window7dMinutes != nil {
-		updates["codex_7d_window_minutes"] = *normalized.Window7dMinutes
-	}
-	if r := gatewayprotocol.CodexResetAtRFC3339(now, normalized.Reset5hSeconds); r != nil {
-		updates["codex_5h_reset_at"] = *r
-	}
-	if r := gatewayprotocol.CodexResetAtRFC3339(now, normalized.Reset7dSeconds); r != nil {
-		updates["codex_7d_reset_at"] = *r
-	}
-	if len(updates) == 0 {
-		return nil
-	}
-	updates["codex_usage_updated_at"] = now.Format(time.RFC3339)
-	return updates
+	_, windows := projectSparkUsage(usage, now)
+	return windows
 }
 
 type OpenAIQuotaTLSProfileResolver interface {

@@ -351,23 +351,6 @@ var duplicateAccountDiscardedExtraKeys = map[string]struct{}{
 	"drive_storage_limit":                          {},
 	"drive_storage_usage":                          {},
 	"drive_tier_updated_at":                        {},
-	"codex_primary_used_percent":                   {},
-	"codex_primary_reset_after_seconds":            {},
-	"codex_primary_window_minutes":                 {},
-	"codex_secondary_used_percent":                 {},
-	"codex_secondary_reset_after_seconds":          {},
-	"codex_secondary_window_minutes":               {},
-	"codex_primary_over_secondary_percent":         {},
-	"codex_usage_updated_at":                       {},
-	"codex_rate_limit_snapshot":                    {},
-	"codex_5h_used_percent":                        {},
-	"codex_5h_reset_after_seconds":                 {},
-	"codex_5h_window_minutes":                      {},
-	"codex_5h_reset_at":                            {},
-	"codex_7d_used_percent":                        {},
-	"codex_7d_reset_after_seconds":                 {},
-	"codex_7d_window_minutes":                      {},
-	"codex_7d_reset_at":                            {},
 	domain.AccountSchedulingDisabledReasonExtraKey: {},
 	domain.AccountAutoEnableSourceExtraKey:         {},
 	domain.AccountAutoEnableAtExtraKey:             {},
@@ -381,12 +364,15 @@ func duplicateAccountExtra(value map[string]any) (map[string]any, error) {
 	for key := range duplicateAccountDiscardedExtraKeys {
 		delete(cloned, key)
 	}
-	stripQualityProbeState(cloned)
+	for _, key := range openaiupstream.CodexUsageExtraKeys() {
+		delete(cloned, key)
+	}
+	StripQualityProbeState(cloned)
 	return cloned, nil
 }
 
-// 调度归属及探针结果只能由后端写入，复制账号时也不继承旧账号的连续计数。
-func stripQualityProbeState(extra map[string]any) {
+// StripQualityProbeState 移除由本地调度器和探针管理的状态，导入、复制时不继承旧计数。
+func StripQualityProbeState(extra map[string]any) {
 	for key := range extra {
 		if strings.HasPrefix(key, "account_quality_") {
 			delete(extra, key)
@@ -709,7 +695,7 @@ func BuildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 		}
 	}
 	// Probe/session state is system-managed. New accounts always start with automatic refresh disabled.
-	stripQualityProbeState(accountExtra)
+	StripQualityProbeState(accountExtra)
 	delete(accountExtra, domain.UpstreamBillingProbeEnabledExtraKey)
 	delete(accountExtra, domain.UpstreamBillingRateSyncEnabledExtraKey)
 	delete(accountExtra, appaccounts.UpstreamBillingGroupSyncEnabledExtraKey)
@@ -868,6 +854,7 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 			return nil, err
 		}
 	}
+	appaccounts.ScheduleNewAccountProbe(ctx, s.qualityQueue, account)
 
 	// OAuth 账号：创建后异步设置隐私。
 	// 使用 Ensure（幂等）而非 Force：新建账号 Extra 为空时效果相同，但更安全。
@@ -1055,7 +1042,7 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		delete(normalizedExtra, appsettings.OllamaCloudUsageSessionExtraKey)
 		delete(normalizedExtra, appsettings.OllamaCloudUsageAutoRefreshExtraKey)
 		delete(normalizedExtra, appsettings.OllamaCloudUsageSnapshotExtraKey)
-		stripQualityProbeState(normalizedExtra)
+		StripQualityProbeState(normalizedExtra)
 		for key, value := range account.Extra {
 			if strings.HasPrefix(key, "account_quality_") {
 				normalizedExtra[key] = value
@@ -1384,7 +1371,7 @@ func (s *adminServiceImpl) UpdateAccountExtra(ctx context.Context, id int64, upd
 	delete(updates, appsettings.OllamaCloudUsageSessionExtraKey)
 	delete(updates, appsettings.OllamaCloudUsageAutoRefreshExtraKey)
 	delete(updates, appsettings.OllamaCloudUsageSnapshotExtraKey)
-	stripQualityProbeState(updates)
+	StripQualityProbeState(updates)
 	if len(updates) == 0 {
 		return nil
 	}
@@ -1452,7 +1439,7 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *gatewa
 	delete(input.Extra, appsettings.OllamaCloudUsageSessionExtraKey)
 	delete(input.Extra, appsettings.OllamaCloudUsageAutoRefreshExtraKey)
 	delete(input.Extra, appsettings.OllamaCloudUsageSnapshotExtraKey)
-	stripQualityProbeState(input.Extra)
+	StripQualityProbeState(input.Extra)
 	// BPS is only writable through the typed field after target validation.
 	delete(input.Extra, domain.ExcelBPSEnabledExtraKey)
 	delete(input.Extra, "openai_excel_bps")

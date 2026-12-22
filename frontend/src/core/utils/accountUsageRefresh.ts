@@ -1,5 +1,19 @@
 import type { Account } from '@/types'
 
+// 修改代理不会同步改写账号的 updated_at。增量合并和额度订阅必须观察同一条路由。
+export function accountUsageRouteKey(account: Account): string {
+  const proxy = account.proxy
+  return JSON.stringify([account.egress_mode, account.proxy_id, proxy?.protocol, proxy?.host, proxy?.port, proxy?.username])
+}
+
+// 订阅和手动额度请求共用身份；普通用量更新不使当前查询失效。
+export function openAIUsageIdentity(account: Account): string {
+  return JSON.stringify([
+    account.id, account.status, account.platform, account.type, account.parent_account_id,
+    accountUsageRouteKey(account), account.credentials, account.credentials_status
+  ])
+}
+
 const normalizeUsageRefreshValue = (value: unknown): string => {
   if (value == null) return ''
   return String(value)

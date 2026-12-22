@@ -31,6 +31,7 @@ import (
 
 type CRSSyncService struct {
 	accountRepo        ports.AccountRepository
+	qualityQueue       appaccounts.QualityProbeQueue
 	proxyRepo          ports.ProxyRepository
 	oauthService       CRSClaudeOAuth
 	openaiOAuthService CRSOpenAIOAuth
@@ -703,6 +704,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 			if refreshedCreds := s.refreshOAuthToken(ctx, account); refreshedCreds != nil {
 				_ = tokenrefresh.PersistAccountCredentials(ctx, s.accountRepo, account, refreshedCreds)
 			}
+			appaccounts.ScheduleNewAccountProbe(ctx, s.qualityQueue, account)
 			item.Action = "created"
 			result.Created++
 			result.Items = append(result.Items, item)
@@ -852,6 +854,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 				result.Items = append(result.Items, item)
 				continue
 			}
+			appaccounts.ScheduleNewAccountProbe(ctx, s.qualityQueue, account)
 			item.Action = "created"
 			result.Created++
 			result.Items = append(result.Items, item)
@@ -982,6 +985,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 			if refreshedCreds := s.refreshOAuthToken(ctx, account); refreshedCreds != nil {
 				_ = tokenrefresh.PersistAccountCredentials(ctx, s.accountRepo, account, refreshedCreds)
 			}
+			appaccounts.ScheduleNewAccountProbe(ctx, s.qualityQueue, account)
 			item.Action = "created"
 			result.Created++
 			result.Items = append(result.Items, item)
@@ -1106,6 +1110,7 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 				result.Items = append(result.Items, item)
 				continue
 			}
+			appaccounts.ScheduleNewAccountProbe(ctx, s.qualityQueue, account)
 			item.Action = "created"
 			result.Created++
 			result.Items = append(result.Items, item)
@@ -1202,6 +1207,7 @@ func ReconcileCRSUpstreamBillingProbeExtra(
 		delete(extra, key)
 	}
 	if existing == nil {
+		appadmin.StripQualityProbeState(extra)
 		return
 	}
 	target := &domain.Account{Platform: targetPlatform, Type: targetType, Credentials: targetCredentials}

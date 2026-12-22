@@ -73,7 +73,7 @@ func TestHandleTempUnschedulable_ExplicitAccountScopePausesWholeAccountWithKnown
 	svc := &RateLimitService{accountRepo: repo}
 	account := testutil.NewTempUnschedScopeAccount(domain.TempUnschedScopeAccount, nil)
 
-	handled := svc.HandleTempUnschedulable(context.Background(), account, http.StatusServiceUnavailable, tempUnschedScopeBody, "gpt-5.4")
+	handled := svc.HandleTempUnschedulable(context.Background(), account, http.StatusServiceUnavailable, nil, tempUnschedScopeBody, "gpt-5.4")
 
 	require.True(t, handled)
 	require.Equal(t, 1, repo.TempCalls)
@@ -113,7 +113,7 @@ func TestHandleTempUnschedulable_ExplicitModelScopeFallsBackToAccountWhenModelUn
 	svc := &RateLimitService{accountRepo: repo}
 	account := testutil.NewTempUnschedScopeAccount(domain.TempUnschedScopeModel, nil)
 
-	handled := svc.HandleTempUnschedulable(context.Background(), account, http.StatusServiceUnavailable, tempUnschedScopeBody)
+	handled := svc.HandleTempUnschedulable(context.Background(), account, http.StatusServiceUnavailable, nil, tempUnschedScopeBody)
 
 	require.True(t, handled)
 	require.Equal(t, 1, repo.TempCalls)

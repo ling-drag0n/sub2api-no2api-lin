@@ -98,6 +98,47 @@ func TestQualityProbeHistoryShowsEditedPresetText(t *testing.T) {
 	require.Equal(t, qualityTiboPrompt, entry["question"])
 }
 
+func TestQualityProbeWaitsForCooldownButNotManualPause(t *testing.T) {
+	now := time.Now()
+	future := now.Add(time.Hour)
+	settings := DefaultAccountQualitySettings()
+	settings.Model = "gpt-5.4"
+	account := domain.Account{ID: 7, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: false}
+	require.Len(t, settings.probeQueue([]domain.Account{account}, now), 1)
+	for _, field := range []**time.Time{&account.RateLimitResetAt, &account.OverloadUntil, &account.TempUnschedulableUntil} {
+		*field = &future
+		require.Empty(t, settings.probeQueue([]domain.Account{account}, now))
+		require.Len(t, settings.probeQueue([]domain.Account{account}, future), 1)
+		*field = nil
+	}
+	account.Extra = map[string]any{domain.ModelRateLimitsKey: map[string]any{
+		settings.Model: map[string]any{"rate_limit_reset_at": future.Format(time.RFC3339)},
+	}}
+	require.Empty(t, settings.probeQueue([]domain.Account{account}, now))
+	require.Len(t, settings.probeQueue([]domain.Account{account}, future), 1, "模型限流到期即重新入队")
+	settings.Model = "gpt-5.3-codex"
+	require.Len(t, settings.probeQueue([]domain.Account{account}, now), 1, "只跳过被限流的模型")
+}
+
+func TestQualityProbeGroupSwitchCannotUseFailedDrawing(t *testing.T) {
+	svc, repo, probe, settings := newProbeFixture()
+	target := int64(20)
+	settings.ActionMode, settings.Stage2Enabled = qualityActionGroup, true
+	settings.DegradedGroupID, settings.FailureThreshold = &target, 1
+	svc.groupRepo = qualityGroupRepoStub{group: &domain.Group{ID: target, Platform: domain.PlatformOpenAI, Status: domain.StatusActive}}
+	probe.results = []*domain.ScheduledTestResult{
+		{Status: "success", ResponseText: "20"},
+		{Status: "failed", ErrorMessage: "API returned 429"},
+	}
+	state, err := svc.executeRun(t.Context(), "manual", nil, settings)
+	require.NoError(t, err)
+	row := state.Results[0]
+	require.Equal(t, "wrong", row.QualityAnswerOutcome, "保留实际答题结果")
+	require.Equal(t, "error", row.QualityStatus, "综合判定缺少绘图结果")
+	require.Zero(t, row.QualityConsecutiveFailures)
+	require.Empty(t, repo.groups)
+}
+
 func TestQualityProbeScopesAndPauseOwnership(t *testing.T) {
 	group := int64(8)
 	a := domain.Account{ID: 7, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey, Status: domain.StatusActive, Schedulable: true, GroupIDs: []int64{8}}
@@ -137,7 +178,8 @@ type qualityPauseRepoStub struct {
 	err     error
 }
 
-func (r *qualityPauseRepoStub) SaveQualityProbeResult(ctx context.Context, observed *domain.Account, updates map[string]any, pause *bool) (QualityProbeSaveResult, error) {
+func (r *qualityPauseRepoStub) SaveQualityProbeResult(ctx context.Context, target *QualityProbeTarget, updates map[string]any, pause *bool) (QualityProbeSaveResult, error) {
+	observed := &target.Account
 	if r.err != nil {
 		return QualityProbeSkipped, r.err
 	}
@@ -201,7 +243,7 @@ func TestQualityProbePausedAccountsOnlyRecord(t *testing.T) {
 			}
 			probe.responses = []string{tc.answer, tc.answer}
 			for i := range 2 {
-				state, err := svc.executeRun(t.Context(), "manual", nil, nil, &settings)
+				state, err := svc.executeRun(t.Context(), "manual", nil, settings)
 				require.NoError(t, err)
 				require.Len(t, state.Results, 1)
 				row := state.Results[0]
@@ -246,7 +288,7 @@ func TestQualityProbeManualResumeRequiresOptInAndOwnership(t *testing.T) {
 			settings.RecoveryThreshold = 2
 			probe.responses = []string{"21", "20", "21", "21"}
 			for i := range 4 {
-				state, err := svc.executeRun(t.Context(), "scheduled", nil, nil, &settings)
+				state, err := svc.executeRun(t.Context(), "scheduled", nil, settings)
 				require.NoError(t, err)
 				require.Len(t, state.Results, 1)
 				resumed := tc.want && i == 3
@@ -282,7 +324,7 @@ func TestQualityProbeOptInStartsFreshOnlyForManualPause(t *testing.T) {
 		probe.responses = []string{"21", "21", "21"}
 		for i := range 3 {
 			settings.AutoResumeManual = i > 0
-			state, err := svc.executeRun(t.Context(), "scheduled", nil, nil, &settings)
+			state, err := svc.executeRun(t.Context(), "scheduled", nil, settings)
 			require.NoError(t, err)
 			require.Len(t, state.Results, 1)
 			row := state.Results[0]
@@ -319,6 +361,42 @@ func TestQualityProbeScheduledRunRetestsManualPause(t *testing.T) {
 	require.Empty(t, repo.actions)
 }
 
+func TestQualityHistoryPreservesAnswersAcrossOperationalErrors(t *testing.T) {
+	svc, repo, probe, settings := newProbeFixture()
+	settings.ActionMode = qualityActionRecord
+	for i := range 24 {
+		answer := "21"
+		if i == 0 {
+			answer = "20"
+		}
+		probe.results = append(probe.results, &domain.ScheduledTestResult{Status: "success", ResponseText: answer})
+	}
+	for range 30 {
+		probe.results = append(probe.results, &domain.ScheduledTestResult{Status: "failed", ErrorMessage: "API returned 401"})
+	}
+	probe.results = append(probe.results, &domain.ScheduledTestResult{Status: "success", ResponseText: "21"})
+	a := &repo.accounts[0]
+	for range 54 {
+		_, err := svc.executeRun(t.Context(), "manual", nil, settings)
+		require.NoError(t, err)
+		raw, err := json.Marshal(a.Extra)
+		require.NoError(t, err)
+		require.NoError(t, json.Unmarshal(raw, &a.Extra))
+	}
+	history := a.Extra[accountQualityHistoryExtraKey].([]any)
+	require.Len(t, history, 48)
+	require.Equal(t, "wrong", history[0].(map[string]any)["answer_outcome"])
+	require.Equal(t, "passed", history[23].(map[string]any)["answer_outcome"])
+	require.True(t, qualityAccount401Error(*a))
+	_, err := svc.executeRun(t.Context(), "manual", nil, settings)
+	require.NoError(t, err)
+	updated := a.Extra[accountQualityHistoryExtraKey].([]map[string]any)
+	require.Len(t, updated, 47)
+	require.Equal(t, "passed", updated[0]["answer_outcome"])
+	require.Equal(t, "passed", updated[len(updated)-1]["answer_outcome"])
+	require.False(t, qualityAccount401Error(*a))
+}
+
 func TestQualityProbePauseAndRecoverAcrossRounds(t *testing.T) {
 	svc, repo, probe, s := newProbeFixture()
 	s.MinReasoningTokens = 100
@@ -343,7 +421,7 @@ func TestQualityProbePauseAndRecoverAcrossRounds(t *testing.T) {
 		{"uncertain", "", true, 0, 1},
 		{"passed", "auto_resumed", false, 0, 2},
 	} {
-		state, err := svc.executeRun(context.Background(), "manual", nil, nil, &s)
+		state, err := svc.executeRun(context.Background(), "manual", nil, s)
 		require.NoError(t, err)
 		require.Len(t, state.Results, 1, "round %d", i)
 		row := state.Results[0]
@@ -379,7 +457,7 @@ func TestQualityProbeQuestionChangeAndSVGDoNotCauseFalsePause(t *testing.T) {
 	svc, repo, probe, s := newProbeFixture()
 	probe.responses = []string{"wrong", "wrong", "ok", "<html><body><svg></svg></body></html>"}
 	run := func() appsettings.AccountInspectionAccountResult {
-		state, err := svc.executeRun(context.Background(), "manual", nil, nil, &s)
+		state, err := svc.executeRun(context.Background(), "manual", nil, s)
 		require.NoError(t, err)
 		return state.Results[0]
 	}
@@ -408,7 +486,7 @@ func TestQualityAutoPauseUsesTextAnswerWhenDrawingMismatches(t *testing.T) {
 		{Status: "success", ResponseText: "<svg/>"},
 	}
 
-	state, err := svc.executeRun(context.Background(), "manual", nil, nil, &s)
+	state, err := svc.executeRun(context.Background(), "manual", nil, s)
 	require.NoError(t, err)
 	require.Len(t, state.Results, 1)
 	row := state.Results[0]
@@ -449,7 +527,7 @@ func TestQualitySwitchGroupKeepsDrawingInCombinedVerdict(t *testing.T) {
 	settings.FailureThreshold = 1
 	rows := []appsettings.AccountInspectionAccountResult{neutralAccountInspectionResult(&account, time.Now().UTC())}
 
-	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, nil, settings, time.Now().UTC()))
+	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, settings, time.Now().UTC()))
 	require.Equal(t, "passed", rows[0].QualityAnswerOutcome, "answer history remains independent from the combined verdict")
 	require.Equal(t, "degraded", rows[0].QualityStatus)
 	require.Equal(t, "switched_group", rows[0].QualityAction)
@@ -464,7 +542,7 @@ func TestQualitySwitchGroupRecordsOtherPlatformsWithoutRouting(t *testing.T) {
 	settings.DegradedGroupID, settings.FailureThreshold = &target, 1
 	probe.responses = []string{"20"}
 
-	state, err := svc.executeRun(t.Context(), "manual", nil, nil, &settings)
+	state, err := svc.executeRun(t.Context(), "manual", nil, settings)
 	require.NoError(t, err)
 	require.Len(t, state.Results, 1)
 	require.Equal(t, "wrong", state.Results[0].QualityAnswerOutcome)
@@ -482,7 +560,7 @@ func TestQualityProbeRemappedModelStartsFreshStreak(t *testing.T) {
 	probe.responses = []string{"wrong", "wrong"}
 	for _, model := range []string{"first-model", "other-model"} {
 		repo.accounts[0].Credentials = map[string]any{"model_mapping": map[string]any{"chat": model}}
-		state, err := svc.executeRun(context.Background(), "manual", nil, nil, &s)
+		state, err := svc.executeRun(context.Background(), "manual", nil, s)
 		require.NoError(t, err)
 		require.Len(t, state.Results, 1)
 		require.Equal(t, 1, state.Results[0].QualityConsecutiveFailures)
@@ -509,7 +587,7 @@ func TestQualityProbeQueueKeepsAccountOrderAndModelMapping(t *testing.T) {
 	probe := &qualityStageProbeStub{responses: []string{"21", "20"}}
 	store := &qualityConversationStore{}
 	svc := NewAccountQualityMonitoringService(repo, nil, probe, nil, store, nil)
-	state, err := svc.executeRun(t.Context(), "manual", nil, nil, &settings)
+	state, err := svc.executeRun(t.Context(), "manual", nil, settings)
 	require.NoError(t, err)
 	require.Len(t, probe.prompts, 2)
 	require.Len(t, store.runs, 2)
@@ -525,7 +603,7 @@ func TestQualityProbeQueueKeepsAccountOrderAndModelMapping(t *testing.T) {
 		runtime := store.runs[i].Details.Runtime
 		require.Equal(t, settings.Model, runtime.RequestedModel)
 		require.Equal(t, want.mapped, runtime.MappedModel)
-		require.Equal(t, settings.streakKey(&qualityProbeTarget{mappedModel: want.mapped}), qualityStreakKey(repo.extra[want.id]))
+		require.Equal(t, settings.streakKey(&QualityProbeTarget{MappedModel: want.mapped}), qualityStreakKey(repo.extra[want.id]))
 	}
 }
 
@@ -533,21 +611,47 @@ func TestQualityProbeManualOverrideAndWriteFailure(t *testing.T) {
 	svc, repo, probe, s := newProbeFixture()
 	s.RecoveryThreshold, s.FailureThreshold = 1, 1
 	probe.responses = []string{"wrong", "21", "wrong"}
-	_, err := svc.executeRun(context.Background(), "manual", nil, nil, &s)
+	_, err := svc.executeRun(context.Background(), "manual", nil, s)
 	require.NoError(t, err)
 	stale := repo.accounts[0]
 	stale.Extra = map[string]any{domain.AccountAutoEnableSourceExtraKey: domain.AccountAutoEnableSourceQualityProbe}
 	delete(repo.accounts[0].Extra, domain.AccountAutoEnableSourceExtraKey)
 	rows := []appsettings.AccountInspectionAccountResult{{}}
-	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{stale}, rows, nil, s, time.Now()))
+	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{stale}, rows, s, time.Now()))
 	require.Empty(t, rows[0].QualityAction)
+	require.Zero(t, rows[0].QualityConsecutivePasses)
 	require.False(t, repo.accounts[0].Schedulable)
 	require.Equal(t, []bool{true}, repo.actions)
 	repo.accounts[0].Schedulable = true
 	repo.err = errors.New("pause write failed")
-	_, err = svc.executeRun(context.Background(), "manual", nil, nil, &s)
+	state := &appsettings.AccountQualityRunState{}
+	_, err = svc.executeRun(context.Background(), "manual", state, s)
 	require.ErrorIs(t, err, repo.err)
+	require.Len(t, state.Results, 1)
+	require.Equal(t, 1, state.Results[0].QualityConsecutiveFailures, "写入失败不发布新的计数")
 	require.True(t, repo.accounts[0].Schedulable)
+}
+
+func TestQualityProbeFailedWriteDoesNotSeedNextRound(t *testing.T) {
+	svc, repo, probe, settings := newProbeFixture()
+	svc.settingRepo = &inspectionSettingRepoStub{values: map[string]string{}}
+	settings.RecoveryThreshold = 2
+	_, err := svc.UpdateSettings(t.Context(), &settings)
+	require.NoError(t, err)
+
+	probe.responses = []string{"wrong", "21"}
+	repo.err = errors.New("save failed")
+	_, err = svc.RunNow(t.Context(), "manual")
+	require.ErrorIs(t, err, repo.err)
+	require.Empty(t, repo.accounts[0].Extra)
+
+	repo.err = nil
+	state, err := svc.RunNow(t.Context(), "manual")
+	require.NoError(t, err)
+	require.Len(t, state.Results, 1)
+	require.Equal(t, "healthy", state.Results[0].QualityStatus, "运行报告不能替代账号已保存的判定")
+	require.Equal(t, 1, state.Results[0].QualityConsecutivePasses)
+	require.Equal(t, "healthy", repo.extra[7][accountQualityStatusExtraKey])
 }
 
 func TestQualityRecoveryKeepsDegradedUntilThresholdAfterError(t *testing.T) {
@@ -560,7 +664,7 @@ func TestQualityRecoveryKeepsDegradedUntilThresholdAfterError(t *testing.T) {
 		{Status: "success", ResponseText: "21"},
 	}
 	for i, want := range []string{"degraded", "error", "degraded", "healthy"} {
-		state, err := svc.executeRun(context.Background(), "manual", nil, nil, &settings)
+		state, err := svc.executeRun(context.Background(), "manual", nil, settings)
 		require.NoError(t, err)
 		require.Len(t, state.Results, 1)
 		require.Equal(t, want, state.Results[0].QualityStatus, "round %d", i)
@@ -580,7 +684,7 @@ func TestQualityAutoPausePersistsOnlyAnswerVerdict(t *testing.T) {
 		{Status: "success", ResponseText: "21", ReasoningTokens: &low},
 		{Status: "failed", ErrorMessage: "timeout"},
 	}
-	state, err := svc.executeRun(context.Background(), "manual", nil, nil, &settings)
+	state, err := svc.executeRun(context.Background(), "manual", nil, settings)
 	require.NoError(t, err)
 	row := state.Results[0]
 	require.Equal(t, "wrong", row.QualityStage1Status)
@@ -612,7 +716,7 @@ func TestQualitySwitchGroupStartsFreshWhenPolicyChanges(t *testing.T) {
 					change(&settings)
 				}
 				svc.groupRepo = qualityGroupRepoStub{group: &domain.Group{ID: *settings.DegradedGroupID, Platform: domain.PlatformOpenAI, Status: domain.StatusActive}}
-				state, err := svc.executeRun(context.Background(), "manual", nil, nil, &settings)
+				state, err := svc.executeRun(context.Background(), "manual", nil, settings)
 				require.NoError(t, err)
 				require.Len(t, state.Results, 1)
 				require.Equal(t, want, state.Results[0].QualityConsecutiveFailures)
@@ -631,10 +735,10 @@ func TestQualityRecordFailuresDoNotTriggerNewGroupPolicy(t *testing.T) {
 	svc.groupRepo = qualityGroupRepoStub{group: &domain.Group{ID: target, Platform: domain.PlatformOpenAI, Status: domain.StatusActive}}
 	settings.ActionMode = qualityActionRecord
 	probe.responses = []string{"wrong", "wrong"}
-	_, err := svc.executeRun(context.Background(), "manual", nil, nil, &settings)
+	_, err := svc.executeRun(context.Background(), "manual", nil, settings)
 	require.NoError(t, err)
 	settings.ActionMode, settings.DegradedGroupID = qualityActionGroup, &target
-	state, err := svc.executeRun(context.Background(), "manual", nil, nil, &settings)
+	state, err := svc.executeRun(context.Background(), "manual", nil, settings)
 	require.NoError(t, err)
 	require.Equal(t, 1, state.Results[0].QualityConsecutiveFailures)
 	require.Empty(t, repo.groups)

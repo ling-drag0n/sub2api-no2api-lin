@@ -7,12 +7,14 @@ import {
   refreshOpenAIQuota,
   resetOpenAIQuota
 } from '@/features/admin-accounts/data/datasources/adminAccountsDatasource'
+import { openOpenAIUsageSocket } from '../data/datasources/openAIUsageDatasource'
 
 vi.mock('@/features/admin-accounts/data/datasources/adminAccountsDatasource', () => ({
   refreshOpenAIQuota: vi.fn(),
   resetOpenAIQuota: vi.fn(),
 }))
 vi.mock('../data/datasources/adminAccountActions', () => ({ bulkUpdate: vi.fn() }))
+vi.mock('../data/datasources/openAIUsageDatasource', () => ({ openOpenAIUsageSocket: vi.fn() }))
 
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
@@ -78,6 +80,33 @@ const confirmation = {
 }
 
 describe('用量窗口与探针', () => {
+  it('额度格独立挂载时不注册账号级 WS', () => {
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: makeAccount({}) } })
+    expect(openOpenAIUsageSocket).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('只在握手阶段显示黄色，空闲隐藏，失败和超时保留重试提示', async () => {
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: makeAccount({}) } })
+    const icon = '[data-testid="openai-live-status"]'
+    expect(wrapper.find(icon).exists()).toBe(false)
+    await wrapper.setProps({ liveTransport: 'connecting' })
+    expect(wrapper.get(icon).classes()).toContain('text-amber-600')
+    await wrapper.setProps({ liveTransport: 'polling' })
+    expect(wrapper.find(icon).exists()).toBe(false)
+    await wrapper.setProps({ liveTransport: 'websocket' })
+    expect(wrapper.get(icon).classes()).toContain('text-emerald-600')
+    await wrapper.setProps({ liveTransport: 'timeout' })
+    expect(wrapper.get(icon).classes()).not.toContain('text-amber-600')
+    expect(wrapper.get(icon).attributes('title')).toBe('admin.accounts.upstreamUsage.connectionTimeout')
+    await wrapper.setProps({ liveTransport: 'failed' })
+    expect(wrapper.get(icon).attributes('title')).toBe('admin.accounts.upstreamUsage.connectionFailed')
+    await wrapper.get(detailsToggle).trigger('click')
+    expect(wrapper.get('[data-testid="openai-usage-details"]').text()).toContain('admin.accounts.upstreamUsage.connectionFailed')
+    expect(refreshOpenAIQuota).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('按 5h、7d 排序，保留额外窗口与本地费用估算，折叠不查询、不用卡', async () => {
     const account = makeAccount({ extra: {
       account_quality_history: [
@@ -90,7 +119,7 @@ describe('用量窗口与探针', () => {
       } },
       auto_reset_credit_enabled: true, auto_reset_credit_5h_disabled: true, auto_reset_credit_7d_threshold: 0.85
     } })
-    const wrapper = mount(OpenAIQuotaResetCell, { props: { account, liveEnabled: false,
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account,
       localWindowStats: { seven_day: { requests: 13, tokens: 1000, cost: 4, user_cost: 2, standard_cost: 6 } }
     } })
     const expectBilling = () => {
@@ -133,7 +162,7 @@ describe('用量窗口与探针', () => {
   it('无上游快照时保留两行本地数据，区分用户扣费未知和实际为零', () => {
     const stats = { requests: 10, tokens: 500, cost: 1, standard_cost: 2 }
     const wrapper = mount(OpenAIQuotaResetCell, { props: {
-      account: makeAccount({ extra: {} }), liveEnabled: false,
+      account: makeAccount({ extra: {} }),
       localWindowStats: { five_hour: stats, seven_day: { ...stats, user_cost: 0 } },
     } })
     const local = wrapper.get(localStats)
@@ -160,7 +189,7 @@ describe('用量窗口与探针', () => {
         codex: { primary: { used_percent: used, window_duration_mins: minutes } },
       } },
     } })
-    const wrapper = mount(OpenAIQuotaResetCell, { props: { account, liveEnabled: false,
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account,
       localWindowStats: { seven_day: { requests: 13, tokens: 1000, cost, user_cost: 2, standard_cost: 6 } },
     } })
     const weekly = wrapper.findAll('[data-testid^="openai-rate-limit-"]')
@@ -195,7 +224,7 @@ describe('用量窗口与探针', () => {
       rate_limit_reset_credits: { available_count },
     })
     const account = makeAccount({ extra: { codex_rate_limit_snapshot: quota(1, 23, 1) } })
-    const wrapper = mount(OpenAIQuotaResetCell, { props: { account, liveEnabled: false,
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account,
       externalQuotaResult: { ...quota(2, 42, 1), cache_persisted: true }, liveQuotaResult: quota(4, 77, 0),
     } })
     expect(wrapper.text()).toContain('77%')
@@ -352,6 +381,69 @@ describe('用量窗口与探针', () => {
 })
 
 describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
+  const spark = { parent_account_id: 100, quota_dimension: 'spark' }
+  const bucket = (used_percent: number) => ({ primary: { used_percent, window_duration_mins: 300 } })
+  const legacy = (used_percent: number) => ({
+    allowed: true, limit_reached: false,
+    primary_window: { used_percent, limit_window_seconds: 18000, reset_after_seconds: 600, reset_at: 1900000000 },
+  })
+  const mixed = { fetched_at: 1, rate_limits_by_limit_id: {
+    codex: bucket(91), codex_bengalfox: { ...bucket(22), secondary: { used_percent: 33, window_duration_mins: 10080 } },
+  } }
+  const windows = '[data-testid="openai-rate-limit-buckets"]'
+
+  it('同一份持久化快照按账号选择主窗口，母账号仍保留其他桶详情', async () => {
+    const extra = { codex_rate_limit_snapshot: mixed }
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: makeAccount({ ...spark, extra }) } })
+    expect(wrapper.get(windows).text()).toMatch(/5h.*22%.*7d.*33%/)
+    await wrapper.get(detailsToggle).trigger('click')
+    expect(wrapper.text()).not.toContain('91%')
+    await wrapper.setProps({ account: makeAccount({ id: 100, extra }) })
+    expect(wrapper.get(windows).text()).toContain('91%')
+    await wrapper.get(detailsToggle).trigger('click')
+    expect(wrapper.get('[data-testid="openai-extra-windows"]').text()).toContain('22%')
+    wrapper.unmount()
+  })
+
+  it('影子手查优先显式 Spark 计量项，实时推送和批查都不借母账号额度', async () => {
+    vi.mocked(refreshOpenAIQuota).mockResolvedValueOnce({
+      ...mixed, cache_persisted: true, rate_limit: legacy(98),
+      additional_rate_limits: [{ metered_feature: 'codex_bengalfox', limit_name: 'Spark', rate_limit: legacy(45) }],
+    })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: makeAccount(spark) } })
+    await wrapper.get('[data-testid="openai-primary-query"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get(windows).text()).toMatch(/5h.*45%/)
+    await wrapper.setProps({ liveQuotaResult: { ...mixed, fetched_at: 2 } })
+    expect(wrapper.get(windows).text()).toContain('22%')
+    await wrapper.setProps({ liveQuotaResult: { fetched_at: 3, rate_limit: legacy(99) } })
+    expect(wrapper.find(windows).exists()).toBe(false)
+    await wrapper.setProps({ externalQuotaResult: {
+      fetched_at: 4, cache_persisted: true, rate_limits_by_limit_id: { codex: bucket(90), other: bucket(80) },
+    } })
+    expect(wrapper.find(windows).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('刷新列表后仍能从仅含 Spark 计量项的快照回放窗口', () => {
+    const snapshot = {
+      fetched_at: 1,
+      additional_rate_limits: [{ metered_feature: 'codex_bengalfox', limit_name: 'Spark', rate_limit: legacy(45) }],
+    }
+    const account = makeAccount({ ...spark, extra: { codex_rate_limit_snapshot: snapshot } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    expect(wrapper.get(windows).text()).toMatch(/5h.*45%/)
+    wrapper.unmount()
+  })
+
+  it('影子行自己的规范化窗口不被母账号持久化的单桶抢占', () => {
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: makeAccount({ ...spark, extra: {
+      codex_5h_used_percent: 16, codex_rate_limit_snapshot: { fetched_at: 1, rate_limit: legacy(91) },
+    } }) } })
+    expect(wrapper.get(windows).text()).toMatch(/5h.*16%/)
+    wrapper.unmount()
+  })
+
   it('影子账号(parent_account_id 非空)的 reset 按钮被禁用且提示在母账号重置', () => {
     const account = makeAccount({ parent_account_id: 100 })
     const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
@@ -990,15 +1082,133 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
   })
 })
 
-
 describe('OpenAI quota observation freshness', () => {
+  const quota = (fetched_at: number, used_percent: number) => ({
+    fetched_at, rate_limits_by_limit_id: { codex: { primary: { used_percent, window_duration_mins: 300 } } },
+  })
+
+  it.each([99, 100])('手查期间收到新推送，迟到的 %i 秒答复只保留账号恢复和写入警告', async fetchedAt => {
+    let finish!: (result: Awaited<ReturnType<typeof refreshOpenAIQuota>>) => void
+    vi.mocked(refreshOpenAIQuota).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    const account = makeAccount({})
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    const query = wrapper.get('[data-testid="openai-primary-query"]')
+    await query.trigger('click')
+    await wrapper.setProps({ liveQuotaResult: { ...quota(100, 93), rate_limit_reset_credits: { available_count: 0 } } })
+    finish({
+      ...quota(fetchedAt, 88), cache_persisted: false, account_auto_enabled: true, account,
+      rate_limit_reset_credits: { available_count: 1 },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('93%')
+    expect(wrapper.emitted('quota-updated')).toHaveLength(1)
+    expect(wrapper.emitted('account-updated')).toEqual([[account]])
+    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.refreshCachePersistFailed')
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    // 同一秒内再次手查，没有新推送时也能主动纠正缓存。
+    vi.mocked(refreshOpenAIQuota).mockResolvedValueOnce({ ...quota(100, 94), cache_persisted: true })
+    await query.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('94%')
+    wrapper.unmount()
+  })
+
+  it('批量查询和列表快照只接替更旧的窗口，同秒连续推送按到达顺序更新', async () => {
+    const row = (at: number, percent: number) => makeAccount({ extra: { codex_rate_limit_snapshot: quota(at, percent) } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: row(99, 70), liveQuotaResult: quota(100, 80) } })
+    await wrapper.setProps({ externalQuotaResult: { ...quota(100, 73), cache_persisted: true } })
+    expect(wrapper.text()).toContain('80%')
+    await wrapper.setProps({ liveQuotaResult: { ...quota(100, 81), rate_limit_reset_credits: { available_count: 1 } } })
+    expect(wrapper.text()).toContain('81%')
+    await wrapper.setProps({ account: row(101, 82) })
+    expect(wrapper.text()).toContain('82%')
+    expect(resetButton(wrapper).attributes('disabled')).toBeUndefined()
+    await wrapper.setProps({ account: row(99, 74), liveQuotaResult: quota(100, 78) })
+    expect(wrapper.text()).toContain('82%')
+    await wrapper.setProps({ externalQuotaResult: { ...quota(102, 83), cache_persisted: true } })
+    expect(wrapper.text()).toContain('83%')
+    wrapper.unmount()
+  })
+
+  it('用卡回读迟到时更新卡数，但不回滚已收到的更新额度条', async () => {
+    const account = makeAccount({})
+    const wrapper = mount(OpenAIQuotaResetCell, {
+      props: { account, liveQuotaResult: { ...quota(99, 99), rate_limit_reset_credits: { available_count: 1 } } },
+      global: { stubs: { ConfirmDialog: confirmation } },
+    })
+    let finish!: (result: Awaited<ReturnType<typeof resetOpenAIQuota>>) => void
+    vi.mocked(resetOpenAIQuota).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await resetButton(wrapper).trigger('click')
+    await wrapper.get('[data-test="confirm"]').trigger('click')
+    await wrapper.setProps({ liveQuotaResult: quota(101, 4) })
+    finish({
+      code: 'ok', windows_reset: 1, cache_refreshed: true, account_state_recovered: false,
+      quota: { ...quota(100, 0), rate_limit_reset_credits: { available_count: 0 } },
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('4%')
+    expect(wrapper.get('[data-testid="openai-reset-credit-count"]').text()).toContain('0')
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('admin.accounts.openaiQuotaReset.resetSuccess')
+    wrapper.unmount()
+  })
+
+  it('额度窗口采样时间没变时，也要显示独立更新的卡数', async () => {
+    const row = (available_count: number) => makeAccount({ extra: {
+      codex_rate_limit_snapshot: quota(100, 82),
+      codex_reset_credit_snapshot: { available_count, credits: available_count ? [{ expires_at: '2099-01-01T00:00:00Z' }] : [] },
+    } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: row(1) } })
+    expect(resetButton(wrapper).attributes('disabled')).toBeUndefined()
+    await wrapper.setProps({ account: row(0) })
+    expect(wrapper.text()).toContain('82%')
+    expect(wrapper.get('[data-testid="openai-reset-credit-count"]').text()).toContain('0')
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('用卡成功但回读失败，只清除旧卡，不抹掉期间到达的新窗口', async () => {
+    const wrapper = mount(OpenAIQuotaResetCell, {
+      props: { account: makeAccount({}), liveQuotaResult: { ...quota(99, 99), rate_limit_reset_credits: { available_count: 1 } } },
+      global: { stubs: { ConfirmDialog: confirmation } },
+    })
+    let finish!: (result: Awaited<ReturnType<typeof resetOpenAIQuota>>) => void
+    vi.mocked(resetOpenAIQuota).mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await resetButton(wrapper).trigger('click')
+    await wrapper.get('[data-test="confirm"]').trigger('click')
+    await wrapper.setProps({ liveQuotaResult: quota(101, 4) })
+    finish({
+      code: 'ok', windows_reset: 1, cache_refreshed: false, account_state_recovered: false,
+      warning_code: 'reset_credit_cache_refresh_failed',
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('4%')
+    expect(wrapper.get('[data-testid="openai-reset-credit-count"]').text()).toContain('—')
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('迟到的旧列表快照不复活新推送中已经用完的卡', async () => {
+    const wrapper = mount(OpenAIQuotaResetCell, { props: {
+      account: makeAccount({}),
+      liveQuotaResult: { ...quota(101, 7), rate_limit_reset_credits: { available_count: 0 } },
+    } })
+    await wrapper.setProps({ account: makeAccount({ extra: {
+      codex_rate_limit_snapshot: quota(100, 95),
+      codex_reset_credit_snapshot: { available_count: 1, credits: [{ expires_at: '2099-01-01T00:00:00Z' }] },
+    } }) })
+    expect(wrapper.text()).toContain('7%')
+    expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
   it('keeps the observation timestamp and cached bars when a refresh fails', async () => {
     const observedAt = '2026-11-01T01:02:03Z'
     const account = makeAccount({ id: 879001, extra: {
       codex_usage_updated_at: observedAt, codex_5h_used_percent: 45,
       codex_5h_window_minutes: 300, codex_5h_reset_at: new Date(Date.now() + 3600_000).toISOString(),
     } })
-    const wrapper = mount(OpenAIQuotaResetCell, { props: { account, liveEnabled: false } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
     await wrapper.get(detailsToggle).trigger('click')
     const timestamp = () => wrapper.get('[data-testid="openai-quota-observed-at"] time').attributes('datetime')
     expect(timestamp()).toBe(new Date(observedAt).toISOString())
@@ -1010,11 +1220,35 @@ describe('OpenAI quota observation freshness', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    ['重新授权', { credentials: { chatgpt_account_id: 'replacement' } }],
+    ['更换代理', { proxy_id: 99 }],
+  ])('同一 ID %s后清掉旧快照，并忽略在途的额度查询', async (_, changes) => {
+    const account = makeAccount({ id: 879001 })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account, liveQuotaResult: {
+      fetched_at: 1770000000,
+      rate_limits_by_limit_id: { codex: { limit_id: 'codex', primary: { used_percent: 88, window_duration_mins: 300 } } },
+    } } })
+    expect(wrapper.text()).toContain('88%')
+    let resolve!: (result: Awaited<ReturnType<typeof refreshOpenAIQuota>>) => void
+    vi.mocked(refreshOpenAIQuota).mockReturnValueOnce(new Promise(result => { resolve = result }))
+    await wrapper.get('[data-testid="openai-primary-query"]').trigger('click')
+    await wrapper.setProps({ account: { ...account, ...changes }, liveQuotaResult: null })
+    expect(wrapper.text()).not.toContain('88%')
+    resolve({ fetched_at: 1770000001, cache_persisted: true,
+      rate_limits_by_limit_id: { codex: { limit_id: 'codex', primary: { used_percent: 99, window_duration_mins: 300 } } },
+    })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('99%')
+    expect(wrapper.emitted('quota-updated')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
   it('ignores a late quota reply after the row switches accounts and returns', async () => {
     let resolve!: (result: Awaited<ReturnType<typeof refreshOpenAIQuota>>) => void
     vi.mocked(refreshOpenAIQuota).mockReturnValueOnce(new Promise(result => { resolve = result }))
     const account = makeAccount({ id: 879002 })
-    const wrapper = mount(OpenAIQuotaResetCell, { props: { account, liveEnabled: false } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
     await wrapper.get('[data-testid="openai-primary-query"]').trigger('click')
     await wrapper.setProps({ account: makeAccount({ id: 879003 }) })
     await wrapper.setProps({ account })

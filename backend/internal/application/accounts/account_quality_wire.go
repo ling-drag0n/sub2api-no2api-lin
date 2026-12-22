@@ -13,6 +13,7 @@ import (
 // the account health inspection runner.
 func ProvideAccountQualityMonitoringService(
 	accountRepo AccountQualityProbeRepository,
+	probeQueue QualityProbeQueue,
 	settingRepo ports.SettingRepository,
 	lockCache leaderlock.LeaderLockCache,
 	db *sql.DB,
@@ -23,6 +24,7 @@ func ProvideAccountQualityMonitoringService(
 	groupRepo ports.GroupRepository,
 ) *AccountQualityMonitoringService {
 	svc := NewAccountQualityMonitoringService(accountRepo, settingRepo, accountTestSvc, qualityProcessor, qualityArtifacts, groupRepo)
+	svc.probeQueue = probeQueue
 	svc.SetLeaderLock(lockCache, db)
 	if cfg != nil && cfg.Deployment.WorkerEnabledResolved() {
 		svc.Start()

@@ -1,0 +1,142 @@
+package accounts
+
+import (
+	"context"
+	"log/slog"
+	"slices"
+	"time"
+
+	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/leaderlock"
+)
+
+// QualityProbeDue 只保存账号 ID 和下次复核时间。凭据、分组、题目都在执行时读取。
+type QualityProbeDue struct {
+	AccountID int64
+	DueAt     time.Time
+}
+
+type QualityProbeQueue interface {
+	Schedule(context.Context, []QualityProbeDue) error
+	Due(context.Context, time.Time, int) ([]QualityProbeDue, error)
+	Ack(context.Context, []QualityProbeDue) error
+}
+
+const qualityRecheckInterval = time.Minute
+
+// 长冷却只在本地复核错过探测的账号，提前解除无需等原窗口或下一轮全量巡检。
+func qualityRecheck(id int64, until, now time.Time) QualityProbeDue {
+	if next := now.Add(qualityRecheckInterval); until.After(next) {
+		until = next
+	}
+	return QualityProbeDue{AccountID: id, DueAt: until.UTC()}
+}
+
+// 同一策略下，首测/补测与相邻的全量轮次不重复计数。请求失败没有答卷，不吞掉到期补测。
+func recentlyProbed(extra map[string]any, now time.Time, trigger string) bool {
+	last := qualityAccountLastCheckedAt(extra)
+	if last == nil || now.Sub(*last) >= qualityRecheckInterval {
+		return false
+	}
+	entry := latestQualityEntry(extra)
+	return entry["outcome"] != "error" && (trigger == "targeted" || trigger == "scheduled" && entry["targeted"] == true)
+}
+
+func (s *AccountQualityMonitoringService) scheduleRechecks(ctx context.Context, held []QualityProbeDue) {
+	if s.probeQueue == nil || len(held) == 0 {
+		return
+	}
+	if err := s.probeQueue.Schedule(ctx, held); err != nil {
+		slog.Warn("quality_probe_defer_failed", "accounts", len(held), "error", err)
+	}
+}
+
+// ScheduleNewAccountProbe 在新账号和分组保存成功后调用，不在导入请求中执行探测。
+func ScheduleNewAccountProbe(ctx context.Context, queue QualityProbeQueue, a *domain.Account) {
+	now := time.Now().UTC()
+	if queue == nil || !qualityProbeAccountActive(a, now) || a.ID <= 0 || a.IsCredentialShadow() || a.IsSyntheticUITest() || !qualityTextProbePlatformSupported(a.Platform) {
+		return
+	}
+	if err := queue.Schedule(ctx, []QualityProbeDue{{AccountID: a.ID, DueAt: now}}); err != nil {
+		slog.Warn("quality_probe_enqueue_failed", "account_id", a.ID, "error", err)
+	}
+}
+
+// 空队列只读一次 Redis。发现到期项后，在全量巡检的同一把锁内重新读取，避免跨 Worker 重测。
+func (s *AccountQualityMonitoringService) runQueuedProbes() error {
+	if s.probeQueue == nil || s.running.Load() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(s.parentCtx, AccountQualityRunTimeout)
+	defer cancel()
+	if due, err := s.probeQueue.Due(ctx, time.Now(), 1); err != nil || len(due) == 0 {
+		return err
+	}
+	if err := s.beginQualityRun(); err != nil {
+		return nil
+	}
+	defer s.finishQualityRun()
+	release, ok := leaderlock.TryAcquireSingletonLeaderLock(ctx, s.lockCache, s.db, accountQualityLeaderLockKey, s.instanceID, accountQualityLeaderLockTTL)
+	if !ok {
+		return nil
+	}
+	defer release()
+	settings, err := s.GetSettings(ctx)
+	if err != nil || !settings.Enabled {
+		// 保留到期任务，重新开启后按最新配置处理。
+		return err
+	}
+	now := time.Now().UTC()
+	due, err := s.probeQueue.Due(ctx, now, max(32, settings.MaxConcurrent))
+	if err != nil || len(due) == 0 {
+		return err
+	}
+	if err := s.validateQualityGroups(ctx, settings); err != nil {
+		return err
+	}
+	ids := make([]int64, len(due))
+	byID := make(map[int64]time.Time, len(due))
+	for i, item := range due {
+		ids[i], byID[item.AccountID] = item.AccountID, item.DueAt
+	}
+	loaded, err := s.accountRepo.GetByIDs(ctx, ids)
+	if err != nil {
+		return err
+	}
+	accounts := make([]domain.Account, 0, len(loaded))
+	for _, a := range loaded {
+		// 全量或上一个 Worker 已完成但尚未确认，重领不再发题。
+		if last := qualityAccountLastCheckedAt(a.Extra); last != nil && !last.Before(byID[a.ID]) {
+			continue
+		}
+		accounts = append(accounts, *a)
+	}
+	ready, held := settings.planProbes(accounts, now, "targeted")
+	if len(held) > 0 {
+		if err := s.probeQueue.Schedule(ctx, held); err != nil {
+			return err
+		}
+	}
+	// 每次只占用一个并发批次，其余账号保留在队列，给全量巡检让出执行机会。
+	if len(ready) > settings.MaxConcurrent {
+		for _, target := range ready[settings.MaxConcurrent:] {
+			delete(byID, target.Account.ID)
+		}
+		ready = ready[:settings.MaxConcurrent]
+		due = slices.DeleteFunc(due, func(item QualityProbeDue) bool {
+			_, process := byID[item.AccountID]
+			return !process
+		})
+	}
+	if len(ready) > 0 {
+		results := make([]appsettings.AccountInspectionAccountResult, len(ready))
+		for i := range ready {
+			results[i] = neutralAccountInspectionResult(&ready[i].Account, now)
+		}
+		if err := s.runQualityProbeQueue(ctx, ready, results, settings, nil); err != nil {
+			return err
+		}
+	}
+	return s.probeQueue.Ack(ctx, due)
+}

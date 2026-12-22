@@ -10,6 +10,18 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 )
 
+const openAIFailureCircuitBlockReason = "openai_failure_auto_disabled"
+
+func (s *RateLimitService) clearOpenAIFailureCircuit(ctx context.Context, accountID int64) {
+	s.resetOpenAIFailureCounter(ctx, accountID)
+	// 熔断期间可能已收到独立的 429/529，只允许删除同一原因的内存拦截。
+	if blocker, ok := s.runtimeBlocker.(interface {
+		ClearAccountSchedulingBlockIfReason(int64, string)
+	}); ok {
+		blocker.ClearAccountSchedulingBlockIfReason(accountID, openAIFailureCircuitBlockReason)
+	}
+}
+
 // MaybeAutoEnableOpenAIAccountAfterQuotaQuery restores only accounts that the
 // OAuth failure circuit marked and only when a live main-Codex result contains
 // a known, non-exhausted window.
@@ -41,8 +53,7 @@ func (s *RateLimitService) MaybeAutoEnableOpenAIAccountAfterQuotaQuery(
 	if err != nil || !enabled {
 		return account, false, err
 	}
-	s.resetOpenAIFailureCounter(ctx, accountID)
-	s.notifyAccountSchedulingBlockCleared(accountID)
+	s.clearOpenAIFailureCircuit(ctx, accountID)
 	updated, err := s.accountRepo.GetByID(ctx, accountID)
 	if err != nil {
 		return nil, true, err
@@ -71,8 +82,7 @@ func (s *RateLimitService) AutoEnableOpenAIAccountsAfterQuotaReset(ctx context.C
 		return 0, err
 	}
 	for _, accountID := range accountIDs {
-		s.resetOpenAIFailureCounter(ctx, accountID)
-		s.notifyAccountSchedulingBlockCleared(accountID)
+		s.clearOpenAIFailureCircuit(ctx, accountID)
 	}
 	if len(accountIDs) > 0 {
 		slog.Info("openai_oauth_accounts_auto_enabled_after_quota_reset", "count", len(accountIDs))

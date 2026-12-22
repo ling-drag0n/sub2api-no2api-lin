@@ -74,6 +74,7 @@ export default {
     stagePassed: 'Passed',
     stageWrong: 'Failed',
     stageDisabled: 'Disabled',
+    skipped: 'Skipped',
     minReasoningTokens: 'Minimum reasoning tokens (0=display only)',
     minReasoningTokensHint: 'Stage 1 reasoning tokens below this value are degraded; missing usage is uncertain.',
     reasoningDistribution: 'Reasoning-token distribution',

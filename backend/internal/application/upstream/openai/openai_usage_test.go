@@ -29,14 +29,18 @@ type usageTestRepository struct {
 	updates map[int64]map[string]any
 }
 
-func (r *usageTestRepository) UpdateExtra(_ context.Context, id int64, updates map[string]any) error {
+func (r *usageTestRepository) SaveOpenAIUsageSnapshot(_ context.Context, target gatewayprotocol.OpenAIUsageSnapshotTarget, updates map[string]any) (bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	owner := r.accounts[target.OwnerID]
+	if owner == nil || target.Workspace != quotaWorkspaceID(owner) || target.User != owner.GetChatGPTUserID() {
+		return false, nil
+	}
 	if r.updates == nil {
 		r.updates = make(map[int64]map[string]any)
 	}
-	r.updates[id] = updates
-	return nil
+	r.updates[target.AccountID] = updates
+	return true, nil
 }
 
 func newUsageTestService(t *testing.T, handler http.HandlerFunc) (*OpenAIQuotaService, *usageTestRepository) {
@@ -298,6 +302,7 @@ func TestOpenAIUsageWebSocketSharedSnapshotAndFallback(t *testing.T) {
 	}
 	event := await(events, "websocket")
 	require.Equal(t, 25.0, event.Quota.RateLimit.PrimaryWindow.UsedPercent)
+	require.Nil(t, event.Quota.RateLimitResetCredits, "只更新窗口的帧不应重复发送握手时的旧卡数")
 	second, releaseSecond, err := svc.SubscribeUsage(ctx, 41)
 	require.NoError(t, err)
 	defer releaseSecond()
@@ -312,6 +317,7 @@ func TestOpenAIUsageWebSocketSharedSnapshotAndFallback(t *testing.T) {
 	close(disconnect)
 	fallback := await(events, "polling")
 	require.Equal(t, "fallback", fallback.Type)
+	require.Equal(t, "upstream_unavailable", fallback.Reason)
 	_, _, err = svc.SubscribeUsage(ctx, 41)
 	require.ErrorContains(t, err, "cooling")
 	quota, err := svc.QueryUsage(ctx, 41)
@@ -339,7 +345,9 @@ func TestOpenAIUsageReauthorizationReplacesSharedSubscription(t *testing.T) {
 	require.NoError(t, err)
 	defer release()
 	require.ErrorIs(t, oldCtx.Err(), context.Canceled)
-	require.Equal(t, "fallback", (<-oldEvents).Type)
+	fallback := <-oldEvents
+	require.Equal(t, "fallback", fallback.Type)
+	require.Empty(t, fallback.Reason, "a replaced observer is not an upstream failure")
 	svc.usagePushMu.Lock()
 	replacement := svc.usagePushStreams[41]
 	svc.usagePushMu.Unlock()
@@ -359,6 +367,32 @@ func TestOpenAIUsagePushRejectsNonActiveAccounts(t *testing.T) {
 	svc := &OpenAIQuotaService{accountRepo: repo}
 	_, _, err := svc.SubscribeUsage(context.Background(), 91)
 	require.ErrorContains(t, err, "active accounts")
+}
+
+func TestOpenAIUsagePushDiscardsReplacedOwnerBeforeDiscovery(t *testing.T) {
+	svc, repo := newUsageTestService(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/backend-api/wham/usage":
+			_, _ = w.Write([]byte(`{"user_id":"previous","account_id":"acct-41","plan_type":"plus","rate_limit":{"allowed":true}}`))
+		case "/backend-api/wham/rate-limit-reset-credits":
+			_, _ = w.Write([]byte(`{"available_count":0,"credits":[]}`))
+		default:
+			t.Errorf("unexpected discovery after identity changed: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	})
+	events, release, err := svc.SubscribeUsage(t.Context(), 41)
+	require.NoError(t, err)
+	defer release()
+	select {
+	case event := <-events:
+		require.Equal(t, "fallback", event.Type)
+		require.Empty(t, event.Reason, "换绑不是上游故障")
+		require.Nil(t, event.Quota)
+	case <-time.After(3 * time.Second):
+		t.Fatal("waiting for owner change")
+	}
+	require.Empty(t, repo.updates)
 }
 
 func usageSnapshot(sequence int, generated int64, user string) []byte {

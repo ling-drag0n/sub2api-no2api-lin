@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -14,12 +15,17 @@ import (
 )
 
 // 阶段测试只给定账号与待更新的结果行；入队逻辑和正式巡检共用。
-func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Context, accounts []domain.Account, results []appsettings.AccountInspectionAccountResult, previous *appsettings.AccountQualityRunState, settings AccountQualitySettings, now time.Time) error {
-	return s.runQualityProbeQueue(ctx, settings.probeQueue(accounts, now), results, previous, settings, nil)
+func (s *AccountQualityMonitoringService) runQualityMonitoring(ctx context.Context, accounts []domain.Account, results []appsettings.AccountInspectionAccountResult, settings AccountQualitySettings, now time.Time) error {
+	return s.runQualityProbeQueue(ctx, settings.probeQueue(accounts, now), results, settings, nil)
 }
 
 func (s AccountQualitySettings) probeEligible(account *domain.Account) bool {
 	return len(s.probeQueue([]domain.Account{*account}, time.Now())) != 0
+}
+
+func (s AccountQualitySettings) probeQueue(accounts []domain.Account, now time.Time) []QualityProbeTarget {
+	queue, _ := s.planProbes(accounts, now, "manual")
+	return queue
 }
 
 type qualityRepoStub struct {
@@ -32,12 +38,23 @@ func (r *qualityRepoStub) ListAllWithFilters(context.Context, string, string, st
 	return append([]domain.Account(nil), r.accounts...), nil
 }
 
+func (r *qualityRepoStub) GetByIDs(_ context.Context, ids []int64) ([]*domain.Account, error) {
+	var result []*domain.Account
+	for i := range r.accounts {
+		if slices.Contains(ids, r.accounts[i].ID) {
+			result = append(result, &r.accounts[i])
+		}
+	}
+	return result, nil
+}
+
 func (r *qualityRepoStub) BindGroups(_ context.Context, accountID int64, ids []int64) error {
 	r.groups[accountID] = append([]int64(nil), ids...)
 	return nil
 }
 
-func (r *qualityRepoStub) BindQualityGroups(ctx context.Context, a *domain.Account, ids []int64, markers map[string]any) (bool, error) {
+func (r *qualityRepoStub) BindQualityGroups(ctx context.Context, target *QualityProbeTarget, ids []int64, markers map[string]any) (bool, error) {
+	a := &target.Account
 	if err := r.BindGroups(ctx, a.ID, ids); err != nil {
 		return false, err
 	}
@@ -59,11 +76,15 @@ func (r *qualityRepoStub) UpdateExtra(_ context.Context, accountID int64, update
 	return nil
 }
 
-func (r *qualityRepoStub) SaveQualityProbeResult(ctx context.Context, observed *domain.Account, updates map[string]any, pause *bool) (QualityProbeSaveResult, error) {
+func (r *qualityRepoStub) SaveQualityProbeResult(ctx context.Context, target *QualityProbeTarget, updates map[string]any, pause *bool) (QualityProbeSaveResult, error) {
 	if pause != nil {
 		return QualityProbeSkipped, fmt.Errorf("unexpected scheduling change")
 	}
-	return QualityProbeSaved, r.UpdateExtra(ctx, observed.ID, updates)
+	return QualityProbeSaved, r.UpdateExtra(ctx, target.Account.ID, updates)
+}
+
+func routingProbe(a *domain.Account) *QualityProbeTarget {
+	return &QualityProbeTarget{Account: *a, RequestedModel: "gpt-5.4", MappedModel: "gpt-5.4"}
 }
 
 type qualityGroupRepoStub struct {
@@ -81,7 +102,7 @@ func TestQualityGroupSwitchPreservesOriginalAndRestoresAfterRecovery(t *testing.
 	svc := &AccountQualityMonitoringService{accountRepo: repo, groupRepo: qualityGroupRepoStub{group: &domain.Group{ID: targetID, Platform: domain.PlatformOpenAI, Status: domain.StatusActive}}}
 	account := &domain.Account{ID: 7, Platform: domain.PlatformOpenAI, GroupIDs: []int64{10, 11}, Extra: map[string]any{}}
 	result := &appsettings.AccountInspectionAccountResult{}
-	require.NoError(t, svc.switchQualityGroup(context.Background(), account, &targetID, result))
+	require.NoError(t, svc.switchQualityGroup(context.Background(), routingProbe(account), &targetID, result))
 	require.Equal(t, "switched_group", result.QualityAction)
 	require.Equal(t, []int64{20}, repo.groups[7])
 	require.Equal(t, []int64{10, 11}, repo.extra[7][domain.AccountQualityOriginalGroupsExtraKey])
@@ -89,7 +110,7 @@ func TestQualityGroupSwitchPreservesOriginalAndRestoresAfterRecovery(t *testing.
 	account.GroupIDs = []int64{20}
 	account.Extra = map[string]any{domain.AccountQualityOriginalGroupsExtraKey: []any{float64(10), float64(11)}, domain.AccountQualityRoutingGroupExtraKey: float64(20)}
 	result = &appsettings.AccountInspectionAccountResult{}
-	require.NoError(t, svc.restoreQualityGroups(context.Background(), account, nil, nil, result))
+	require.NoError(t, svc.restoreQualityGroups(context.Background(), routingProbe(account), nil, nil, result))
 	require.Equal(t, "restored_group", result.QualityAction)
 	require.Equal(t, []int64{10, 11}, repo.groups[7])
 }
@@ -113,14 +134,14 @@ func TestQualityGroupRestoreOriginallyUngroupedAfterReload(t *testing.T) {
 	group := &domain.Group{ID: target, Platform: domain.PlatformOpenAI, Status: domain.StatusActive}
 	svc := &AccountQualityMonitoringService{accountRepo: repo, groupRepo: qualityGroupRepoStub{group: group}}
 	result := &appsettings.AccountInspectionAccountResult{}
-	require.NoError(t, svc.switchQualityGroup(t.Context(), repo.reloadRoutingAccount(t, 7), &target, result))
+	require.NoError(t, svc.switchQualityGroup(t.Context(), routingProbe(repo.reloadRoutingAccount(t, 7)), &target, result))
 	require.Equal(t, "switched_group", result.QualityAction)
 	moved := repo.reloadRoutingAccount(t, 7)
 	require.Equal(t, []int64{target}, moved.GroupIDs)
 	require.Equal(t, []any{}, moved.Extra[domain.AccountQualityOriginalGroupsExtraKey])
 
 	result = &appsettings.AccountInspectionAccountResult{}
-	require.NoError(t, svc.restoreQualityGroups(t.Context(), moved, &source, &target, result))
+	require.NoError(t, svc.restoreQualityGroups(t.Context(), routingProbe(moved), &source, &target, result))
 	require.Equal(t, "restored_group", result.QualityAction)
 	restored := repo.reloadRoutingAccount(t, 7)
 	require.Empty(t, restored.GroupIDs, "原先无分组时，即使后来指定源组也应恢复为空")
@@ -135,7 +156,7 @@ func TestQualityGroupTargetChangeKeepsOriginalBindings(t *testing.T) {
 	for _, target := range []int64{20, 30} {
 		group.ID = target
 		result := &appsettings.AccountInspectionAccountResult{}
-		require.NoError(t, svc.switchQualityGroup(t.Context(), repo.reloadRoutingAccount(t, 7), &target, result))
+		require.NoError(t, svc.switchQualityGroup(t.Context(), routingProbe(repo.reloadRoutingAccount(t, 7)), &target, result))
 		require.Equal(t, "switched_group", result.QualityAction)
 		moved := repo.reloadRoutingAccount(t, 7)
 		require.Equal(t, []int64{target}, moved.GroupIDs)
@@ -144,7 +165,7 @@ func TestQualityGroupTargetChangeKeepsOriginalBindings(t *testing.T) {
 	}
 
 	result := &appsettings.AccountInspectionAccountResult{}
-	require.NoError(t, svc.restoreQualityGroups(t.Context(), repo.reloadRoutingAccount(t, 7), nil, &group.ID, result))
+	require.NoError(t, svc.restoreQualityGroups(t.Context(), routingProbe(repo.reloadRoutingAccount(t, 7)), nil, &group.ID, result))
 	require.Equal(t, "restored_group", result.QualityAction)
 	restored := repo.reloadRoutingAccount(t, 7)
 	require.Equal(t, []int64{10, 11}, restored.GroupIDs)
@@ -159,14 +180,14 @@ func TestQualityGroupSwitchPreservesAdditionalManualBindings(t *testing.T) {
 			group := &domain.Group{ID: 20, Platform: domain.PlatformOpenAI, Status: domain.StatusActive}
 			svc := &AccountQualityMonitoringService{accountRepo: repo, groupRepo: qualityGroupRepoStub{group: group}}
 			result := &appsettings.AccountInspectionAccountResult{}
-			require.NoError(t, svc.switchQualityGroup(t.Context(), repo.reloadRoutingAccount(t, 7), &group.ID, result))
+			require.NoError(t, svc.switchQualityGroup(t.Context(), routingProbe(repo.reloadRoutingAccount(t, 7)), &group.ID, result))
 			require.Equal(t, "switched_group", result.QualityAction)
 			require.Equal(t, []int64{20}, repo.groups[7])
 
 			repo.groups[7] = append(repo.groups[7], 40)
 			group.ID = target
 			result = &appsettings.AccountInspectionAccountResult{}
-			require.NoError(t, svc.switchQualityGroup(t.Context(), repo.reloadRoutingAccount(t, 7), &target, result))
+			require.NoError(t, svc.switchQualityGroup(t.Context(), routingProbe(repo.reloadRoutingAccount(t, 7)), &target, result))
 			require.Equal(t, "manual_group_change_preserved", result.QualityAction)
 			require.Equal(t, []int64{20, 40}, repo.reloadRoutingAccount(t, 7).GroupIDs)
 		})
@@ -178,7 +199,7 @@ func TestQualityGroupRestorePreservesManualGroupChange(t *testing.T) {
 	svc := &AccountQualityMonitoringService{accountRepo: repo}
 	account := &domain.Account{ID: 8, GroupIDs: []int64{30}, Extra: map[string]any{domain.AccountQualityOriginalGroupsExtraKey: []any{float64(10)}, domain.AccountQualityRoutingGroupExtraKey: float64(20)}}
 	result := &appsettings.AccountInspectionAccountResult{}
-	require.NoError(t, svc.restoreQualityGroups(context.Background(), account, nil, nil, result))
+	require.NoError(t, svc.restoreQualityGroups(context.Background(), routingProbe(account), nil, nil, result))
 	require.Equal(t, "manual_group_change_preserved", result.QualityAction)
 	require.Empty(t, repo.groups)
 }
@@ -186,7 +207,8 @@ func TestQualityGroupRestorePreservesManualGroupChange(t *testing.T) {
 func TestQualityExtraUpdateKeepsBoundedHistory(t *testing.T) {
 	updated := map[string]any{}
 	for i := 0; i < 30; i++ {
-		updated = qualityExtraUpdate(updated, "healthy", 0, i+1, time.Unix(int64(i), 0), "passed", "")
+		next := qualityVerdict{outcome: "passed", status: "healthy", passes: i + 1}
+		updated = next.extraUpdate(updated, time.Unix(int64(i), 0), "", map[string]any{})
 	}
 	history, ok := updated[accountQualityHistoryExtraKey].([]map[string]any)
 	require.True(t, ok)
@@ -224,7 +246,7 @@ func TestQualityGroupRestoreMovesConfiguredDegradedGroupToSource(t *testing.T) {
 	account := &domain.Account{ID: 9, GroupIDs: []int64{degraded}, Extra: map[string]any{}}
 	result := &appsettings.AccountInspectionAccountResult{}
 
-	require.NoError(t, svc.restoreQualityGroups(context.Background(), account, &source, &degraded, result))
+	require.NoError(t, svc.restoreQualityGroups(context.Background(), routingProbe(account), &source, &degraded, result))
 	require.Equal(t, "restored_group", result.QualityAction)
 	require.Equal(t, []int64{source}, repo.groups[account.ID])
 }
@@ -236,7 +258,7 @@ func TestQualityGroupRestorePreservesAdditionalManualBindingsWithoutMarker(t *te
 	account := &domain.Account{ID: 10, GroupIDs: []int64{degraded, 30}, Extra: map[string]any{}}
 	result := &appsettings.AccountInspectionAccountResult{}
 
-	require.NoError(t, svc.restoreQualityGroups(context.Background(), account, &source, &degraded, result))
+	require.NoError(t, svc.restoreQualityGroups(context.Background(), routingProbe(account), &source, &degraded, result))
 	require.Equal(t, "healthy", result.QualityAction)
 	require.Empty(t, repo.groups)
 }
@@ -255,14 +277,13 @@ func TestQualityMonitoringRestoresConfiguredDegradedGroupAfterRecoveryThreshold(
 	settings.RecoveryThreshold = 2
 
 	first := []appsettings.AccountInspectionAccountResult{neutralAccountInspectionResult(&account, time.Now().UTC())}
-	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, first, nil, settings, time.Now().UTC()))
+	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, first, settings, time.Now().UTC()))
 	require.Empty(t, repo.groups, "one healthy probe must not restore before the configured threshold")
 	require.Equal(t, 1, first[0].QualityConsecutivePasses)
 
 	account.Extra = repo.extra[account.ID]
 	second := []appsettings.AccountInspectionAccountResult{neutralAccountInspectionResult(&account, time.Now().UTC())}
-	previous := &appsettings.AccountQualityRunState{Results: first}
-	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, second, previous, settings, time.Now().UTC()))
+	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, second, settings, time.Now().UTC()))
 	require.Equal(t, []int64{source}, repo.groups[account.ID])
 	require.Equal(t, "restored_group", second[0].QualityAction)
 	require.Equal(t, 2, second[0].QualityConsecutivePasses)
@@ -337,7 +358,7 @@ func TestQualityMonitoringInjectsRandomConfiguredStateAndRecordsCapturedState(t 
 	settings.InjectTurnState = true
 	rows := []appsettings.AccountInspectionAccountResult{neutralAccountInspectionResult(&account, time.Now().UTC())}
 
-	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, nil, settings, time.Now().UTC()))
+	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, settings, time.Now().UTC()))
 	require.Len(t, probe.injected, 1)
 	require.Contains(t, []string{"state-a", "state-b"}, probe.injected[0])
 	require.Equal(t, []string{probe.injected[0]}, rows[0].QualityInjectedTurnStates)
@@ -352,7 +373,7 @@ func TestQualityMonitoringDoesNotRecordStateFromFailedQualityAnswer(t *testing.T
 	settings.Stage2Enabled = false
 	rows := []appsettings.AccountInspectionAccountResult{neutralAccountInspectionResult(&account, time.Now().UTC())}
 
-	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, nil, settings, time.Now().UTC()))
+	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, settings, time.Now().UTC()))
 	require.Empty(t, rows[0].QualityTurnStates)
 }
 
@@ -371,7 +392,7 @@ func TestQualityMonitoringTurnStateInjectionCanBeDisabled(t *testing.T) {
 	settings.InjectTurnState = false
 	rows := []appsettings.AccountInspectionAccountResult{neutralAccountInspectionResult(&account, time.Now().UTC())}
 
-	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, nil, settings, time.Now().UTC()))
+	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, settings, time.Now().UTC()))
 	require.Equal(t, []string{""}, probe.injected)
 	require.Empty(t, rows[0].QualityInjectedTurnStates)
 	require.Equal(t, []string{"captured-control"}, rows[0].QualityTurnStates)
@@ -387,7 +408,7 @@ func TestQualityStagesCanRunIndependently(t *testing.T) {
 	stage1Settings := DefaultAccountQualitySettings()
 	stage1Settings.Stage2Enabled = false
 	stage1Results := results()
-	require.NoError(t, stage1Svc.runQualityMonitoring(context.Background(), []domain.Account{account}, stage1Results, nil, stage1Settings, time.Now().UTC()))
+	require.NoError(t, stage1Svc.runQualityMonitoring(context.Background(), []domain.Account{account}, stage1Results, stage1Settings, time.Now().UTC()))
 	require.Len(t, stage1Probe.prompts, 1)
 	require.Equal(t, "passed", stage1Results[0].QualityStage1Status)
 	require.Equal(t, "disabled", stage1Results[0].QualityStage2Status)
@@ -397,7 +418,7 @@ func TestQualityStagesCanRunIndependently(t *testing.T) {
 	stage2Settings := DefaultAccountQualitySettings()
 	stage2Settings.Stage1Enabled = false
 	stage2Results := results()
-	require.NoError(t, stage2Svc.runQualityMonitoring(context.Background(), []domain.Account{account}, stage2Results, nil, stage2Settings, time.Now().UTC()))
+	require.NoError(t, stage2Svc.runQualityMonitoring(context.Background(), []domain.Account{account}, stage2Results, stage2Settings, time.Now().UTC()))
 	require.Len(t, stage2Probe.prompts, 1)
 	require.Equal(t, "disabled", stage2Results[0].QualityStage1Status)
 	require.Equal(t, "passed", stage2Results[0].QualityStage2Status)
@@ -413,7 +434,7 @@ func TestInterruptedDrawingUsesTextStageAsAccountVerdict(t *testing.T) {
 	}}
 	rows := []appsettings.AccountInspectionAccountResult{neutralAccountInspectionResult(&account, time.Now().UTC())}
 	svc := &AccountQualityMonitoringService{accountRepo: &qualityRepoStub{extra: map[int64]map[string]any{}}, accountTestSvc: probe}
-	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, nil, settings, time.Now().UTC()))
+	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, settings, time.Now().UTC()))
 	require.Equal(t, "healthy", rows[0].QualityStatus, "text answer is authoritative when drawing output is interrupted")
 	require.Equal(t, "passed", rows[0].QualityStage1Status)
 	require.Equal(t, "interrupted", rows[0].QualityStage2Status)
@@ -429,7 +450,7 @@ func TestInterruptedDrawingWithoutTextStageIsUncertain(t *testing.T) {
 	probe := &qualityStageProbeStub{results: []*domain.ScheduledTestResult{{Status: "failed", ResponseText: `<svg><path`, ErrorMessage: "stream ended"}}}
 	rows := []appsettings.AccountInspectionAccountResult{neutralAccountInspectionResult(&account, time.Now().UTC())}
 	svc := &AccountQualityMonitoringService{accountRepo: &qualityRepoStub{extra: map[int64]map[string]any{}}, accountTestSvc: probe}
-	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, nil, settings, time.Now().UTC()))
+	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, settings, time.Now().UTC()))
 	require.Equal(t, "uncertain", rows[0].QualityStatus)
 	require.Equal(t, "interrupted", rows[0].QualityStage2Status)
 }
@@ -442,7 +463,7 @@ func TestQualityStagesBothDisabledSkipProbe(t *testing.T) {
 	settings.Stage1Enabled = false
 	settings.Stage2Enabled = false
 	results := []appsettings.AccountInspectionAccountResult{neutralAccountInspectionResult(&account, time.Now().UTC())}
-	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, results, nil, settings, time.Now().UTC()))
+	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, results, settings, time.Now().UTC()))
 	require.Empty(t, probe.prompts)
 	require.Equal(t, "disabled", results[0].QualityStatus)
 	require.Equal(t, "disabled", results[0].QualityStage1Status)
@@ -487,14 +508,18 @@ func TestQualityProgressCallbackTracksAccountStageAndCompletion(t *testing.T) {
 	probe := &qualityStageProbeStub{responses: []string{"21", "<svg/>"}}
 	svc := &AccountQualityMonitoringService{accountRepo: &qualityRepoStub{extra: map[int64]map[string]any{}}, accountTestSvc: probe}
 	settings := DefaultAccountQualitySettings()
+	settings.ActionMode = qualityActionPause
 	results := []appsettings.AccountInspectionAccountResult{neutralAccountInspectionResult(&account, time.Now().UTC())}
 	var events []string
+	var passes []int
 	progress := func(index int, stage string, done bool) {
 		events = append(events, fmt.Sprintf("%d:%s:%t", index, stage, done))
+		passes = append(passes, results[index].QualityConsecutivePasses)
 	}
 	queue := settings.probeQueue([]domain.Account{account}, time.Now())
-	require.NoError(t, svc.runQualityProbeQueue(t.Context(), queue, results, nil, settings, progress))
+	require.NoError(t, svc.runQualityProbeQueue(t.Context(), queue, results, settings, progress))
 	require.Equal(t, []string{"0:stage1:false", "0:stage2:false", "0:saving:false", "0:complete:true"}, events)
+	require.Equal(t, []int{0, 0, 0, 1}, passes, "保存成功后才公布新增的连续计数")
 }
 
 func TestQualityStageOneNonTwentyOneIsDegraded(t *testing.T) {
@@ -505,7 +530,7 @@ func TestQualityStageOneNonTwentyOneIsDegraded(t *testing.T) {
 	settings.FailureThreshold = 1
 	account := domain.Account{ID: 10, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: true}
 	results := []appsettings.AccountInspectionAccountResult{neutralAccountInspectionResult(&account, time.Now().UTC())}
-	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, results, nil, settings, time.Now().UTC()))
+	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, results, settings, time.Now().UTC()))
 	require.Equal(t, "wrong", results[0].QualityStage1Status)
 	require.Equal(t, "degraded", results[0].QualityStatus)
 }
@@ -520,7 +545,7 @@ func TestQualityStageOneRequiresExactConfiguredAnswer(t *testing.T) {
 			settings.FailureThreshold = 1
 			account := domain.Account{ID: 12, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: true}
 			results := []appsettings.AccountInspectionAccountResult{neutralAccountInspectionResult(&account, time.Now().UTC())}
-			require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, results, nil, settings, time.Now().UTC()))
+			require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, results, settings, time.Now().UTC()))
 			require.Equal(t, "wrong", results[0].QualityStage1Status)
 			require.Equal(t, "degraded", results[0].QualityStatus)
 		})
@@ -541,7 +566,7 @@ func TestQualityReasoningTokenThresholdUsesStrictLessThan(t *testing.T) {
 			settings.MinReasoningTokens = 100
 			account := domain.Account{ID: 11, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: true}
 			results := []appsettings.AccountInspectionAccountResult{neutralAccountInspectionResult(&account, time.Now().UTC())}
-			require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, results, nil, settings, time.Now().UTC()))
+			require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, results, settings, time.Now().UTC()))
 			require.Equal(t, test.want, results[0].QualityStatus)
 			require.Equal(t, test.tokens, results[0].QualityReasoningTokens)
 		})

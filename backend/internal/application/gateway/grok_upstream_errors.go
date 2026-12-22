@@ -43,6 +43,7 @@ func (s *OpenAIGatewayService) applyGrokForbiddenPolicy(ctx context.Context, acc
 			stateCtx,
 			account,
 			http.StatusForbidden,
+			nil,
 			responseBody,
 		)
 		cancel()

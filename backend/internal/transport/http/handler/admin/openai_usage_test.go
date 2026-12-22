@@ -22,6 +22,7 @@ type usageHandlerStub struct {
 	openAIQuotaWorkflowStub
 	calls    atomic.Int32
 	released atomic.Int32
+	idle     bool
 }
 
 func (s *usageHandlerStub) QueryUsageDetails(_ context.Context, id int64, query service.OpenAIUsageDetailsRequest) (*service.OpenAIUsageDetails, error) {
@@ -31,9 +32,35 @@ func (s *usageHandlerStub) QueryUsageDetails(_ context.Context, id int64, query 
 func (s *usageHandlerStub) SubscribeUsage(context.Context, int64) (<-chan service.OpenAIUsagePushEvent, func(), error) {
 	s.calls.Add(1)
 	events := make(chan service.OpenAIUsagePushEvent, 2)
-	events <- service.OpenAIUsagePushEvent{Type: "quota", Transport: "websocket", Quota: &service.OpenAIQuotaUsage{FetchedAt: 41}}
-	events <- service.OpenAIUsagePushEvent{Type: "fallback", Transport: "polling"}
+	if !s.idle {
+		events <- service.OpenAIUsagePushEvent{Type: "quota", Transport: "websocket", Quota: &service.OpenAIQuotaUsage{FetchedAt: 41}}
+		events <- service.OpenAIUsagePushEvent{Type: "fallback", Transport: "polling"}
+	}
 	return events, func() { s.released.Add(1) }, nil
+}
+
+func TestOpenAIUsageStreamRequestsReauthenticationAtDeadline(t *testing.T) {
+	stub := &usageHandlerStub{idle: true}
+	handler := &OpenAIOAuthHandler{quotaService: stub}
+	router := gin.New()
+	router.GET("/accounts/:id/usage/ws", func(c *gin.Context) {
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 100*time.Millisecond)
+		defer cancel()
+		c.Request = c.Request.WithContext(ctx)
+		handler.StreamUsage(c)
+	})
+	server := httptest.NewServer(router)
+	defer server.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http")+"/accounts/41/usage/ws", nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+	_, _, err = conn.ReadMessage()
+	var closed *websocket.CloseError
+	require.ErrorAs(t, err, &closed)
+	require.Equal(t, websocket.CloseNormalClosure, closed.Code)
+	require.Equal(t, "reauthenticate", closed.Text)
+	require.Eventually(t, func() bool { return stub.released.Load() == 1 }, time.Second, time.Millisecond)
 }
 
 func TestOpenAIUsageHandlersValidateAndStream(t *testing.T) {

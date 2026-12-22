@@ -123,9 +123,11 @@ func TestReconcileCRSUpstreamBillingProbeExtra(t *testing.T) {
 
 	t.Run("create drops remote managed fields", func(t *testing.T) {
 		extra := MergeMap(nil, remote)
+		extra[domain.AccountQualityLastCheckedExtraKey] = "2099-01-01T00:00:00Z"
+		extra[domain.AccountQualityAnswerStreakExtraKey] = map[string]any{"policy_key": "remote"}
+		extra[domain.AccountAutoEnableSourceExtraKey] = domain.AccountAutoEnableSourceQualityProbe
 		ReconcileCRSUpstreamBillingProbeExtra(nil, domain.PlatformOpenAI, domain.AccountTypeAPIKey, map[string]any{"api_key": "new"}, extra)
-		require.NotContains(t, extra, domain.UpstreamBillingProbeEnabledExtraKey)
-		require.NotContains(t, extra, domain.UpstreamBillingProbeExtraKey)
+		require.Equal(t, map[string]any{"crs_account_id": "remote-1"}, extra)
 	})
 
 	existing := &domain.Account{

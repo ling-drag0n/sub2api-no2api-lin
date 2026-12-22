@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 )
@@ -66,7 +67,7 @@ func (s *RateLimitService) GetTempUnschedStatus(ctx context.Context, accountID i
 	return state, nil
 }
 
-func (s *RateLimitService) HandleTempUnschedulable(ctx context.Context, account *domain.Account, statusCode int, responseBody []byte, requestedModel ...string) bool {
+func (s *RateLimitService) HandleTempUnschedulable(ctx context.Context, account *domain.Account, statusCode int, headers http.Header, responseBody []byte, requestedModel ...string) bool {
 	if account == nil {
 		return false
 	}
@@ -79,8 +80,7 @@ func (s *RateLimitService) HandleTempUnschedulable(ctx context.Context, account 
 	if !account.ShouldHandleErrorCode(statusCode) {
 		return false
 	}
-	ctx = withTempUnschedulableModel(ctx, requestedModel)
-	return s.TryTempUnschedulable(ctx, account, statusCode, responseBody, FirstRequestedModel(requestedModel))
+	return s.TryTempUnschedulable(ctx, account, statusCode, headers, responseBody, requestedModel...)
 }
 
 type tempUnschedulableModelContextKey struct{}
@@ -140,7 +140,7 @@ func MatchTempUnschedulableRules(account *domain.Account, statusCode int, respon
 	return matches
 }
 
-func (s *RateLimitService) TryTempUnschedulable(ctx context.Context, account *domain.Account, statusCode int, responseBody []byte, requestedModel ...string) bool {
+func (s *RateLimitService) TryTempUnschedulable(ctx context.Context, account *domain.Account, statusCode int, headers http.Header, responseBody []byte, requestedModel ...string) bool {
 	if account == nil {
 		return false
 	}
@@ -178,7 +178,7 @@ func (s *RateLimitService) TryTempUnschedulable(ctx context.Context, account *do
 		}
 	}
 	for _, match := range matches {
-		if s.triggerTempUnschedulable(ctx, account, match.Rule, match.ruleIndex, statusCode, match.matchedKeyword, responseBody, modelKey) {
+		if s.triggerTempUnschedulable(ctx, account, match, statusCode, headers, responseBody, modelKey) {
 			return true
 		}
 	}
@@ -218,43 +218,13 @@ func matchTempUnschedKeyword(bodyLower string, keywords []string) string {
 	return ""
 }
 
-func (s *RateLimitService) triggerTempUnschedulable(ctx context.Context, account *domain.Account, rule domain.TempUnschedulableRule, ruleIndex int, statusCode int, matchedKeyword string, responseBody []byte, requestedModel ...string) bool {
-	if account == nil {
-		return false
-	}
-	if !GlobalTempUnschedulableEnabled(ctx, s.settingService) {
-		return false
-	}
+func (s *RateLimitService) triggerTempUnschedulable(ctx context.Context, account *domain.Account, match tempUnschedulableRuleMatch, statusCode int, headers http.Header, responseBody []byte, modelKey string) bool {
+	rule, ruleIndex := match.Rule, match.ruleIndex
 	if rule.DurationMinutes <= 0 {
 		return false
 	}
 
-	now := time.Now()
-	until := now.Add(time.Duration(rule.DurationMinutes) * time.Minute)
-	modelKey := FirstRequestedModel(requestedModel)
-	modelScoped := TempUnschedHitUsesModelScope(account, rule, modelKey, statusCode, responseBody)
-
-	state := &domain.TempUnschedState{
-		UntilUnix:       until.Unix(),
-		TriggeredAtUnix: now.Unix(),
-		StatusCode:      statusCode,
-		MatchedKeyword:  matchedKeyword,
-		RuleIndex:       ruleIndex,
-		ErrorMessage:    truncateTempUnschedMessage(responseBody, tempUnschedMessageMaxBytes),
-		Scope:           domain.TempUnschedScopeAccount,
-	}
-	if modelScoped {
-		state.Scope = domain.TempUnschedScopeModel
-		state.Model = modelKey
-	}
-
-	reason := ""
-	if raw, err := json.Marshal(state); err == nil {
-		reason = string(raw)
-	}
-	if reason == "" {
-		reason = strings.TrimSpace(state.ErrorMessage)
-	}
+	until, reason, modelScoped := match.state(account, statusCode, modelKey, headers, responseBody, truncateTempUnschedMessage(responseBody, tempUnschedMessageMaxBytes))
 
 	// Persist model-scoped hits under the model key so the scheduler excludes
 	// only this (account, model) pair; every other hit pauses the whole account below.
@@ -275,14 +245,42 @@ func (s *RateLimitService) triggerTempUnschedulable(ctx context.Context, account
 		return false
 	}
 
-	if s.tempUnschedCache != nil {
-		if err := s.tempUnschedCache.SetTempUnsched(ctx, account.ID, state); err != nil {
-			slog.Warn("temp_unsched_cache_set_failed", "account_id", account.ID, "error", err)
-		}
-	}
+	// 仓储只延长窗口，不一定接受本次更短命中；不要把未落库的原因写进
+	// Redis，详情读取时从数据库重建真实状态。
+	s.invalidateTempUnschedCache(ctx, account.ID)
 
 	slog.Info("account_temp_unschedulable", "account_id", account.ID, "until", until, "rule_index", ruleIndex, "rule_scope", rule.Scope, "status_code", statusCode)
 	return true
+}
+
+// 规则按原响应决定作用范围，写入的消息由调用方决定；探针只保存脱敏后的分类。
+func (match tempUnschedulableRuleMatch) state(account *domain.Account, statusCode int, modelKey string, headers http.Header, responseBody []byte, message string) (time.Time, string, bool) {
+	now := time.Now()
+	until := now.Add(time.Duration(match.Rule.DurationMinutes) * time.Minute)
+	// 规则决定冷却范围，但不能缩短上游明确给出的等待窗口。
+	if statusCode == http.StatusTooManyRequests && account.IsOpenAI() {
+		if reset := gatewayprotocol.OpenAI429ResetTime(headers, responseBody); reset != nil && reset.After(until) {
+			until = *reset
+		}
+	}
+	modelScoped := TempUnschedHitUsesModelScope(account, match.Rule, modelKey, statusCode, responseBody)
+
+	state := &domain.TempUnschedState{
+		UntilUnix:       until.Unix(),
+		TriggeredAtUnix: now.Unix(),
+		StatusCode:      statusCode,
+		MatchedKeyword:  match.matchedKeyword,
+		RuleIndex:       match.ruleIndex,
+		ErrorMessage:    message,
+		Scope:           domain.TempUnschedScopeAccount,
+	}
+	if modelScoped {
+		state.Scope = domain.TempUnschedScopeModel
+		state.Model = modelKey
+	}
+
+	raw, _ := json.Marshal(state)
+	return until, string(raw), modelScoped
 }
 
 func truncateTempUnschedMessage(body []byte, maxBytes int) string {
@@ -383,11 +381,7 @@ func (s *RateLimitService) triggerStreamTimeoutTempUnsched(ctx context.Context, 
 		return false
 	}
 
-	if s.tempUnschedCache != nil {
-		if err := s.tempUnschedCache.SetTempUnsched(ctx, account.ID, state); err != nil {
-			slog.Warn("stream_timeout_set_temp_unsched_cache_failed", "account_id", account.ID, "error", err)
-		}
-	}
+	s.invalidateTempUnschedCache(ctx, account.ID)
 
 	// 重置超时计数
 	if s.timeoutCounterCache != nil {

@@ -146,6 +146,14 @@ func (s *RateLimitService) MaybeAutoDisableOpenAIAccountOnFailure(
 	}
 	if quotaResetAt == nil {
 		quotaResetAt = gatewayprotocol.OpenAIFailureCircuitResetAt(account, statusCode, headers, responseBody, time.Now())
+	} else if statusCode == http.StatusTooManyRequests {
+		// 实时额度确认不应缩短上游同次响应给出的冷却窗口或 Retry-After。
+		quotaResetAt = gatewayprotocol.LatestOpenAIQuotaResetAt(time.Now(), quotaResetAt, gatewayprotocol.OpenAI429ResetTime(headers, responseBody))
+	}
+	if quotaResetAt != nil && quotaResetAt.Nanosecond() != 0 {
+		// 自动恢复按 Unix 秒存储，向上取整避免在冷却结束前放行。
+		rounded := quotaResetAt.Truncate(time.Second).Add(time.Second)
+		quotaResetAt = &rounded
 	}
 	reason := fmt.Sprintf(
 		"Automatically paused after %d consecutive OpenAI OAuth upstream 429/502 failures (last status %d). Re-enable scheduling manually after checking the account quota and upstream health.",
@@ -186,7 +194,7 @@ func (s *RateLimitService) MaybeAutoDisableOpenAIAccountOnFailure(
 	} else {
 		delete(account.Extra, gatewayprotocol.AccountAutoEnableAtExtraKey)
 	}
-	s.notifyAccountSchedulingBlocked(account, time.Time{}, "openai_failure_auto_disabled")
+	s.notifyAccountSchedulingBlocked(account, time.Time{}, openAIFailureCircuitBlockReason)
 	slog.Warn("openai_account_auto_disabled_after_consecutive_failures",
 		"account_id", account.ID,
 		"status_code", statusCode,

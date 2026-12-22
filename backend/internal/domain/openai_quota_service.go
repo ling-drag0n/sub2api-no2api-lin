@@ -1,5 +1,7 @@
 package domain
 
+import "strings"
+
 // OpenAIQuotaResetCredit captures the redeemed credit metadata returned by the
 // reset endpoint.
 type OpenAIQuotaResetCredit struct {
@@ -19,4 +21,16 @@ type OpenAIQuotaResetResult struct {
 	Code         string                  `json:"code"`
 	Credit       *OpenAIQuotaResetCredit `json:"credit,omitempty"`
 	WindowsReset int                     `json:"windows_reset"`
+}
+
+// OpenAIQuotaResetStatus 归一用卡结果；上游也会以 HTTP 200 返回 no_credit。
+func OpenAIQuotaResetStatus(code string) string {
+	switch strings.ToLower(strings.TrimSpace(code)) {
+	case "ok", "success":
+		return OpenAIAutoResetStatusSuccess
+	case "no_credit":
+		return OpenAIAutoResetStatusNoCredit
+	default:
+		return OpenAIAutoResetStatusFailed
+	}
 }

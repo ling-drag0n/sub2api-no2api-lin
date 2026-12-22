@@ -1236,8 +1236,31 @@ func (s *AccountRepoSuite) TestSetSchedulable() {
 	s.Require().Equal(account.ID, cacheRecorder.setAccounts[0].ID)
 }
 
+func (s *AccountRepoSuite) TestAutoEnableOpenAIOAuthAccountIfMarkedPreservesCooldown() {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	until := now.Add(time.Hour)
+	account := mustCreateAccount(s.T(), s.client, &service.Account{
+		Name: "oauth-auto-enable-live", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		RateLimitedAt: &now, RateLimitResetAt: &until,
+		Extra: map[string]any{service.AccountAutoEnableSourceExtraKey: service.AccountAutoEnableSourceOpenAIOAuthFailure},
+	})
+	s.Require().NoError(s.client.Account.UpdateOneID(account.ID).SetSchedulable(false).Exec(s.ctx))
+
+	enabled, err := s.repo.AutoEnableOpenAIOAuthAccountIfMarked(s.ctx, account.ID)
+	s.Require().NoError(err)
+	s.Require().True(enabled)
+	updated, err := s.repo.GetByID(s.ctx, account.ID)
+	s.Require().NoError(err)
+	s.Require().True(updated.Schedulable)
+	s.Require().NotContains(updated.Extra, service.AccountAutoEnableSourceExtraKey)
+	s.Require().NotNil(updated.RateLimitedAt)
+	s.Require().True(updated.RateLimitedAt.Equal(now))
+	s.Require().True(updated.InSchedulingCooldown(until.Add(-time.Second)))
+	s.Require().False(updated.InSchedulingCooldown(until))
+}
+
 func (s *AccountRepoSuite) TestAutoEnableOpenAIOAuthAccountsAfterQuotaResetIsScoped() {
-	now := time.Now().UTC()
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	resetAt := now.Add(-time.Minute).Unix()
 	markUnschedulable := func(account *service.Account) {
 		s.Require().NoError(s.client.Account.UpdateOneID(account.ID).SetSchedulable(false).Exec(s.ctx))
@@ -1309,8 +1332,10 @@ func (s *AccountRepoSuite) TestAutoEnableOpenAIOAuthAccountsAfterQuotaResetIsSco
 	updated, err := s.repo.GetByID(s.ctx, marked.ID)
 	s.Require().NoError(err)
 	s.Require().True(updated.Schedulable)
-	s.Require().Nil(updated.RateLimitedAt)
-	s.Require().Nil(updated.RateLimitResetAt)
+	s.Require().NotNil(updated.RateLimitedAt)
+	s.Require().True(updated.RateLimitedAt.Equal(now))
+	s.Require().True(updated.InSchedulingCooldown(now.Add(time.Hour - time.Second)))
+	s.Require().False(updated.InSchedulingCooldown(now.Add(time.Hour)))
 	s.Require().NotContains(updated.Extra, service.AccountSchedulingDisabledReasonExtraKey)
 	s.Require().NotContains(updated.Extra, service.AccountAutoEnableSourceExtraKey)
 	s.Require().NotContains(updated.Extra, service.AccountAutoEnableAtExtraKey)
@@ -2393,7 +2418,7 @@ func (s *AccountRepoSuite) TestListWithExcelBPSFilterPaginatesAndExcludesIneligi
 
 func (s *AccountRepoSuite) TestClearModelRateLimitIfUnchanged_ComparesObservedEntry() {
 	entry := map[string]any{
-		"rate_limited_at":     "2026-11-30T00:00:00Z",
+		"rate_limited_at":     "2026-11-30T00:00:00.125Z",
 		"rate_limit_reset_at": "2026-12-07T00:00:00Z",
 		"reason":              "anthropic_7d_oi_window_exhausted",
 	}
@@ -2406,10 +2431,10 @@ func (s *AccountRepoSuite) TestClearModelRateLimitIfUnchanged_ComparesObservedEn
 	})
 	cacheRecorder := &schedulerCacheRecorder{}
 	s.repo.schedulerCache = cacheRecorder
-	expected := service.ModelRateLimitSnapshot{Scope: "claude-fable-5", Reason: "anthropic_7d_oi_window_exhausted", RateLimitedAt: "2026-11-30T00:00:00Z", RateLimitResetAt: "2026-12-07T00:00:00Z"}
+	expected := service.ModelRateLimitSnapshot{Scope: "claude-fable-5", Reason: "anthropic_7d_oi_window_exhausted", RateLimitedAt: "2026-11-30T00:00:00.125Z", RateLimitResetAt: "2026-12-07T00:00:00Z"}
 
 	stale := expected
-	stale.RateLimitedAt = "2026-11-29T00:00:00Z"
+	stale.RateLimitedAt = "2026-11-30T00:00:00.000001Z"
 	cleared, err := s.repo.ClearModelRateLimitIfUnchanged(s.ctx, account.ID, stale)
 	s.Require().NoError(err)
 	s.Require().False(cleared, "a newer limit must not be removed by a stale snapshot")

@@ -55,12 +55,11 @@ type GatewayBillingEngine interface {
 }
 
 type GatewayRateLimitPolicy interface {
-	CalculateOpenAI429ResetTime(headers http.Header) *time.Time
 	CheckErrorPolicy(ctx context.Context, account *domain.Account, statusCode int, responseBody []byte, requestedModel ...string) domain.ErrorPolicyResult
 	Get429FallbackCooldown(ctx context.Context, account *domain.Account) (time.Duration, bool)
 	HandleOpenAIImageRateLimit(ctx context.Context, account *domain.Account, statusCode int, headers http.Header, responseBody []byte) bool
 	HandleStreamTimeout(ctx context.Context, account *domain.Account, model string) bool
-	HandleTempUnschedulable(ctx context.Context, account *domain.Account, statusCode int, responseBody []byte, requestedModel ...string) bool
+	HandleTempUnschedulable(ctx context.Context, account *domain.Account, statusCode int, headers http.Header, responseBody []byte, requestedModel ...string) bool
 	HandleUpstreamError(ctx context.Context, account *domain.Account, statusCode int, headers http.Header, responseBody []byte, requestedModel ...string) (shouldDisable bool)
 	HandleUpstreamInsufficientBalance(ctx context.Context, account *domain.Account, statusCode int, responseBody []byte) bool
 	HandleUpstreamModelNotFound(ctx context.Context, account *domain.Account, requestedModel string, statusCode int, responseBody []byte) bool
@@ -75,7 +74,7 @@ type GatewayRateLimitPolicy interface {
 	SetOpenAIQuotaLimitChecker(checker ports.OpenAIQuotaLimitChecker)
 	SettingRepository() ports.SettingRepository
 	TryAutoDeleteOAuthAccountOnAuthError(ctx context.Context, account *domain.Account, statusCode int, responseBody []byte) bool
-	TryTempUnschedulable(ctx context.Context, account *domain.Account, statusCode int, responseBody []byte, requestedModel ...string) bool
+	TryTempUnschedulable(ctx context.Context, account *domain.Account, statusCode int, headers http.Header, responseBody []byte, requestedModel ...string) bool
 	UpdateSessionWindow(ctx context.Context, account *domain.Account, headers http.Header)
 }
 

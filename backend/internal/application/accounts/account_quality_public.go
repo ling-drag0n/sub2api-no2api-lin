@@ -51,11 +51,7 @@ func (s *AccountQualityMonitoringService) GetPublicQualitySnapshot(ctx context.C
 	state, stateErr := s.loadState(ctx)
 	if stateErr == nil && state != nil {
 		result.LastRunAt = state.LastRunAt
-		result.NextRunAt = state.NextRunAt
-		if result.NextRunAt == nil && state.LastRunAt != nil {
-			next := state.LastRunAt.Add(time.Duration(settings.IntervalMinutes) * time.Minute)
-			result.NextRunAt = &next
-		}
+		result.NextRunAt = settings.nextRunAt(state)
 	}
 	if s.qualityArtifacts != nil {
 		runs, listErr := s.qualityArtifacts.ListPublic(ctx, now.Add(-24*time.Hour), 200)

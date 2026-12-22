@@ -133,28 +133,52 @@ func (s AccountQualitySettings) supportsGroup(platform string) bool {
 	return qualityTextProbePlatformSupported(platform)
 }
 
-type qualityProbeTarget struct {
-	account                     domain.Account
-	requestedModel, mappedModel string
+// QualityProbeTarget 绑定本轮的账号和模型快照，保存结果和切组都复核同一个目标。
+type QualityProbeTarget struct {
+	Account                     domain.Account
+	RequestedModel, MappedModel string
+	UsageUpdates                map[string]any
+	targeted                    bool
+	retryAt                     time.Time
 }
 
-// 同一轮按同一时刻筛选，快照和连续计数共用入队时解析的模型。
-func (s AccountQualitySettings) probeQueue(accounts []domain.Account, now time.Time) []qualityProbeTarget {
-	queue := make([]qualityProbeTarget, 0, len(accounts))
+type qualityProbeTargetKey struct{}
+
+func qualityProbeCooldown(ctx context.Context, a *domain.Account, model string, now time.Time) time.Time {
+	until := a.SchedulingCooldownUntil(now)
+	if t := a.ModelRateLimitUntil(ctx, model, now); t.After(until) {
+		return t
+	}
+	return until
+}
+
+// 首测、到期补测和全量巡检只在触发方式上不同，共用范围、模型和冷却规则。
+func (s AccountQualitySettings) planProbes(accounts []domain.Account, now time.Time, trigger string) ([]QualityProbeTarget, []QualityProbeDue) {
+	queue := make([]QualityProbeTarget, 0, len(accounts))
+	var held []QualityProbeDue
 	for i := range accounts {
 		account := &accounts[i]
 		if !s.probeInScope(account, now) {
 			continue
 		}
 		requested, mapped, ok := qualityTextProbeModel(account, s.Model)
-		if ok {
-			queue = append(queue, qualityProbeTarget{account: *account, requestedModel: requested, mappedModel: mapped})
+		if !ok {
+			continue
 		}
+		if until := qualityProbeCooldown(context.Background(), account, requested, now); !until.IsZero() {
+			held = append(held, qualityRecheck(account.ID, until, now))
+			continue
+		}
+		target := QualityProbeTarget{Account: *account, RequestedModel: requested, MappedModel: mapped, targeted: trigger == "targeted"}
+		if recentlyProbed(account.Extra, now, trigger) && qualityStreakKey(account.Extra) == s.streakKey(&target) {
+			continue
+		}
+		queue = append(queue, target)
 	}
-	return queue
+	return queue, held
 }
 
-// 入队和每次发题前都检查账号状态。停调只限制自动处置，不影响复测。
+// 停调不影响复测；有效冷却单独排期，不与已过期或禁用的账号一起丢弃。
 func qualityProbeAccountActive(a *domain.Account, now time.Time) bool {
 	return a != nil && a.IsActive() && (a.ExpiresAt == nil || a.ExpiresAt.After(now))
 }
@@ -240,10 +264,10 @@ func qualityPreviewText(text string, limit int) string {
 }
 
 // 仅把参与当前判定的设置纳入计数。自动停调只看答题，不因调整绘图配置而重新计数。
-func (s AccountQualitySettings) streakKey(target *qualityProbeTarget) string {
-	fields := []string{s.ActionMode, s.Model, target.mappedModel, s.Effort}
+func (s AccountQualitySettings) streakKey(target *QualityProbeTarget) string {
+	fields := []string{s.ActionMode, s.Model, target.MappedModel, s.Effort}
 	// 手动停调的账号从允许恢复后重新计数，不影响正常账号的停调阈值。
-	if s.AutoResumeManual && target.account.ManuallyPaused() {
+	if s.AutoResumeManual && target.Account.ManuallyPaused() {
 		fields = append(fields, "resume_manual")
 	}
 	if s.Stage1Enabled {
@@ -273,30 +297,35 @@ func (s *AccountQualityMonitoringService) qualityPolicyCurrent(ctx context.Conte
 	return reflect.DeepEqual(current, settings), nil
 }
 
-// QualityProbeSaveResult 区分人工接管、正常保存和保留分组最后一个可用账号。
+// QualityProbeSaveResult 区分答题历史、连续计数和调度动作的实际写入结果。
 type QualityProbeSaveResult uint8
 
 const (
-	QualityProbeSkipped QualityProbeSaveResult = iota
+	QualityProbeSkipped     QualityProbeSaveResult = iota // 仅保留历史，原有计数不变。
+	QualityProbeStreakReset                               // 仅保留历史，其他操作已重置计数。
 	QualityProbeSaved
+	QualityProbeActionSkipped // 计数已保存，其他策略持有调度权。
 	QualityProbeKeptLastAccount
+	QualityProbeSuperseded // 目标已更换或已有更新结果，旧答卷也不能进入历史和导出。
 )
 
 // AccountQualityProbeRepository 只暴露质量巡检需要的读写能力，不扩大通用账号仓储的契约。
 type AccountQualityProbeRepository interface {
+	GetByIDs(context.Context, []int64) ([]*domain.Account, error)
 	ListAllWithFilters(ctx context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) ([]domain.Account, error)
 	// pause 为 nil 时只写结果。账号已被接管时仅保留历史，不覆盖调度和计数。
-	SaveQualityProbeResult(ctx context.Context, observed *domain.Account, updates map[string]any, pause *bool) (QualityProbeSaveResult, error)
+	SaveQualityProbeResult(ctx context.Context, target *QualityProbeTarget, updates map[string]any, pause *bool) (QualityProbeSaveResult, error)
 	// 分组或优先级已被人工修改时不覆盖，返回 false。
-	BindQualityGroups(ctx context.Context, observed *domain.Account, groupIDs []int64, markers map[string]any) (bool, error)
+	BindQualityGroups(ctx context.Context, target *QualityProbeTarget, groupIDs []int64, markers map[string]any) (bool, error)
 }
 
-func (s *AccountQualityMonitoringService) saveQualityResult(ctx context.Context, a *domain.Account, settings AccountQualitySettings, updates map[string]any, outcome string, result *appsettings.AccountInspectionAccountResult) error {
+func (s *AccountQualityMonitoringService) saveQualityResult(ctx context.Context, target *QualityProbeTarget, settings AccountQualitySettings, updates map[string]any, next qualityVerdict, result *appsettings.AccountInspectionAccountResult) error {
+	a := &target.Account
 	var pause *bool
 	if settings.ActionMode == qualityActionPause {
-		stop := a.Schedulable && outcome == "wrong" && result.QualityConsecutiveFailures >= settings.FailureThreshold
+		stop := a.Schedulable && next.outcome == "wrong" && next.failures >= settings.FailureThreshold
 		canResume := a.QualityAutoPaused() || (settings.AutoResumeManual && a.ManuallyPaused())
-		resume := canResume && outcome == "passed" && result.QualityConsecutivePasses >= settings.RecoveryThreshold
+		resume := canResume && next.outcome == "passed" && next.passes >= settings.RecoveryThreshold
 		if stop || resume {
 			current, err := s.qualityPolicyCurrent(ctx, settings)
 			if err != nil {
@@ -307,7 +336,7 @@ func (s *AccountQualityMonitoringService) saveQualityResult(ctx context.Context,
 			}
 		}
 	}
-	saved, err := s.accountRepo.SaveQualityProbeResult(ctx, a, updates, pause)
+	saved, err := s.accountRepo.SaveQualityProbeResult(ctx, target, updates, pause)
 	if err != nil {
 		if pause != nil {
 			result.QualityAction = "auto_pause_failed"
@@ -315,14 +344,24 @@ func (s *AccountQualityMonitoringService) saveQualityResult(ctx context.Context,
 		return fmt.Errorf("save quality result for account %d: %w", a.ID, err)
 	}
 	switch saved {
+	case QualityProbeSuperseded:
+		return errQualityProbeDeferred
 	case QualityProbeSkipped:
+		return nil
+	case QualityProbeStreakReset:
+		result.QualityConsecutiveFailures, result.QualityConsecutivePasses = 0, 0
+		return nil
+	}
+	result.QualityConsecutiveFailures, result.QualityConsecutivePasses = next.failures, next.passes
+	switch saved {
+	case QualityProbeActionSkipped:
 		return nil
 	case QualityProbeKeptLastAccount:
 		result.QualityAction = "kept_last_account"
 		return nil
 	}
 	if settings.ActionMode == qualityActionGroup && a.Schedulable {
-		return s.applyQualityRouting(ctx, a, settings, outcome, result)
+		return s.applyQualityRouting(ctx, target, settings, next.outcome, result)
 	}
 	if pause != nil {
 		result.Schedulable = !*pause

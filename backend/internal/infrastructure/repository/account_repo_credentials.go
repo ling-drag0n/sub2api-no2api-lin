@@ -242,10 +242,13 @@ func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
 	if err != nil {
 		return false, err
 	}
+	// $5 是 CAS 已核对的旧凭据，不能用并发重授权后的身份清除影子。
+	switched := "$3 = 'openai' AND " + codexOwnerChangedSQL("$5::jsonb", "$1::jsonb")
 	result, err := r.sql.ExecContext(ctx, `
 		WITH updated AS (
 		UPDATE accounts AS a
 		SET credentials = $1::jsonb,
+			extra = CASE WHEN `+switched+` THEN a.extra - $8::text[] ELSE a.extra END,
 			updated_at = NOW()
 		WHERE a.id = $2
 			AND a.deleted_at IS NULL
@@ -255,9 +258,12 @@ func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
 			AND a.proxy_id IS NOT DISTINCT FROM $6
 			AND ($3 <> 'openai' OR a.parent_account_id IS NULL)
 		RETURNING a.id
+		), cleared AS (
+			`+clearCodexShadowUsageSQL("(SELECT id FROM updated WHERE "+switched+")", "$8")+`
 		)
-		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
-		SELECT $7, updated.id, NULL, NULL FROM updated
+		INSERT INTO scheduler_outbox (event_type, account_id)
+		SELECT $7, id FROM updated
+		UNION ALL SELECT $7, id FROM cleared
 	`,
 		string(credentialsJSON),
 		id,
@@ -266,6 +272,7 @@ func (r *accountRepository) updateOAuthCredentialsIfUnchanged(
 		string(expectedJSON),
 		expectedProxyID,
 		domain.SchedulerOutboxEventAccountChanged,
+		codexUsageKeys,
 	)
 	if err != nil {
 		return false, err

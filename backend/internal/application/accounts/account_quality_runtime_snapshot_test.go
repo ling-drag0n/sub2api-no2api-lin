@@ -42,7 +42,7 @@ func TestAccountQualityRuntimeSnapshotIsPrivateAndCredentialFree(t *testing.T) {
 		Credentials: map[string]any{"access_token": "must-not-appear", "user_agent": "configured"},
 		Extra:       map[string]any{"codex_fingerprint_mode": "session", "enable_tls_fingerprint": true, "tls_fingerprint_profile_id": float64(4)},
 	}
-	target := qualityProbeTarget{account: account, requestedModel: "gpt-test", mappedModel: "gpt-test"}
+	target := QualityProbeTarget{Account: account, RequestedModel: "gpt-test", MappedModel: "gpt-test"}
 	snapshot := qualityRuntimeSnapshot(&target, svc.loadQualityRuntimeConfig(context.Background()))
 	require.True(t, snapshot.AccountRateLimitEnabled)
 	require.Equal(t, int64(7), snapshot.AccountRateLimitBucketID)

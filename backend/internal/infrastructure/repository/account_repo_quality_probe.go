@@ -3,9 +3,11 @@ package repository
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"maps"
+	"reflect"
 	"slices"
 	"time"
 
@@ -13,6 +15,7 @@ import (
 	dbaccount "github.com/DR-lin-eng/sub2api-no2api/ent/account"
 	dbaccountgroup "github.com/DR-lin-eng/sub2api-no2api/ent/accountgroup"
 	appaccounts "github.com/DR-lin-eng/sub2api-no2api/internal/application/accounts"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 )
 
@@ -41,25 +44,119 @@ func (r *accountRepository) syncQualitySnapshotAfterCommit(ctx context.Context, 
 	}
 }
 
+// 同一行可能已重新授权或换了代理。只有同一目标的结果才能写历史、推进计数或执行动作。
+const qualityProbeTargetSQL = `a.id = $2 AND a.deleted_at IS NULL AND a.parent_account_id IS NULL
+	AND a.platform = $3 AND a.type = $4 AND a.credentials = $5::jsonb
+	AND a.proxy_id IS NOT DISTINCT FROM $6`
+
+// 首参是本次写入值，$2–$6 与 qualityProbeTargetSQL 一一对应。
+func qualityProbeTargetArgs(a *domain.Account, value any) ([]any, error) {
+	credentials, err := json.Marshal(normalizeJSONMap(a.Credentials))
+	if err != nil {
+		return nil, err
+	}
+	return []any{value, a.ID, a.Platform, a.Type, string(credentials), a.ProxyID}, nil
+}
+
+// SetQualityProbeCooldown 将目标校验、冷却和调度事件放在同一条语句中。
+// 不依赖 updated_at，避免用量、最后使用时间等无关更新吞掉真实的故障。
+func (r *accountRepository) SetQualityProbeCooldown(ctx context.Context, a *domain.Account, cooldown scheduler.QualityProbeCooldown) (bool, error) {
+	args, err := qualityProbeTargetArgs(a, cooldown.Until)
+	if err != nil {
+		return false, err
+	}
+	args = append(args, domain.StatusActive, domain.SchedulerOutboxEventAccountChanged)
+	var fields, guard string
+	switch {
+	case cooldown.Model != "":
+		raw, err := modelRateLimitPayload(cooldown.Until, cooldown.Reason)
+		if err != nil {
+			return false, err
+		}
+		limits, _ := a.Extra[domain.ModelRateLimitsKey].(map[string]any)
+		seen, err := json.Marshal(limits[cooldown.Model])
+		if err != nil {
+			return false, err
+		}
+		args[0] = string(raw)
+		args = append(args, cooldown.Model, string(seen))
+		fields = `extra = jsonb_set(COALESCE(a.extra, '{}'::jsonb), '{model_rate_limits}',
+			COALESCE(a.extra -> 'model_rate_limits', '{}'::jsonb) || jsonb_build_object($9::text, $1::jsonb))`
+		guard = `COALESCE(a.extra -> 'model_rate_limits' -> $9::text, 'null'::jsonb) = $10::jsonb`
+	case cooldown.Kind == scheduler.ProbeRateLimit:
+		fields = `rate_limited_at = NOW(), rate_limit_reset_at = $1`
+		guard = `a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at < $1`
+	case cooldown.Kind == scheduler.ProbeOverload:
+		fields = `overload_until = $1`
+		guard = `a.overload_until IS NULL OR a.overload_until < $1`
+	case cooldown.Kind == scheduler.ProbeTemporary || cooldown.Kind == scheduler.ProbeOAuth401:
+		args = append(args, cooldown.Reason)
+		fields = `temp_unschedulable_until = $1, temp_unschedulable_reason = $9`
+		guard = `a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until < $1`
+	default:
+		return false, errors.New("invalid quality probe cooldown")
+	}
+	if cooldown.Kind == scheduler.ProbeTemporary || cooldown.Kind == scheduler.ProbeOAuth401 {
+		guard = `(` + guard + `) AND NOT EXISTS (SELECT 1 FROM settings WHERE key = '` + domain.SettingKeyGlobalTempUnschedulableEnabled + `' AND value = 'false')`
+	}
+	result, err := r.sql.ExecContext(ctx, `
+		WITH updated AS (
+			UPDATE accounts AS a SET `+fields+`, updated_at = NOW()
+			WHERE `+qualityProbeTargetSQL+` AND a.status = $7 AND (`+guard+`)
+			RETURNING a.id
+		)
+		INSERT INTO scheduler_outbox (event_type, account_id) SELECT $8, id FROM updated
+	`, args...)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n == 0 {
+		return false, err
+	}
+	r.syncQualitySnapshotAfterCommit(ctx, a.ID)
+	return true, nil
+}
+
 // SaveQualityProbeResult 只接受发起探测时的调度归属和计数版本。
 // 普通观测只需一次条件更新。需要停调或恢复时，结果与调度 outbox 在同一事务提交。
-func (r *accountRepository) SaveQualityProbeResult(ctx context.Context, observed *domain.Account, updates map[string]any, pause *bool) (appaccounts.QualityProbeSaveResult, error) {
-	if observed == nil {
+func (r *accountRepository) SaveQualityProbeResult(ctx context.Context, target *appaccounts.QualityProbeTarget, updates map[string]any, pause *bool) (appaccounts.QualityProbeSaveResult, error) {
+	if target == nil {
 		return appaccounts.QualityProbeSkipped, domain.ErrAccountNilInput
 	}
+	observed := &target.Account
 	payload, err := json.Marshal(updates)
 	if err != nil {
 		return appaccounts.QualityProbeSkipped, err
 	}
+	args, err := qualityProbeTargetArgs(observed, string(payload))
+	if err != nil {
+		return appaccounts.QualityProbeSkipped, err
+	}
+	// 比较发题模型及调度器认可的归一化键、家族键，不受无关模型并发限流影响。
+	limits, _ := observed.Extra[domain.ModelRateLimitsKey].(map[string]any)
+	scopes := map[string]any{target.MappedModel: limits[target.MappedModel]}
+	for _, key := range observed.ModelRateLimitScopes(ctx, target.RequestedModel) {
+		scopes[key] = limits[key]
+	}
+	// 绘图期间实时额度可能已刷新。只比较将被本轮覆盖的字段（时间戳只有秒精度），
+	// 有更新就保留实时快照，不影响答卷和调度判断。
+	seenUsage := make(map[string]any, len(target.UsageUpdates))
+	for key := range target.UsageUpdates {
+		seenUsage[key] = observed.Extra[key]
+	}
 	expected, err := json.Marshal(map[string]any{
-		"owner":   observed.Extra[domain.AccountAutoEnableSourceExtraKey],
-		"streak":  observed.Extra[domain.AccountQualityAnswerStreakExtraKey],
-		"checked": observed.Extra["account_quality_last_checked_at"],
-		"mapping": observed.Credentials["model_mapping"],
+		"quality": map[string]any{
+			"owner":   observed.Extra[domain.AccountAutoEnableSourceExtraKey],
+			"streak":  observed.Extra[domain.AccountQualityAnswerStreakExtraKey],
+			"checked": observed.Extra[domain.AccountQualityLastCheckedExtraKey],
+		},
+		"limits": scopes, "seen_usage": seenUsage, "usage": normalizeJSONMap(target.UsageUpdates),
 	})
 	if err != nil {
 		return appaccounts.QualityProbeSkipped, err
 	}
+	args = append(args, string(expected))
 	client := clientFromContext(ctx, r.client)
 	var tx *dbent.Tx
 	if pause != nil && dbent.TxFromContext(ctx) == nil {
@@ -74,17 +171,27 @@ func (r *accountRepository) SaveQualityProbeResult(ctx context.Context, observed
 	}
 	result, err := client.ExecContext(ctx, `
 		UPDATE accounts AS a
-		SET extra = COALESCE(a.extra, '{}'::jsonb) || $1::jsonb, updated_at = NOW()
-		WHERE a.id = $2 AND a.deleted_at IS NULL AND a.status = $3
+		SET extra = COALESCE(a.extra, '{}'::jsonb) || $1::jsonb ||
+			CASE WHEN EXISTS (
+				SELECT 1 FROM jsonb_each($7::jsonb -> 'seen_usage') AS field
+				WHERE COALESCE(a.extra -> field.key, 'null'::jsonb) <> field.value
+			) THEN '{}'::jsonb ELSE $7::jsonb -> 'usage' END,
+			updated_at = NOW()
+		WHERE `+qualityProbeTargetSQL+` AND a.status = $8 AND a.schedulable = $9
 			AND (a.expires_at IS NULL OR a.expires_at > NOW())
-			AND a.schedulable = $4 AND a.platform = $5 AND a.type = $6
+			AND (a.overload_until IS NULL OR a.overload_until <= NOW())
+			AND `+accountSchedulableRateLimitSQL()+`
+			AND `+accountSchedulableTempUnschedulableSQL()+`
 			AND jsonb_build_object(
-				'owner', a.extra -> 'account_auto_enable_source',
-				'streak', a.extra -> 'account_quality_answer_streak',
-				'checked', a.extra -> 'account_quality_last_checked_at',
-				'mapping', a.credentials -> 'model_mapping'
-			) = $7::jsonb
-	`, string(payload), observed.ID, domain.StatusActive, observed.Schedulable, observed.Platform, observed.Type, string(expected))
+				'owner', a.extra -> '`+domain.AccountAutoEnableSourceExtraKey+`',
+				'streak', a.extra -> '`+domain.AccountQualityAnswerStreakExtraKey+`',
+				'checked', a.extra -> '`+domain.AccountQualityLastCheckedExtraKey+`'
+			) = $7::jsonb -> 'quality'
+			AND NOT EXISTS (
+				SELECT 1 FROM jsonb_each($7::jsonb -> 'limits') AS scope
+				WHERE COALESCE(a.extra -> 'model_rate_limits' -> scope.key, 'null'::jsonb) <> scope.value
+			)
+	`, append(args, domain.StatusActive, observed.Schedulable)...)
 	if err != nil {
 		return appaccounts.QualityProbeSkipped, err
 	}
@@ -94,16 +201,28 @@ func (r *accountRepository) SaveQualityProbeResult(ctx context.Context, observed
 	}
 	saved := appaccounts.QualityProbeSaved
 	if affected == 0 {
-		saved = appaccounts.QualityProbeSkipped
-		// 人工接管保留本次答题点，但不带回旧计数。已有更新的探测结果时整条跳过。
-		_, err = client.ExecContext(ctx, `
-			UPDATE accounts SET extra = COALESCE(extra, '{}'::jsonb) ||
-				jsonb_build_object('account_quality_history', $1::jsonb -> 'account_quality_history',
-					'account_quality_last_checked_at', $1::jsonb -> 'account_quality_last_checked_at'),
+		// 冷却只冻结计数；人工接管会清除或替换计数指纹。和历史写入一起判断，避免回读竞态。
+		var sameStreak bool
+		err = scanSingleRow(ctx, client, `
+			UPDATE accounts AS a SET extra = COALESCE(extra, '{}'::jsonb) ||
+				jsonb_build_object(
+					'`+domain.AccountQualityHistoryExtraKey+`', $1::jsonb -> '`+domain.AccountQualityHistoryExtraKey+`',
+					'`+domain.AccountQualityLastCheckedExtraKey+`', $1::jsonb -> '`+domain.AccountQualityLastCheckedExtraKey+`'),
 				updated_at = NOW()
-			WHERE id = $2 AND deleted_at IS NULL
-				AND COALESCE(extra -> 'account_quality_last_checked_at', 'null'::jsonb) = $3::jsonb -> 'checked'
-		`, string(payload), observed.ID, string(expected))
+			WHERE `+qualityProbeTargetSQL+`
+				AND COALESCE(extra -> '`+domain.AccountQualityLastCheckedExtraKey+`', 'null'::jsonb) = $7::jsonb -> 'quality' -> 'checked'
+			RETURNING COALESCE(extra -> '`+domain.AccountQualityAnswerStreakExtraKey+`', 'null'::jsonb) = $7::jsonb -> 'quality' -> 'streak'
+		`, args, &sameStreak)
+		if errors.Is(err, sql.ErrNoRows) {
+			return appaccounts.QualityProbeSuperseded, nil
+		}
+		if err != nil {
+			return appaccounts.QualityProbeSkipped, err
+		}
+		saved = appaccounts.QualityProbeSkipped
+		if !sameStreak {
+			saved = appaccounts.QualityProbeStreakReset
+		}
 	} else if pause != nil {
 		// 使用当前事务的连接，不在提交前对外发布缓存快照。
 		scoped := newAccountRepositoryWithSQL(client, client, nil)
@@ -146,7 +265,7 @@ func (r *accountRepository) applyQualityPause(ctx context.Context, observed *dom
 	}
 	changed, err := r.setQualityProbePaused(ctx, observed, pause)
 	if err != nil || !changed {
-		return appaccounts.QualityProbeSkipped, err
+		return appaccounts.QualityProbeActionSkipped, err
 	}
 	return appaccounts.QualityProbeSaved, nil
 }
@@ -182,10 +301,11 @@ func (r *accountRepository) qualityGroupHasBackup(ctx context.Context, groupID i
 // row and current join rows are locked in one transaction so an administrator
 // changing groups during a probe wins instead of being overwritten by a stale
 // probe result.
-func (r *accountRepository) BindQualityGroups(ctx context.Context, observed *domain.Account, groupIDs []int64, markers map[string]any) (bool, error) {
-	if observed == nil {
+func (r *accountRepository) BindQualityGroups(ctx context.Context, target *appaccounts.QualityProbeTarget, groupIDs []int64, markers map[string]any) (bool, error) {
+	if target == nil {
 		return false, domain.ErrAccountNilInput
 	}
+	observed := &target.Account
 	if r == nil || r.client == nil {
 		return false, errors.New("account repository Ent client is unavailable")
 	}
@@ -217,9 +337,14 @@ func (r *accountRepository) BindQualityGroups(ctx context.Context, observed *dom
 		}
 		return false, err
 	}
+	now := time.Now()
+	current := accountEntityToService(locked)
 	if locked.Status != domain.StatusActive ||
 		!locked.Schedulable ||
-		(locked.ExpiresAt != nil && !locked.ExpiresAt.After(time.Now())) ||
+		(locked.ExpiresAt != nil && !locked.ExpiresAt.After(now)) ||
+		current.InSchedulingCooldown(now) || current.IsModelRateLimitedAt(ctx, target.RequestedModel, now) ||
+		locked.ParentAccountID != nil || !reflect.DeepEqual(observed.ProxyID, locked.ProxyID) ||
+		!reflect.DeepEqual(normalizeJSONMap(observed.Credentials), normalizeJSONMap(locked.Credentials)) ||
 		locked.Platform != observed.Platform ||
 		locked.Type != observed.Type {
 		return false, nil

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import { accountMatchesFilters, fetchAllAccountIds } from '@/features/admin-accounts/presentation/composables/accountSelection'
+import { mergeRuntimeFields } from '@/features/admin-accounts/presentation/accountListTransforms'
 import type { Account } from '@/types'
 
 describe('fetchAllAccountIds', () => {
@@ -89,6 +90,36 @@ describe('accountMatchesFilters', () => {
     }, now)).toBe(true)
     expect(accountMatchesFilters(account, { group: 'ungrouped' }, now)).toBe(false)
     expect(accountMatchesFilters(account, { search: 'missing' }, now)).toBe(false)
+  })
+
+  const buckets = ['active', 'temp_unschedulable', 'rate_limited', 'unschedulable']
+  const matches = (row: Account, at = now) => buckets.filter(status => accountMatchesFilters(row, { status }, at))
+
+  it('counts overload as a temporary block without double-counting overlapping limits', () => {
+    const future = new Date(now + 1000).toISOString()
+    const cooling = { ...account, overload_until: future }
+    const limited = { ...cooling, rate_limit_reset_at: future }
+    const blocked = { ...limited, temp_unschedulable_until: future }
+    expect(matches(cooling)).toEqual(['temp_unschedulable'])
+    expect(matches(limited)).toEqual(['rate_limited'])
+    expect(matches(blocked)).toEqual(['temp_unschedulable'])
+    expect(matches(cooling, now + 1000)).toEqual(['active'])
+    expect(matches({ ...cooling, schedulable: false }, now + 1000)).toEqual(['unschedulable'])
+  })
+
+  it('uses effective scheduling windows when editing a row with an ignored 429', () => {
+    const future = new Date(now + 1000).toISOString()
+    const limited = { ...account, rate_limit_reset_at: future }
+    const ignored = { ...limited, rate_limit_ignored: true }
+    const temporary = { ...ignored, temp_unschedulable_until: future, temp_unschedulable_ignored: true }
+    expect(matches(ignored)).toEqual(['active'])
+    expect(matches(temporary)).toEqual(['active'])
+    expect(matches({ ...temporary, schedulable: false })).toEqual(['unschedulable'])
+    expect(matches({ ...temporary, overload_until: future })).toEqual(['temp_unschedulable'])
+    expect(matches({ ...ignored, temp_unschedulable_until: future, temp_unschedulable_reason: '{"status_code":401}' })).toEqual(['temp_unschedulable'])
+    expect(matches(mergeRuntimeFields(temporary, limited))).toEqual(['rate_limited'])
+    const restored = mergeRuntimeFields(temporary, { ...limited, temp_unschedulable_until: future })
+    expect(matches(restored)).toEqual(['temp_unschedulable'])
   })
 
   it('stops treating an expired quota snapshot as exhausted', () => {

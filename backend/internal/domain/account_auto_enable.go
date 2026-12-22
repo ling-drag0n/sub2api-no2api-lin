@@ -13,6 +13,7 @@ const (
 	AccountAutoEnableSourceManual       = "manual"
 	AccountAutoEnableSourceQualityProbe = "account_quality"
 	AccountQualityAnswerStreakExtraKey  = "account_quality_answer_streak"
+	AccountQualityLastCheckedExtraKey   = "account_quality_last_checked_at"
 	AccountQualityHistoryExtraKey       = "account_quality_history"
 	AccountQualityPausedAtExtraKey      = "account_quality_paused_at"
 	AccountQualityResumedAtExtraKey     = "account_quality_resumed_at"

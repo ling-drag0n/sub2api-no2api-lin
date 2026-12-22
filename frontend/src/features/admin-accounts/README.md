@@ -12,7 +12,7 @@
 
 「添加账号」先从可搜索的厂商目录选择平台，再填写「连接与凭证」和「调度与策略」。OpenAI 新增及编辑表单通过「OpenAI 专属设置」配置 WS、Compact、图片工具和额度暂停策略；普通 OAuth 还可配置 Codex、TLS、订阅档位与 Excel BPS。API Key 是新表单的初始认证方式，Antigravity 默认使用上游地址和密钥。厂商支持的 OAuth、Bedrock、服务账号和其他授权入口在原有认证控件中选择。返回同一厂商保留草稿，更换厂商重新初始化凭证。编辑已有账号直接打开其配置，替换密钥通过原账号更新接口提交。选择厂商和填写账号复用同一个弹窗。首次使用导览等当前弹窗关闭后再自动启动。厂商清单在 `src/core/constants/modelProviders.ts`，与账号列表筛选和渠道创建共用。
 
-`useAccountsOpenAIUsagePush.ts` 在账号列表页面按当前加载页观察后台额度快照；浏览器连接只接收结果，不创建上游 WS。上游同步由服务启动后的后台 owner 管理，首次模型调用激活 active 账号，连续 10 分钟未调用后释放；页面关闭不影响后台同步。`openAIUsageDatasource.ts`、`useOpenAIUsagePush.ts`、`useOpenAIUsageDetails.ts` 与 `OpenAIUsageDetails*` 维护单行回退和“使用统计”的上游详情。后台页面释放推送/停止查询，切换账号或凭据后忽略旧响应；上游不可用继续原刷新路径。资源范围、刷新频率、曲线近似值和会话 ID 边界见 [用量说明](../../../../docs/OPENAI_USAGE.md)。
+`useAccountsOpenAIUsagePush.ts` 是账号列表页面唯一的 OpenAI OAuth 额度订阅管理器，按当前加载页维护连接和额度快照；浏览器连接只接收结果，不创建上游 WS。上游同步由服务启动后的后台 owner 管理，首次模型调用激活 active 账号，连续 10 分钟未调用后释放；页面关闭不影响后台同步。`openAIUsageDatasource.ts`、`useOpenAIUsageDetails.ts` 与 `OpenAIUsageDetails*` 维护单行回退和“使用统计”的上游详情。`OpenAIQuotaResetCell.vue` 只负责额度展示、手动查询和重置，不自行注册账号连接。后台页面释放推送/停止查询，切换账号、授权身份或代理后清除旧快照并忽略在途旧响应；上游不可用继续原刷新路径。资源范围、刷新频率、曲线近似值和会话 ID 边界见 [用量说明](../../../../docs/OPENAI_USAGE.md)。
 
 OpenAI OAuth 授权步骤可选择 Sign in with ChatGPT（SIWC）。完整回调 URL 必须保留已签发 `client_id`；切换认证方式会清空已有授权会话，重新授权 SIWC 账号继续使用该协议。入口、刷新和模型请求边界见 [SIWC 说明](../../../../docs/OPENAI_SIWC.md)。
 
@@ -27,7 +27,8 @@ OpenAI OAuth 授权步骤可选择 Sign in with ChatGPT（SIWC）。完整回调
 - `presentation/openAIServiceTierBilling.ts` 与 `presentation/widgets/BulkEditServiceTierOption.vue` 控制自定义 OpenAI API Key 中转的档位选项。服务端按生效地址再次校验。单个账号换址后需重新选择，批量编辑可保持原值、启用或关闭。
 - `presentation/pages/`: 列表查询、筛选、刷新和对话框编排。
 - `presentation/widgets/AccountPriorityCell.vue`: 优先级快捷调整、450ms 合并保存与卸载清理；直接调用账号 Action，成功后由列表 owner 合并返回账号。
-- `presentation/widgets/AccountProbeHistory.vue` 与 `AccountUsageProbeSection.vue` 在用量窗口首行展示 `extra.account_quality_history` 最近 24 轮中的文字答题点，最新在右。只读取 `answer_outcome`，不从综合结果或旧版记录推断答案。悬停、点按或左右键可查看每次的题目、预期答案、实际回答和时间。复用列表刷新，不逐行请求。
+- `presentation/widgets/AccountProbeHistory.vue` 与 `AccountUsageProbeSection.vue` 在用量窗口首行展示 `extra.account_quality_history` 最近 24 次明确答题结果，最新在右。仅 `answer_outcome=passed/wrong` 显示绿/红点；请求异常、待确认及纯绘图不替代最近答案或时间。悬停、点按或左右键可查看题目、答案和时间。当前故障看账号状态，逐次请求详情看质量巡检。复用列表刷新，不逐行请求。
+- `AccountStatusIndicator.vue`、临时停调详情、操作菜单和抽屉共用 `useAccountStatusNow` 判断冷却是否到期，不把历史答题点当成当前故障。带状态码的临时停调与限流、过载重叠时保留详情入口和各自的状态标记。单独过载归入「临时不可调度」。自动刷新开启后，列表即使返回 304 也会重新读取按当前时间计算的状态汇总。
 - `presentation/widgets/AccountProbeSchedule.vue` 在调度开关下展示最近的探针动作。点开或悬停可查看 `extra.account_quality_paused_at` 和 `extra.account_quality_resumed_at` 的本地时间。只在 `quality_auto_paused` 且调度关闭时标记当前「探针停调」。旧记录没有动作时间时，不用答题时间代替。
 - `presentation/widgets/AccountUsageWindowPanel.vue` 与 `usageWindowDisplay.ts`: 负责官方额度窗口、本地请求/Token/账号费用/用户扣费和 7d 预估费用的展示选择；未知官方桶继续由用量详情区保留，窗口判定和费用估算不进入账号请求生命周期。
 - `presentation/widgets/create/`: 创建表单的领域字段。
@@ -105,7 +106,7 @@ extra 和模型来源名单仍由原 payload owner 保存。`OpenAIQuotaResetCel
 刷新失败保留旧窗口，账号切换和卸载使在途查询失效。启用和回退要求见
 [后续同步](../../../../docs/UPSTREAM_SYNC_20261116_FOLLOWUP.md)。
 
-OpenAI OAuth 的 `OpenAIQuotaResetCell.vue` 优先显示 5h / 7d 已用比例和倒计时。额度条下方按窗口常驻显示本地请求数、Token、账号计费和用户扣费，无上游快照时仍显示已有的本地统计。仅在 7d 上游使用率和本地账号计费均为正数时，预估周窗口用满时的账号总费用。
+OpenAI OAuth 的 `OpenAIQuotaResetCell.vue` 按采样时间合并推送、列表和查询结果，优先显示 5h / 7d 已用比例和倒计时。额度条下方按窗口常驻显示本地请求数、Token、账号计费和用户扣费，无上游快照时仍显示已有的本地统计。仅在 7d 上游使用率和本地账号计费均为正数时，预估周窗口用满时的账号总费用。
 
 重置卡区分未知卡数和零张。用卡异常和 24 小时内到期的提示在折叠时也显示。展开详情不请求上游，可查看额度来源和采样时间、逐卡到期、自动用卡条件和状态、最近答题、额外窗口、服务端 Token 用量和每日明细。手动用卡须确认，确认时复核可用数量；成功后回读失败不复用原卡数。
 

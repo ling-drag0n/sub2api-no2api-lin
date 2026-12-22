@@ -133,6 +133,7 @@ func TestRateLimitService_HandleTempUnschedulable_PoolModeWithoutCustomPolicySki
 		context.Background(),
 		account,
 		http.StatusNotFound,
+		nil,
 		[]byte(`{"error":{"message":"endpoint not found"}}`),
 		"gpt-5.4",
 	)
@@ -154,6 +155,7 @@ func TestRateLimitService_HandleTempUnschedulable_PoolModeCustomPolicyUsesModelS
 		context.Background(),
 		account,
 		http.StatusNotFound,
+		nil,
 		[]byte(`{"error":{"message":"endpoint not found"}}`),
 		"gpt-5.4",
 	)
@@ -178,6 +180,7 @@ func TestRateLimitService_TempUnschedulableContextPreservesModelForPoolDependenc
 		ctx,
 		account,
 		http.StatusNotFound,
+		nil,
 		[]byte(`{"error":{"message":"endpoint not found"}}`),
 	)
 
@@ -225,6 +228,7 @@ func TestRateLimitService_HandleTempUnschedulable_AuthenticationFailureStaysAcco
 		context.Background(),
 		account,
 		http.StatusUnauthorized,
+		nil,
 		[]byte(`{"error":{"message":"unauthorized"}}`),
 		"gpt-5.4",
 	)

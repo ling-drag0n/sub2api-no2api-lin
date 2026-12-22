@@ -60,7 +60,7 @@ func TestQualityCodeMatchUsesFullAnswerAndSurvivesPreviewFailure(t *testing.T) {
 	}
 	account := domain.Account{ID: 10, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: true}
 	rows := []appsettings.AccountInspectionAccountResult{{AccountID: 10}}
-	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, nil, settings, time.Now()))
+	require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, settings, time.Now()))
 	require.Equal(t, "healthy", rows[0].QualityStatus)
 	require.Equal(t, 55.0, rows[0].QualityCodeMatch.Score)
 	require.Equal(t, "ready", store.runs[0].Status)

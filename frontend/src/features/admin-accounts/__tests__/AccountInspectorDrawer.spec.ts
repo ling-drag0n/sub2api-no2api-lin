@@ -84,7 +84,33 @@ const rowActionsStub: any = {
 
 describe('AccountInspectorDrawer', () => {
   afterEach(() => {
+    vi.useRealTimers()
     document.body.innerHTML = ''
+  })
+
+  it('offers recovery for current model limits but not expired account cooldowns', async () => {
+    vi.useFakeTimers()
+    const now = new Date().toISOString()
+    const until = new Date(Date.now() + 1000).toISOString()
+    const wrapper = mount(AccountInspectorDrawer, {
+      props: {
+        show: true,
+        account: {
+          ...sampleAccount, status: 'active', overload_until: now,
+          extra: { model_rate_limits: { model: { rate_limited_at: now, rate_limit_reset_at: until } } }
+        },
+        presentation: presentationStub, upstream: upstreamStub, rowActions: rowActionsStub,
+      },
+      global: { stubs: { Icon: true, PlatformTypeBadge: true, AccountStatusIndicator: true, AccountInspectorSections: true } }
+    })
+    try {
+      const action = () => document.body.querySelector('[data-test="inspector-action-recover"]')
+      expect(action()).not.toBeNull()
+      await vi.advanceTimersByTimeAsync(1000)
+      expect(action()).toBeNull()
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('renders account diagnostics, emits quick actions, and closes on Escape', async () => {

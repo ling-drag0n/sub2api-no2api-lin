@@ -101,7 +101,6 @@
           :external-quota-result="bulkOpenaiQuotaResult"
           :live-quota-result="liveQuotaResult"
           :live-transport="liveTransport"
-          :live-enabled="!liveManaged && (!shouldLazyLoadOnMobile || hasEnteredViewport)"
           @account-updated="handleQuotaResetAccountUpdated"
           @account-error="emit('account-error', $event)"
           @quota-updated="handleQuotaUsageUpdated"
@@ -595,7 +594,6 @@ const props = withDefaults(
     bulkOpenaiQuotaResult?: OpenAIQuotaRefreshResult | null
     liveQuotaResult?: OpenAIQuotaUsage | null
     liveTransport?: OpenAIUsageLiveTransport
-    liveManaged?: boolean
     upstreamQuotaResult?: UpstreamQuotaQueryResult | null
     now?: number
   }>(),
@@ -606,7 +604,6 @@ const props = withDefaults(
     bulkOpenaiQuotaResult: null,
     liveQuotaResult: null,
     liveTransport: undefined,
-    liveManaged: false,
     upstreamQuotaResult: null
   }
 )

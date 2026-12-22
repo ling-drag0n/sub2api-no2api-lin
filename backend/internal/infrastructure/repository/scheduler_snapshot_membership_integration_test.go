@@ -128,6 +128,47 @@ func TestSchedulerSnapshotConfiguredMembership(t *testing.T) {
 	}
 }
 
+func TestSchedulerV2UngroupedRebuildKeepsCoolingMembers(t *testing.T) {
+	ctx := t.Context()
+	tx := testEntTx(t)
+	repo := newAccountRepositoryWithSQL(tx.Client(), tx, nil)
+	create := func(name string) *service.Account {
+		return mustCreateAccount(t, tx.Client(), &service.Account{Name: name, Platform: service.PlatformOpenAI})
+	}
+	ready, cooling, manual := create("ready"), create("cooling"), create("manual")
+	disabled, errored, grouped := create("disabled"), create("errored"), create("grouped")
+	require.NoError(t, repo.SetTempUnschedulable(ctx, cooling.ID, time.Now().Add(time.Hour), `{"status_code":401}`))
+	require.NoError(t, repo.SetSchedulable(ctx, manual.ID, false))
+	_, err := tx.Client().Account.UpdateOneID(disabled.ID).SetStatus(service.StatusDisabled).Save(ctx)
+	require.NoError(t, err)
+	_, err = tx.Client().Account.UpdateOneID(errored.ID).SetStatus(service.StatusError).Save(ctx)
+	require.NoError(t, err)
+	group := mustCreateGroup(t, tx.Client(), &service.Group{Name: "scheduler-v2-grouped", Platform: service.PlatformOpenAI})
+	_, err = tx.Client().AccountGroup.Create().SetAccountID(grouped.ID).SetGroupID(group.ID).Save(ctx)
+	require.NoError(t, err)
+	cache := NewSchedulerCache(testRedis(t)).(service.SchedulerV2Cache)
+	state := service.SchedulerEngineState{
+		Engine: service.SchedulerEngineV2, Status: service.SchedulerEngineStatusActive,
+		CandidateLimit: service.DefaultSchedulerCandidateFetchLimit, ScanLimit: service.DefaultSchedulerCandidateScanLimit,
+	}
+	require.NoError(t, cache.SetSchedulerEngineState(ctx, state))
+	svc := service.NewSchedulerSnapshotService(cache, nil, repo, nil, &config.Config{RunMode: config.RunModeStandard})
+	svc.ConfigureSchedulerEngineState(state)
+	bucket := service.SchedulerBucket{Platform: service.PlatformOpenAI, Mode: service.SchedulerModeSingle}
+	eligible, _, err := svc.ListSchedulableAccounts(ctx, nil, bucket.Platform, false)
+	require.NoError(t, err)
+	require.Len(t, eligible, 1)
+	require.Equal(t, ready.ID, eligible[0].ID)
+	page, hit, err := cache.GetCandidatePage(ctx, bucket, 0, state.CandidateLimit)
+	require.NoError(t, err)
+	require.True(t, hit)
+	var ids []int64
+	for _, candidate := range page.Accounts {
+		ids = append(ids, candidate.ID)
+	}
+	require.ElementsMatch(t, []int64{ready.ID, cooling.ID}, ids, "冷却账号留在候选池，实际选择时才判断截止时间")
+}
+
 func TestSimpleModeGroupIsolationReadsExistingRedisBuckets(t *testing.T) {
 	ctx := context.Background()
 	unbound := service.Account{ID: 1, Platform: service.PlatformOpenAI, Status: service.StatusActive, Schedulable: true}

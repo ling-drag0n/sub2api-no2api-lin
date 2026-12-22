@@ -1,7 +1,8 @@
 export default {
   title: '上游用量详情',
   description: '查询 ChatGPT 返回的模型用量、会话消耗和额度历史；统计范围与本站记录可能不同。',
-  expand: '查看更多', collapse: '收起', live: '实时额度已连接', connecting: '正在连接实时额度…',
+  expand: '查看更多', collapse: '收起', live: '实时额度已连接', connecting: '正在连接额度同步…',
+  connectionTimeout: '额度同步连接超时，将自动重试', connectionFailed: '额度同步连接失败，将自动重试',
   tabs: { daily: '每日模型用量', billing: '工作区余额与月额度', threads: '会话用量', plan_history: '额度使用历史', balance_history: '剩余额度曲线' },
   scope: '查询范围', personal: '个人', workspace: '工作区', startDate: '开始日期', endDate: '结束日期',
   resource: '查询内容', remainingBalance: '工作区剩余余额', monthly: '当前用户月度额度',

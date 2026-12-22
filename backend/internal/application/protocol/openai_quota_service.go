@@ -104,10 +104,17 @@ type OpenAIRateLimitResetCredits struct {
 	Credits        []OpenAIRateLimitResetCreditDetail `json:"credits,omitempty"`
 }
 
+// OpenAIUsageSnapshotTarget 由本地查询或订阅固定持证主体，不接受上游赋值，也不出现在管理端响应中。
+type OpenAIUsageSnapshotTarget struct {
+	AccountID, OwnerID int64
+	Workspace, User    string
+}
+
 // OpenAIQuotaUsage is the typed projection of the ChatGPT quota and token
 // activity queries exposed to the UI. Local usage-log counters stay on the
 // admin usage endpoint; ServerTokenUsage is the optional upstream view.
 type OpenAIQuotaUsage struct {
+	SnapshotTarget       OpenAIUsageSnapshotTarget   `json:"-" yaml:"-"`
 	UserID               string                      `json:"user_id,omitempty"`
 	AccountID            string                      `json:"account_id,omitempty"`
 	Email                string                      `json:"email,omitempty"`

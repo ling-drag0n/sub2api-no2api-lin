@@ -15,10 +15,8 @@ import (
 // The margin below 1.0 avoids flapping on samples hovering at the threshold.
 const anthropicFableWindowRecoveredUtilization = 0.95
 
-// modelRateLimitConditionalClearer is implemented by the account repository.
-// It is optional so older test doubles keep compiling; without it recovery is
-// skipped and the limit expires at its stored reset time as before.
-type modelRateLimitConditionalClearer interface {
+// ModelRateLimitConditionalClearer 按请求开始时的模型冷却版本执行条件清除。
+type ModelRateLimitConditionalClearer interface {
 	ClearModelRateLimitIfUnchanged(ctx context.Context, id int64, expected domain.ModelRateLimitSnapshot) (bool, error)
 }
 
@@ -61,7 +59,7 @@ func RecoverAnthropicFableWindowLimit(ctx context.Context, repo ports.AccountRep
 	if utilization < 0 || utilization >= anthropicFableWindowRecoveredUtilization {
 		return false
 	}
-	clearer, ok := repo.(modelRateLimitConditionalClearer)
+	clearer, ok := repo.(ModelRateLimitConditionalClearer)
 	if !ok {
 		return false
 	}

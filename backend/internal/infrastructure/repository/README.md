@@ -16,7 +16,10 @@
 `account_repo_lenovo_attribution.go` 保存账号归因安装身份、请求租约和结果的凭据/状态 CAS；普通编辑与通用 Extra 补丁保留其当前状态。
 `account_repo_location.go` 原子固定账号首次位置偏移；`gateway_cache_location.go` 按固定 TTL 共享按请求生成的坐标和精度。
 `account_repo_workspace_revocation.go` 按当前 OpenAI 工作区锁定 OAuth 凭据 owner，原子停用 owner/影子账号并写调度 outbox；返回实际变更的 ID，避免应用层旧列表误伤已切换工作区的账号。
-`NewAccountQualityProbeRepository` 用现有数据库连接池和调度缓存实现 `accounts.AccountQualityProbeRepository`，由 Wire 注入，不扩展通用账号接口。`account_repo_quality_probe.go` 以探针快照为条件保存答题历史、连续计数和自动停调状态；切组锁定账号及 `account_groups` 行，复核分组和优先级，在同一事务保存原绑定、切换分组并写 outbox。调度缓存仅在事务提交后刷新。
+`NewAccountQualityProbeRepository` 共用现有连接池与调度缓存，Wire 分别绑定 `accounts.AccountQualityProbeRepository` 和 `scheduler.QualityProbeHealthRepository`，不扩展通用账号接口。`account_repo_quality_probe.go` 按请求目标条件保存冷却、答题历史、连续计数和自动停调状态；切组锁定账号及 `account_groups` 行，复核分组和优先级，在同一事务保存原绑定、切换分组并写 outbox。调度缓存仅在事务提交后刷新。
+`account_quality_queue.go` 用 Redis 有序集合 `account-quality:due` 按账号去重，事务成功提交后才排期；按到期时间有界读取，完成时只确认同一排期，保留在途更新。队列故障不回滚导入，全量巡检兜底。
+
+`account_repo_codex_usage.go` 负责后台额度快照的条件写入。换绑时，账号编辑和凭据轮换共用持证主体判断；与实时写入均按母账号、影子账号的顺序加锁。只清除 `CodexUsageExtraKeys` 列出的额度观测，不清除计费和探针状态。
 `account_repo_emails.go` 在单次查询中联接账号及未删除的母账号，只取名称和邮箱候选，不加载整份凭据、代理或分组。
 `account_proxy_balance_repo.go` 在只读一致快照中预览局部代理均分，执行按代理、母账号、影子、IPv6 绑定顺序加锁，各类内按 ID 排序。只更新计划实际变更的主账号及其影子，清除出口相关计费/用量快照，同一事务分批写调度 outbox，最后复核全局开关、有效期和候选负载。`account_repo_crud.go` 在创建或更新影子时先锁母账号并继承当前代理，普通编辑不回写未修改的代理。
 `proxy_repo.go` 将计费快照失效与调度刷新分开：代理协议、地址、端口、凭据或状态变化时，只清理实际存在的相关计费/用量快照，但对所有未删除的绑定账号（含 OAuth 和影子）发布调度刷新事件。只改名称不触发刷新。

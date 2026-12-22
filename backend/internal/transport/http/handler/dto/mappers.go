@@ -311,6 +311,10 @@ func AccountFromServiceShallow(a *domain.Account) *Account {
 		QuotaDimension:          a.QuotaDimension,
 	}
 	out.SchedulingDisabledReason = a.SchedulingDisabledReason()
+	// 保留原始诊断窗口，是否阻断调度由领域策略决定，包含全局开关。
+	out.RateLimitIgnored = a.RateLimitResetAt != nil && a.BypassesLocalOpenAI429SchedulingBlocks()
+	out.TempUnschedulableIgnored = a.TempUnschedulableUntil != nil && a.BypassesLocalOpenAI429TempUnschedulable()
+	out.IgnoredModelRateLimits = a.IgnoredModelRateLimits()
 
 	// 提取 5h 窗口费用控制和会话数量控制配置（仅 Anthropic OAuth/SetupToken 账号有效）
 	if a.IsAnthropicOAuthOrSetupToken() {

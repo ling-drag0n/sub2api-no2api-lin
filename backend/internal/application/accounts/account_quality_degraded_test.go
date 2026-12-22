@@ -46,6 +46,32 @@ func TestListDegradedQualityAccountsRequiresRepository(t *testing.T) {
 	require.ErrorIs(t, err, ErrAccountInspectionUnavailable)
 }
 
+func TestDegradedQualityOnlyReadsLatestErrorNotOld401OrAnswerText(t *testing.T) {
+	account := domain.Account{ID: 202, Type: domain.AccountTypeOAuth, Platform: domain.PlatformOpenAI,
+		Extra: map[string]any{accountQualityHistoryExtraKey: []any{
+			map[string]any{"outcome": "error", "error": "stage1: API returned 401"},
+			map[string]any{"outcome": "passed", "actual_answer": "401", "question": "unauthorized"},
+		}},
+	}
+	svc := &AccountQualityMonitoringService{accountRepo: &qualityRepoStub{accounts: []domain.Account{account}}}
+	got, err := svc.ListDegradedQualityAccounts(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, got.Items)
+	require.False(t, qualityContains401("stage1: reasoning tokens below threshold: 401 < 500"))
+	require.False(t, qualityContains401("stage1: API returned 400: invalid account 401"))
+	require.False(t, qualityContains401("stage1: API returned 400: account (401) returned 401"))
+	require.False(t, qualityContains401("stage1: account (401) failed"))
+	require.False(t, qualityContains401("stage1: account id 401 failed"))
+	require.False(t, qualityContains401("HTTP 503: remote API returned 401"))
+	require.True(t, qualityContains401("Authentication failed (401): token expired"))
+	require.True(t, qualityContains401("Token revoked (401): OAuth authorization is invalid"))
+	require.True(t, qualityContains401("HTTP status 401: unauthorized"))
+	require.True(t, qualityContains401("OAuth 401: unauthorized"))
+	require.True(t, qualityContains401("stage1: Chat Completions API (/v1/chat/completions) returned 401"))
+	require.True(t, qualityContains401("stage2: HTTP 401 Unauthorized"))
+	require.True(t, qualityContains401("stage1: answer did not match; stage2: API returned 401: token_expired"))
+}
+
 func TestListDegradedQualityAccountsIncludes401FromQualityState(t *testing.T) {
 	observed := time.Date(2026, 9, 14, 2, 0, 0, 0, time.UTC)
 	state := appsettings.AccountQualityRunState{Status: appsettings.AccountInspectionStatusSucceeded, Results: []appsettings.AccountInspectionAccountResult{{AccountID: 201, QualityStatus: "error", QualityError: "stage1: API returned 401", QualityCompletedAt: &observed}}}

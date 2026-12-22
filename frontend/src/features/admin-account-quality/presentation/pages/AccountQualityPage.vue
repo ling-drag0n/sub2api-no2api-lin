@@ -105,9 +105,33 @@ let timer: ReturnType<typeof setInterval> | null = null
 const statusLabel = computed(() => run.value?.status === 'running' ? t('admin.accountInspection.status.running') : run.value?.status === 'failed' ? t('admin.accountInspection.status.failed') : run.value?.status === 'succeeded' ? t('admin.accountInspection.status.succeeded') : t('admin.accountInspection.status.idle')); const statusClass = computed(() => run.value?.status === 'failed' ? 'bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-300' : run.value?.status === 'succeeded' ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300' : 'bg-gray-100 text-gray-600 dark:bg-dark-700 dark:text-gray-300'); const summaryItems = computed(() => { const s = run.value?.summary ?? { inspected: 0, passed: 0, degraded: 0, uncertain: 0, errors: 0, switched: 0, reasoning_token_distribution: { average_tokens: null, measured_accounts: 0, unknown_accounts: 0, buckets: [] } }; return [{ key: 'inspected', label: t('admin.accountInspection.summary.inspected'), value: s.inspected }, { key: 'passed', label: t('admin.accountQuality.passed'), value: s.passed }, { key: 'degraded', label: t('admin.accountInspection.summary.qualityDegraded'), value: s.degraded }, { key: 'uncertain', label: t('admin.accountQuality.uncertain'), value: s.uncertain }, { key: 'errors', label: t('admin.accountQuality.errors'), value: s.errors }, { key: 'switched', label: t('admin.accountInspection.summary.qualitySwitched'), value: s.switched }] })
 const reasoningDistribution = computed(() => run.value?.summary.reasoning_token_distribution ?? { average_tokens: null, measured_accounts: 0, unknown_accounts: 0, buckets: [] }); const reasoningBuckets = computed(() => reasoningDistribution.value.buckets); const reasoningAverage = computed(() => reasoningDistribution.value.average_tokens == null ? '-' : reasoningDistribution.value.average_tokens.toFixed(1)); const reasoningMeasured = computed(() => reasoningDistribution.value.measured_accounts); const reasoningUnknown = computed(() => reasoningDistribution.value.unknown_accounts)
 function reasoningBucketLabel(key: string): string { const labels: Record<string, string> = { '0_49': t('admin.accountQuality.reasoningBuckets.0_49'), '50_99': t('admin.accountQuality.reasoningBuckets.50_99'), '100_249': t('admin.accountQuality.reasoningBuckets.100_249'), '250_499': t('admin.accountQuality.reasoningBuckets.250_499'), '500_999': t('admin.accountQuality.reasoningBuckets.500_999'), '1000_plus': t('admin.accountQuality.reasoningBuckets.1000_plus') }; return labels[key] ?? key }
-function qualityStageLabel(status?: string): string { if (status === 'running') return t('admin.accountInspection.running'); if (status === 'queued') return t('admin.accountQuality.queued'); if (status === 'passed') return t('admin.accountQuality.stagePassed'); if (status === 'wrong') return t('admin.accountQuality.stageWrong'); if (status === 'interrupted') return t('admin.accountQuality.outputInterrupted'); if (status === 'uncertain') return t('admin.accountQuality.uncertain'); if (status === 'error') return t('admin.accountQuality.errors'); if (status === 'disabled') return t('admin.accountQuality.stageDisabled'); return '-' }
-function qualityStatusLabel(status?: string): string { if (status === 'running') return t('admin.accountInspection.running'); if (status === 'queued') return t('admin.accountQuality.queued'); if (status === 'disabled') return t('admin.accountQuality.stageDisabled'); if (status === 'healthy') return t('admin.accountQuality.passed'); if (status === 'degraded') return t('admin.accountInspection.summary.qualityDegraded'); if (status === 'uncertain') return t('admin.accountQuality.uncertain'); if (status === 'error') return t('admin.accountQuality.errors'); return '-' }
-function qualityStatusClass(status?: string): string { if (status === 'degraded') return 'text-amber-600'; if (status === 'error') return 'text-red-600'; if (status === 'uncertain') return 'text-gray-500'; return 'text-emerald-600' }
+function qualityStageLabel(status?: string): string {
+  switch (status) {
+    case 'passed': return t('admin.accountQuality.stagePassed')
+    case 'wrong': return t('admin.accountQuality.stageWrong')
+    case 'interrupted': return t('admin.accountQuality.outputInterrupted')
+    default: return qualityStatusLabel(status)
+  }
+}
+function qualityStatusLabel(status?: string): string {
+  switch (status) {
+    case 'running': return t('admin.accountInspection.running')
+    case 'queued': return t('admin.accountQuality.queued')
+    case 'disabled': return t('admin.accountQuality.stageDisabled')
+    case 'skipped': return t('admin.accountQuality.skipped')
+    case 'healthy': return t('admin.accountQuality.passed')
+    case 'degraded': return t('admin.accountInspection.summary.qualityDegraded')
+    case 'uncertain': return t('admin.accountQuality.uncertain')
+    case 'error': return t('admin.accountQuality.errors')
+    default: return '-'
+  }
+}
+function qualityStatusClass(status?: string): string {
+  if (status === 'degraded') return 'text-amber-600'
+  if (status === 'error') return 'text-red-600'
+  if (status === 'healthy') return 'text-emerald-600'
+  return 'text-gray-500'
+}
 function answerLabel(answer: string): string {
   if (answer === 'passed') return t('admin.accountQuality.answerCorrect')
   if (answer === 'wrong') return t('admin.accountQuality.answerWrong')
@@ -149,7 +173,7 @@ function phaseLabel(phase?: string): string {
     rendering: t('admin.accountQuality.rendering'),
     saving: t('admin.accountQuality.persisting'),
     complete: t('admin.accountQuality.completed'),
-    skipped: t('admin.accountQuality.stageDisabled'),
+    skipped: t('admin.accountQuality.skipped'),
     cancelled: t('admin.accountQuality.cancelled')
   }
   return labels[phase || ''] || '—'

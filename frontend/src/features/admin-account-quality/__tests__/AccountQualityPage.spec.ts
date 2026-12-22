@@ -278,6 +278,24 @@ describe('AccountQualityPage', () => {
     wrapper.unmount()
   })
 
+  it('distinguishes skipped probes from disabled stages and request failures', async () => {
+    const overview = probeOverview()
+    getOverview.mockResolvedValueOnce({
+      ...overview,
+      results: { items: [{ account_id: 7, quality_phase: 'skipped', quality_status: 'skipped',
+        quality_stage1_status: 'skipped', quality_stage2_status: 'disabled' }], total: 1 },
+    })
+    const wrapper = mount(AccountQualityPage, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true } },
+    })
+    await flushPromises()
+    const row = wrapper.get('tbody tr').text()
+    expect(row).toContain('S1 admin.accountQuality.skipped')
+    expect(row).toContain('S2 admin.accountQuality.stageDisabled')
+    expect(row).not.toContain('admin.accountQuality.errors')
+    wrapper.unmount()
+  })
+
   it('distinguishes cross-platform recording from a failed group update', async () => {
     const overview = probeOverview({ account_scope: 'all', action_mode: 'switch_group', degraded_group_id: 2 })
     overview.results.items[0].quality_action = 'group_platform_skipped'

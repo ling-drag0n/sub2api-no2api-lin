@@ -2,10 +2,8 @@ package openai
 
 import (
 	"context"
-	"time"
 
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
-	"github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
 )
 
 type openAIAutoResetCreditCandidate struct{ ID, ExpiresAt string }
@@ -36,36 +34,28 @@ func (s *OpenAIQuotaService) QueryAutoResetUsage(ctx context.Context, accountID 
 }
 
 type openAIAutoResetPostResult struct {
-	AccountStateRecovered bool
-	WarningCode           string
-	Quota                 *openAIAutoResetUsage
+	WarningCode string
+	Quota       *openAIAutoResetUsage
 }
 
 func (s *OpenAIQuotaAutoResetService) postReset(ctx context.Context, accountID int64) openAIAutoResetPostResult {
-	result := openAIAutoResetPostResult{}
-	if s.recoverer == nil {
-		result.WarningCode = "reset_credit_account_recovery_failed"
-		return result
-	}
-	if _, err := s.recoverer.RecoverAccountState(ctx, accountID, scheduler.AccountRecoveryOptions{InvalidateToken: true}); err != nil {
-		result.WarningCode = "reset_credit_account_recovery_failed"
-		return result
-	}
-	result.AccountStateRecovered = true
+	// 即使兑换结果来自幂等回放，也只用本次回读的额度判断是否可恢复。
 	usage, err := s.quota.QueryAutoResetUsage(ctx, accountID)
 	if err != nil || usage == nil {
-		result.WarningCode = "reset_credit_cache_refresh_failed"
-		return result
+		return openAIAutoResetPostResult{WarningCode: "reset_credit_cache_refresh_failed"}
 	}
-	if err := s.persistFreshUsage(ctx, accountID, usage, time.Now()); err != nil {
+	result := openAIAutoResetPostResult{Quota: usage}
+	snapshot := usage.publicUsage()
+	usageErr := s.quota.CacheResetCreditsSnapshot(ctx, accountID, usage.RateLimitResetCredits)
+	snapshotErr := s.quota.CacheRateLimitSnapshot(ctx, accountID, snapshot)
+	if usageErr != nil || snapshotErr != nil {
 		result.WarningCode = "reset_credit_cache_refresh_failed"
-		return result
 	}
-	if err := s.quota.CacheRateLimitSnapshot(ctx, accountID, usage.publicUsage()); err != nil {
-		result.WarningCode = "reset_credit_cache_refresh_failed"
-		return result
+	if s.recoverer == nil {
+		result.WarningCode = "reset_credit_account_recovery_failed"
+	} else if _, _, err := s.recoverer.MaybeAutoEnableOpenAIAccountAfterQuotaQuery(ctx, accountID, snapshot); err != nil {
+		result.WarningCode = "reset_credit_account_recovery_failed"
 	}
-	result.Quota = usage
 	return result
 }
 

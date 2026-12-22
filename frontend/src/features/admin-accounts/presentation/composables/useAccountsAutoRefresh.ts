@@ -1,7 +1,7 @@
 import { ref, toRaw, type Ref } from 'vue'
 import { useIntervalFn } from '@vueuse/core'
 import * as accountQueries from '@/features/admin-accounts/data/datasources/adminAccountQueries'
-import { buildAccountUsageRefreshKey, buildGrokUsageRefreshKey } from '@/core/utils/accountUsageRefresh'
+import { accountUsageRouteKey, buildAccountUsageRefreshKey, buildGrokUsageRefreshKey } from '@/core/utils/accountUsageRefresh'
 import type { AccountSortOrder } from '@/features/admin-accounts/presentation/accountSortState'
 import type { Account, CPACapacityStatus } from '@/types'
 
@@ -46,11 +46,15 @@ export function shouldReplaceAutoRefreshRow(current: Account, next: Account): bo
     current.schedulable !== next.schedulable ||
     current.status !== next.status ||
     current.rate_limit_reset_at !== next.rate_limit_reset_at ||
+    current.rate_limit_ignored !== next.rate_limit_ignored ||
+    JSON.stringify(current.ignored_model_rate_limits) !== JSON.stringify(next.ignored_model_rate_limits) ||
     current.overload_until !== next.overload_until ||
     current.temp_unschedulable_until !== next.temp_unschedulable_until ||
+    current.temp_unschedulable_ignored !== next.temp_unschedulable_ignored ||
     current.stream_degraded !== next.stream_degraded ||
     current.stream_degradation_level !== next.stream_degradation_level ||
     current.stream_next_probe_at !== next.stream_next_probe_at ||
+    accountUsageRouteKey(current) !== accountUsageRouteKey(next) ||
     buildAccountUsageRefreshKey(current) !== buildAccountUsageRefreshKey(next) ||
     buildGrokUsageRefreshKey(current) !== buildGrokUsageRefreshKey(next)
   )
@@ -188,8 +192,9 @@ export function useAccountsAutoRefresh(options: UseAccountsAutoRefreshOptions) {
         options.pagination.pages = result.data.pages || 0
         mergeAccountsIncrementally(result.data.items || [])
         hasPendingListSync.value = false
-        options.onAfterIncrementalRefresh?.()
       }
+      // 冷却自然到期不会改写账号行，列表 304 时状态计数仍可能变化。
+      options.onAfterIncrementalRefresh?.()
       options.onUpstreamBillingNowUpdated(Date.now())
 
       await options.refreshTodayStatsBatch()
@@ -215,7 +220,7 @@ export function useAccountsAutoRefresh(options: UseAccountsAutoRefreshOptions) {
         return
       }
 
-      if (autoRefreshCountdown.value <= 0) {
+      if (autoRefreshCountdown.value <= 1) {
         autoRefreshCountdown.value = autoRefreshIntervalSeconds.value
         await refreshAccountsIncrementally()
         return

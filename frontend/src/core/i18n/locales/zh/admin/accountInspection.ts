@@ -74,6 +74,7 @@ export default {
     stagePassed: '通过',
     stageWrong: '未通过',
     stageDisabled: '未启用',
+    skipped: '已跳过',
     minReasoningTokens: '最低 reasoning token（0=仅展示）',
     minReasoningTokensHint: '第一阶段 reasoning token 低于该值时判定为降智；未上报时显示待确认。',
     reasoningDistribution: 'Reasoning token 分布',

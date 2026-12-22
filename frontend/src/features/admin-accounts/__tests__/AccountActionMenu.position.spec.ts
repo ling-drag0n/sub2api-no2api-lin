@@ -56,6 +56,7 @@ describe('AccountActionMenu viewport positioning', () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
   })
@@ -67,6 +68,31 @@ describe('AccountActionMenu viewport positioning', () => {
     expect(getLeft()).toBe(982 - 208)
     expect(getTop() + menuHeight).toBeLessThanOrEqual(window.innerHeight - 8)
     expect(getMenu().textContent).toContain('admin.accounts.recoverState')
+  })
+
+  it('removes the recovery action when the last active cooldown expires while open', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+    const wrapper = await mountMenu()
+    const until = (seconds: number) => new Date(Date.now() + seconds * 1000).toISOString()
+    await wrapper.setProps({ account: {
+      ...account, rate_limit_reset_at: null, temp_unschedulable_until: until(1),
+      extra: { model_rate_limits: { model: { rate_limited_at: until(0), rate_limit_reset_at: until(2) } } }
+    } })
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(getMenu().textContent).toContain('admin.accounts.recoverState')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(getMenu().textContent).not.toContain('admin.accounts.recoverState')
+  })
+
+  it('不为已忽略的模型限流显示恢复操作', async () => {
+    const wrapper = await mountMenu()
+    await wrapper.setProps({ account: {
+      ...account, rate_limit_reset_at: null, ignored_model_rate_limits: ['gpt-5.4'],
+      extra: { model_rate_limits: { 'gpt-5.4': {
+        rate_limited_at: '2026-01-01T00:00:00Z', rate_limit_reset_at: '2099-01-01T00:00:00Z',
+      } } },
+    } })
+    expect(getMenu().textContent).not.toContain('admin.accounts.recoverState')
   })
 
   it('opens below the trigger when the complete menu fits', async () => {

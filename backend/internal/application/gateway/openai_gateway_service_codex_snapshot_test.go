@@ -1,11 +1,13 @@
 package gateway
 
 import (
+	"context"
 	"testing"
 	"time"
 
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/stretchr/testify/require"
 )
 
 func TestCodexSnapshotBaseTime(t *testing.T) {
@@ -227,75 +229,58 @@ func TestBuildCodexUsageExtraUpdates_WithoutNormalizedWindowFields(t *testing.T)
 	}
 }
 
-func TestCodexUsageUpdatesShowQuotaHeadroom(t *testing.T) {
-	if !codexUsageUpdatesShowQuotaHeadroom(map[string]any{
-		"codex_5h_used_percent": 1.0,
-		"codex_7d_used_percent": 0.0,
-	}) {
-		t.Fatal("expected fresh non-exhausted Codex usage to have headroom")
-	}
-
-	if codexUsageUpdatesShowQuotaHeadroom(map[string]any{
-		"codex_5h_used_percent": 1.0,
-		"codex_7d_used_percent": 100.0,
-	}) {
-		t.Fatal("expected exhausted 7d window to block cooldown recovery")
-	}
-
-	if codexUsageUpdatesShowQuotaHeadroom(map[string]any{}) {
-		t.Fatal("expected missing usage snapshot to block cooldown recovery")
-	}
+type codexRecoveryRepo struct {
+	stubOpenAIAccountRepo
+	cleared []domain.ModelRateLimitSnapshot
 }
 
-func TestClaimOpenAICodexCooldownRecoveryDeduplicatesInterval(t *testing.T) {
-	const accountID = int64(9_223_372_036_854_775_000)
-	openAICodexCooldownRecoveryNext.Delete(accountID)
-	t.Cleanup(func() { openAICodexCooldownRecoveryNext.Delete(accountID) })
-	base := time.Unix(1_800_000_000, 0)
-
-	if !claimOpenAICodexCooldownRecovery(accountID, base) {
-		t.Fatal("expected the first recovery claim to succeed")
-	}
-	if claimOpenAICodexCooldownRecovery(accountID, base.Add(openAICodexCooldownRecoveryMinInterval-time.Nanosecond)) {
-		t.Fatal("expected a duplicate recovery inside the interval to be suppressed")
-	}
-	if !claimOpenAICodexCooldownRecovery(accountID, base.Add(openAICodexCooldownRecoveryMinInterval)) {
-		t.Fatal("expected recovery to be claimable after the interval")
-	}
+func (r *codexRecoveryRepo) ClearModelRateLimitIfUnchanged(_ context.Context, _ int64, observed domain.ModelRateLimitSnapshot) (bool, error) {
+	r.cleared = append(r.cleared, observed)
+	return true, nil
 }
 
-func TestFilterOpenAIQuotaModelRateLimitsPreservesNonQuotaReasons(t *testing.T) {
-	cleaned, changed := filterOpenAIQuotaModelRateLimits(map[string]any{
-		"gpt-5.5": map[string]any{
-			"reason":              domain.OpenAIModelRateLimitReason,
-			"rate_limit_reset_at": "2026-07-13T20:21:48Z",
-		},
-		"gpt-5.3-codex-spark": map[string]any{
-			"reason":              domain.OpenAIModelRateLimitReason + ":no_reset_time",
-			"rate_limit_reset_at": "2026-07-15T12:54:11Z",
-		},
-		"gpt-5.6-luna": map[string]any{
-			"reason":              domain.UpstreamModelNotFoundReason,
-			"rate_limit_reset_at": "2026-07-10T22:40:35Z",
-		},
-		"openai:image_generation": map[string]any{
-			"reason":              domain.OpenAIImageRateLimitReason,
-			"rate_limit_reset_at": "2026-07-10T22:40:35Z",
-		},
-	})
-	if !changed {
-		t.Fatal("expected quota model cooldowns to be removed")
-	}
-	if _, ok := cleaned["gpt-5.5"]; ok {
-		t.Fatal("expected gpt-5.5 quota cooldown to be removed")
-	}
-	if _, ok := cleaned["gpt-5.3-codex-spark"]; ok {
-		t.Fatal("expected fallback quota cooldown to be removed")
-	}
-	if _, ok := cleaned["gpt-5.6-luna"]; !ok {
-		t.Fatal("expected upstream 404 cooldown to be preserved")
-	}
-	if _, ok := cleaned["openai:image_generation"]; !ok {
-		t.Fatal("expected image cooldown to be preserved")
+func TestCodexRecoveryRequiresSuccessfulSameModelAndObservedFallback(t *testing.T) {
+	const model = "gpt-5.4"
+	const fallback = domain.OpenAIModelRateLimitReason + ":no_reset_time"
+	now := time.Now().UTC()
+	for _, tc := range []struct {
+		name, reason, returnedModel, terminal string
+		conflict, want                        bool
+	}{
+		{"same model", fallback, model, "", false, true},
+		{"completed websocket", fallback, model, "response.completed", false, true},
+		{"failed websocket", fallback, model, "response.failed", false, false},
+		{"different model", fallback, "gpt-5.3", "", false, false},
+		{"no response model", fallback, "", "", false, false},
+		{"conflicting response models", fallback, model, "", true, false},
+		{"explicit 429", domain.OpenAIModelRateLimitReason, model, "", false, false},
+		{"other cause", domain.UpstreamModelNotFoundReason, model, "", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := map[string]any{
+				"reason":              tc.reason,
+				"rate_limited_at":     now.Add(-time.Second).Format(time.RFC3339Nano),
+				"rate_limit_reset_at": now.Add(time.Minute).Format(time.RFC3339Nano),
+			}
+			a := &domain.Account{ID: 7, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+				Extra: map[string]any{domain.ModelRateLimitsKey: map[string]any{model: entry, "other": entry}}}
+			repo := &codexRecoveryRepo{}
+			svc := &OpenAIGatewayService{accountRepo: repo}
+			result := &domain.OpenAIForwardResult{UpstreamModel: model, UpstreamResponseModel: tc.returnedModel,
+				UpstreamResponseModelConflict: tc.conflict, OpenAIWSMode: tc.terminal != "", UpstreamTerminalEvent: tc.terminal}
+			expected, ok := a.ModelRateLimitSnapshot(model)
+			require.True(t, ok)
+			svc.recoverCodexModelFallback(t.Context(), a.ID, expected, result)
+			if tc.want {
+				require.Equal(t, []domain.ModelRateLimitSnapshot{expected}, repo.cleared)
+			} else {
+				require.Empty(t, repo.cleared)
+			}
+			require.Len(t, a.Extra[domain.ModelRateLimitsKey], 2, "不能原地修改调度快照")
+			result.UpstreamModel, result.UpstreamResponseModel = "other", "other"
+			repo.cleared = nil
+			svc.recoverCodexModelFallback(t.Context(), a.ID, expected, result)
+			require.Empty(t, repo.cleared, "中途切换模型后不解除最初模型的限流")
+		})
 	}
 }

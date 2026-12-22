@@ -248,7 +248,7 @@ func TestAccountRepository_UpdateGrokOAuthCredentialsIfUnchanged_UsesExactAttemp
 	require.Contains(t, normalized, "credentials = $5::jsonb")
 	require.Contains(t, normalized, "proxy_id IS NOT DISTINCT FROM $6")
 	require.Contains(t, normalized, "INSERT INTO scheduler_outbox")
-	require.Len(t, exec.execArgs[0], 7)
+	require.Len(t, exec.execArgs[0], 8)
 	require.Equal(t, service.PlatformGrok, exec.execArgs[0][2])
 	require.Equal(t, &proxyID, exec.execArgs[0][5])
 }
@@ -277,9 +277,9 @@ func TestAccountRepository_UpdateOpenAIOAuthCredentialsIfUnchanged_UsesExactAtte
 	require.Contains(t, normalized, "a.credentials = $5::jsonb")
 	require.Contains(t, normalized, "a.proxy_id IS NOT DISTINCT FROM $6")
 	require.Contains(t, normalized, "($3 <> 'openai' OR a.parent_account_id IS NULL)")
-	require.Contains(t, normalized, "RETURNING a.id ) INSERT INTO scheduler_outbox")
-	require.Contains(t, normalized, "SELECT $7, updated.id, NULL, NULL FROM updated")
-	require.Len(t, exec.execArgs[0], 7)
+	require.Contains(t, normalized, "RETURNING a.id ), cleared AS")
+	require.Contains(t, normalized, "INSERT INTO scheduler_outbox (event_type, account_id) SELECT $7, id FROM updated UNION ALL SELECT $7, id FROM cleared")
+	require.Len(t, exec.execArgs[0], 8)
 	arg0, ok := exec.execArgs[0][0].(string)
 	require.True(t, ok)
 	require.JSONEq(t, `{"refresh_token":"rotated","_token_version":10}`, arg0)
@@ -306,7 +306,7 @@ func TestAccountRepository_UpdateOpenAIOAuthCredentialsIfUnchanged_NoMatchDoesNo
 	require.False(t, applied)
 	require.Len(t, exec.execQueries, 1)
 	require.Nil(t, exec.execArgs[0][5], "a nil proxy must match only a database NULL proxy")
-	require.Contains(t, normalizeSQLWhitespace(exec.execQueries[0]), "SELECT $7, updated.id, NULL, NULL FROM updated",
+	require.Contains(t, normalizeSQLWhitespace(exec.execQueries[0]), "parent_account_id = (SELECT id FROM updated WHERE",
 		"a CAS miss must not insert an independent invalidation event")
 }
 

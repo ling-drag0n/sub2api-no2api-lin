@@ -52,7 +52,7 @@ type openAIAutoResetQuota interface {
 }
 
 type openAIAutoResetRecovery interface {
-	RecoverAccountState(ctx context.Context, accountID int64, options scheduler.AccountRecoveryOptions) (*scheduler.SuccessfulTestRecoveryResult, error)
+	MaybeAutoEnableOpenAIAccountAfterQuotaQuery(ctx context.Context, accountID int64, usage *gatewayprotocol.OpenAIQuotaUsage) (*domain.Account, bool, error)
 }
 
 // OpenAIQuotaAutoResetService 通过小型去重队列承接实时信号，并用分钟扫描补偿
@@ -484,8 +484,8 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		if resetResult == nil {
 			return nil, infraerrors.InternalServer("OPENAI_AUTO_RESET_EMPTY_RESULT", "automatic reset returned an empty result")
 		}
-		// 幂等表只保存脱敏结果，避免上游返回的卡 ID 被持久化到响应体列。
-		return openAIAutoResetConsumeResult{Code: resetResult.Code, WindowsReset: resetResult.WindowsReset}, nil
+		// 幂等表会脱敏 code；只保存归一化状态和窗口数，不记录上游原文或卡 ID。
+		return openAIAutoResetConsumeResult{Status: domain.OpenAIQuotaResetStatus(resetResult.Code), WindowsReset: resetResult.WindowsReset}, nil
 	})
 	if err != nil {
 		// 另一个实例已持有同一周期的兑换时保持 resetting，等待下一轮读取同一
@@ -499,7 +499,7 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 	}
 
 	consumeResult := decodeOpenAIAutoResetConsumeResult(result.Data)
-	if strings.EqualFold(strings.TrimSpace(consumeResult.Code), "no_credit") {
+	if consumeResult.Status == domain.OpenAIAutoResetStatusNoCredit {
 		noCreditAt := time.Now().UTC().Format(time.RFC3339)
 		noCredit := &domain.OpenAIAutoResetCreditState{
 			Status:            domain.OpenAIAutoResetStatusNoCredit,
@@ -514,16 +514,17 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 		s.recordAudit(accountID, assessment, available, "no_credit", 0, noCredit.ErrorCode)
 		return s.persistState(ctx, accountID, noCredit)
 	}
+	if consumeResult.Status != domain.OpenAIAutoResetStatusSuccess {
+		const code = "OPENAI_QUOTA_RESET_UNCONFIRMED"
+		s.recordAudit(accountID, assessment, available, "failed", 0, code)
+		return s.failState(ctx, accountID, resetting, code, nil)
+	}
 	postCtx, cancelPost := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
 	post := s.postReset(postCtx, accountID)
 	cancelPost()
-	if !post.AccountStateRecovered || post.WarningCode != "" {
-		code := post.WarningCode
-		if code == "" {
-			code = "reset_credit_account_recovery_failed"
-		}
-		s.recordAudit(accountID, assessment, available, "recovery_failed", consumeResult.WindowsReset, code)
-		return s.failState(ctx, accountID, resetting, code, nil)
+	if post.WarningCode != "" {
+		s.recordAudit(accountID, assessment, available, "recovery_failed", consumeResult.WindowsReset, post.WarningCode)
+		return s.failState(ctx, accountID, resetting, post.WarningCode, nil)
 	}
 
 	successAt := time.Now().UTC().Format(time.RFC3339)
@@ -556,7 +557,7 @@ func (s *OpenAIQuotaAutoResetService) evaluateAccount(ctx context.Context, accou
 }
 
 type openAIAutoResetConsumeResult struct {
-	Code         string `json:"code"`
+	Status       string `json:"status"`
 	WindowsReset int    `json:"windows_reset"`
 }
 
@@ -625,31 +626,7 @@ func joinOpenAIAutoResetWindows(fiveHour, sevenDay bool) string {
 }
 
 func buildOpenAIAutoResetUsageUpdates(usage *openAIAutoResetUsage, now time.Time) map[string]any {
-	if usage == nil || usage.RateLimit == nil {
-		return nil
-	}
-	rateLimit := usage.RateLimit
-	snapshot := &gatewayprotocol.OpenAICodexUsageSnapshot{UpdatedAt: now.UTC().Format(time.RFC3339)}
-	applyWindow := func(window *gatewayprotocol.OpenAIRateLimitWindow, primary bool) {
-		if window == nil {
-			return
-		}
-		used := window.UsedPercent
-		resetAfter := int(window.ResetAfterSeconds)
-		windowMinutes := int(window.LimitWindowSeconds / 60)
-		if primary {
-			snapshot.PrimaryUsedPercent = &used
-			snapshot.PrimaryResetAfterSeconds = &resetAfter
-			snapshot.PrimaryWindowMinutes = &windowMinutes
-		} else {
-			snapshot.SecondaryUsedPercent = &used
-			snapshot.SecondaryResetAfterSeconds = &resetAfter
-			snapshot.SecondaryWindowMinutes = &windowMinutes
-		}
-	}
-	applyWindow(rateLimit.PrimaryWindow, true)
-	applyWindow(rateLimit.SecondaryWindow, false)
-	return gatewayprotocol.BuildCodexUsageExtraUpdates(snapshot, now)
+	return codexMainWindowUpdates(usage.publicUsage(), now)
 }
 
 func (s *OpenAIQuotaAutoResetService) persistFreshUsage(ctx context.Context, accountID int64, usage *openAIAutoResetUsage, now time.Time) error {

@@ -176,7 +176,7 @@ func (s *GatewayService) applyAnthropicPassthroughStreamTempUnsched(
 	stateCtx, cancel := anthropicPassthroughAccountStateContext(ctx, c)
 	defer cancel()
 
-	return s.rateLimitService.TryTempUnschedulable(stateCtx, account, statusCode, payload, model)
+	return s.rateLimitService.TryTempUnschedulable(stateCtx, account, statusCode, nil, payload, model)
 }
 
 func (s *GatewayService) recordAnthropicPassthroughStreamErrorOps(

@@ -251,7 +251,7 @@ func TestHandle429_OpenAISyncsObservedPlanType(t *testing.T) {
 		Type:        domain.AccountTypeOAuth,
 		Credentials: map[string]any{"plan_type": "plus"},
 	}
-	body := []byte(`{"error":{"type":"usage_limit_reached","message":"limit reached","plan_type":"free","resets_at":1777283883}}`)
+	body := []byte(`{"error":{"type":"usage_limit_reached","message":"limit reached","plan_type":"free","resets_in_seconds":3600}}`)
 
 	svc.Handle429(context.Background(), account, http.Header{}, body, "")
 
@@ -322,6 +322,92 @@ func TestHandle429_OpenAIRequestedModelUsesModelRateLimit(t *testing.T) {
 	require.True(t, repo.LastModelRateResetAt.After(time.Now()))
 }
 
+func TestOpenAI429MalformedResetKeepsModelScope(t *testing.T) {
+	repo := &testutil.RateLimitAccountRepoStub{}
+	svc := NewRateLimitService(repo, nil, nil, nil, nil)
+	account := &domain.Account{ID: 125, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth}
+	headers := http.Header{}
+	headers.Set("anthropic-ratelimit-unified-reset", "unknown")
+	svc.Handle429(t.Context(), account, headers, nil, "gpt-5.4")
+	require.Zero(t, repo.RateLimitedCalls)
+	require.Equal(t, "gpt-5.4", repo.LastModelRateScope)
+}
+
+func TestOpenAI429ProbeAndGatewayShareCooldownScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, model, body, wantKey, wantReason string
+	}{
+		{"mapped fallback", "alias", `{"error":{"message":"slow down"}}`, "gpt-5.4", domain.OpenAIModelRateLimitReason + ":no_reset_time"},
+		{"explicit reset", "alias", `{"error":{"type":"usage_limit_reached","resets_in_seconds":300}}`, "gpt-5.4", domain.OpenAIModelRateLimitReason},
+		{"no model", "", "busy", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &testutil.RateLimitAccountRepoStub{}
+			svc := NewRateLimitService(repo, nil, nil, nil, nil)
+			account := &domain.Account{ID: 125, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+				Credentials: map[string]any{"model_mapping": map[string]any{"alias": "gpt-5.4", "gpt-5.4": "must-not-remap"}}}
+			body := []byte(tc.body)
+			svc.Handle429(t.Context(), account, nil, body, tc.model)
+			probe := svc.probeCooldown(t.Context(), account, tc.model, gatewayprotocol.NewProbeUpstreamError(429, nil, body))
+			require.Equal(t, ProbeRateLimit, probe.Kind)
+			require.Equal(t, tc.wantKey, probe.Model)
+			require.Equal(t, tc.wantReason, probe.Reason)
+			require.Equal(t, repo.LastModelRateScope, probe.Model)
+			require.Equal(t, repo.LastModelRateReason, probe.Reason)
+			if tc.wantKey == "" {
+				require.WithinDuration(t, repo.LastRateLimitedResetAt, probe.Until, time.Second)
+			} else {
+				require.Zero(t, repo.RateLimitedCalls)
+				require.WithinDuration(t, repo.LastModelRateResetAt, probe.Until, time.Second)
+			}
+		})
+	}
+}
+
+func TestOpenAI429ProbeAndGatewayRespectRetryAfter(t *testing.T) {
+	repo := &testutil.RateLimitAccountRepoStub{}
+	svc := NewRateLimitService(repo, nil, nil, nil, nil)
+	account := &domain.Account{ID: 126, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth}
+	headers := http.Header{"Retry-After": {"120"}}
+	body := []byte(`{"error":{"type":"usage_limit_reached","resets_in_seconds":10}}`)
+	svc.Handle429(t.Context(), account, headers, body, "gpt-5.4")
+	probe := svc.probeCooldown(t.Context(), account, "gpt-5.4", gatewayprotocol.NewProbeUpstreamError(429, headers, body))
+	require.WithinDuration(t, time.Now().Add(120*time.Second), repo.LastModelRateResetAt, time.Second)
+	require.WithinDuration(t, repo.LastModelRateResetAt, probe.Until, time.Second)
+	require.Equal(t, domain.OpenAIModelRateLimitReason, probe.Reason)
+	require.Equal(t, repo.LastModelRateScope, probe.Model)
+}
+
+func TestOpenAI429TempRuleKeepsScopeAndLaterDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name, retryAfter string
+		want             time.Duration
+	}{
+		{"upstream longer", "7200", 2 * time.Hour},
+		{"rule longer", "10", time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &testutil.RateLimitAccountRepoStub{}
+			svc := NewRateLimitService(repo, nil, nil, nil, nil)
+			account := testutil.OpenAIModelNotFoundTempAccount()
+			account.Credentials["temp_unschedulable_rules"] = []any{
+				map[string]any{"error_code": float64(429), "keywords": []any{"quota"}, "duration_minutes": float64(1), "scope": "model"},
+			}
+			headers := http.Header{"Retry-After": {tc.retryAfter}}
+			body := []byte(`{"error":{"message":"quota exhausted"}}`)
+			want := time.Now().Add(tc.want)
+			probe := svc.probeCooldown(t.Context(), account, "gpt-5.4", gatewayprotocol.NewProbeUpstreamError(429, headers, body))
+			require.Equal(t, ProbeTemporary, probe.Kind)
+			require.Equal(t, "gpt-5.4", probe.Model)
+			require.WithinDuration(t, want, probe.Until, time.Second)
+			require.True(t, svc.HandleUpstreamError(t.Context(), account, 429, headers, body, "gpt-5.4"))
+			require.Equal(t, probe.Model, repo.LastModelRateScope)
+			require.WithinDuration(t, want, repo.LastModelRateResetAt, time.Second)
+			require.Zero(t, repo.TempCalls)
+		})
+	}
+}
+
 func TestRateLimitService_CodexPrewarmContinuationDefensivelySkips429Writers(t *testing.T) {
 	repo := &testutil.RateLimitAccountRepoStub{}
 	svc := NewRateLimitService(repo, nil, nil, nil, nil)
@@ -337,7 +423,7 @@ func TestRateLimitService_CodexPrewarmContinuationDefensivelySkips429Writers(t *
 
 	svc.Handle429(context.Background(), account, http.Header{}, body, "gpt-image-2-codex")
 	require.False(t, svc.HandleOpenAIImageRateLimit(context.Background(), account, http.StatusTooManyRequests, http.Header{}, body))
-	require.False(t, svc.HandleTempUnschedulable(context.Background(), account, http.StatusTooManyRequests, body, "gpt-image-2-codex"))
+	require.False(t, svc.HandleTempUnschedulable(context.Background(), account, http.StatusTooManyRequests, nil, body, "gpt-image-2-codex"))
 	require.False(t, svc.HandleUpstreamError(context.Background(), account, http.StatusTooManyRequests, http.Header{}, body, "gpt-image-2-codex"))
 
 	require.Zero(t, repo.RateLimitedCalls)

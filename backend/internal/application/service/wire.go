@@ -150,6 +150,7 @@ func ProvideAccountTestService(
 	openAIGatewayService *OpenAIGatewayService,
 	settingService *SettingService,
 	customModelCapabilities CustomModelCapabilityResolver,
+	probeHealth *appscheduler.QualityProbeHealth,
 ) *AccountTestService {
 	service := appaccounts.NewAccountTestService(
 		accountRepo,
@@ -161,7 +162,7 @@ func ProvideAccountTestService(
 		cfg,
 		tlsFPProfileService,
 	)
-	service.ConfigureGatewayRuntime(openAIGatewayService, settingService, customModelCapabilities)
+	service.ConfigureGatewayRuntime(openAIGatewayService, settingService, customModelCapabilities, probeHealth)
 	return service
 }
 
@@ -411,6 +412,7 @@ var ProviderSet = wire.NewSet(
 
 	ProvideAccountUsageService,
 	ProvideAccountTestService,
+	appscheduler.NewQualityProbeHealth,
 	ProvideOAuthModelSyncService,
 	appollama.ProviderSet,
 	ProvideSettingService,

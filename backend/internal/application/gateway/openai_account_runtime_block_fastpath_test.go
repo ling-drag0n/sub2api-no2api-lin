@@ -104,13 +104,30 @@ func TestOpenAI429FastPath_MalformedOpenCodeDurationUsesFallbackCooldown(t *test
 	require.True(t, svc.IsOpenAIAccountRuntimeBlocked(account))
 }
 
+func newOpenAI429CircuitGateway(t *testing.T, liveAfter time.Duration) (*OpenAIGatewayService, *openAIFailureAutoDisableRepo, *testutil.OpenAIFailureCounterStub) {
+	t.Helper()
+	repo := &openAIFailureAutoDisableRepo{}
+	counter := &testutil.OpenAIFailureCounterStub{}
+	limits := appscheduler.NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+	limits.SetSettingService(openAIFailurePolicySettingServiceWithQuotaCheck(t, true, 1, liveAfter > 0))
+	limits.SetOpenAIFailureCounterCache(counter)
+	if liveAfter > 0 {
+		reset := time.Now().Add(liveAfter)
+		limits.SetOpenAIQuotaLimitChecker(&openAIQuotaLimitCheckerStub{limited: true, resetAt: &reset})
+	}
+	svc := &OpenAIGatewayService{rateLimitService: limits}
+	limits.SetAccountRuntimeBlocker(svc)
+	return svc, repo, counter
+}
+
 func TestOpenAI429FastPath_CodexPrewarmContinuationKeepsAccountEligible(t *testing.T) {
-	svc := &OpenAIGatewayService{}
+	svc, _, counter := newOpenAI429CircuitGateway(t, 0)
 	account := &domain.Account{
-		ID:       420,
-		Platform: domain.PlatformOpenAI,
-		Type:     domain.AccountTypeOAuth,
-		Extra:    map[string]any{domain.CodexPrewarmContinuationExtraKey: true},
+		ID:          420,
+		Platform:    domain.PlatformOpenAI,
+		Type:        domain.AccountTypeOAuth,
+		Schedulable: true,
+		Extra:       map[string]any{domain.CodexPrewarmContinuationExtraKey: true},
 	}
 
 	shouldDisable := svc.handleOpenAIAccountUpstreamError(
@@ -118,6 +135,7 @@ func TestOpenAI429FastPath_CodexPrewarmContinuationKeepsAccountEligible(t *testi
 	)
 
 	require.False(t, shouldDisable)
+	require.Zero(t, counter.Count)
 	require.False(t, svc.IsOpenAIAccountRuntimeBlocked(account))
 	require.Zero(t, svc.openaiOAuth429WindowCount.Load(), "opted 429s must not arm the global storm breaker")
 }
@@ -138,7 +156,7 @@ func TestOpenAIRuntimeBlock_CodexPrewarmContinuationClearsOnly429Reason(t *testi
 // TestOpenAI429FastPath_SkipsSparkShadow 外审第8轮 P1:spark 影子被选中后若 /responses 返回 429,
 // 不得按 global x-codex-* 信号写内存运行时熔断(否则 spark 被冷却到 global reset、单影子场景无可用账号)。
 func TestOpenAI429FastPath_SkipsSparkShadow(t *testing.T) {
-	svc := &OpenAIGatewayService{}
+	svc, _, counter := newOpenAI429CircuitGateway(t, 0)
 	parentID := int64(800)
 	shadow := &domain.Account{
 		ID:              801,
@@ -146,6 +164,7 @@ func TestOpenAI429FastPath_SkipsSparkShadow(t *testing.T) {
 		Type:            domain.AccountTypeOAuth,
 		ParentAccountID: &parentID,
 		QuotaDimension:  domain.QuotaDimensionSpark,
+		Schedulable:     true,
 	}
 	normal := &domain.Account{ID: 802, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth}
 
@@ -154,7 +173,8 @@ func TestOpenAI429FastPath_SkipsSparkShadow(t *testing.T) {
 	headers.Set("x-codex-primary-reset-after-seconds", "18000")
 	headers.Set("x-codex-primary-window-minutes", "300")
 
-	svc.markOpenAIOAuth429RateLimited(context.Background(), shadow, headers, nil)
+	require.False(t, svc.handleOpenAIAccountUpstreamError(t.Context(), shadow, http.StatusTooManyRequests, headers, nil))
+	require.Zero(t, counter.Count)
 	svc.markOpenAIOAuth429RateLimited(context.Background(), normal, headers, nil)
 
 	require.False(t, svc.IsOpenAIAccountRuntimeBlocked(shadow), "spark shadow must not be runtime-blocked by /responses global 429")
@@ -186,6 +206,66 @@ func TestOpenAI429FastPath_ModelScopedCooldownDoesNotBlockWholeOAuthAccount(t *t
 	require.Zero(t, repo.RateLimitedCalls, "model-scoped 429 must not write global account cooldown")
 	require.Equal(t, 1, repo.ModelRateLimitCalls)
 	require.Equal(t, "gpt-5.3-codex-spark", repo.LastModelRateScope)
+}
+
+func TestOpenAI429FastPath_RetryAfterDoesNotInventModelScope(t *testing.T) {
+	repo := &testutil.RateLimitAccountRepoStub{}
+	svc := &OpenAIGatewayService{rateLimitService: appscheduler.NewRateLimitService(repo, nil, nil, nil, nil)}
+	account := &domain.Account{ID: 49, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth}
+	headers := http.Header{"Retry-After": {"120"}}
+	svc.handleOpenAIAccountUpstreamError(t.Context(), account, http.StatusTooManyRequests, headers, nil, "gpt-5.4")
+
+	require.Equal(t, 1, repo.RateLimitedCalls)
+	require.Zero(t, repo.ModelRateLimitCalls)
+	until, ok := svc.openaiAccountRuntimeBlockUntil.Load(account.ID)
+	require.True(t, ok)
+	require.WithinDuration(t, time.Now().Add(120*time.Second), until.(time.Time), time.Second)
+	require.WithinDuration(t, repo.LastRateLimitedResetAt, until.(time.Time), time.Second)
+}
+
+func TestOpenAI429FastPath_CircuitPreservesCooldownAndScope(t *testing.T) {
+	const quotaBody = `{"error":{"type":"usage_limit_reached","resets_in_seconds":300}}`
+	for _, tc := range []struct {
+		name, model, body          string
+		live, cooldown, autoEnable time.Duration
+	}{
+		{name: "retry delay alone preserves cooldown without authorizing automatic recovery", model: "gpt-5.4", cooldown: 2 * time.Minute},
+		{name: "retry delay outlasts live quota", model: "gpt-5.4", live: 10 * time.Second, cooldown: 2 * time.Minute, autoEnable: 2 * time.Minute},
+		{name: "upstream quota outlasts live quota", body: quotaBody, live: 10 * time.Second, cooldown: 5 * time.Minute, autoEnable: 5 * time.Minute},
+		{name: "live quota outlasts upstream quota", body: quotaBody, live: 10 * time.Minute, cooldown: 5 * time.Minute, autoEnable: 10 * time.Minute},
+		{name: "model quota never trips account circuit", model: "gpt-5.4", body: quotaBody},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			svc, repo, counter := newOpenAI429CircuitGateway(t, tc.live)
+			account := &domain.Account{ID: 50, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: true}
+			disabled := svc.handleOpenAIAccountUpstreamError(t.Context(), account, http.StatusTooManyRequests, http.Header{"Retry-After": {"120"}}, []byte(tc.body), tc.model)
+
+			if tc.cooldown == 0 {
+				require.False(t, disabled)
+				require.Zero(t, counter.Count)
+				require.Empty(t, repo.schedulableCalls)
+				require.Zero(t, repo.RateLimitedCalls)
+				require.Equal(t, 1, repo.ModelRateLimitCalls)
+				require.Equal(t, tc.model, repo.LastModelRateScope)
+				require.False(t, svc.IsOpenAIAccountRuntimeBlocked(account))
+				return
+			}
+			require.True(t, disabled)
+			require.Equal(t, int64(1), counter.Count)
+			require.Equal(t, []bool{false}, repo.schedulableCalls)
+			require.Equal(t, 1, repo.RateLimitedCalls)
+			require.Zero(t, repo.ModelRateLimitCalls)
+			require.WithinDuration(t, now.Add(tc.cooldown), repo.LastRateLimitedResetAt, time.Second)
+			if tc.autoEnable == 0 {
+				require.NotContains(t, account.Extra, gatewayprotocol.AccountAutoEnableAtExtraKey)
+				return
+			}
+			recoverAt := time.Unix(account.Extra[gatewayprotocol.AccountAutoEnableAtExtraKey].(int64), 0)
+			require.False(t, recoverAt.Before(repo.LastRateLimitedResetAt))
+			require.WithinDuration(t, now.Add(tc.autoEnable), recoverAt, 2*time.Second)
+		})
+	}
 }
 
 func TestOpenAIRuntimeBlock_AppliesToOpenAIAPIKeyWhenRateLimitServiceStopsScheduling(t *testing.T) {
@@ -446,7 +526,7 @@ func TestOpenAIOAuth429_MatchingModelTempRuleAvoidsAccountRuntimeBlock(t *testin
 		context.Background(),
 		account,
 		http.StatusTooManyRequests,
-		http.Header{},
+		http.Header{"Retry-After": {"7200"}},
 		[]byte(`{"error":{"message":"model quota exhausted"}}`),
 		"gpt-5.4",
 	)
@@ -455,6 +535,7 @@ func TestOpenAIOAuth429_MatchingModelTempRuleAvoidsAccountRuntimeBlock(t *testin
 	require.False(t, svc.IsOpenAIAccountRuntimeBlocked(account))
 	require.Len(t, repo.ModelRateLimitCalls, 1)
 	require.Equal(t, "gpt-5.4", repo.ModelRateLimitCalls[0].Scope)
+	require.WithinDuration(t, time.Now().Add(2*time.Hour), repo.ModelRateLimitCalls[0].ResetAt, time.Second)
 }
 
 func TestOpenAIOAuth429_NonmatchingModelTempRuleKeepsAccountRuntimeBlock(t *testing.T) {

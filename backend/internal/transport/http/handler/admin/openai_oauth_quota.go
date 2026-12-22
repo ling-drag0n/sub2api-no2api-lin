@@ -11,8 +11,8 @@ import (
 	"time"
 
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
-	appscheduler "github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	infraerrors "github.com/DR-lin-eng/sub2api-no2api/internal/shared/errors"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/response"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/transport/http/handler/dto"
 	"github.com/gin-gonic/gin"
@@ -31,10 +31,6 @@ type openAIQuotaServerUsageQuerier interface {
 
 type openAIQuotaRateLimitSnapshotCacher interface {
 	CacheRateLimitSnapshot(ctx context.Context, accountID int64, usage *gatewayprotocol.OpenAIQuotaUsage) error
-}
-
-type openAIAccountStateRecoverer interface {
-	RecoverAccountState(ctx context.Context, accountID int64, options appscheduler.AccountRecoveryOptions) (*appscheduler.SuccessfulTestRecoveryResult, error)
 }
 
 type openAIQuotaAccountAutoEnabler interface {
@@ -143,7 +139,7 @@ func (h *OpenAIOAuthHandler) refreshOpenAIQuota(ctx context.Context, accountID i
 			result.RateLimitSnapshotPersisted = true
 		}
 	}
-	if enabler, ok := h.rateLimitService.(openAIQuotaAccountAutoEnabler); ok {
+	if enabler := h.rateLimitService; enabler != nil {
 		account, enabled, err := enabler.MaybeAutoEnableOpenAIAccountAfterQuotaQuery(ctx, accountID, usage)
 		if err != nil {
 			return nil, err
@@ -173,7 +169,7 @@ func (h *OpenAIOAuthHandler) QueryQuota(c *gin.Context) {
 		writeOpenAIAuthenticatedError(c, err)
 		return
 	}
-	if enabler, ok := h.rateLimitService.(openAIQuotaAccountAutoEnabler); ok {
+	if enabler := h.rateLimitService; enabler != nil {
 		if _, _, enableErr := enabler.MaybeAutoEnableOpenAIAccountAfterQuotaQuery(c.Request.Context(), accountID, usage); enableErr != nil {
 			slog.Warn("openai_quota_query_auto_enable_failed", "account_id", accountID, "error", enableErr)
 		}
@@ -305,9 +301,8 @@ func (h *OpenAIOAuthHandler) RefreshQuotaBatch(c *gin.Context) {
 	response.Success(c, result)
 }
 
-// resetOpenAIQuota consumes one non-refundable reset credit and repairs local
-// account state. The helper is shared by the single-account and bounded batch
-// endpoints so both paths have identical recovery/cache semantics.
+// resetOpenAIQuota is shared by the single-account and bounded batch endpoints.
+// 用卡成功不代表账号已恢复；只有回读的额度才参与 OAuth 熔断恢复判断。
 func (h *OpenAIOAuthHandler) resetOpenAIQuota(ctx context.Context, accountID int64) (*openAIQuotaResetResponse, error) {
 	if h == nil || h.quotaService == nil {
 		return nil, errors.New("openai quota service is not enabled")
@@ -319,23 +314,16 @@ func (h *OpenAIOAuthHandler) resetOpenAIQuota(ctx context.Context, accountID int
 	if result == nil {
 		return nil, errors.New("openai quota reset returned an empty result")
 	}
+	switch domain.OpenAIQuotaResetStatus(result.Code) {
+	case domain.OpenAIAutoResetStatusNoCredit:
+		return nil, infraerrors.Conflict("OPENAI_QUOTA_NO_RESET_CREDIT", "no reset credit is available")
+	case domain.OpenAIAutoResetStatusFailed:
+		return nil, infraerrors.Conflict("OPENAI_QUOTA_RESET_UNCONFIRMED", "quota reset was not confirmed")
+	}
 
 	resetResponse := &openAIQuotaResetResponse{OpenAIQuotaResetResult: *result}
 	postCtx, cancelPost := openAIQuotaResetPostProcessContext(ctx)
 	defer cancelPost()
-
-	if h.rateLimitService == nil {
-		resetResponse.WarningCode = openAIQuotaResetWarningAccountRecoveryFailed
-		return resetResponse, nil
-	}
-	if _, err := h.rateLimitService.RecoverAccountState(postCtx, accountID, appscheduler.AccountRecoveryOptions{
-		InvalidateToken: true,
-	}); err != nil {
-		slog.Warn("openai_quota_reset_account_recovery_failed", "account_id", accountID, "error", err)
-		resetResponse.WarningCode = openAIQuotaResetWarningAccountRecoveryFailed
-		return resetResponse, nil
-	}
-	resetResponse.AccountStateRecovered = true
 
 	// Reset post-processing only needs fresh quota/reset-credit state; avoid an
 	// additional profile counter request on this latency-sensitive path.
@@ -361,6 +349,16 @@ func (h *OpenAIOAuthHandler) resetOpenAIQuota(ctx context.Context, accountID int
 			resetResponse.Quota = usage
 			resetResponse.CacheRefreshed = true
 		}
+		if h.rateLimitService == nil {
+			resetResponse.WarningCode = openAIQuotaResetWarningAccountRecoveryFailed
+		} else {
+			_, enabled, enableErr := h.rateLimitService.MaybeAutoEnableOpenAIAccountAfterQuotaQuery(postCtx, accountID, usage)
+			resetResponse.AccountStateRecovered = enabled
+			if enableErr != nil {
+				slog.Warn("openai_quota_reset_account_recovery_failed", "account_id", accountID, "error", enableErr)
+				resetResponse.WarningCode = openAIQuotaResetWarningAccountRecoveryFailed
+			}
+		}
 	}
 
 	if h.adminService == nil {
@@ -381,7 +379,7 @@ func (h *OpenAIOAuthHandler) resetOpenAIQuota(ctx context.Context, accountID int
 	return resetResponse, nil
 }
 
-// ResetQuota consumes a non-refundable reset credit and repairs local account state.
+// ResetQuota consumes a non-refundable reset credit and refreshes quota state.
 // POST /api/v1/admin/openai/accounts/:id/reset-quota
 func (h *OpenAIOAuthHandler) ResetQuota(c *gin.Context) {
 	accountID, ok := openAIQuotaAccountID(c)

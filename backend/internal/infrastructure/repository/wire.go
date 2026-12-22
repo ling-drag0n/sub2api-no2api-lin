@@ -7,8 +7,10 @@ import (
 
 	entsql "entgo.io/ent/dialect/sql"
 	"github.com/DR-lin-eng/sub2api-no2api/ent"
+	appaccounts "github.com/DR-lin-eng/sub2api-no2api/internal/application/accounts"
 	appbilling "github.com/DR-lin-eng/sub2api-no2api/internal/application/billing"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/antigravity"
@@ -82,6 +84,9 @@ var ProviderSet = wire.NewSet(
 	NewAdminAccountRepository,
 	NewAccountEmailRepository,
 	NewAccountQualityProbeRepository,
+	NewQualityProbeQueue,
+	wire.Bind(new(appaccounts.AccountQualityProbeRepository), new(*accountRepository)),
+	wire.Bind(new(scheduler.QualityProbeHealthRepository), new(*accountRepository)),
 	NewEgressStore,
 	NewHETunnelControlStore,
 	NewScheduledTestPlanRepository,   // 定时测试计划仓储

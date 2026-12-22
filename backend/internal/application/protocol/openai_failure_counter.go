@@ -91,35 +91,32 @@ func LatestOpenAIQuotaResetAt(now time.Time, candidates ...*time.Time) *time.Tim
 }
 
 func OpenAIFailureCircuitResetAt(account *domain.Account, statusCode int, headers http.Header, responseBody []byte, now time.Time) *time.Time {
-	candidates := make([]*time.Time, 0, 6)
+	candidates := []*time.Time{parseOpenAIRateLimitResetAt(responseBody)}
 	if statusCode == http.StatusTooManyRequests {
-		if resetAt := CalculateOpenAI429ResetTime(headers); resetAt != nil {
-			candidates = append(candidates, resetAt)
-		}
+		candidates = append(candidates, CalculateOpenAI429ResetTime(headers))
 	}
-	if resetUnix := ParseOpenAIRateLimitResetTime(responseBody); resetUnix != nil {
-		candidates = append(candidates, OpenAIQuotaUnixTime(*resetUnix))
-	}
-	if account == nil {
-		return LatestOpenAIQuotaResetAt(now, candidates...)
-	}
-	if account.RateLimitResetAt != nil {
+	if account != nil {
 		candidates = append(candidates, account.RateLimitResetAt)
+		for _, window := range []string{"5h", "7d", "primary", "secondary"} {
+			used, ok := ResolveAccountExtraNumber(account.Extra, "codex_"+window+"_used_percent")
+			if !ok || !IsOpenAIQuotaPercentExhausted(used) {
+				continue
+			}
+			value, ok := account.Extra["codex_"+window+"_reset_at"]
+			if !ok {
+				continue
+			}
+			if resetAt, err := ParseTime(strings.TrimSpace(valueString(value))); err == nil {
+				candidates = append(candidates, &resetAt)
+			}
+		}
 	}
-	for _, window := range []string{"5h", "7d", "primary", "secondary"} {
-		used, ok := ResolveAccountExtraNumber(account.Extra, "codex_"+window+"_used_percent")
-		if !ok || !IsOpenAIQuotaPercentExhausted(used) {
-			continue
-		}
-		value, ok := account.Extra["codex_"+window+"_reset_at"]
-		if !ok {
-			continue
-		}
-		if resetAt, err := ParseTime(strings.TrimSpace(valueString(value))); err == nil {
-			candidates = append(candidates, &resetAt)
-		}
+	reset := LatestOpenAIQuotaResetAt(now, candidates...)
+	// Retry-After 可以延后已确认的恢复时间，但本身不是熔断自动恢复的依据。
+	if reset != nil && statusCode == http.StatusTooManyRequests {
+		return openAIResetWithRetryAfter(reset, headers, responseBody)
 	}
-	return LatestOpenAIQuotaResetAt(now, candidates...)
+	return reset
 }
 
 func valueString(value any) string {

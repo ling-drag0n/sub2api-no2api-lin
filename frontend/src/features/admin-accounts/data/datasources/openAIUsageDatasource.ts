@@ -27,6 +27,7 @@ export interface OpenAIUsageDetails {
 export interface OpenAIUsagePushEvent {
   type: 'quota' | 'fallback'
   transport: 'websocket' | 'polling'
+  reason?: 'upstream_unavailable'
   quota?: OpenAIQuotaUsage
 }
 

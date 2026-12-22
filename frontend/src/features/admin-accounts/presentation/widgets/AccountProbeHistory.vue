@@ -11,20 +11,20 @@ const strip = ref<HTMLElement>()
 const selected = ref<number>()
 const panelStyle = ref({})
 
-// 旧历史的综合结果和阶段状态还包含绘图、推理量等判断，不能推断答题正误。
+// 先筛选明确答案再截取历史，避免冷却、待确认和纯绘图轮次挤掉答题点。
 const samples = computed(() => {
   if (!Array.isArray(props.history)) return []
-  return props.history.slice(-24).flatMap((entry: unknown) => {
+  return props.history.flatMap((entry: unknown) => {
     if (!entry || typeof entry !== 'object') return []
     const item = entry as Record<string, unknown>
     const outcome = item.answer_outcome
-    if (outcome !== 'passed' && outcome !== 'wrong' && outcome !== 'error' && outcome !== 'uncertain') return []
+    if (outcome !== 'passed' && outcome !== 'wrong') return []
     const text = (key: string) => typeof item[key] === 'string' ? item[key] : ''
     return [{
       outcome, preset: text('question_preset'), question: text('question'), at: text('checked_at'),
       expected: text('expected_answer'), actual: text('actual_answer'),
     }]
-  })
+  }).slice(-24)
 })
 const latest = computed(() => samples.value.length - 1)
 const newest = computed(() => samples.value[latest.value])
@@ -37,13 +37,9 @@ function questionName(preset: string, short = false) {
     default: return t('common.unknown')
   }
 }
+
 function verdict(outcome: string) {
-  switch (outcome) {
-    case 'passed': return t('admin.accounts.answerProbe.passed')
-    case 'wrong': return t('admin.accounts.answerProbe.wrong')
-    case 'error': return t('admin.accounts.answerProbe.error')
-    default: return t('admin.accounts.answerProbe.uncertain')
-  }
+  return outcome === 'passed' ? t('admin.accounts.answerProbe.passed') : t('admin.accounts.answerProbe.wrong')
 }
 
 function move(delta: number) {
@@ -86,10 +82,9 @@ watch(() => !!current.value, (open, _, onCleanup) => {
       :title="questionName(newest.preset)"
     >{{ questionName(newest.preset, true) }}</span>
     <template v-if="summary">
-      <span
-        :class="newest.outcome === 'passed' ? 'text-emerald-700 dark:text-emerald-400'
-          : newest.outcome === 'wrong' ? 'text-red-600 dark:text-red-400' : 'text-gray-500 dark:text-gray-400'"
-      >{{ verdict(newest.outcome) }}</span>
+      <span :class="newest.outcome === 'passed' ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'">
+        {{ verdict(newest.outcome) }}
+      </span>
       <time class="whitespace-nowrap tabular-nums text-gray-500 dark:text-gray-400" :datetime="newest.at" :title="formatDateTime(newest.at)">
         {{ formatDateTime(newest.at, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }) || '—' }}
       </time>
@@ -129,7 +124,7 @@ watch(() => !!current.value, (open, _, onCleanup) => {
         <span
           class="aspect-square w-3/4 max-w-1.5 rounded-full"
           :class="[
-            sample.outcome === 'passed' ? 'bg-emerald-500' : sample.outcome === 'wrong' ? 'bg-red-500' : 'bg-gray-400 dark:bg-gray-500',
+            sample.outcome === 'passed' ? 'bg-emerald-500' : 'bg-red-500',
             selected === index && 'ring-1 ring-gray-700 dark:ring-white',
           ]"
         />

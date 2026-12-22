@@ -1,5 +1,6 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { openAIUsageIdentity } from '@/core/utils/accountUsageRefresh'
 import type { Account } from '@/types'
 import { bulkUpdate } from '../../data/datasources/adminAccountActions'
 import { autoResetCreditError, readAutoResetCredit } from '../accountAutoResetCredit'
@@ -30,7 +31,7 @@ export function useAutoResetCreditSwitch(account: () => Account, updated: (next:
   const autoError = ref('')
   let generation = 0
   onBeforeUnmount(() => { generation++ })
-  watch([() => account().id, eligible], () => {
+  watch(() => openAIUsageIdentity(account()), () => {
     generation++
     savingAuto.value = false
     showAutoConfirm.value = false

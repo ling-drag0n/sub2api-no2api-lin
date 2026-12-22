@@ -42,8 +42,6 @@ export default {
         customShort: '自定义',
         passed: '答对',
         wrong: '答错',
-        error: '请求异常',
-        uncertain: '待确认',
         expected: '预期答案',
         actual: '实际回答',
       },
@@ -132,7 +130,7 @@ export default {
         error4xx: '4xx',
         error5xx: '5xx'
       },
-      usageWindowsHint: '圆点只表示最近 24 轮的文字答题结果，最新在右：绿为答对，红为答错，灰为异常或待确认。5h / 7d 显示上游账号的已用比例和重置倒计时，与模型映射、本地统计无关。开启自动用卡后，查询到额度达标时后台可能用卡。用卡不改变探针判定。',
+      usageWindowsHint: '圆点只显示最近 24 次判定明确的文字答题，最新在右：绿为答对，红为答错。5h / 7d 显示上游账号的已用比例和重置倒计时，与模型映射、本地统计无关。开启自动用卡后，查询到额度达标时后台可能用卡。用卡不改变探针判定。',
       ollamaCloud: {
         mode: '额度模式', legacy: '传统 5 小时 / 7 日窗口', credits: '月度美元额度', protocol: '出站协议', adaptive: '按入站协议',
         title: 'Ollama Cloud 用量',

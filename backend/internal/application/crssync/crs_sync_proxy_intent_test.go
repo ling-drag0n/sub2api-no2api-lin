@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	appaccounts "github.com/DR-lin-eng/sub2api-no2api/internal/application/accounts"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
@@ -74,7 +75,7 @@ func cloneCRSProxyID(id *int64) *int64 {
 	return &value
 }
 
-func runCRSProxyIntentSync(t *testing.T, repo ports.AccountRepository, collection string, credentials map[string]any) *SyncFromCRSResult {
+func runCRSAccountSync(t *testing.T, repo ports.AccountRepository, collection string, credentials map[string]any, queue appaccounts.QualityProbeQueue) *SyncFromCRSResult {
 	t.Helper()
 	account := map[string]any{
 		"kind":        "fixture",
@@ -102,7 +103,7 @@ func runCRSProxyIntentSync(t *testing.T, repo ports.AccountRepository, collectio
 	cfg := &config.Config{}
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	cfg.Security.URLAllowlist.AllowPrivateHosts = true
-	service := NewCRSSyncService(repo, nil, nil, nil, nil, cfg)
+	service := ProvideCRSSyncService(repo, nil, nil, nil, nil, cfg, nil, queue)
 	result, err := service.SyncFromCRS(context.Background(), SyncFromCRSInput{
 		BaseURL:  server.URL,
 		Username: "admin",
@@ -146,7 +147,7 @@ func TestCRSSyncPreservesConcurrentProxyAcrossAllUpdateBranches(t *testing.T) {
 				liveProxyID:               &liveProxyID,
 			}
 
-			result := runCRSProxyIntentSync(t, repo, tt.collection, tt.credentials)
+			result := runCRSAccountSync(t, repo, tt.collection, tt.credentials, nil)
 
 			require.Len(t, result.Items, 1)
 			require.Equal(t, "updated", result.Items[0].Action)

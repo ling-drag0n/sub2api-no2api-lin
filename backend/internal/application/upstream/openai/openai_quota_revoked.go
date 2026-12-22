@@ -5,13 +5,11 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
-	"strings"
 
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain/adminaccess"
 	infraerrors "github.com/DR-lin-eng/sub2api-no2api/internal/shared/errors"
-	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/upstreamerror"
 )
 
 // RefreshUsage is the explicit administrator refresh, with the same usage
@@ -22,23 +20,10 @@ func (s *OpenAIQuotaService) RefreshUsage(ctx context.Context, accountID int64) 
 
 func (s *OpenAIQuotaService) quotaQueryError(ctx context.Context, refresh bool, owner *domain.Account, token string, status int, headers http.Header, body []byte) error {
 	err := gatewayprotocol.OpenAIAuthenticatedError(gatewayprotocol.MapUpstreamStatus(status), "OPENAI_QUOTA_UPSTREAM_ERROR", "quota query failed", status, headers, body)
-	if refresh && status == http.StatusUnauthorized && !owner.IsOpenAIAgentIdentity() && quotaTokenRevoked(body) {
+	if refresh && status == http.StatusUnauthorized && !owner.IsOpenAIAgentIdentity() && gatewayprotocol.IsOpenAITokenRevoked(body) {
 		return s.quotaTokenRevokedError(ctx, owner, token, err)
 	}
 	return err
-}
-
-// A generic 401 can mean the access token only needs refreshing. Classify the
-// full response before truncating it for display, and never persist the body.
-func quotaTokenRevoked(body []byte) bool {
-	switch gatewayprotocol.ExtractUpstreamErrorCode(body) {
-	case "token_revoked", "token_invalidated":
-		return true
-	case "":
-		return strings.HasPrefix(strings.ToLower(strings.TrimSpace(upstreamerror.InternalExtractUpstreamErrorMessage(body))), "encountered invalidated oauth token")
-	default:
-		return false
-	}
 }
 
 type openAIQuotaAuthErrorRepository interface {

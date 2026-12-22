@@ -1,41 +1,15 @@
 package accounts
 
 import (
-	"context"
 	"encoding/json"
 	"regexp"
 	"strings"
-	"sync"
 	"unicode/utf8"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/qualityrender"
 	"github.com/gin-gonic/gin"
 )
-
-type qualityProbeOutputSignal struct {
-	once sync.Once
-	done chan struct{}
-}
-
-type qualityProbeOutputSignalContextKey struct{}
-
-func withQualityProbeOutputSignal(ctx context.Context) (context.Context, *qualityProbeOutputSignal) {
-	signal := &qualityProbeOutputSignal{done: make(chan struct{})}
-	return context.WithValue(ctx, qualityProbeOutputSignalContextKey{}, signal), signal
-}
-
-func markQualityProbeOutput(ctx context.Context) {
-	if signal, ok := ctx.Value(qualityProbeOutputSignalContextKey{}).(*qualityProbeOutputSignal); ok && signal != nil {
-		signal.once.Do(func() { close(signal.done) })
-	}
-}
-
-func markQualityProbeOutputForContext(c *gin.Context) {
-	if c != nil && c.Request != nil {
-		markQualityProbeOutput(c.Request.Context())
-	}
-}
 
 func qualityStageDetail(probe *domain.ScheduledTestResult) domain.AccountQualityStageDetail {
 	answer, truncated := boundedQualityText(probe.ResponseText, 16384)

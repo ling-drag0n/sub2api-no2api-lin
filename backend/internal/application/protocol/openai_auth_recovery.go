@@ -2,10 +2,24 @@ package protocol
 
 import (
 	"net/http"
+	"strings"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/upstreamerror"
 	"github.com/tidwall/gjson"
 )
+
+// IsOpenAITokenRevoked 只认明确的永久撤销，不把普通 401 当作授权失效。
+func IsOpenAITokenRevoked(body []byte) bool {
+	switch ExtractUpstreamErrorCode(body) {
+	case "token_revoked", "token_invalidated":
+		return true
+	case "":
+		return strings.HasPrefix(strings.ToLower(strings.TrimSpace(upstreamerror.InternalExtractUpstreamErrorMessage(body))), "encountered invalidated oauth token")
+	default:
+		return false
+	}
+}
 
 func IsOpenAIWorkspaceDeactivatedError(statusCode int, responseBody []byte) bool {
 	return statusCode == http.StatusPaymentRequired &&

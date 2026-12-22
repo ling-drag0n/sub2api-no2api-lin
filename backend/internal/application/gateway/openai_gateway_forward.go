@@ -10,7 +10,7 @@ import (
 )
 
 // Forward forwards request to OpenAI API
-func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *domain.Account, body []byte) (*domain.OpenAIForwardResult, error) {
+func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *domain.Account, body []byte) (result *domain.OpenAIForwardResult, err error) {
 	if openaivideo.File(ctx) != nil {
 		return s.forwardOpenAICodexVideoRead(ctx, c, account, body)
 	}
@@ -31,6 +31,15 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	}
 	if c != nil && account != nil && account.IsOpenAI() {
 		defer c.Set(openAIToolResultRetryKey, nil)
+	}
+	if account != nil && account.IsOpenAIOAuth() && !account.IsCredentialShadow() && account.Extra[domain.ModelRateLimitsKey] != nil {
+		// 发出请求前复制该模型的冷却版本；结束时再读取共享 Extra 会误清并发写入的新版本。
+		observed, _ := account.ModelRateLimitSnapshot(account.GetMappedModel(route.clientModel))
+		defer func() {
+			if err == nil {
+				s.recoverCodexModelFallback(ctx, account.ID, observed, result)
+			}
+		}()
 	}
 	if route.passthrough {
 		return s.forwardOpenAIResponsesPassthrough(ctx, c, account, &route, protocol)

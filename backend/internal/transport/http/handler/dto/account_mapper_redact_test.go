@@ -3,12 +3,65 @@ package dto
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/codexsimulation"
 )
+
+func TestAccountFromService_Effective429Cooldowns(t *testing.T) {
+	initial := codexsimulation.PrewarmContinuationEnabled()
+	t.Cleanup(func() { codexsimulation.SetPrewarmContinuationEnabled(initial) })
+	codexsimulation.SetPrewarmContinuationEnabled(false)
+	until := time.Now().Add(time.Hour)
+	src := &domain.Account{
+		Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+		RateLimitResetAt: &until, TempUnschedulableUntil: &until,
+		TempUnschedulableReason: `{"status_code":429}`,
+	}
+	serialized := func() map[string]any {
+		t.Helper()
+		got := AccountFromService(src)
+		require.Equal(t, src.RateLimitResetAt, got.RateLimitResetAt)
+		require.Equal(t, src.TempUnschedulableUntil, got.TempUnschedulableUntil)
+		require.Equal(t, src.TempUnschedulableReason, got.TempUnschedulableReason)
+		data, err := json.Marshal(got)
+		require.NoError(t, err)
+		var fields map[string]any
+		require.NoError(t, json.Unmarshal(data, &fields))
+		return fields
+	}
+
+	normal := serialized()
+	require.NotContains(t, normal, "rate_limit_ignored")
+	require.NotContains(t, normal, "temp_unschedulable_ignored")
+	models := map[string]any{
+		"quota": map[string]any{"rate_limit_reset_at": until.Format(time.RFC3339), "reason": domain.OpenAIModelRateLimitReason + ":no_reset_time"},
+		"rule":  map[string]any{"rate_limit_reset_at": until.Format(time.RFC3339), "reason": `{"status_code":429}`},
+		"other": map[string]any{"rate_limit_reset_at": until.Format(time.RFC3339), "reason": domain.UpstreamModelNotFoundReason},
+	}
+	src.Extra = map[string]any{domain.ModelRateLimitsKey: models}
+	require.NotContains(t, serialized(), "ignored_model_rate_limits")
+	src.Extra[domain.CodexPrewarmContinuationExtraKey] = true
+	enabled := serialized()
+	require.Equal(t, true, enabled["rate_limit_ignored"])
+	require.Equal(t, true, enabled["temp_unschedulable_ignored"])
+	require.Equal(t, []any{"quota", "rule"}, enabled["ignored_model_rate_limits"])
+	require.Equal(t, models, enabled["extra"].(map[string]any)[domain.ModelRateLimitsKey])
+
+	delete(src.Extra, domain.CodexPrewarmContinuationExtraKey)
+	codexsimulation.SetPrewarmContinuationEnabled(true)
+	src.TempUnschedulableReason = `{"status_code":401}`
+	forced := serialized()
+	require.Equal(t, true, forced["rate_limit_ignored"])
+	require.Equal(t, []any{"quota", "rule"}, forced["ignored_model_rate_limits"])
+	require.NotContains(t, forced, "temp_unschedulable_ignored")
+	src.Type = domain.AccountTypeAPIKey
+	require.NotContains(t, serialized(), "rate_limit_ignored")
+}
 
 func TestAccountFromServiceShallow_QualityProbePauseIsReadOnly(t *testing.T) {
 	src := &domain.Account{Extra: map[string]any{

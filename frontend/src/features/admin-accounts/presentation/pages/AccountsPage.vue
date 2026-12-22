@@ -60,7 +60,7 @@ import { useAccountTablePresentation } from '@/features/admin-accounts/presentat
 import { useAccountColumnPreferences } from '@/features/admin-accounts/presentation/composables/useAccountColumnPreferences'
 import { useAccountTodayStats } from '@/features/admin-accounts/presentation/composables/useAccountTodayStats'
 import { useAccountStatusSummary } from '@/features/admin-accounts/presentation/composables/useAccountStatusSummary'
-import { useAccountsOpenAIUsagePush, type OpenAIUsageLiveTransport } from '@/features/admin-accounts/presentation/composables/useAccountsOpenAIUsagePush'
+import { useAccountsOpenAIUsagePush } from '@/features/admin-accounts/presentation/composables/useAccountsOpenAIUsagePush'
 import { provideAccountTableViewContext, type AccountTableViewContext } from '@/features/admin-accounts/presentation/accountTableViewContext'
 import { buildAccountQueryFiltersFromState } from '@/features/admin-accounts/presentation/accountListTransforms'
 import type { Account, AdminGroup, Proxy as AccountProxy } from '@/types'
@@ -161,20 +161,15 @@ const upstreamBilling = useAccountsUpstreamBilling({
 })
 
 const liveOpenAIQuotaResults = reactive(new Map<number, OpenAIQuotaUsage>())
-const liveOpenAIQuotaTransports = reactive(new Map<number, OpenAIUsageLiveTransport>())
 
-useAccountsOpenAIUsagePush({
+const { transports: liveOpenAIQuotaTransports } = useAccountsOpenAIUsagePush({
   getAccounts: () => accounts.value,
   onQuota: (accountID, quota) => {
     liveOpenAIQuotaResults.set(accountID, quota)
     upstreamBilling.upstreamBillingNow.value = Date.now()
   },
-  onTransport: (accountID, transport) => {
-    liveOpenAIQuotaTransports.set(accountID, transport)
-  },
-  onStopped: (accountID) => {
+  onStopped: accountID => {
     liveOpenAIQuotaResults.delete(accountID)
-    liveOpenAIQuotaTransports.delete(accountID)
   }
 })
 

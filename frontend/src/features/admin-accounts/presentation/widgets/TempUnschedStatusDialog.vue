@@ -152,6 +152,7 @@ import type { Account } from '@/types'
 import type { TempUnschedulableStatus } from '@/features/admin-accounts/data/dtos/adminAccountDtos'
 import BaseDialog from '@/common/widgets/feedback/BaseDialog.vue'
 import { formatDateTime } from '@/core/utils/format'
+import { useAccountStatusNow } from '../composables/useAccountStatusNow'
 
 const props = defineProps<{
   show: boolean
@@ -172,14 +173,12 @@ const status = ref<TempUnschedulableStatus | null>(null)
 let requestVersion = 0
 
 const state = computed(() => status.value?.state || null)
-
-const isActive = computed(() => {
-  if (!status.value?.active || !state.value) return false
-  return state.value.until_unix * 1000 > Date.now()
-})
+const now = useAccountStatusNow()
+const remainingMs = computed(() => state.value ? state.value.until_unix * 1000 - now.value : 0)
+const isActive = computed(() => status.value?.active && remainingMs.value > 0)
 
 const ruleIndexDisplay = computed(() => {
-  if (!state.value) return '-'
+  if (!state.value || state.value.rule_index < 0) return '-'
   return state.value.rule_index + 1
 })
 
@@ -194,12 +193,8 @@ const untilText = computed(() => {
 })
 
 const remainingText = computed(() => {
-  if (!state.value) return '-'
-  const remainingMs = state.value.until_unix * 1000 - Date.now()
-  if (remainingMs <= 0) {
-    return t('admin.accounts.tempUnschedulable.expired')
-  }
-  const minutes = Math.ceil(remainingMs / 60000)
+  if (remainingMs.value <= 60_000) return `${Math.ceil(remainingMs.value / 1000)}s`
+  const minutes = Math.ceil(remainingMs.value / 60000)
   if (minutes < 60) {
     return t('admin.accounts.tempUnschedulable.remainingMinutes', { minutes })
   }

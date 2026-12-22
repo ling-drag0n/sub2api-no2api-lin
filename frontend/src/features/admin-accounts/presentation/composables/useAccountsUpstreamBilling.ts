@@ -13,6 +13,7 @@ import {
   queryUpstreamQuota
 } from '@/features/admin-accounts/data/datasources/adminAccountActions'
 import type { OpenAIQuotaRefreshResult } from '@/features/admin-accounts/data/dtos/openAIQuotaDtos'
+import { openAIUsageIdentity } from '@/core/utils/accountUsageRefresh'
 import { extractApiErrorMessage } from '@/core/utils/apiError'
 import {
   persistUpstreamQuotaCache,
@@ -178,6 +179,10 @@ export function useAccountsUpstreamBilling(options: AccountsUpstreamBillingOptio
       if (typeof adminID !== 'number') return
 
       for (const account of visibleAccounts) {
+        if (bulkOpenAIQuotaResults.has(account.id)) {
+          if (upstreamQuotaStateIdentities.get(account.id) === openAIUsageIdentity(account)) continue
+          invalidateUpstreamQuotaState(account.id)
+        }
         if (account.platform !== 'openai' || account.type !== 'apikey') {
           upstreamQuotaResults.delete(account.id)
           upstreamQuotaStateIdentities.delete(account.id)
@@ -417,6 +422,14 @@ export function useAccountsUpstreamBilling(options: AccountsUpstreamBillingOptio
       return
     }
 
+    // 跨页批查仍提交全部选择；只向能核对查询前后身份的列表行回填，其他页由服务端刷新。
+    const generation = upstreamQuotaGlobalGeneration
+    const targets = new Map(options.getAccounts()
+      .filter(account => account.platform === 'openai' && account.type === 'oauth')
+      .map(account => [account.id, {
+        identity: openAIUsageIdentity(account),
+        generation: upstreamQuotaAccountGenerations.get(account.id),
+      }]))
     const batches: number[][] = []
     for (let start = 0; start < accountIDs.length; start += OPENAI_QUOTA_BATCH_SIZE) {
       batches.push(accountIDs.slice(start, start + OPENAI_QUOTA_BATCH_SIZE))
@@ -436,13 +449,20 @@ export function useAccountsUpstreamBilling(options: AccountsUpstreamBillingOptio
         const batch = batches[batchIndex]
         try {
           const result = await refreshOpenAIQuotaBatch(batch)
-          for (const [accountID, quota] of Object.entries(result.results)) {
-            const id = Number(accountID)
-            if (Number.isSafeInteger(id) && quota) {
+          if (generation !== upstreamQuotaGlobalGeneration || upstreamFeedbackDisposed) return
+          for (const account of options.getAccounts()) {
+            const { id } = account
+            const quota = result.results[id]
+            const target = targets.get(id)
+            if (!quota || !target || target.generation !== upstreamQuotaAccountGenerations.get(id) ||
+                target.identity !== openAIUsageIdentity(account)) continue
+            const previous = bulkOpenAIQuotaResults.get(id)
+            if (!previous || quota.fetched_at >= previous.fetched_at) {
+              upstreamQuotaStateIdentities.set(id, target.identity)
               bulkOpenAIQuotaResults.set(id, quota)
-              if (quota.account_auto_enabled && quota.account) {
-                options.patchAccountInList(quota.account)
-              }
+            }
+            if (quota.account_auto_enabled && quota.account) {
+              options.patchAccountInList(quota.account)
             }
           }
           succeeded += Object.keys(result.results).length

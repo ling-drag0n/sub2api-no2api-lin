@@ -253,9 +253,12 @@ type Account struct {
 	CreatedAt               time.Time                        `json:"created_at"`
 	UpdatedAt               time.Time                        `json:"updated_at"`
 
-	Schedulable              bool   `json:"schedulable"`
-	QualityAutoPaused        bool   `json:"quality_auto_paused,omitempty"`
-	SchedulingDisabledReason string `json:"scheduling_disabled_reason,omitempty"`
+	Schedulable              bool     `json:"schedulable"`
+	QualityAutoPaused        bool     `json:"quality_auto_paused,omitempty"`
+	SchedulingDisabledReason string   `json:"scheduling_disabled_reason,omitempty"`
+	RateLimitIgnored         bool     `json:"rate_limit_ignored,omitempty"`
+	TempUnschedulableIgnored bool     `json:"temp_unschedulable_ignored,omitempty"`
+	IgnoredModelRateLimits   []string `json:"ignored_model_rate_limits,omitempty"`
 
 	RateLimitedAt    *time.Time `json:"rate_limited_at"`
 	RateLimitResetAt *time.Time `json:"rate_limit_reset_at"`

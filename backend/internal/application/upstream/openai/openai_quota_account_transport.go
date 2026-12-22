@@ -148,6 +148,7 @@ func (s *OpenAIQuotaService) queryUsageWithAccountTransport(ctx context.Context,
 		break
 	}
 	payload.FetchedAt = time.Now().Unix()
+	payload.SnapshotTarget = usageSnapshotTarget(accountID, account)
 	if includeResetCredits {
 		if details := s.queryResetCreditDetailsWithAccountTransport(ctx, accountID, account, accessToken, chatGPTAccountID, fedRAMP); details != nil {
 			applyOpenAIQuotaResetCreditDetails(&payload, details)

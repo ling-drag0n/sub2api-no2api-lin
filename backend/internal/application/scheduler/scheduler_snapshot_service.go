@@ -1819,7 +1819,11 @@ func (s *SchedulerSnapshotService) loadSchedulerV2CandidatesFromDB(
 		case s.cfg.UsesSharedSimpleModePool():
 			accounts, err = s.accountRepo.ListActive(ctx)
 		default:
-			accounts, err = s.accountRepo.ListAllWithFilters(ctx, "", "", domain.StatusActive, "", AccountListGroupUngrouped, "")
+			// 无组候选池只按持久调度开关筛选；限流、过载、临时不可调度和
+			// 过期窗口交给候选选择阶段处理，避免冷却成员在重建时被丢弃。
+			// 一次读取全部具体平台，保持同一 groupID 的 V2 查询缓存可复用，
+			// 再由 bucket 谓词处理平台和混合调度归属。
+			accounts, err = s.accountRepo.ListModelAvailabilityCandidates(ctx, nil, domain.ConcretePlatformIDs(), false)
 		}
 		if err != nil {
 			return nil, err

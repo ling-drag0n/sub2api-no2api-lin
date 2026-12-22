@@ -61,18 +61,10 @@ func IsOpenAIImageRateLimitError(statusCode int, body []byte) bool {
 }
 
 func openAIImageRateLimitResetAt(headers http.Header, body []byte) time.Time {
+	if resetAt := gatewayprotocol.OpenAI429ResetTime(headers, body); resetAt != nil {
+		return *resetAt
+	}
 	now := time.Now()
-	if resetAt := parseRetryAfterResetTime(headers, now); resetAt != nil && resetAt.After(now) {
-		return *resetAt
-	}
-	if resetAt := gatewayprotocol.CalculateOpenAI429ResetTime(headers); resetAt != nil && resetAt.After(now) {
-		return *resetAt
-	}
-	if resetUnix := gatewayprotocol.ParseOpenAIRateLimitResetTime(body); resetUnix != nil {
-		if resetAt := time.Unix(*resetUnix, 0); resetAt.After(now) {
-			return resetAt
-		}
-	}
 	if cooldown := parseOpenAIImageTryAgainCooldown(body); cooldown > 0 {
 		return now.Add(cooldown)
 	}
@@ -172,7 +164,7 @@ func (s *RateLimitService) HandleUpstreamModelNotFound(ctx context.Context, acco
 		// explicit temporary-unschedulable rule still applies.
 		ruleCtx := withTempUnschedulableModel(ctx, []string{requestedModel})
 		if TempUnschedRulesApply(account, statusCode, responseBody, TempUnschedulableModel(ruleCtx, nil)) &&
-			s.TryTempUnschedulable(ruleCtx, account, statusCode, responseBody) {
+			s.TryTempUnschedulable(ruleCtx, account, statusCode, nil, responseBody) {
 			return true
 		}
 		slog.Info("upstream_model_not_found_pool_mode_cooldown_skipped", "account_id", account.ID, "model", modelKey, "reason", reason)

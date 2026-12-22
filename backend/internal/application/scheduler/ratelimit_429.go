@@ -17,6 +17,8 @@ import (
 const (
 	DefaultRateLimit429CooldownSeconds = 5
 	maxRateLimit429CooldownSeconds     = 7200
+	rateLimit429NoReset                = "no_reset_time"
+	OpenAIModelFallbackReason          = domain.OpenAIModelRateLimitReason + ":" + rateLimit429NoReset
 )
 
 // handle429 处理429限流错误
@@ -49,12 +51,12 @@ func (s *RateLimitService) Handle429(ctx context.Context, account *domain.Accoun
 			return
 		}
 	}
-	// 1. OpenAI 平台：优先尝试解析 x-codex-* 响应头（用于 rate_limit_exceeded）
+	// 1. OpenAI：统一解析额度窗口、结构化重置时间和 Retry-After。
 	if account.Platform == domain.PlatformOpenAI {
 		PersistOpenAI429PlanType(ctx, s.accountRepo, account, responseBody)
 		s.PersistOpenAICodexSnapshot(ctx, account, headers)
-		if resetAt := s.CalculateOpenAI429ResetTime(headers); resetAt != nil {
-			if s.setOpenAIModelRateLimit(ctx, account, requestedModel, *resetAt, domain.OpenAIModelRateLimitReason) {
+		if resetAt := gatewayprotocol.OpenAI429ResetTime(headers, responseBody); resetAt != nil {
+			if s.setOpenAIModelRateLimit(ctx, account, requestedModel, *resetAt, "") {
 				return
 			}
 			s.notifyAccountSchedulingBlocked(account, *resetAt, "429")
@@ -92,26 +94,9 @@ func (s *RateLimitService) Handle429(ctx context.Context, account *domain.Accoun
 	// 3. 尝试从响应头解析重置时间（Anthropic 聚合头，向后兼容）
 	resetTimestamp := headers.Get("anthropic-ratelimit-unified-reset")
 
-	// 4. 如果响应头没有，尝试从响应体解析（OpenAI usage_limit_reached, Gemini）
+	// 4. 如果响应头没有，尝试从响应体解析 Gemini 限流。
 	if resetTimestamp == "" {
-		switch account.Platform {
-		case domain.PlatformOpenAI:
-			// 尝试解析 OpenAI 的 usage_limit_reached 错误
-			if resetAt := gatewayprotocol.ParseOpenAIRateLimitResetTime(responseBody); resetAt != nil {
-				resetTime := time.Unix(*resetAt, 0)
-				if s.setOpenAIModelRateLimit(ctx, account, requestedModel, resetTime, domain.OpenAIModelRateLimitReason) {
-					return
-				}
-				s.notifyAccountSchedulingBlocked(account, resetTime, "429")
-				if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetTime); err != nil {
-					slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
-					return
-				}
-				slog.Info("account_rate_limited", "account_id", account.ID, "platform", account.Platform, "reset_at", resetTime, "reset_in", time.Until(resetTime).Truncate(time.Second))
-				return
-			}
-		case domain.PlatformGemini, domain.PlatformAntigravity:
-			// 尝试解析 Gemini 格式（用于其他平台）
+		if account.Platform == domain.PlatformGemini || account.Platform == domain.PlatformAntigravity {
 			if resetAt := gatewayprotocol.ParseGeminiRateLimitResetTime(responseBody); resetAt != nil {
 				resetTime := time.Unix(*resetAt, 0)
 				s.notifyAccountSchedulingBlocked(account, resetTime, "429")
@@ -138,7 +123,7 @@ func (s *RateLimitService) Handle429(ctx context.Context, account *domain.Accoun
 		}
 
 		// 其他平台：没有重置时间，使用可配置的秒级默认回避，避免误伤长时间不可调度。
-		s.apply429FallbackRateLimit(ctx, account, "no_reset_time", requestedModel)
+		s.apply429FallbackRateLimit(ctx, account, rateLimit429NoReset, requestedModel)
 		return
 	}
 
@@ -146,12 +131,12 @@ func (s *RateLimitService) Handle429(ctx context.Context, account *domain.Accoun
 	ts, err := strconv.ParseInt(resetTimestamp, 10, 64)
 	if err != nil {
 		slog.Warn("rate_limit_reset_parse_failed", "reset_timestamp", resetTimestamp, "error", err)
-		s.apply429FallbackRateLimit(ctx, account, "reset_parse_failed")
+		s.apply429FallbackRateLimit(ctx, account, "reset_parse_failed", requestedModel)
 		return
 	}
 
 	resetAt := time.Unix(ts, 0)
-	if s.setOpenAIModelRateLimit(ctx, account, requestedModel, resetAt, domain.OpenAIModelRateLimitReason) {
+	if s.setOpenAIModelRateLimit(ctx, account, requestedModel, resetAt, "") {
 		return
 	}
 
@@ -172,12 +157,25 @@ func (s *RateLimitService) Handle429(ctx context.Context, account *domain.Accoun
 	slog.Info("account_rate_limited", "account_id", account.ID, "reset_at", resetAt)
 }
 
-func (s *RateLimitService) setOpenAIModelRateLimit(ctx context.Context, account *domain.Account, requestedModel string, resetAt time.Time, reason string) bool {
-	if s == nil || account == nil || account.Platform != domain.PlatformOpenAI || s.accountRepo == nil {
-		return false
+// 网关和探针共用作用域：没有重置时间只改变冷却时长，不扩大到整个账号。
+func openAI429ModelScope(ctx context.Context, account *domain.Account, requestedModel, fallback string) (string, string) {
+	if account == nil || !account.IsOpenAI() {
+		return "", ""
 	}
-	modelKey := modelRateLimitKeyForUpstreamModelNotFound(ctx, account, requestedModel)
-	if strings.TrimSpace(modelKey) == "" {
+	key := modelRateLimitKeyForUpstreamModelNotFound(ctx, account, requestedModel)
+	if key == "" {
+		return "", ""
+	}
+	reason := domain.OpenAIModelRateLimitReason
+	if fallback != "" {
+		reason += ":" + fallback
+	}
+	return key, reason
+}
+
+func (s *RateLimitService) setOpenAIModelRateLimit(ctx context.Context, account *domain.Account, requestedModel string, resetAt time.Time, fallback string) bool {
+	modelKey, reason := openAI429ModelScope(ctx, account, requestedModel, fallback)
+	if modelKey == "" || s == nil || s.accountRepo == nil {
 		return false
 	}
 	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, modelKey, resetAt, reason); err != nil {
@@ -199,7 +197,7 @@ func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, accoun
 	}
 
 	resetAt := time.Now().Add(cooldown)
-	if s.setOpenAIModelRateLimit(ctx, account, FirstRequestedModel(requestedModel), resetAt, domain.OpenAIModelRateLimitReason+":"+reason) {
+	if s.setOpenAIModelRateLimit(ctx, account, FirstRequestedModel(requestedModel), resetAt, reason) {
 		return
 	}
 	slog.Warn("rate_limit_429_fallback_used", "account_id", account.ID, "platform", account.Platform, "reason", reason, "using_default", cooldown.String())

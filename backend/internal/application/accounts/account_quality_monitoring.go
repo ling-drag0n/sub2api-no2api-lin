@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"strings"
 	"sync"
@@ -216,6 +217,7 @@ func qualityRunView(state *appsettings.AccountQualityRunState) AccountQualityRun
 
 type AccountQualityMonitoringService struct {
 	accountRepo      AccountQualityProbeRepository
+	probeQueue       QualityProbeQueue
 	settingRepo      ports.SettingRepository
 	accountTestSvc   AccountQualityProbeRunner
 	qualityProcessor AccountQualityArtifactProcessor
@@ -277,39 +279,65 @@ func (s *AccountQualityMonitoringService) runLoop() {
 	defer s.wg.Done()
 	ticker := time.NewTicker(appsettings.AccountInspectionTickInterval)
 	defer ticker.Stop()
-	s.runDue()
+	const queueInterval = 3 * time.Second
+	targets := time.NewTimer(queueInterval)
+	defer targets.Stop()
+	enabled := s.runDue()
 	for {
 		select {
 		case <-s.parentCtx.Done():
 			return
 		case <-ticker.C:
-			s.runDue()
+			enabled = s.runDue()
+		case <-targets.C:
+			next := queueInterval
+			if enabled {
+				if err := s.runQueuedProbes(); err != nil && s.parentCtx.Err() == nil {
+					slog.Warn("quality_probe_queue_failed", "error", err)
+					next = time.Minute
+				}
+			}
+			targets.Reset(next)
 		}
 	}
 }
 
-func (s *AccountQualityMonitoringService) runDue() {
+// 全量轮次按开跑时刻计算；修改间隔立即生效，不沿用上次保存的展示值。
+func (s AccountQualitySettings) nextRunAt(state *appsettings.AccountQualityRunState) *time.Time {
+	start := state.LastRunAt
+	if state.Status == appsettings.AccountInspectionStatusRunning {
+		start = state.StartedAt
+	}
+	if !s.Enabled || start == nil {
+		return nil
+	}
+	return ptrQualityTime(start.Add(time.Duration(s.IntervalMinutes) * time.Minute))
+}
+
+// 全量轮次的分钟检查也负责控制队列轮询，关闭时不反复获取分布式锁。
+func (s *AccountQualityMonitoringService) runDue() bool {
 	ctx, cancel := context.WithTimeout(s.parentCtx, AccountQualityRunTimeout)
 	defer cancel()
 	settings, err := s.GetSettings(ctx)
 	if err != nil || !settings.Enabled {
-		return
+		return false
 	}
 	state, err := s.loadState(ctx)
 	if err != nil {
-		return
+		return true
 	}
 	now := time.Now()
+	next := settings.nextRunAt(state)
 	if state.Status == appsettings.AccountInspectionStatusRunning {
 		// Do not cancel or overlap a long round. If its interval elapsed while
 		// running, remember one scheduled round and start it immediately after
 		// the current round finishes.
 		fresh := state.StartedAt != nil && now.Sub(*state.StartedAt) < AccountQualityRunTimeout
 		if s.running.Load() || fresh {
-			if state.StartedAt != nil && !now.Before(state.StartedAt.Add(time.Duration(settings.IntervalMinutes)*time.Minute)) {
+			if next != nil && !now.Before(*next) {
 				s.enqueueQualityRun("scheduled")
 			}
-			return
+			return true
 		}
 		// A persisted running state older than the hard run budget can belong to
 		// a crashed worker. It is safe to reclaim through the normal leader lock.
@@ -323,12 +351,12 @@ func (s *AccountQualityMonitoringService) runDue() {
 		if _, runErr := s.RunNow(ctx, trigger); runErr != nil {
 			s.enqueueQualityRun(trigger)
 		}
-		return
+		return true
 	}
-	if state.LastRunAt != nil && now.Before(state.LastRunAt.Add(time.Duration(settings.IntervalMinutes)*time.Minute)) {
-		return
+	if next == nil || !now.Before(*next) {
+		_, _ = s.RunNow(ctx, "scheduled")
 	}
-	_, _ = s.RunNow(ctx, "scheduled")
+	return true
 }
 
 func (s *AccountQualityMonitoringService) GetSettings(ctx context.Context) (AccountQualitySettings, error) {
@@ -436,6 +464,7 @@ func (s *AccountQualityMonitoringService) GetOverview(ctx context.Context, filte
 	filtered := filterQualityResults(state.Results, filter)
 	page, _ := paginateInspectionResults(filtered, filter)
 	view := qualityRunView(state)
+	view.NextRunAt = settings.nextRunAt(state)
 	view.Progress.PendingRuns = s.pendingQualityRuns()
 	return &AccountQualityOverview{
 		QuestionPresets: qualityQuestionPresets(),
@@ -469,7 +498,14 @@ func (s *AccountQualityMonitoringService) RunNow(ctx context.Context, trigger st
 		return nil, ErrAccountInspectionBusy
 	}
 	defer release()
-	return s.execute(ctx, trigger)
+	settings, err := s.GetSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if trigger == "scheduled" && !settings.Enabled {
+		return s.loadState(ctx)
+	}
+	return s.executeRun(ctx, trigger, nil, settings)
 }
 
 // StartNow starts a manual quality run in the background. The caller receives
@@ -501,9 +537,13 @@ func (s *AccountQualityMonitoringService) StartNow(ctx context.Context, trigger 
 		return nil, ErrAccountInspectionBusy
 	}
 	settings, err := s.GetSettings(ctx)
-	if err != nil {
+	// 待执行轮次可能是在管理员关闭自动检测前排入的，交接时以当前开关为准。
+	if err != nil || trigger == "scheduled" && !settings.Enabled {
 		release()
 		s.endQualityRun()
+		if err == nil {
+			return s.loadState(ctx)
+		}
 		return nil, err
 	}
 	if err := s.validateQualityGroups(ctx, settings); err != nil {
@@ -511,14 +551,9 @@ func (s *AccountQualityMonitoringService) StartNow(ctx context.Context, trigger 
 		s.endQualityRun()
 		return nil, err
 	}
-	previous, err := s.loadState(ctx)
-	if err != nil {
-		release()
-		s.endQualityRun()
-		return nil, err
-	}
 	now := time.Now().UTC()
 	state := &appsettings.AccountQualityRunState{RunID: uuid.NewString(), Status: appsettings.AccountInspectionStatusRunning, Trigger: trigger, StartedAt: &now, Results: []appsettings.AccountInspectionAccountResult{}, Summary: appsettings.AccountQualitySummary{ReasoningTokenDistribution: newReasoningTokenDistribution()}}
+	state.NextRunAt = settings.nextRunAt(state)
 	if err := s.saveState(ctx, state); err != nil {
 		release()
 		s.endQualityRun()
@@ -535,25 +570,12 @@ func (s *AccountQualityMonitoringService) StartNow(ctx context.Context, trigger 
 		defer s.finishQualityRun()
 		defer release()
 		defer cancel()
-		_, _ = s.executeRun(runCtx, trigger, previous, state, &settings)
+		_, _ = s.executeRun(runCtx, trigger, state, settings)
 	}()
 	return &initial, nil
 }
 
-func (s *AccountQualityMonitoringService) execute(ctx context.Context, trigger string) (*appsettings.AccountQualityRunState, error) {
-	previous, _ := s.loadState(ctx)
-	return s.executeRun(ctx, trigger, previous, nil)
-}
-
-func (s *AccountQualityMonitoringService) executeRun(ctx context.Context, trigger string, previous *appsettings.AccountQualityRunState, state *appsettings.AccountQualityRunState, frozen ...*AccountQualitySettings) (*appsettings.AccountQualityRunState, error) {
-	settings, err := s.GetSettings(ctx)
-	if len(frozen) > 0 && frozen[0] != nil {
-		settings = *frozen[0]
-		err = nil
-	}
-	if err != nil {
-		return nil, err
-	}
+func (s *AccountQualityMonitoringService) executeRun(ctx context.Context, trigger string, state *appsettings.AccountQualityRunState, settings AccountQualitySettings) (*appsettings.AccountQualityRunState, error) {
 	if err := s.validateQualityGroups(ctx, settings); err != nil {
 		return nil, err
 	}
@@ -561,6 +583,7 @@ func (s *AccountQualityMonitoringService) executeRun(ctx context.Context, trigge
 	if state == nil {
 		state = &appsettings.AccountQualityRunState{RunID: uuid.NewString(), Status: appsettings.AccountInspectionStatusRunning, Trigger: trigger, StartedAt: &now, Results: []appsettings.AccountInspectionAccountResult{}, Summary: appsettings.AccountQualitySummary{ReasoningTokenDistribution: newReasoningTokenDistribution()}}
 	}
+	state.NextRunAt = settings.nextRunAt(state)
 	if err := s.saveState(ctx, state); err != nil {
 		return nil, err
 	}
@@ -569,10 +592,13 @@ func (s *AccountQualityMonitoringService) executeRun(ctx context.Context, trigge
 		return s.failState(ctx, state, err)
 	}
 	queuedAt := time.Now().UTC()
-	queue := settings.probeQueue(accounts, queuedAt)
+	queue, held := settings.planProbes(accounts, queuedAt, trigger)
+	if settings.Enabled {
+		s.scheduleRechecks(ctx, held)
+	}
 	results := make([]appsettings.AccountInspectionAccountResult, len(queue))
 	for i := range queue {
-		results[i] = neutralAccountInspectionResult(&queue[i].account, queuedAt)
+		results[i] = neutralAccountInspectionResult(&queue[i].Account, queuedAt)
 		results[i].QualityPhase, results[i].QualityStatus = "queued", "queued"
 		results[i].QualityStage1Status, results[i].QualityStage2Status = "disabled", "disabled"
 		if settings.Stage1Enabled {
@@ -604,7 +630,7 @@ func (s *AccountQualityMonitoringService) executeRun(ctx context.Context, trigge
 	if err := s.saveProgress(ctx, state); err != nil {
 		return s.failState(ctx, state, err)
 	}
-	runErr := s.runQualityProbeQueue(ctx, queue, results, previous, settings, progress)
+	runErr := s.runQualityProbeQueue(ctx, queue, results, settings, progress)
 	state.Results = results
 	if ctx.Err() != nil {
 		for i := range state.Results {
@@ -625,11 +651,9 @@ func (s *AccountQualityMonitoringService) executeRun(ctx context.Context, trigge
 	if progressErr != nil {
 		return s.failState(ctx, state, progressErr)
 	}
-	state.LastRunAt = &now
+	state.LastRunAt = state.StartedAt
 	completed := time.Now().UTC()
 	state.Status, state.CompletedAt = appsettings.AccountInspectionStatusSucceeded, &completed
-	next := completed.Add(time.Duration(settings.IntervalMinutes) * time.Minute)
-	state.NextRunAt = &next
 	if len(results) > appsettings.AccountInspectionMaxStoredResults {
 		state.Results = results[:appsettings.AccountInspectionMaxStoredResults]
 		state.ResultsTruncated = true
@@ -842,7 +866,9 @@ func updateQualityProgress(state *appsettings.AccountQualityRunState) {
 	finished := make([]appsettings.AccountInspectionAccountResult, 0, len(state.Results))
 	for _, row := range state.Results {
 		switch row.QualityPhase {
-		case "complete", "skipped", "cancelled":
+		case "skipped":
+			state.Progress.Completed++
+		case "complete", "cancelled":
 			state.Progress.Completed++
 			finished = append(finished, row)
 		case "queued":

@@ -75,7 +75,7 @@ func TestQualityConversationPersistsTextOnlyAndCombinedVerdict(t *testing.T) {
 			svc := &AccountQualityMonitoringService{accountRepo: &qualityRepoStub{extra: map[int64]map[string]any{}}, accountTestSvc: probe, qualityArtifacts: store, settingRepo: &inspectionSettingRepoStub{values: map[string]string{domain.SettingKeyAccountQualitySettings: string(config)}}}
 			account := domain.Account{ID: 123456, Name: "private account", Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: true}
 			rows := []appsettings.AccountInspectionAccountResult{{AccountID: account.ID}}
-			require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, nil, settings, time.Now()))
+			require.NoError(t, svc.runQualityMonitoring(context.Background(), []domain.Account{account}, rows, settings, time.Now()))
 			require.Len(t, store.runs, 1)
 			run := store.runs[0]
 			require.Equal(t, tc.status, run.Status)

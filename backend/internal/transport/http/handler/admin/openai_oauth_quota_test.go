@@ -62,36 +62,23 @@ func (s *openAIQuotaWorkflowStub) CacheRateLimitSnapshot(ctx context.Context, _ 
 	return s.snapshotErr
 }
 
-type openAIAccountStateRecovererStub struct {
-	err         error
-	calls       int
-	accountID   int64
-	lastOptions service.AccountRecoveryOptions
-	lastCtxErr  error
-}
-
-func (s *openAIAccountStateRecovererStub) RecoverAccountState(ctx context.Context, accountID int64, options service.AccountRecoveryOptions) (*service.SuccessfulTestRecoveryResult, error) {
-	s.calls++
-	s.accountID = accountID
-	s.lastOptions = options
-	s.lastCtxErr = ctx.Err()
-	return &service.SuccessfulTestRecoveryResult{}, s.err
-}
-
 type openAIQuotaAutoEnableRecovererStub struct {
-	openAIAccountStateRecovererStub
-	account *service.Account
-	enabled bool
-	err     error
-	calls   int
+	account    *service.Account
+	enabled    bool
+	err        error
+	calls      int
+	accountID  int64
+	lastCtxErr error
+	usage      *service.OpenAIQuotaUsage
 }
 
 func (s *openAIQuotaAutoEnableRecovererStub) MaybeAutoEnableOpenAIAccountAfterQuotaQuery(
-	context.Context,
-	int64,
-	*service.OpenAIQuotaUsage,
+	ctx context.Context,
+	accountID int64,
+	usage *service.OpenAIQuotaUsage,
 ) (*service.Account, bool, error) {
 	s.calls++
+	s.accountID, s.usage, s.lastCtxErr = accountID, usage, ctx.Err()
 	return s.account, s.enabled, s.err
 }
 
@@ -130,6 +117,15 @@ type openAIQuotaResetBatchEnvelope struct {
 type openAIQuotaBatchAdminServiceStub struct {
 	service.AdminService
 	accounts []*service.Account
+}
+
+func (s *openAIQuotaBatchAdminServiceStub) GetAccount(_ context.Context, id int64) (*service.Account, error) {
+	for _, account := range s.accounts {
+		if account.ID == id {
+			return account, nil
+		}
+	}
+	return nil, errors.New("account not found")
 }
 
 func (s *openAIQuotaBatchAdminServiceStub) GetAccountsByIDs(_ context.Context, ids []int64) ([]*service.Account, error) {
@@ -256,9 +252,10 @@ func performOpenAIQuotaResetBatchRequest(t *testing.T, handler *OpenAIOAuthHandl
 }
 
 type openAIQuotaResetBatchWorkflowStub struct {
-	mu        sync.Mutex
-	resetIDs  []int64
-	resetErrs map[int64]error
+	mu         sync.Mutex
+	resetIDs   []int64
+	resetErrs  map[int64]error
+	resetCodes map[int64]string
 }
 
 func (s *openAIQuotaResetBatchWorkflowStub) ResetCredit(_ context.Context, accountID int64) (*service.OpenAIQuotaResetResult, error) {
@@ -268,6 +265,9 @@ func (s *openAIQuotaResetBatchWorkflowStub) ResetCredit(_ context.Context, accou
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
+	}
+	if code := s.resetCodes[accountID]; code != "" {
+		return &service.OpenAIQuotaResetResult{Code: code}, nil
 	}
 	return &service.OpenAIQuotaResetResult{Code: "success", WindowsReset: 2}, nil
 }
@@ -285,6 +285,7 @@ func successfulOpenAIQuotaWorkflowStub() *openAIQuotaWorkflowStub {
 		resetResult: &service.OpenAIQuotaResetResult{Code: "success", WindowsReset: 1},
 		queryResult: &service.OpenAIQuotaUsage{
 			FetchedAt: 123,
+			RateLimit: &service.OpenAIRateLimit{Allowed: true},
 			RateLimitResetCredits: &service.OpenAIRateLimitResetCredits{
 				AvailableCount: 0,
 				Credits:        []service.OpenAIRateLimitResetCreditDetail{},
@@ -304,9 +305,38 @@ func recoveredOpenAIAccountStub() *openAIResetAdminServiceStub {
 	}}
 }
 
-func TestOpenAIResetQuotaRecoversStateAndReturnsFreshData(t *testing.T) {
+func TestOpenAIResetQuotaRejectsUnconfirmedCreditWithoutChangingAccount(t *testing.T) {
+	for _, code := range []string{"no_credit", "unknown", ""} {
+		t.Run(code, func(t *testing.T) {
+			quota := successfulOpenAIQuotaWorkflowStub()
+			quota.resetResult = &service.OpenAIQuotaResetResult{Code: code}
+			recoverer := &openAIQuotaAutoEnableRecovererStub{}
+			handler := &OpenAIOAuthHandler{quotaService: quota, rateLimitService: recoverer}
+			status, _ := performOpenAIQuotaResetRequest(t, handler, nil)
+			require.Equal(t, http.StatusConflict, status)
+			require.Zero(t, quota.queryCalls)
+			require.Zero(t, recoverer.calls)
+		})
+	}
+}
+
+func TestOpenAIResetQuotaReadFailureDoesNotRestoreAccount(t *testing.T) {
 	quota := successfulOpenAIQuotaWorkflowStub()
-	recoverer := &openAIAccountStateRecovererStub{}
+	quota.queryErr = errors.New("usage unavailable")
+	recoverer := &openAIQuotaAutoEnableRecovererStub{}
+	handler := &OpenAIOAuthHandler{quotaService: quota, rateLimitService: recoverer, adminService: recoveredOpenAIAccountStub()}
+	status, envelope := performOpenAIQuotaResetRequest(t, handler, nil)
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, openAIQuotaResetWarningCacheRefreshFailed, envelope.Data.WarningCode)
+	require.False(t, envelope.Data.AccountStateRecovered)
+	require.Zero(t, recoverer.calls)
+	require.Zero(t, quota.cacheCalls)
+	require.Equal(t, 1, quota.resetCalls)
+}
+
+func TestOpenAIResetQuotaPreservesManualPauseAndReturnsFreshData(t *testing.T) {
+	quota := successfulOpenAIQuotaWorkflowStub()
+	recoverer := &openAIQuotaAutoEnableRecovererStub{}
 	adminService := recoveredOpenAIAccountStub()
 	handler := &OpenAIOAuthHandler{
 		adminService:     adminService,
@@ -318,22 +348,23 @@ func TestOpenAIResetQuotaRecoversStateAndReturnsFreshData(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, status)
 	require.Empty(t, envelope.Data.WarningCode)
-	require.True(t, envelope.Data.AccountStateRecovered)
+	require.False(t, envelope.Data.AccountStateRecovered, "手动停调未被解除，无需重开不应报失败")
 	require.True(t, envelope.Data.CacheRefreshed)
 	require.NotNil(t, envelope.Data.Quota)
 	require.NotNil(t, envelope.Data.Account)
 	require.False(t, envelope.Data.Account.Schedulable)
 	require.Equal(t, int64(42), recoverer.accountID)
-	require.True(t, recoverer.lastOptions.InvalidateToken)
+	require.Same(t, quota.queryResult, recoverer.usage)
+	require.Equal(t, 1, recoverer.calls)
 	require.Equal(t, 1, quota.resetCalls)
 	require.Equal(t, 1, quota.queryCalls)
 	require.Equal(t, 1, quota.cacheCalls)
 	require.Equal(t, 1, adminService.calls)
 }
 
-func TestOpenAIResetQuotaRecoveryFailureStopsPostProcessing(t *testing.T) {
+func TestOpenAIResetQuotaRecoveryFailurePreservesFreshUsage(t *testing.T) {
 	quota := successfulOpenAIQuotaWorkflowStub()
-	recoverer := &openAIAccountStateRecovererStub{err: errors.New("recovery failed")}
+	recoverer := &openAIQuotaAutoEnableRecovererStub{err: errors.New("recovery failed")}
 	handler := &OpenAIOAuthHandler{
 		adminService:     recoveredOpenAIAccountStub(),
 		quotaService:     quota,
@@ -345,8 +376,10 @@ func TestOpenAIResetQuotaRecoveryFailureStopsPostProcessing(t *testing.T) {
 	require.Equal(t, http.StatusOK, status)
 	require.Equal(t, openAIQuotaResetWarningAccountRecoveryFailed, envelope.Data.WarningCode)
 	require.False(t, envelope.Data.AccountStateRecovered)
-	require.Zero(t, quota.queryCalls)
-	require.Zero(t, quota.cacheCalls)
+	require.Equal(t, 1, quota.queryCalls)
+	require.Equal(t, 1, quota.cacheCalls)
+	require.NotNil(t, envelope.Data.Quota)
+	require.True(t, envelope.Data.CacheRefreshed)
 }
 
 func TestOpenAIResetQuotaCacheFailureStillReturnsRecoveredAccount(t *testing.T) {
@@ -355,7 +388,7 @@ func TestOpenAIResetQuotaCacheFailureStillReturnsRecoveredAccount(t *testing.T) 
 	handler := &OpenAIOAuthHandler{
 		adminService:     recoveredOpenAIAccountStub(),
 		quotaService:     quota,
-		rateLimitService: &openAIAccountStateRecovererStub{},
+		rateLimitService: &openAIQuotaAutoEnableRecovererStub{enabled: true},
 	}
 
 	status, envelope := performOpenAIQuotaResetRequest(t, handler, nil)
@@ -370,7 +403,7 @@ func TestOpenAIResetQuotaCacheFailureStillReturnsRecoveredAccount(t *testing.T) 
 
 func TestOpenAIResetQuotaPostProcessingSurvivesClientCancellation(t *testing.T) {
 	quota := successfulOpenAIQuotaWorkflowStub()
-	recoverer := &openAIAccountStateRecovererStub{}
+	recoverer := &openAIQuotaAutoEnableRecovererStub{}
 	handler := &OpenAIOAuthHandler{
 		adminService:     recoveredOpenAIAccountStub(),
 		quotaService:     quota,
@@ -382,6 +415,7 @@ func TestOpenAIResetQuotaPostProcessingSurvivesClientCancellation(t *testing.T) 
 	status, _ := performOpenAIQuotaResetRequest(t, handler, ctx)
 
 	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, 1, recoverer.calls)
 	require.NoError(t, recoverer.lastCtxErr)
 	require.NoError(t, quota.queryCtxErr)
 	require.NoError(t, quota.cacheCtxErr)
@@ -519,21 +553,29 @@ func TestOpenAIResetQuotaBatchIsolatesUnsupportedAccountsAndFailures(t *testing.
 		{ID: 2, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth, ParentAccountID: &shadowParent},
 		{ID: 3, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey},
 		{ID: 4, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth},
+		{ID: 6, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth},
 	}}
-	quota := &openAIQuotaResetBatchWorkflowStub{resetErrs: map[int64]error{4: errors.New("no reset credit")}}
-	handler := &OpenAIOAuthHandler{adminService: adminService, quotaService: quota}
+	quota := &openAIQuotaResetBatchWorkflowStub{
+		resetErrs:  map[int64]error{4: errors.New("upstream unavailable")},
+		resetCodes: map[int64]string{6: "no_credit"},
+	}
+	recoverer := &openAIQuotaAutoEnableRecovererStub{}
+	handler := &OpenAIOAuthHandler{adminService: adminService, quotaService: quota, rateLimitService: recoverer}
 
-	status, envelope := performOpenAIQuotaResetBatchRequest(t, handler, `{"account_ids":[1,2,3,4,5]}`)
+	status, envelope := performOpenAIQuotaResetBatchRequest(t, handler, `{"account_ids":[1,2,3,4,5,6]}`)
 
 	require.Equal(t, http.StatusOK, status)
 	require.Contains(t, envelope.Data.Results, int64(1))
-	require.Contains(t, envelope.Data.Errors[4], "no reset credit")
+	require.Contains(t, envelope.Data.Errors[4], "upstream unavailable")
 	require.Contains(t, envelope.Data.Errors[5], "account not found")
+	require.Contains(t, envelope.Data.Errors[6], "no reset credit")
+	require.Equal(t, 1, recoverer.calls)
+	require.Equal(t, int64(1), recoverer.accountID)
 	require.ElementsMatch(t, []int64{2, 3}, envelope.Data.SkippedAccountIDs)
 	quota.mu.Lock()
 	resetIDs := append([]int64(nil), quota.resetIDs...)
 	quota.mu.Unlock()
-	require.ElementsMatch(t, []int64{1, 4}, resetIDs)
+	require.ElementsMatch(t, []int64{1, 4, 6}, resetIDs)
 }
 
 func TestNewOpenAIOAuthHandlerKeepsNilQuotaCapabilitiesGuarded(t *testing.T) {

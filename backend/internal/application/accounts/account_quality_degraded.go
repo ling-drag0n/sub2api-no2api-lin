@@ -29,7 +29,9 @@ type AccountQualityDegradedAccountsResponse struct {
 	Total int                             `json:"total"`
 }
 
-var qualityHTTP401Pattern = regexp.MustCompile(`(?i)(^|[^0-9])401([^0-9]|$)`)
+// 旧记录包含自由文本，只接受明确的错误前缀，不能把 reasoning token 数、账号 ID
+// 或响应正文中的 401 当成 HTTP 状态。
+var qualityHTTP401Pattern = regexp.MustCompile(`(?i)^(?:(?:Authentication failed|Chat Completions authentication failed|Token revoked|Unauthorized)\s*\(401\)(?:\s|:|$)|(?:[A-Za-z][A-Za-z ]* )?API(?: \(/v1/chat/completions\))? returned\s+401(?:\s|:|$)|HTTP(?: status)?\s+401(?:\s|:|$)|OAuth\s+401(?:\s|:|$))`)
 
 // ListDegradedQualityAccounts returns current OAuth quality-degraded accounts
 // plus OAuth accounts whose latest recorded quality/upstream error is HTTP 401.
@@ -57,13 +59,15 @@ func (s *AccountQualityMonitoringService) ListDegradedQualityAccounts(ctx contex
 			continue
 		}
 		qualityStatus := qualityAccountStatus(account.Extra)
-		unauthorizedMessage, unauthorized := qualityAccount401Error(account)
-		if stateResult, ok := stateByID[account.ID]; ok {
-			if stateResult.QualityStatus == "degraded" || qualityStatus == "" {
+		unauthorized := qualityAccount401Error(account)
+		checkedAt := qualityAccountLastCheckedAt(account.Extra)
+		// 运行进度可能还在等待条件写入，或来自早于账号快照的上一轮。
+		if stateResult, ok := stateByID[account.ID]; ok && checkedAt == nil && stateResult.QualityCompletedAt != nil {
+			if qualityStatus == "" {
 				qualityStatus = stateResult.QualityStatus
 			}
-			if !unauthorized && qualityContains401(stateResult.QualityError) {
-				unauthorizedMessage, unauthorized = stateResult.QualityError, true
+			if account.ErrorMessage == "" && !unauthorized && qualityContains401(stateResult.QualityError) {
+				unauthorized = true
 			}
 		}
 		if qualityStatus != "degraded" && !unauthorized {
@@ -83,9 +87,9 @@ func (s *AccountQualityMonitoringService) ListDegradedQualityAccounts(ctx contex
 		entry := AccountQualityDegradedAccount{AccountID: account.ID, Email: accountQualityEmail(account), QualityStatus: status, Reason: reason}
 		if unauthorized {
 			code := 401
-			entry.HTTPStatus, entry.ErrorMessage = &code, quality401Summary(unauthorizedMessage)
+			entry.HTTPStatus, entry.ErrorMessage = &code, "HTTP 401 Unauthorized"
 		}
-		if checkedAt := qualityAccountLastCheckedAt(account.Extra); checkedAt != nil {
+		if checkedAt != nil {
 			entry.LastCheckedAt = checkedAt
 		} else if stateResult, ok := stateByID[account.ID]; ok {
 			checkedAt := stateResult.QualityCompletedAt
@@ -125,70 +129,38 @@ func accountQualityEmail(account domain.Account) string {
 	return ""
 }
 
-func qualityAccount401Error(account domain.Account) (string, bool) {
-	if message := strings.TrimSpace(account.ErrorMessage); message != "" && qualityContains401(message) {
-		return message, true
+func qualityAccount401Error(account domain.Account) bool {
+	if message := strings.TrimSpace(account.ErrorMessage); message != "" {
+		return qualityContains401(message)
 	}
-	if account.Extra == nil {
-		return "", false
+	// 历史按时间追加。只看最新一次错误字段，题目、答案和已恢复的旧错误都不是当前状态。
+	message, _ := latestQualityEntry(account.Extra)["error"].(string)
+	return qualityContains401(message)
+}
+
+func latestQualityEntry(extra map[string]any) map[string]any {
+	var last map[string]any
+	switch history := extra[accountQualityHistoryExtraKey].(type) {
+	case []any:
+		if len(history) > 0 {
+			last, _ = history[len(history)-1].(map[string]any)
+		}
+	case []map[string]any:
+		if len(history) > 0 {
+			last = history[len(history)-1]
+		}
 	}
-	if message, ok := qualityFind401(account.Extra[accountQualityHistoryExtraKey], 0); ok {
-		return message, true
-	}
-	return "", false
+	return last
 }
 
 func qualityContains401(value string) bool {
-	lower := strings.ToLower(value)
-	return qualityHTTP401Pattern.MatchString(value) || strings.Contains(lower, "unauthorized")
-}
-
-func quality401Summary(value string) string {
-	value = strings.TrimSpace(value)
-	if colon := strings.IndexByte(value, ':'); colon > 0 {
-		value = strings.TrimSpace(value[:colon])
-	}
-	if !qualityContains401(value) {
-		return "HTTP 401 Unauthorized"
-	}
-	return truncateQualityError(value)
-}
-
-func qualityFind401(value any, depth int) (string, bool) {
-	if depth > 4 || value == nil {
-		return "", false
-	}
-	switch typed := value.(type) {
-	case string:
-		if qualityContains401(typed) {
-			return typed, true
-		}
-	case []any:
-		for _, item := range typed {
-			if message, ok := qualityFind401(item, depth+1); ok {
-				return message, true
-			}
-		}
-	case []map[string]any:
-		for _, item := range typed {
-			if message, ok := qualityFind401(item, depth+1); ok {
-				return message, true
-			}
-		}
-	case map[string]any:
-		if message, ok := typed["error"].(string); ok && qualityContains401(message) {
-			return message, true
-		}
-		for key, item := range typed {
-			if key == "error" {
-				continue
-			}
-			if message, ok := qualityFind401(item, depth+1); ok {
-				return message, true
-			}
+	for _, stage := range strings.Split(value, "; stage2: ") {
+		message := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(stage), "stage1: "), "stage2: ")
+		if qualityHTTP401Pattern.MatchString(message) {
+			return true
 		}
 	}
-	return "", false
+	return false
 }
 
 func qualityAccountLastCheckedAt(extra map[string]any) *time.Time {

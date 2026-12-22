@@ -56,7 +56,7 @@ func TestQualityProbeTimeoutIsLongerThanLegacyThirtySecondsAndReportsError(t *te
 	settings := DefaultAccountQualitySettings()
 	settings.TimeoutSeconds = 180
 
-	err := svc.runQualityMonitoring(context.Background(), []domain.Account{account}, results, nil, settings, time.Now().UTC())
+	err := svc.runQualityMonitoring(context.Background(), []domain.Account{account}, results, settings, time.Now().UTC())
 	require.NoError(t, err)
 	require.Greater(t, time.Until(probe.deadline), 170*time.Second)
 	require.Equal(t, "error", results[0].QualityStatus)
@@ -105,6 +105,36 @@ func TestQualityRunQueueAcceptsOnePendingRoundWhenBusy(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, queuedAgain.Progress.PendingRuns, "additional ticks coalesce instead of piling up unbounded work")
 	require.Equal(t, 1, svc.pendingQualityRuns())
+}
+
+func TestQualityScheduleUsesStartAndCurrentInterval(t *testing.T) {
+	svc, _, probe, settings := newProbeFixture()
+	svc.settingRepo = &inspectionSettingRepoStub{values: map[string]string{}}
+	settings.Enabled, settings.PublicEnabled, settings.IntervalMinutes = true, true, 10
+	_, err := svc.UpdateSettings(t.Context(), &settings)
+	require.NoError(t, err)
+	probe.responses = []string{"21"}
+	started := time.Now().UTC().Add(-3 * time.Minute)
+	run := &appsettings.AccountQualityRunState{Status: appsettings.AccountInspectionStatusRunning, StartedAt: &started}
+	state, err := svc.executeRun(t.Context(), "manual", run, settings)
+	require.NoError(t, err)
+	require.Equal(t, started, *state.LastRunAt)
+	require.Equal(t, started.Add(10*time.Minute), *state.NextRunAt)
+	settings.IntervalMinutes = 5
+	_, err = svc.UpdateSettings(t.Context(), &settings)
+	require.NoError(t, err)
+	view, err := svc.GetOverview(t.Context(), AccountInspectionListFilter{})
+	require.NoError(t, err)
+	snapshot, err := svc.GetPublicQualitySnapshot(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, started.Add(5*time.Minute), *view.Run.NextRunAt)
+	require.Equal(t, view.Run.NextRunAt, snapshot.NextRunAt)
+	settings.Enabled = false
+	_, err = svc.UpdateSettings(t.Context(), &settings)
+	require.NoError(t, err)
+	view, err = svc.GetOverview(t.Context(), AccountInspectionListFilter{})
+	require.NoError(t, err)
+	require.Nil(t, view.Run.NextRunAt)
 }
 
 func TestQualityRunDueQueuesAfterIntervalWithoutCancellingCurrentRun(t *testing.T) {

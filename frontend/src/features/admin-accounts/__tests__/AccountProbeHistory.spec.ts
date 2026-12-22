@@ -69,25 +69,53 @@ describe('AccountProbeHistory', () => {
   })
 
   it('renders a compact English label and drops an open tooltip when switched to summary', async () => {
-    const wrapper = render([{ ...sample, question_preset: 'candy', answer_outcome: 'uncertain' }], 'en')
+    const wrapper = render([{ ...sample, question_preset: 'candy' }], 'en')
     expect(wrapper.text()).toBe('Candy')
     await wrapper.get('[role="option"]').trigger('mouseenter')
     expect(wrapper.get('[role="tooltip"]').text()).toContain('Candy question')
     await wrapper.setProps({ summary: true })
     expect(wrapper.find('[role="tooltip"]').exists()).toBe(false)
-    expect(wrapper.text()).toContain('Inconclusive')
+    expect(wrapper.text()).toContain('Correct')
   })
 
-  it('keeps the last 24 rounds in response order and colors only the answer', () => {
-    const history = [...Array(24).fill(sample), ...['wrong', 'error', 'uncertain'].map(answer_outcome => ({ ...sample, answer_outcome }))]
+  it('keeps the last 24 definitive answers even when later rounds were inconclusive', () => {
+    const history = [
+      { ...sample, answer_outcome: 'wrong' },
+      ...Array(23).fill(sample),
+      { ...sample, answer_outcome: 'wrong' },
+      ...Array(24).fill({ answer_outcome: 'error', error: 'HTTP 429' }),
+      { answer_outcome: 'uncertain' },
+    ]
     const wrapper = render(history)
     const dots = wrapper.findAll('[role="option"]')
     expect(dots).toHaveLength(24)
-    expect(dots.slice(-4).map(dot => dot.attributes('data-outcome'))).toEqual(['passed', 'wrong', 'error', 'uncertain'])
-    expect(dots[20].get('span').classes()).toContain('bg-emerald-500')
-    expect(dots[21].get('span').classes()).toContain('bg-red-500')
-    expect(dots[22].get('span').classes()).toEqual(dots[23].get('span').classes())
+    expect(dots.map(dot => dot.attributes('data-outcome'))).toEqual([...Array(23).fill('passed'), 'wrong'])
+    expect(dots[0].get('span').classes()).toContain('bg-emerald-500')
+    expect(dots[23].get('span').classes()).toContain('bg-red-500')
     expect(wrapper.findAll('[tabindex="0"]')).toHaveLength(1)
+  })
+
+  it('keeps the previous answer, question and timestamp across failed, ambiguous and drawing-only rounds', async () => {
+    const later = { checked_at: '2026-12-20T03:04:05Z', question_preset: 'custom' }
+    const skipped = [
+      { ...later, answer_outcome: 'error', error: 'API returned 429: private-details' },
+      { ...later, answer_outcome: 'uncertain' },
+      { ...later, stage2_status: 'passed', outcome: 'passed' },
+    ]
+    const wrapper = render([sample, ...skipped])
+    expect(wrapper.findAll('[role="option"]')).toHaveLength(1)
+    await wrapper.get('[role="listbox"]').trigger('focus')
+    expect(wrapper.get('[role="tooltip"]').text()).toContain('Tibo')
+    expect(wrapper.get('time').attributes('datetime')).toBe(sample.checked_at)
+    expect(wrapper.html()).not.toMatch(/429|private-details/)
+    await wrapper.setProps({ summary: true })
+    expect(wrapper.text()).toContain('答对')
+    expect(wrapper.get('time').attributes('datetime')).toBe(sample.checked_at)
+    await wrapper.setProps({ history: skipped })
+    expect(wrapper.text()).toBe('')
+    expect(wrapper.find('time').exists()).toBe(false)
+    await wrapper.setProps({ summary: false })
+    expect(wrapper.find('[role="listbox"]').exists()).toBe(false)
   })
 
   it('shows each answer on hover without interpreting a question or answer as HTML', async () => {
@@ -114,17 +142,17 @@ describe('AccountProbeHistory', () => {
   })
 
   it('starts at the latest on focus, navigates with arrows, and closes on Escape or refresh', async () => {
-    const wrapper = render([{ ...sample, question_preset: 'candy' }, { ...sample, answer_outcome: 'error' }], 'en')
+    const wrapper = render([{ ...sample, question_preset: 'candy' }, { ...sample, answer_outcome: 'wrong' }, { answer_outcome: 'error' }], 'en')
     const strip = wrapper.get('[role="listbox"]')
     await strip.trigger('focus')
-    expect(wrapper.get('[role="tooltip"]').text()).toContain('Request failed')
+    expect(wrapper.get('[role="tooltip"]').text()).toContain('Incorrect')
     await strip.trigger('keydown', { key: 'ArrowLeft' })
     expect(wrapper.get('[role="tooltip"]').text()).toContain('Candy')
     expect(strip.attributes('aria-activedescendant')).toBe(wrapper.get('[role="option"]').attributes('id'))
     await strip.trigger('keydown', { key: 'Escape' })
     expect(wrapper.find('[role="tooltip"]').exists()).toBe(false)
     await strip.trigger('keydown', { key: 'ArrowRight' })
-    expect(wrapper.get('[role="tooltip"]').text()).toContain('Request failed')
+    expect(wrapper.get('[role="tooltip"]').text()).toContain('Incorrect')
     await wrapper.setProps({ history: [] })
     expect(wrapper.find('[role="tooltip"]').exists()).toBe(false)
   })

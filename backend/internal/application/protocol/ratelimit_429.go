@@ -2,7 +2,6 @@ package protocol
 
 import (
 	"encoding/json"
-	"log/slog"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -14,43 +13,49 @@ var openCodeGoUsageLimitResetPattern = regexp.MustCompile(`(?i)\bresets\s+in\s+`
 
 var openCodeGoUsageLimitDurationPartPattern = regexp.MustCompile(`(?i)^([0-9]+(?:\.[0-9]+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|w|week|weeks)\b`)
 
-// calculateOpenAI429ResetTime 从 OpenAI 429 响应头计算正确的重置时间
-// 返回 nil 表示无法从响应头中确定重置时间
+// CalculateOpenAI429ResetTime 只考虑已耗尽的窗口；多个窗口同时耗尽时需等到全部恢复。
 func CalculateOpenAI429ResetTime(headers http.Header) *time.Time {
-	snapshot := ParseCodexRateLimitHeaders(headers)
-	if snapshot == nil {
-		return nil
-	}
-
-	normalized := snapshot.Normalize()
+	normalized := ParseCodexRateLimitHeaders(headers).Normalize()
 	if normalized == nil {
 		return nil
 	}
 
-	now := time.Now()
-
-	// 判断哪个限制被触发（used_percent >= 100）
-	is7dExhausted := normalized.Used7dPercent != nil && *normalized.Used7dPercent >= 100
-	is5hExhausted := normalized.Used5hPercent != nil && *normalized.Used5hPercent >= 100
-
-	// 优先使用被触发限制的重置时间
-	if is7dExhausted && normalized.Reset7dSeconds != nil {
-		resetAt := now.Add(time.Duration(*normalized.Reset7dSeconds) * time.Second)
-		slog.Info("openai_429_7d_limit_exhausted", "reset_after_seconds", *normalized.Reset7dSeconds, "reset_at", resetAt)
-		return &resetAt
+	seconds := 0
+	if normalized.Used7dPercent != nil && *normalized.Used7dPercent >= 100 && normalized.Reset7dSeconds != nil {
+		seconds = *normalized.Reset7dSeconds
 	}
-	if is5hExhausted && normalized.Reset5hSeconds != nil {
-		resetAt := now.Add(time.Duration(*normalized.Reset5hSeconds) * time.Second)
-		slog.Info("openai_429_5h_limit_exhausted", "reset_after_seconds", *normalized.Reset5hSeconds, "reset_at", resetAt)
-		return &resetAt
+	if normalized.Used5hPercent != nil && *normalized.Used5hPercent >= 100 && normalized.Reset5hSeconds != nil {
+		seconds = max(seconds, *normalized.Reset5hSeconds)
 	}
-
-	// 未达到100%时，reset-after 只代表窗口信息，不能证明账号配额耗尽。
-	// 这类瞬时429必须回到可配置的兜底路径，避免未耗尽账号被长时间排除。
-	return nil
+	if seconds <= 0 {
+		return nil
+	}
+	resetAt := time.Now().Add(time.Duration(seconds) * time.Second)
+	return &resetAt
 }
 
-// parseOpenAIRateLimitResetTime 解析 OpenAI 兼容格式的 429 响应，返回重置时间的 Unix 时间戳
+// OpenAI429QuotaResetTime 返回额度窗口或结构化错误给出的重置时间。
+// Retry-After 仅表示最短等待时间，不提供额度归属证据。
+func OpenAI429QuotaResetTime(headers http.Header, body []byte) *time.Time {
+	return LatestOpenAIQuotaResetAt(time.Now(), CalculateOpenAI429ResetTime(headers), parseOpenAIRateLimitResetAt(body))
+}
+
+// OpenAI429ResetTime 供网关、调度和探针共用，避免在上游允许重试前解除冷却。
+func OpenAI429ResetTime(headers http.Header, body []byte) *time.Time {
+	return openAIResetWithRetryAfter(OpenAI429QuotaResetTime(headers, body), headers, body)
+}
+
+func openAIResetWithRetryAfter(reset *time.Time, headers http.Header, body []byte) *time.Time {
+	if delay := OpenAIUpstreamRetryAfterDelay(headers, body); delay > 0 {
+		retryAt := time.Now().Add(delay)
+		if reset == nil || retryAt.After(*reset) {
+			return &retryAt
+		}
+	}
+	return reset
+}
+
+// ParseOpenAIRateLimitResetTime 解析 OpenAI 兼容格式的 429 响应，返回重置时间的 Unix 时间戳
 // OpenAI 的 usage_limit_reached 错误格式：
 //
 //	{
@@ -62,6 +67,18 @@ func CalculateOpenAI429ResetTime(headers http.Header) *time.Time {
 //	  }
 //	}
 func ParseOpenAIRateLimitResetTime(body []byte) *int64 {
+	reset := parseOpenAIRateLimitResetAt(body)
+	if reset == nil {
+		return nil
+	}
+	unix := reset.Unix()
+	return &unix
+}
+
+func parseOpenAIRateLimitResetAt(body []byte) *time.Time {
+	if len(body) == 0 {
+		return nil
+	}
 	var parsed map[string]any
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil
@@ -74,31 +91,23 @@ func ParseOpenAIRateLimitResetTime(body []byte) *int64 {
 
 	// 检查是否为已知的账号用量限制类型。
 	errType, _ := errObj["type"].(string)
+	if errType == "" || errType == "error" {
+		// Responses 流的 error 事件将限流类型放在 code，type 仅为事件名。
+		errType, _ = errObj["code"].(string)
+	}
 	if errType != "usage_limit_reached" && errType != "rate_limit_exceeded" && errType != "GoUsageLimitError" {
 		return nil
 	}
 
-	// 优先使用 resets_at（Unix 时间戳）
-	if resetsAt, ok := errObj["resets_at"].(float64); ok {
-		ts := int64(resetsAt)
-		return &ts
-	}
-	if resetsAt, ok := errObj["resets_at"].(string); ok {
-		if ts, err := strconv.ParseInt(resetsAt, 10, 64); err == nil {
-			return &ts
+	now := time.Now()
+	if unix, ok := ResolveAccountExtraNumber(errObj, "resets_at"); ok {
+		if reset := time.Unix(int64(unix), 0); reset.After(now) {
+			return &reset
 		}
 	}
-
-	// 如果没有 resets_at，尝试使用 resets_in_seconds
-	if resetsInSeconds, ok := errObj["resets_in_seconds"].(float64); ok {
-		ts := time.Now().Unix() + int64(resetsInSeconds)
-		return &ts
-	}
-	if resetsInSeconds, ok := errObj["resets_in_seconds"].(string); ok {
-		if sec, err := strconv.ParseInt(resetsInSeconds, 10, 64); err == nil {
-			ts := time.Now().Unix() + sec
-			return &ts
-		}
+	if seconds, ok := ResolveAccountExtraNumber(errObj, "resets_in_seconds"); ok && seconds > 0 {
+		reset := now.Add(time.Duration(seconds * float64(time.Second)))
+		return &reset
 	}
 
 	// OpenCode Go subscriptions expose the reset only in a human-readable
@@ -106,8 +115,8 @@ func ParseOpenAIRateLimitResetTime(body []byte) *int64 {
 	if errType == "GoUsageLimitError" {
 		message, _ := errObj["message"].(string)
 		if resetAfter := parseOpenCodeGoUsageLimitResetDuration(message); resetAfter > 0 {
-			ts := time.Now().Add(resetAfter).Unix()
-			return &ts
+			reset := now.Add(resetAfter)
+			return &reset
 		}
 	}
 

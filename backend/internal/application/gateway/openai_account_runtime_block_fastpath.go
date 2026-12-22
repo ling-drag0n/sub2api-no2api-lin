@@ -71,7 +71,8 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	if s.rateLimitService != nil && gatewayOptionalRateLimitService(s.rateLimitService).TryAutoDeleteOAuthAccountOnAuthError(stateCtx, account, statusCode, responseBody) {
 		return true
 	}
-	if s != nil && s.rateLimitService != nil && gatewayOptionalRateLimitService(s.rateLimitService).MaybeAutoDisableOpenAIAccountOnFailure(stateCtx, account, statusCode, headers, responseBody) {
+	if statusCode == http.StatusBadGateway && s.rateLimitService != nil &&
+		gatewayOptionalRateLimitService(s.rateLimitService).MaybeAutoDisableOpenAIAccountOnFailure(stateCtx, account, statusCode, headers, responseBody) {
 		return true
 	}
 	if statusCode != http.StatusUnauthorized && s.autoDisableOnUpstreamInsufficientBalance(stateCtx, account, statusCode, responseBody) {
@@ -107,16 +108,16 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	// account available to other models and avoids the account runtime blocker.
 	if s.rateLimitService != nil && len(canonicalModel) > 0 && strings.TrimSpace(canonicalModel[0]) != "" &&
 		appscheduler.TempUnschedRulesApply(account, statusCode, responseBody, canonicalModel[0]) &&
-		s.rateLimitService.HandleTempUnschedulable(stateCtx, account, statusCode, responseBody, canonicalModel[0]) {
+		s.rateLimitService.HandleTempUnschedulable(stateCtx, account, statusCode, headers, responseBody, canonicalModel[0]) {
 		return true
 	}
 	// A Codex reset signal identifies the (account, model) quota window that
 	// the RateLimitService can persist. Keep the local account-wide bridge only
 	// for 429s without a model-scoped reset signal; otherwise one model's quota
 	// exhaustion would evict the OAuth account from every model.
-	modelScoped429 := statusCode == http.StatusTooManyRequests && strings.TrimSpace(modelScope) != "" &&
-		(s.rateLimitService != nil && (gatewayprotocol.CalculateOpenAI429ResetTime(headers) != nil || gatewayprotocol.ParseOpenAIRateLimitResetTime(responseBody) != nil))
-	if statusCode == http.StatusTooManyRequests && !modelScoped429 {
+	accountScoped429 := statusCode == http.StatusTooManyRequests &&
+		(modelScope == "" || s.rateLimitService == nil || gatewayprotocol.OpenAI429QuotaResetTime(headers, responseBody) == nil)
+	if accountScoped429 {
 		s.markOpenAIOAuth429RateLimited(stateCtx, account, headers, responseBody)
 	}
 	if s.rateLimitService == nil {
@@ -126,10 +127,14 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 		return true
 	}
 	genericModelScope := modelScope
-	if statusCode == http.StatusTooManyRequests && !account.IsPoolMode() && !modelScoped429 {
+	if accountScoped429 && !account.IsPoolMode() {
 		genericModelScope = ""
 	}
 	shouldDisable := s.rateLimitService.HandleUpstreamError(stateCtx, account, statusCode, headers, responseBody, genericModelScope)
+	// 先按原作用域落库冷却，再累计账号级失败；达到熔断阈值也不能吞掉本次 429。
+	if accountScoped429 && !shouldDisable && account.IsOpenAIOAuth() && !account.IsShadow() {
+		return gatewayOptionalRateLimitService(s.rateLimitService).MaybeAutoDisableOpenAIAccountOnFailure(stateCtx, account, statusCode, headers, responseBody)
+	}
 	matches := appscheduler.MatchTempUnschedulableRules(account, statusCode, responseBody)
 	modelTempMatched := len(matches) > 0 && appscheduler.TempUnschedHitUsesModelScope(account, matches[0].Rule, appscheduler.TempUnschedulableModel(stateCtx, []string{genericModelScope}), statusCode, responseBody)
 	if shouldDisable {
@@ -179,26 +184,14 @@ func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context
 
 	now := time.Now()
 	cooldownUntil := now.Add(gatewayprotocol.OpenAIOAuth429FallbackCooldown)
-	if s.rateLimitService != nil {
-		if resetAt := s.rateLimitService.CalculateOpenAI429ResetTime(headers); resetAt != nil && resetAt.After(now) {
-			cooldownUntil = *resetAt
-		} else if resetUnix := gatewayprotocol.ParseOpenAIRateLimitResetTime(responseBody); resetUnix != nil {
-			if resetAt := time.Unix(*resetUnix, 0); resetAt.After(now) {
-				cooldownUntil = resetAt
-			} else {
-				cooldown, ok := s.rateLimitService.Get429FallbackCooldown(ctx, account)
-				if !ok || cooldown <= 0 {
-					return
-				}
-				cooldownUntil = now.Add(cooldown)
-			}
-		} else {
-			cooldown, ok := s.rateLimitService.Get429FallbackCooldown(ctx, account)
-			if !ok || cooldown <= 0 {
-				return
-			}
-			cooldownUntil = now.Add(cooldown)
+	if resetAt := gatewayprotocol.OpenAI429ResetTime(headers, responseBody); resetAt != nil {
+		cooldownUntil = *resetAt
+	} else if s.rateLimitService != nil {
+		cooldown, ok := s.rateLimitService.Get429FallbackCooldown(ctx, account)
+		if !ok || cooldown <= 0 {
+			return
 		}
+		cooldownUntil = now.Add(cooldown)
 	}
 	s.BlockAccountScheduling(account, cooldownUntil, "429")
 }

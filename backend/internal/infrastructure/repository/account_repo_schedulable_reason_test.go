@@ -2,13 +2,33 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/stretchr/testify/require"
 )
+
+func TestModelRateLimitPayloadPreservesSubsecondGeneration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reset := time.Now().Add(time.Hour + 125*time.Millisecond).In(time.FixedZone("UTC+8", 8*3600))
+		read := func() map[string]string {
+			raw, err := modelRateLimitPayload(reset, domain.OpenAIModelRateLimitReason)
+			require.NoError(t, err)
+			var entry map[string]string
+			require.NoError(t, json.Unmarshal(raw, &entry))
+			return entry
+		}
+		first := read()
+		time.Sleep(time.Millisecond)
+		second := read()
+		require.NotEqual(t, first["rate_limited_at"], second["rate_limited_at"])
+		require.Equal(t, reset.UTC().Format(time.RFC3339Nano), second["rate_limit_reset_at"])
+	})
+}
 
 func TestAccountRepositorySetQualityProbePaused(t *testing.T) {
 	account := &domain.Account{ID: 42}
@@ -124,7 +144,8 @@ func TestAccountRepositoryAutoEnableOpenAIOAuthAccountIfMarkedIsScopedAndAtomic(
 	require.Contains(t, normalized, "a.type = $6")
 	require.Contains(t, normalized, "a.schedulable = FALSE")
 	require.Contains(t, normalized, "a.extra ->> $2 = $8")
-	require.Contains(t, normalized, "rate_limited_at = NULL")
+	require.NotContains(t, normalized, "rate_limited_at")
+	require.NotContains(t, normalized, "rate_limit_reset_at")
 	require.Contains(t, normalized, "INSERT INTO scheduler_outbox")
 	require.Equal(t, service.PlatformOpenAI, exec.execArgs[0][4])
 	require.Equal(t, service.AccountTypeOAuth, exec.execArgs[0][5])

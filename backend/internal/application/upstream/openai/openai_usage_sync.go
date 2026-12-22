@@ -193,6 +193,7 @@ func (s *OpenAIUsageSyncService) runLeader(parent context.Context, owner string)
 	}
 }
 
+// 扫描、建流和页面观察都以实际持证账号为准。影子换绑后即使凭据相同也必须换流。
 func usageSyncIdentity(account *domain.Account) string {
 	proxy := ""
 	if account.Proxy != nil {
@@ -201,8 +202,9 @@ func usageSyncIdentity(account *domain.Account) string {
 	encoded, err := json.Marshal(struct {
 		Credentials map[string]any
 		Route       any
-		ParentID    *int64
-	}{account.Credentials, accounttransport.AccountEgressRoute(account, proxy), account.ParentAccountID})
+		OwnerID     int64
+		ProxyID     *int64
+	}{account.Credentials, accounttransport.AccountEgressRoute(account, proxy), account.ID, account.ProxyID})
 	if err != nil {
 		return ""
 	}

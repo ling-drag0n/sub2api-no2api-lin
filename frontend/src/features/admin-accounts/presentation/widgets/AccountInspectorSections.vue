@@ -30,7 +30,6 @@
             :bulk-openai-quota-result="upstream.bulkOpenAIQuotaResults.get(account.id)"
             :live-quota-result="upstream.liveOpenAIQuotaResults.get(account.id)"
             :live-transport="upstream.liveOpenAIQuotaTransports.get(account.id)"
-            live-managed
             :upstream-quota-result="upstream.upstreamQuotaResults.get(account.id)"
             :now="upstream.upstreamBillingNow.value"
             @account-updated="rowActions.handleAccountUpdated"

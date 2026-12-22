@@ -16,10 +16,15 @@ import (
 
 type schedulerV2AccountRepoStub struct {
 	ports.AccountRepository
-	accounts         []domain.Account
-	getCalls         int
-	listActiveCalls  int
-	listByGroupCalls int
+	accounts                          []domain.Account
+	getCalls                          int
+	listActiveCalls                   int
+	listByGroupCalls                  int
+	listModelAvailabilityCalls        int
+	listModelAvailabilityGroupID      *int64
+	listModelAvailabilityPlatforms    []string
+	listModelAvailabilityIncludeGroup bool
+	listAllWithFiltersCalls           int
 }
 
 func (r *schedulerV2AccountRepoStub) GetByID(_ context.Context, id int64) (*domain.Account, error) {
@@ -67,8 +72,76 @@ func (r *schedulerV2AccountRepoStub) ListActive(context.Context) ([]domain.Accou
 	return append([]domain.Account(nil), r.accounts...), nil
 }
 
+func (r *schedulerV2AccountRepoStub) ListModelAvailabilityCandidates(_ context.Context, groupID *int64, platforms []string, includeGrouped bool) ([]domain.Account, error) {
+	r.listModelAvailabilityCalls++
+	r.listModelAvailabilityGroupID = groupID
+	r.listModelAvailabilityPlatforms = append([]string(nil), platforms...)
+	r.listModelAvailabilityIncludeGroup = includeGrouped
+	platformSet := make(map[string]struct{}, len(platforms))
+	for _, platform := range platforms {
+		platformSet[platform] = struct{}{}
+	}
+	result := make([]domain.Account, 0, len(r.accounts))
+	for _, account := range r.accounts {
+		if account.Status != domain.StatusActive || !account.Schedulable {
+			continue
+		}
+		if groupID != nil {
+			matched := false
+			for _, accountGroupID := range account.GroupIDs {
+				if accountGroupID == *groupID {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+		} else if !includeGrouped && len(account.GroupIDs) > 0 {
+			continue
+		}
+		if len(platformSet) > 0 {
+			if _, ok := platformSet[account.Platform]; !ok {
+				continue
+			}
+		}
+		result = append(result, account)
+	}
+	return result, nil
+}
+
 func (r *schedulerV2AccountRepoStub) ListAllWithFilters(context.Context, string, string, string, string, int64, string) ([]domain.Account, error) {
+	r.listAllWithFiltersCalls++
 	return append([]domain.Account(nil), r.accounts...), nil
+}
+
+func TestSchedulerSnapshotV2_UngroupedRebuildQueriesPersistentCandidates(t *testing.T) {
+	future := time.Now().Add(time.Hour)
+	ready := testutil.SchedulerScenarioAccount(1, domain.PlatformOpenAI, domain.AccountTypeOAuth, 1, nil)
+	cooling := testutil.SchedulerScenarioAccount(2, domain.PlatformOpenAI, domain.AccountTypeOAuth, 1, nil)
+	cooling.TempUnschedulableUntil = &future
+	manual := testutil.SchedulerScenarioAccount(3, domain.PlatformOpenAI, domain.AccountTypeOAuth, 1, nil)
+	manual.Schedulable = false
+	disabled := testutil.SchedulerScenarioAccount(4, domain.PlatformOpenAI, domain.AccountTypeOAuth, 1, nil)
+	disabled.Status = domain.StatusDisabled
+	errAccount := testutil.SchedulerScenarioAccount(5, domain.PlatformOpenAI, domain.AccountTypeOAuth, 1, nil)
+	errAccount.Status = domain.StatusError
+	grouped := testutil.SchedulerScenarioAccount(6, domain.PlatformOpenAI, domain.AccountTypeOAuth, 1, nil)
+	grouped.GroupIDs = []int64{42}
+	repo := &schedulerV2AccountRepoStub{accounts: []domain.Account{ready, cooling, manual, disabled, errAccount, grouped}}
+	svc := NewSchedulerSnapshotService(nil, nil, repo, nil, &config.Config{RunMode: config.RunModeStandard})
+
+	accounts, err := svc.loadSchedulerV2CandidatesFromDB(context.Background(), domain.SchedulerBucket{
+		Platform: domain.PlatformOpenAI,
+		Mode:     appsettings.SchedulerModeSingle,
+	}, nil)
+	require.NoError(t, err)
+	require.Equal(t, []int64{ready.ID, cooling.ID}, accountValueIDs(accounts))
+	require.Equal(t, 1, repo.listModelAvailabilityCalls)
+	require.Nil(t, repo.listModelAvailabilityGroupID)
+	require.ElementsMatch(t, domain.ConcretePlatformIDs(), repo.listModelAvailabilityPlatforms)
+	require.False(t, repo.listModelAvailabilityIncludeGroup)
+	require.Zero(t, repo.listAllWithFiltersCalls)
 }
 
 func TestSchedulerSnapshotV2_NeverReadsLegacySnapshotOrFallback(t *testing.T) {

@@ -42,8 +42,6 @@ export default {
         customShort: 'Custom',
         passed: 'Correct',
         wrong: 'Incorrect',
-        error: 'Request failed',
-        uncertain: 'Inconclusive',
         expected: 'Expected answer',
         actual: 'Actual answer',
       },
@@ -167,7 +165,7 @@ export default {
         error4xx: '4xx',
         error5xx: '5xx'
       },
-      usageWindowsHint: 'Dots show text answers from the last 24 rounds, newest on the right: green for correct, red for incorrect, gray for failed or inconclusive. The 5h / 7d bars show upstream usage and time until reset, independent of model mappings and local counters. With automatic resets on, a query at the threshold may trigger a reset. Resets do not affect probe results.',
+      usageWindowsHint: 'Dots show the last 24 scored text answers, newest on the right: green for correct, red for incorrect. The 5h / 7d bars show upstream usage and time until reset, independent of model mappings and local counters. With automatic resets on, a query at the threshold may trigger a reset. Resets do not affect probe results.',
       ollamaCloud: {
         mode: 'Quota mode', legacy: 'Legacy 5-hour / 7-day windows', credits: 'Monthly dollar credits', protocol: 'Upstream protocol', adaptive: 'Match inbound protocol',
         title: 'Ollama Cloud usage',
