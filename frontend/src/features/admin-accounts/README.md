@@ -44,6 +44,7 @@ OpenAI OAuth 授权步骤可选择 Sign in with ChatGPT（SIWC）。完整回调
 - `data/datasources/scheduledTestsDatasource.ts`: 账号定时测试计划、启停、删除和结果查询。
 - `presentation/openAIServiceTierBilling.ts` 与 `presentation/widgets/BulkEditServiceTierOption.vue` 控制自定义 OpenAI API Key 中转的档位选项。服务端按生效地址再次校验。单个账号换址后需重新选择，批量编辑可保持原值、启用或关闭。
 - `presentation/pages/`: 列表查询、筛选、刷新和对话框编排。
+- `presentation/composables/useAccountTableInteraction.ts`: 处理表格拖选、表头勾选和列表渲染后的滚动定位，数据请求仍由页面管理。
 - `presentation/widgets/AccountPriorityCell.vue`: 优先级快捷调整、450ms 合并保存与卸载清理；直接调用账号 Action，成功后由列表 owner 合并返回账号。
 - `presentation/widgets/AccountProbeHistory.vue` 与 `AccountUsageProbeSection.vue` 在用量窗口首行展示 `extra.account_quality_history` 最近 24 次明确答题结果，最新在右。仅 `answer_outcome=passed/wrong` 显示绿/红点；请求异常、待确认及纯绘图不替代最近答案或时间。悬停、点按或左右键可查看题目、答案和时间。当前故障看账号状态，逐次请求详情看质量巡检。复用列表刷新，不逐行请求。
 - `AccountStatusIndicator.vue`、临时停调详情、操作菜单和抽屉共用 `useAccountStatusNow` 判断冷却是否到期，不把历史答题点当成当前故障。带状态码的临时停调与限流、过载重叠时保留详情入口和各自的状态标记。单独过载归入「临时不可调度」。自动刷新开启后，列表即使返回 304 也会重新读取按当前时间计算的状态汇总。

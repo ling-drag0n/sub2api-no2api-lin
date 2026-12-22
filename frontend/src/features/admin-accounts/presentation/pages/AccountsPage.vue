@@ -27,7 +27,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, toRaw, watch } from 'vue'
+import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, toRaw, watch } from 'vue'
 import { useIntervalFn, useTimeoutFn } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/core/stores/appStore'
@@ -37,7 +37,6 @@ import * as accountQueries from '@/features/admin-accounts/data/datasources/admi
 import { getAllWithCount as getAllProxies } from '@/features/admin-proxies/data/datasources/adminProxiesDatasource'
 import { getAll as getAllGroups } from '@/features/admin-groups/data/datasources/adminGroupQueries'
 import { useTableLoader } from '@/common/composables/useTableLoader'
-import { useSwipeSelect, type SwipeSelectVirtualContext } from '@/common/composables/useSwipeSelect'
 import { useTableSelection } from '@/common/composables/useTableSelection'
 import { loadInitialAccountFilterState, saveAccountFilterState } from '../accountFilterState'
 import {
@@ -47,7 +46,6 @@ import {
   type AccountSortState
 } from '@/features/admin-accounts/presentation/accountSortState'
 import AppLayout from '@/common/widgets/layout/AppLayout.vue'
-import type DataTable from '@/common/widgets/data/DataTable.vue'
 import AccountsTableView from '@/features/admin-accounts/presentation/widgets/AccountsTableView.vue'
 import AccountsDialogsHost from '@/features/admin-accounts/presentation/widgets/AccountsDialogsHost.vue'
 import { useAccountsDialogs } from '@/features/admin-accounts/presentation/composables/useAccountsDialogs'
@@ -57,6 +55,7 @@ import { useAccountsBulkActions } from '@/features/admin-accounts/presentation/c
 import { useAccountsRowActions } from '@/features/admin-accounts/presentation/composables/useAccountsRowActions'
 import { useAccountToolbarMenus } from '@/features/admin-accounts/presentation/composables/useAccountToolbarMenus'
 import { useAccountsUpstreamBilling } from '@/features/admin-accounts/presentation/composables/useAccountsUpstreamBilling'
+import { useAccountTableInteraction, type AccountListChange } from '@/features/admin-accounts/presentation/composables/useAccountTableInteraction'
 import { useAccountTablePresentation } from '@/features/admin-accounts/presentation/composables/useAccountTablePresentation'
 import { useAccountColumnPreferences } from '@/features/admin-accounts/presentation/composables/useAccountColumnPreferences'
 import { useAccountTodayStats } from '@/features/admin-accounts/presentation/composables/useAccountTodayStats'
@@ -78,8 +77,6 @@ provideAccountUsageCache(() => authStore.user?.id)
 
 const proxies = ref<AccountProxy[]>([])
 const groups = ref<AdminGroup[]>([])
-const accountTableRef = ref<HTMLElement | null>(null)
-const dataTableRef = ref<InstanceType<typeof DataTable> | null>(null)
 
 const dialogs = useAccountsDialogs()
 const sortState = reactive<AccountSortState>(loadInitialAccountSortState())
@@ -177,34 +174,16 @@ const { transports: liveOpenAIQuotaTransports } = useAccountsOpenAIUsagePush({
   }
 })
 
-// Ordering invariant: registerQuotaHydrationWatch(accounts) must precede useTableSelection<Account>.
+// 先注册额度回填监听，再初始化列表勾选。
 upstreamBilling.registerQuotaHydrationWatch(accounts)
 
-const {
-  selectedSet,
-  selectedIds: selIds,
-  allVisibleSelected,
-  isSelected,
-  setSelectedIds,
-  select,
-  deselect,
-  toggle: toggleSel,
-  clear: clearSelectedIds,
-  removeMany: removeSelectedAccounts,
-  toggleVisible,
-  selectVisible: selectCurrentPage,
-  batchUpdate
-} = useTableSelection<Account>({
+const selection = useTableSelection<Account>({
   rows: accounts,
   getId: (account) => account.id
 })
-
-const swipeVirtualContext: SwipeSelectVirtualContext = {
-  getScrollElement: () => dataTableRef.value?.tableWrapperEl ?? null,
-  getSortedData: () => dataTableRef.value?.sortedData ?? accounts.value,
-  getRowId: (row: any) => row.id
-}
-useSwipeSelect(accountTableRef, { isSelected, select, deselect, batchUpdate }, swipeVirtualContext)
+const { selectedIds: selIds, selectedSet, isSelected, setSelectedIds, allVisibleSelected } = selection
+const { accountTableRef, dataTableRef, toggleSelectAllVisible, resetListPosition } =
+  useAccountTableInteraction(accounts, selection)
 
 // 列表和顶部统计共用一次防抖。离开页面时 VueUse 会撤销未执行的查询。
 const filterReload = useTimeoutFn(() => {
@@ -233,10 +212,9 @@ const autoRefresh = useAccountsAutoRefresh({
 })
 
 type AccountLoadOptions = { refreshTodayStats?: boolean }
-type ListChange = 'query' | 'page'
-let pendingListChange: ListChange | undefined
+let pendingListChange: AccountListChange | undefined
 
-const prepareListLoad = (change?: ListChange) => {
+const prepareListLoad = (change?: AccountListChange) => {
   // 防抖期间排序、切状态或翻页，直接使用最新筛选，不再补发请求。
   if (change && filterReload.isPending.value) {
     filterReload.stop()
@@ -279,8 +257,8 @@ const bulkActions = useAccountsBulkActions({
   selectedSet,
   isSelected,
   setSelectedIds,
-  clearSelectedIds,
-  selectCurrentPage,
+  clearSelectedIds: selection.clear,
+  selectCurrentPage: selection.selectVisible,
   showBulkEdit: dialogs.showBulkEdit,
   showProxyBalance: dialogs.showProxyBalance,
   bulkEditTarget: dialogs.bulkEditTarget,
@@ -334,7 +312,7 @@ const rowActions = useAccountsRowActions({
   scheduleModelOptions: dialogs.scheduleModelOptions,
   inspectedAccountId: dialogs.inspectedAccountId,
   menu: dialogs.menu,
-  removeSelectedAccounts,
+  removeSelectedAccounts: selection.removeMany,
   updateSchedulableInList: bulkActions.updateSchedulableInList,
   syncAccountRefs: dialogs.syncAccountRefs,
   invalidateUpstreamQuotaState: upstreamBilling.invalidateUpstreamQuotaState,
@@ -387,25 +365,13 @@ const handleSort = (key: string, order: AccountSortOrder) => {
   void applyQuery()
 }
 
-const resetListPosition = (change: ListChange) => {
-  const scroller = dataTableRef.value?.tableWrapperEl
-  if (scroller) {
-    scroller.scrollTop = 0
-  } else if (change === 'page') {
-    const grid = accountTableRef.value
-    grid?.focus({ preventScroll: true })
-    grid?.scrollIntoView?.({ block: 'start', inline: 'nearest', behavior: 'instant' })
-  }
-}
-
 watch(loading, (isLoading) => {
   if (isLoading) return
   upstreamBilling.upstreamBillingNow.value = Date.now()
-  // 等新数据和虚拟行锚点更新后再回顶；刷新不改变阅读位置。
   const change = pendingListChange
   if (!change) return
   pendingListChange = undefined
-  void nextTick(() => resetListPosition(change))
+  void resetListPosition(change)
   void refreshTodayStatsBatch()
 })
 
@@ -435,11 +401,6 @@ const handleSyncCompleted = () => {
 const handleTLSFingerprintProfilesClosed = () => {
   upstreamBilling.invalidateUpstreamQuotaState()
   dialogs.showTLSFingerprintProfiles.value = false
-}
-
-const toggleSelectAllVisible = (event: Event) => {
-  const target = event.target as HTMLInputElement
-  toggleVisible(target.checked)
 }
 
 const tableViewContext: AccountTableViewContext = {
@@ -472,7 +433,7 @@ const tableViewContext: AccountTableViewContext = {
     allVisibleSelected,
     toggleSelectAllVisible,
     isSelected,
-    toggleSel,
+    toggleSel: selection.toggle,
     clearSelection: bulkActions.clearSelection,
     selectPage: bulkActions.selectPage,
     selectOnlyPage: bulkActions.selectOnlyPage,

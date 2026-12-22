@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Component } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import AccountsPage from '@/features/admin-accounts/presentation/pages/AccountsPage.vue'
 import Pagination from '@/common/widgets/data/Pagination.vue'
@@ -119,7 +120,7 @@ const sampleAccount = {
   updated_at: '2026-12-03T00:00:00Z'
 }
 
-const mountPage = () =>
+const mountPage = (dataTable: Component = DataTableStub) =>
   mount(AccountsPage, {
     attachTo: document.body,
     global: {
@@ -128,7 +129,7 @@ const mountPage = () =>
         TablePageLayout: {
           template: '<div><slot name="actions" /><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
         },
-        DataTable: DataTableStub,
+        DataTable: dataTable,
         Pagination: true,
         ConfirmDialog: true,
         AccountTableFilters: { template: '<div data-test="account-filters"><slot name="pagination" /></div>' },
@@ -232,6 +233,27 @@ describe('AccountsPage P0-P3 optimizations', () => {
     await wrapper.get('[aria-label="common.refresh"]').trigger('click')
     await flushPromises()
     expect(scroller.scrollTop).toBe(500)
+    wrapper.unmount()
+  })
+
+  it('returns focus to the mobile cards only on page changes, not filtering or refreshing', async () => {
+    const wrapper = mountPage({ template: '<div data-test="mobile-cards" />' })
+    await flushPromises()
+    const grid = wrapper.get<HTMLElement>('.accounts-grid').element
+    const focus = vi.spyOn(grid, 'focus')
+    grid.scrollIntoView = vi.fn()
+
+    await wrapper.get('[data-test="status-kpi-error"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[aria-label="common.refresh"]').trigger('click')
+    await flushPromises()
+    expect(focus).not.toHaveBeenCalled()
+    expect(grid.scrollIntoView).not.toHaveBeenCalled()
+
+    wrapper.getComponent(Pagination).vm.$emit('update:page', 2)
+    await flushPromises()
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true })
+    expect(grid.scrollIntoView).toHaveBeenCalledWith({ block: 'start', inline: 'nearest', behavior: 'instant' })
     wrapper.unmount()
   })
 

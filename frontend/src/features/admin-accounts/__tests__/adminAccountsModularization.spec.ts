@@ -1,5 +1,5 @@
 import { readFileSync, readdirSync } from 'node:fs'
-import { dirname, extname, join, relative, resolve } from 'node:path'
+import { dirname, extname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
@@ -21,7 +21,7 @@ const collectRuntimeSources = (directory: string): Array<{ path: string; source:
     }
     if (extname(entry.name) !== '.ts' && extname(entry.name) !== '.vue') continue
     sources.push({
-      path: relative(featureDir, absolutePath),
+      path: relative(featureDir, absolutePath).split(sep).join('/'),
       source: readFileSync(absolutePath, 'utf8')
     })
   }
@@ -109,7 +109,12 @@ describe('admin accounts modularization', () => {
   })
 
   it('keeps every feature runtime module within the maintenance target', () => {
-    for (const runtime of collectRuntimeSources(featureDir)) {
+    const sources = collectRuntimeSources(featureDir)
+    const paths = new Set(sources.map(({ path }) => path))
+    for (const path of maintenanceTargets.keys()) {
+      expect(paths.has(path), path).toBe(true)
+    }
+    for (const runtime of sources) {
       const target = maintenanceTargets.get(runtime.path) ?? 1500
       expect(runtime.source.split('\n').length, runtime.path).toBeLessThanOrEqual(target)
     }
@@ -248,9 +253,9 @@ describe('admin accounts modularization', () => {
   })
 
   it('preserves quota hydration, bounded batches, feedback timing, and refresh cadence', () => {
-    expect(pageSource.indexOf('registerQuotaHydrationWatch(accounts)')).toBeLessThan(
-      pageSource.indexOf('useTableSelection<Account>')
-    )
+    const hydration = pageSource.indexOf('upstreamBilling.registerQuotaHydrationWatch(accounts)')
+    expect(hydration).toBeGreaterThanOrEqual(0)
+    expect(pageSource.indexOf('useTableSelection<Account>')).toBeGreaterThan(hydration)
     expect(pageSource).toContain('5 * 60_000')
     expect(upstreamSource).toContain('const UPSTREAM_BILLING_PROBE_BATCH_SIZE = 20')
     expect(upstreamSource).toContain('const UPSTREAM_QUOTA_QUERY_BATCH_SIZE = 4')
