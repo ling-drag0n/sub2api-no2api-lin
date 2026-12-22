@@ -42,6 +42,8 @@ type TokenRefreshService struct {
 	tempUnschedCache ports.TempUnschedCache  // 用于清除 Redis 中的临时不可调度缓存
 	refreshAPI       TokenRefreshCoordinator // 统一刷新 API
 	runtimeBlocker   scheduler.AccountRuntimeBlocker
+	authFailureMu    sync.RWMutex
+	authFailureSink  ports.OpenAIAuthorizationFailureSink
 	settingService   TokenRefreshSettingsReader
 
 	// OpenAI privacy: 刷新成功后检查并设置 training opt-out
@@ -422,7 +424,7 @@ func (p *TokenRefreshProviderState) recordResult(err error) {
 		p.consecutiveFailures = 0
 		return
 	}
-	if isNonRetryableRefreshError(err) {
+	if gatewayprotocol.IsPermanentOAuthRefreshError(err) {
 		// A permanent account credential failure is isolated to that account and
 		// does not imply the provider is unhealthy.
 		p.consecutiveFailures = 0
@@ -860,6 +862,9 @@ func (s *TokenRefreshService) RefreshWithRetryWithRateGate(
 			}
 			if err == nil {
 				newCredentials, err = refresher.Refresh(attemptCtx, account)
+				if err != nil && attemptedAccount.IsOpenAIOAuth() {
+					account = attemptedAccount
+				}
 			}
 			if releaseRate != nil {
 				releaseRate()
@@ -957,16 +962,21 @@ func (s *TokenRefreshService) RefreshWithRetryWithRateGate(
 		}
 
 		// 不可重试错误（invalid_grant/invalid_client 等）直接标记 error 状态并返回
-		if isNonRetryableRefreshError(err) {
+		if gatewayprotocol.IsPermanentOAuthRefreshError(err) {
 			errorMsg := "Token refresh failed (non-retryable): " + logredact.RedactText(err.Error())
 			isGrokOAuth := account.IsGrokOAuth()
-			if !isGrokOAuth {
+			if !isGrokOAuth && !account.IsOpenAIOAuth() {
 				s.notifyAccountSchedulingBlocked(account, time.Time{}, "token_refresh_non_retryable")
 			}
 			s.clearAntigravityForceTokenRefresh(ctx, account, "non_retryable")
 			persistentlyBlocked := false
 			var setErr error
-			if isGrokOAuth {
+			if account.IsOpenAIOAuth() {
+				if setErr := s.persistOpenAIRefreshFailure(ctx, account, time.Time{}, errorMsg); setErr != nil {
+					return setErr
+				}
+				persistentlyBlocked = true
+			} else if isGrokOAuth {
 				conditionalRepo, ok := s.accountRepo.(ports.GrokOAuthRefreshMutationRepository)
 				if !ok {
 					return &tokenrefresh.ProviderConfigurationRefreshError{
@@ -1072,6 +1082,13 @@ func (s *TokenRefreshService) RefreshWithRetryWithRateGate(
 	reason := "token refresh retry exhausted"
 	if lastErr != nil {
 		reason += ": " + logredact.RedactText(lastErr.Error())
+	}
+	if account.IsOpenAIOAuth() {
+		if setErr := s.persistOpenAIRefreshFailure(ctx, account, until, reason); setErr != nil {
+			return setErr
+		}
+		slog.Info("token_refresh.temp_unschedulable_set", "account_id", account.ID, "until", until.Format(time.RFC3339))
+		return lastErr
 	}
 	if account.IsGrokOAuth() {
 		conditionalRepo, ok := s.accountRepo.(ports.GrokOAuthRefreshMutationRepository)
@@ -1348,41 +1365,6 @@ func isSharedProviderRefreshError(err error) bool {
 		"invalid_scope",
 		"unknown scope",
 	} {
-		if strings.Contains(msg, needle) {
-			return true
-		}
-	}
-	return false
-}
-
-// isNonRetryableRefreshError 判断是否为不可重试的刷新错误
-// 这些错误通常表示凭证已失效或配置确实缺失，需要用户重新授权
-// 注意：missing_project_id 错误只在真正缺失（从未获取过）时返回，临时获取失败不会返回此错误
-func isNonRetryableRefreshError(err error) bool {
-	if err == nil || gatewayprotocol.IsOpenAIRefreshTemporary(err) {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	nonRetryable := []string{
-		"invalid_grant",             // refresh_token 已失效
-		"invalid_refresh_token",     // refresh_token 无效, team 账号工作区被删除会出现
-		"token_expired",             // OpenAI refresh_token 已过期，需要重新授权
-		"app_session_terminated",    // refresh_token team 账号工作区被删除
-		"refresh_token_reused",      // OpenAI refresh_token 已被使用，必须重新授权
-		"refresh_token_invalidated", // OpenAI session ended; refresh token invalidated
-		"invalid_client",            // 客户端配置错误
-		"unauthorized_client",       // 客户端未授权
-		"access_denied",             // 访问被拒绝
-		"missing_project_id",        // 缺少 project_id
-		"no refresh token available",
-		"grok_oauth_entitlement_denied",
-		"entitlement_denied",
-		"invalid_scope",
-		"unknown scope",
-		"subscription required",
-		"no active grok subscription",
-	}
-	for _, needle := range nonRetryable {
 		if strings.Contains(msg, needle) {
 			return true
 		}

@@ -8,21 +8,32 @@ const {
   probeUpstreamBillingMock,
   importCodexSessionMock,
   createOpenAICodexPATMock,
+  importAuthorizationGuardMock,
+  showErrorMock,
+  showSuccessMock,
 } = vi.hoisted(() => ({
   createAccountMock: vi.fn(),
   previewUpstreamGroupMock: vi.fn(),
   probeUpstreamBillingMock: vi.fn(),
   importCodexSessionMock: vi.fn(),
   createOpenAICodexPATMock: vi.fn(),
+  importAuthorizationGuardMock: vi.fn(),
+  showErrorMock: vi.fn(),
+  showSuccessMock: vi.fn(),
 }))
 
 vi.mock('@/core/stores/appStore', () => ({
   useAppStore: () => ({
-    showError: vi.fn(),
+    showError: showErrorMock,
     showInfo: vi.fn(),
-    showSuccess: vi.fn(),
+    showSuccess: showSuccessMock,
     showWarning: vi.fn(),
   }),
+}))
+
+vi.mock('@/features/admin-authorization-guard/authorizationGuardImport', async importOriginal => ({
+  ...await importOriginal<typeof import('@/features/admin-authorization-guard/authorizationGuardImport')>(),
+  importAuthorizationGuard: importAuthorizationGuardMock,
 }))
 
 vi.mock('@/features/auth/presentation/stores/authStore', () => ({
@@ -172,6 +183,11 @@ async function openCodexImportStep(toggleClicks = 0) {
 
 describe('CreateAccountModal OpenAI long-context billing', () => {
   beforeEach(() => {
+    showErrorMock.mockReset()
+    showSuccessMock.mockReset()
+    importAuthorizationGuardMock.mockReset().mockResolvedValue({
+      items: [{ index: 0, registration: { id: 'registration-1' }, job: { id: 'job-1' } }],
+    })
     createAccountMock.mockReset().mockResolvedValue({ id: 42, platform: 'openai', type: 'apikey' })
     previewUpstreamGroupMock.mockReset().mockResolvedValue({ group_name: '', group_description: '' })
     probeUpstreamBillingMock.mockReset().mockResolvedValue({})
@@ -184,6 +200,79 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
       warnings: [],
     })
     createOpenAICodexPATMock.mockReset().mockResolvedValue({})
+  })
+
+  async function fillPasswordTotp() {
+    const wrapper = mountModal()
+    await wrapper.get('[data-testid="account-platform-openai"]').trigger('click')
+    await wrapper.get('input[name="create-account-auth-type"][value="password_totp"]').setValue(true)
+    await wrapper.get('#create-account-name').setValue('External OAuth')
+    await wrapper.get('#create-openai-login-email').setValue('user@example.com')
+    await wrapper.get('#create-openai-login-password').setValue(' password with spaces ')
+    await wrapper.get('#create-openai-login-totp').setValue('JBSWY3DPEHPK3PXP')
+    return wrapper
+  }
+
+  it('submits password/TOTP as OAuth without requiring an API key', async () => {
+    const wrapper = await fillPasswordTotp()
+    expect(wrapper.find('#create-account-api-key').exists()).toBe(false)
+    expect(wrapper.get<HTMLFormElement>('#create-account-form').element.checkValidity()).toBe(true)
+    await wrapper.get('#create-account-form').trigger('submit')
+    await flushPromises()
+    expect(importAuthorizationGuardMock).toHaveBeenCalledTimes(1)
+    expect(importAuthorizationGuardMock.mock.calls[0][0].entries[0]).toMatchObject({
+      email: 'user@example.com', password: ' password with spaces ', totp_secret: 'JBSWY3DPEHPK3PXP',
+    })
+    expect(createAccountMock).not.toHaveBeenCalled()
+    expect(wrapper.emitted('created')).toHaveLength(1)
+    expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('hides the unused load factor control in password/TOTP mode', async () => {
+    const passwordTotpWrapper = await fillPasswordTotp()
+    expect(passwordTotpWrapper.text()).not.toContain('admin.accounts.loadFactor')
+    passwordTotpWrapper.unmount()
+
+    const apiKeyWrapper = mountModal()
+    await apiKeyWrapper.get('[data-testid="account-platform-openai"]').trigger('click')
+    expect(apiKeyWrapper.text()).toContain('admin.accounts.loadFactor')
+    apiKeyWrapper.unmount()
+  })
+
+  it('keeps credentials and the import request when an HTTP 200 entry failed', async () => {
+    importAuthorizationGuardMock.mockResolvedValueOnce({ items: [{ index: 0, reason: 'storage_unavailable' }] })
+    const wrapper = await fillPasswordTotp()
+    await wrapper.get('#create-account-form').trigger('submit')
+    await flushPromises()
+    expect(showErrorMock).toHaveBeenCalledWith('admin.authorizationGuard.importFailed')
+    expect(showSuccessMock).not.toHaveBeenCalled()
+    expect(wrapper.emitted('created')).toBeUndefined()
+    expect(wrapper.emitted('close')).toBeUndefined()
+    expect(wrapper.get<HTMLInputElement>('#create-openai-login-password').element.value).toBe(' password with spaces ')
+    await wrapper.get('#create-account-form').trigger('submit')
+    await flushPromises()
+    expect(importAuthorizationGuardMock.mock.calls[1][0].client_request_id)
+      .toBe(importAuthorizationGuardMock.mock.calls[0][0].client_request_id)
+    expect(wrapper.emitted('created')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('reuses an unconfirmed import after a lost reply and replaces it when input changes', async () => {
+    importAuthorizationGuardMock.mockRejectedValue(new Error('response lost'))
+    const wrapper = await fillPasswordTotp()
+    await wrapper.get('#create-account-form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('#create-account-form').trigger('submit')
+    await flushPromises()
+    const firstID = importAuthorizationGuardMock.mock.calls[0][0].client_request_id
+    expect(importAuthorizationGuardMock.mock.calls[1][0].client_request_id).toBe(firstID)
+    await wrapper.get('#create-openai-login-password').setValue('updated password')
+    await wrapper.get('#create-account-form').trigger('submit')
+    await flushPromises()
+    expect(importAuthorizationGuardMock.mock.calls[2][0].client_request_id).not.toBe(firstID)
+    expect(wrapper.emitted('created')).toBeUndefined()
+    wrapper.unmount()
   })
 
   it('selects Gemini first inside the same open dialog and exposes its own URL and key', async () => {

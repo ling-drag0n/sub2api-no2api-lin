@@ -6,6 +6,7 @@
 | --- | --- |
 | 消费方能力契约 | `dependencies.go` |
 | 账号选择、失败排除和粘性会话 | `gateway_scheduling*.go`、`gateway_forward_sticky.go`、`openai_account_scheduler.go` |
+| OpenAI 后台刷新失败运行态停调 | `openai_refresh_runtime_block.go` 在条件写库前读取单账号本机代次，确认写入后仅在代次未变、临时截止未过期时发布；临时冷却沿用真实截止，不重新延后 |
 | 组合分组的模型目录 | `gateway_model_catalog.go` 按请求读取一次账号，区分缺省目录与显式空目录 |
 | 组合账号归属与跨平台池 | `composite_model_ownership.go`、`composite_pool_accounts.go`、`composite_pool_channel.go` |
 | 无可用账号诊断与恢复提示 | `gateway_model_availability.go`、`model_availability_diagnosis_cache.go`、`model_availability_recovery.go` |
@@ -24,6 +25,8 @@
 [openaiws](../openaiws/README.md) 管理连接池、租约和连接读写生命周期；网关拥有请求重放、身份、准入和逐轮结算。单次 SSE 提交状态、WS 会话状态和逐轮用量保持各自生命周期，状态字段不对其他应用包开放。
 
 调度快照、默认 OpenAI 选择器、并发和限流由 [scheduler](../scheduler/README.md) 管理。网关通过消费方接口使用相同的快照、缓存、设置和计费对象；可选接口在构造边界规范化 nil，保留原指针存在性判断。`gatewaySettings` 保留设置服务原有 nil receiver 默认值。
+
+`PrepareOpenAIRefreshBlock` 不跨数据库操作持有运行态锁。管理员清错、删除账号或更新停调代次后，旧刷新失败的发布闭包不覆盖本机新状态；已过期的临时截止不再触发桥接冷却。永久错误仍沿用零截止的既有短时桥接。该保护只管理本机运行态，数据库的凭据快照条件写、全局临时停调开关和共享调度快照仍各自生效。
 
 用量交给 [billing](../billing/README.md) 的可靠、幂等结算流程。错误信封、JSON、SSE 和 WS 协议保持原约定；不要在重构中改变重试预算、已输出后的换号边界或槽位释放顺序。
 

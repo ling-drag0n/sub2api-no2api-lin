@@ -69,6 +69,8 @@
     :account="dialogs.reAuthAcc.value"
     @close="dialogs.closeReAuthModal"
     @reauthorized="rowActions.handleAccountUpdated"
+    @authorization-changed="tableViewContext.authorizationGuard.refresh"
+    @authorization-completed="$emit('accounts-created')"
   />
   <AccountTestModal
     v-if="dialogs.showTest.value"

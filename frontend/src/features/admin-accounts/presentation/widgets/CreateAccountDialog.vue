@@ -2,7 +2,7 @@
     <CreateAccountStepIndicator :context="createAccountStepIndicatorContext" />
 
     <AccountFormTabs
-      v-if="step === 1"
+      v-if="step === 1 && !isPasswordTotpMode"
       :openai="form.platform === 'openai'"
       :badges="tabBadges"
       v-model="tab"
@@ -29,6 +29,30 @@
           >
             <CreateAccountPlatformFields :context="createAccountPlatformContext" section="name" />
             <CreateAccountCredentialFields :context="createAccountCredentialContext" />
+            <div v-if="isPasswordTotpMode" class="space-y-4 rounded-lg border border-primary-200 bg-primary-50/50 p-4 dark:border-primary-800/50 dark:bg-primary-900/10">
+              <div>
+                <h3 class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('admin.authorizationGuard.passwordTotpTitle') }}</h3>
+                <p class="mt-1 text-xs leading-5 text-gray-600 dark:text-gray-300">{{ t('admin.authorizationGuard.passwordTotpHint') }}</p>
+              </div>
+              <div>
+                <label for="create-openai-login-email" class="input-label">{{ t('admin.authorizationGuard.email') }}</label>
+                <input id="create-openai-login-email" v-model="passwordTotpEmail" type="email" class="input" autocomplete="username" required />
+              </div>
+              <div>
+                <label for="create-openai-login-password" class="input-label">{{ t('admin.authorizationGuard.password') }}</label>
+                <input id="create-openai-login-password" v-model="passwordTotpPassword" type="password" class="input" autocomplete="current-password" required />
+                <p class="input-hint">{{ t('admin.authorizationGuard.passwordWhitespaceHint') }}</p>
+              </div>
+              <div>
+                <label for="create-openai-login-totp" class="input-label">{{ t('admin.authorizationGuard.totpSecret') }}</label>
+                <input id="create-openai-login-totp" v-model="passwordTotpSecret" type="password" class="input font-mono" autocomplete="one-time-code" required />
+                <p class="input-hint">{{ t('admin.authorizationGuard.totpSecretHint') }}</p>
+              </div>
+              <div>
+                <label for="create-openai-login-workspace" class="input-label">{{ t('admin.authorizationGuard.workspace') }}</label>
+                <input id="create-openai-login-workspace" v-model="passwordTotpWorkspace" type="text" class="input font-mono" autocomplete="off" />
+              </div>
+            </div>
             <CreateAccountPlatformFields :context="createAccountPlatformContext" section="platform" />
             <div
               v-if="isOAuthFlow && form.platform !== 'anthropic' && form.platform !== 'grok'"
@@ -43,11 +67,12 @@
           <CreateAccountScheduleCard
             :advanced="createAccountAdvancedContext"
             :credential="createAccountCredentialContext"
+            :show-load-factor="!isPasswordTotpMode"
           />
         </div>
       </div>
 
-      <div v-if="form.platform === 'openai'" v-show="tab === 'openai'" data-account-tab="openai" class="mx-auto max-w-5xl space-y-5">
+      <div v-if="form.platform === 'openai' && !isPasswordTotpMode" v-show="tab === 'openai'" data-account-tab="openai" class="mx-auto max-w-5xl space-y-5">
         <CreateOpenAISettings :context="createAccountAdvancedContext">
           <template #models-tools>
             <OpenAIImageToolPolicy v-model="codexImageToolMode" />
@@ -83,7 +108,7 @@
         </CreateOpenAISettings>
       </div>
 
-      <div v-show="tab === 'scheduling'" data-account-tab="scheduling" class="mx-auto max-w-5xl space-y-5">
+      <div v-if="!isPasswordTotpMode" v-show="tab === 'scheduling'" data-account-tab="scheduling" class="mx-auto max-w-5xl space-y-5">
         <CreateAccountAdvancedFields :context="createAccountAdvancedContext" />
         <CreateAccountPolicyFields :context="createAccountCredentialContext" />
       </div>
@@ -268,6 +293,12 @@ import type {
 import { isUpstreamBillingProbeEligible } from '@/features/admin-accounts/presentation/upstreamBillingProbeEligibility'
 import { applyCreateCNProviderCredentials } from '@/features/admin-accounts/presentation/createCNProviderCredentials'
 import { useCNAccountEditorState } from '@/features/admin-accounts/presentation/composables/useCNAccountEditorState'
+import {
+  createAuthorizationGuardImportRequest,
+  importAuthorizationGuard,
+  parseAuthorizationGuardImportText,
+  type AuthorizationGuardImportRequest,
+} from '@/features/admin-authorization-guard/authorizationGuardImport'
 
 const { t } = useI18n()
 const authStore = useAuthStore()
@@ -355,7 +386,13 @@ const oauthFlowRef = ref<OAuthFlowExposed | null>(null)
 // State
 const step = ref(1)
 const submitting = ref(false)
-const accountCategory = ref<'oauth-based' | 'apikey' | 'bedrock' | 'service_account'>('apikey') // UI selection for account category
+const accountCategory = ref<'oauth-based' | 'password_totp' | 'apikey' | 'bedrock' | 'service_account'>('apikey') // UI selection for account category
+const passwordTotpEmail = ref('')
+const passwordTotpPassword = ref('')
+const passwordTotpSecret = ref('')
+const passwordTotpWorkspace = ref('')
+const isPasswordTotpMode = computed(() => form.platform === 'openai' && accountCategory.value === 'password_totp')
+let passwordTotpPendingRequest: AuthorizationGuardImportRequest | undefined
 const addMethod = ref<AddMethod>('oauth') // For oauth-based: 'oauth' or 'setup-token'
 const apiKeyBaseUrl = ref(defaultAPIKeyBaseURL(props.platform))
 const openAIIgnoreDefaultServiceTierDowngradeEnabled = ref(false)
@@ -743,6 +780,21 @@ const form = reactive({
   expires_at: null as number | null
 })
 
+function clearPasswordTotp() {
+  passwordTotpEmail.value = ''
+  passwordTotpPassword.value = ''
+  passwordTotpSecret.value = ''
+  passwordTotpWorkspace.value = ''
+  passwordTotpPendingRequest = undefined
+}
+
+watch(accountCategory, category => {
+  if ((category as string) !== 'password_totp') clearPasswordTotp()
+})
+watch(() => props.show, show => {
+  if (!show) clearPasswordTotp()
+})
+
 const {
   cnAccountMode, ollamaCloudAccountMode, cnAPIProtocol, cnAdaptiveBaseURLs, openCodeAccountMode,
   openCodeProtocolRules, zhipuOrganization, zhipuProject,
@@ -944,6 +996,7 @@ const submitCreateAccount = async (payload: CreateAccountRequest) => {
 const handleClose = () => {
   antigravityMixedChannelConfirmed.value = false
   clearMixedChannelDialog()
+  clearPasswordTotp()
   emit('close')
 }
 
@@ -1092,6 +1145,60 @@ const handleVertexServiceAccountDrop = async (event: DragEvent) => {
 const handleSubmit = async () => {
   if (!isValidUpstreamRequestIDHeader(upstreamRequestIdHeader.value)) {
     appStore.showError(t('admin.accounts.upstreamRequestIdHeader.invalid'))
+    return
+  }
+
+  if (isPasswordTotpMode.value) {
+    if (submitting.value) return
+    const email = passwordTotpEmail.value.trim().toLowerCase()
+    const parsed = parseAuthorizationGuardImportText(
+      `${email}\t${passwordTotpPassword.value}\t${passwordTotpSecret.value}`,
+    )
+    if (parsed.errors.length || parsed.entries.length !== 1) {
+      appStore.showError(t('admin.authorizationGuard.invalidCredentials'))
+      return
+    }
+    submitting.value = true
+    try {
+      const payload = {
+        entries: [{
+          email,
+          password: passwordTotpPassword.value,
+          totp_secret: parsed.entries[0].totp_secret,
+          name: form.name.trim() || email,
+          expected_workspace_id: passwordTotpWorkspace.value.trim() || undefined,
+        }],
+        options: {
+          name: form.name.trim() || email,
+          notes: form.notes || undefined,
+          proxy_id: form.proxy_id,
+          group_ids: [...form.group_ids],
+          concurrency: form.concurrency,
+          priority: form.priority,
+          rate_multiplier: form.rate_multiplier,
+          expires_at: form.expires_at,
+          auto_pause_on_expired: autoPauseOnExpired.value,
+        },
+      }
+      const pending = passwordTotpPendingRequest
+      const request = pending && JSON.stringify({ entries: pending.entries, options: pending.options }) === JSON.stringify(payload)
+        ? pending : createAuthorizationGuardImportRequest(payload.entries, payload.options)
+      passwordTotpPendingRequest = request
+      const result = await importAuthorizationGuard(request)
+      const item = result.items[0]
+      if (!item?.registration || !item.job) {
+        const key = `admin.authorizationGuard.reasonCodes.${item?.reason || 'authorization_failed'}`
+        appStore.showError(t(key) === key ? t('admin.authorizationGuard.importFailed') : t(key))
+        return
+      }
+      appStore.showSuccess(t('admin.authorizationGuard.importSubmitted'))
+      emit('created')
+      handleClose()
+    } catch (error: any) {
+      appStore.showError(error?.response?.data?.message || error?.response?.data?.detail || t('admin.authorizationGuard.importFailed'))
+    } finally {
+      submitting.value = false
+    }
     return
   }
 

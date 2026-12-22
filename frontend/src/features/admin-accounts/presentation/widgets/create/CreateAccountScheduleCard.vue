@@ -74,7 +74,7 @@
           @input="form.concurrency = Math.max(1, form.concurrency || 1)"
         />
       </div>
-      <div>
+      <div v-if="showLoadFactor">
         <label class="input-label">{{ t('admin.accounts.loadFactor') }}</label>
         <input
           v-model.number="form.load_factor"
@@ -230,11 +230,13 @@ import type {
 const props = defineProps<{
   advanced: CreateAccountAdvancedContext
   credential: CreateAccountCredentialContext
+  showLoadFactor?: boolean
 }>()
 
 const browserTimeZone = getBrowserTimeZone()
 const appStore = useAppStore()
 const groupPreviewLoading = ref(false)
+const showLoadFactor = computed(() => props.showLoadFactor ?? true)
 const {
   allowOverages, autoPauseOnExpired, expiresAtInput, form, groups,
   isSimpleMode, mixedScheduling, proxies, t,

@@ -47,3 +47,22 @@ func TestOpenAIAuthRetryAfterValidation(t *testing.T) {
 	other := infraerrors.New(429, "OTHER", "limited").WithMetadata(map[string]string{"retry_after_seconds": "30"})
 	require.Zero(t, OpenAIAuthRetryAfter(other))
 }
+
+func TestIsPermanentOAuthRefreshError(t *testing.T) {
+	for _, code := range []string{
+		"invalid_grant", "invalid_refresh_token", "token_expired", "app_session_terminated",
+		"refresh_token_reused", "refresh_token_invalidated", "token_revoked", "token_invalidated", "invalid_client",
+		"unauthorized_client", "access_denied", "invalid_scope",
+	} {
+		err := OpenAIAuthenticatedError(502, "OPENAI_OAUTH_TOKEN_REFRESH_FAILED", "refresh failed", 401,
+			nil, []byte(`{"error":{"code":"`+code+`"}}`))
+		require.True(t, IsPermanentOAuthRefreshError(err), code)
+	}
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusInternalServerError} {
+		err := OpenAIAuthenticatedError(502, "OPENAI_OAUTH_TOKEN_REFRESH_FAILED", "refresh failed", status,
+			nil, []byte(`{"error":{"code":"invalid_grant"}}`))
+		require.False(t, IsPermanentOAuthRefreshError(err), status)
+	}
+	require.True(t, IsPermanentOAuthRefreshError(fmt.Errorf("invalid_grant: revoked")))
+	require.True(t, IsPermanentOAuthRefreshError(fmt.Errorf("grok_oauth_entitlement_denied")))
+}

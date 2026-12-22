@@ -36,6 +36,11 @@ const choice = defineModel<Method>({ required: true })
 const options = computed<Choice[]>(() => {
   const api: Choice = { kind: 'apikey', title: 'API Key' }
   const oauth: Choice = { kind: 'oauth-based', title: 'OAuth' }
+  const passwordTotp: Choice = {
+    kind: 'password_totp',
+    title: t('admin.authorizationGuard.passwordTotp'),
+    detail: t('admin.authorizationGuard.passwordTotpDetail'),
+  }
   const vertex: Choice = { kind: 'service_account', title: 'Vertex', detail: 'Service Account' }
   switch (props.platform) {
     case 'anthropic': return [
@@ -44,7 +49,7 @@ const options = computed<Choice[]>(() => {
       { kind: 'bedrock', title: t('admin.accounts.bedrockLabel'), detail: t('admin.accounts.bedrockDesc') },
       vertex,
     ]
-    case 'openai': return [{ ...oauth, detail: 'ChatGPT' }, { ...api, detail: 'OpenAI API' }]
+    case 'openai': return [passwordTotp, { ...oauth, detail: 'ChatGPT' }, { ...api, detail: 'OpenAI API' }]
     case 'gemini': return [{ ...oauth, detail: 'Google' }, { ...api, detail: 'AI Studio' }, vertex]
     case 'grok': return [{ ...oauth, detail: 'Grok' }, { ...api, detail: 'xAI API' }]
     case 'antigravity': return [{ ...oauth, detail: 'Google' }, { ...api, detail: t('admin.accounts.types.antigravityApikey') }]

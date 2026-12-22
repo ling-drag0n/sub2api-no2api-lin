@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 
+const showError = vi.hoisted(() => vi.fn())
 vi.mock('@/core/stores/appStore', () => ({
   useAppStore: () => ({
-    showError: vi.fn()
+    showError
   })
 }))
 
@@ -27,6 +28,49 @@ vi.mock('@/features/admin-accounts/data/datasources/adminAccountOAuthActions', (
 
 import { useOpenAIOAuth } from '@/features/admin-accounts/presentation/composables/useOpenAIOAuth'
 import { exchangeOpenAICode, generateOpenAIAuthUrl } from '@/features/admin-accounts/data/datasources/adminAccountOAuthActions'
+
+describe('manual OpenAI OAuth lifetime', () => {
+  it('ignores an obsolete URL response without unlocking the current request', async () => {
+    const oauth = useOpenAIOAuth()
+    let first!: (value: { auth_url: string; session_id: string }) => void
+    let next!: typeof first
+    vi.mocked(generateOpenAIAuthUrl)
+      .mockReturnValueOnce(new Promise(resolve => { first = resolve }))
+      .mockReturnValueOnce(new Promise(resolve => { next = resolve }))
+    const obsolete = oauth.generateAuthUrl()
+    oauth.resetState()
+    const current = oauth.generateAuthUrl()
+    first({ auth_url: 'https://example.invalid/?state=old', session_id: 'old' })
+    await expect(obsolete).resolves.toBe(false)
+    expect(oauth.authUrl.value).toBe('')
+    expect(oauth.sessionId.value).toBe('')
+    expect(oauth.loading.value).toBe(true)
+    next({ auth_url: 'https://example.invalid/?state=current', session_id: 'current' })
+    await expect(current).resolves.toBe(true)
+    expect(oauth.sessionId.value).toBe('current')
+    expect(oauth.oauthState.value).toBe('current')
+    expect(oauth.loading.value).toBe(false)
+  })
+
+  it('does not surface old errors or results after reset', async () => {
+    showError.mockClear()
+    const oauth = useOpenAIOAuth()
+    vi.mocked(generateOpenAIAuthUrl).mockRejectedValueOnce(new Error('obsolete'))
+    const generating = oauth.generateAuthUrl()
+    oauth.resetState()
+    await expect(generating).resolves.toBe(false)
+    vi.mocked(exchangeOpenAICode).mockRejectedValueOnce(new Error('obsolete'))
+    const failing = oauth.exchangeAuthCode('code', 'session', 'state')
+    oauth.resetState()
+    await expect(failing).resolves.toBeNull()
+    vi.mocked(exchangeOpenAICode).mockResolvedValueOnce({ access_token: 'test-result' })
+    const exchanging = oauth.exchangeAuthCode('code', 'session', 'state')
+    oauth.resetState()
+    await expect(exchanging).resolves.toBeNull()
+    expect(showError).not.toHaveBeenCalled()
+    expect(oauth.error.value).toBe('')
+  })
+})
 
 describe('SIWC authorization', () => {
   it('passes the selected protocol and preserves the dynamic credentials', async () => {

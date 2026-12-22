@@ -155,7 +155,7 @@ export function useCreateAccountEditorPolicy(context: CreateAccountEditorPolicyC
       }
       if ((form.platform === 'gemini' || form.platform === 'anthropic') && category === 'service_account') {
         form.type = 'service_account' as AccountType
-      } else if (category === 'oauth-based') {
+      } else if (category === 'oauth-based' || category === 'password_totp') {
         form.type = form.platform === 'anthropic' ? method as AccountType : 'oauth'
       } else {
         form.type = 'apikey'

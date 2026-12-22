@@ -15,6 +15,7 @@ type AdminHandlers struct {
 	AccountProxyBalance    *admin.AccountProxyBalanceHandler
 	AccountInspection      *admin.AccountInspectionHandler
 	AccountQuality         *admin.AccountQualityHandler
+	AuthorizationGuard     *admin.AuthorizationGuardHandler
 	Announcement           *admin.AnnouncementHandler
 	DataManagement         *admin.DataManagementHandler
 	Backup                 *admin.BackupHandler

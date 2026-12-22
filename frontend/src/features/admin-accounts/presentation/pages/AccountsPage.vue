@@ -51,6 +51,7 @@ import type DataTable from '@/common/widgets/data/DataTable.vue'
 import AccountsTableView from '@/features/admin-accounts/presentation/widgets/AccountsTableView.vue'
 import AccountsDialogsHost from '@/features/admin-accounts/presentation/widgets/AccountsDialogsHost.vue'
 import { useAccountsDialogs } from '@/features/admin-accounts/presentation/composables/useAccountsDialogs'
+import { useAccountAuthorizationGuard } from '@/features/admin-accounts/presentation/composables/useAccountAuthorizationGuard'
 import { useAccountsAutoRefresh } from '@/features/admin-accounts/presentation/composables/useAccountsAutoRefresh'
 import { useAccountsBulkActions } from '@/features/admin-accounts/presentation/composables/useAccountsBulkActions'
 import { useAccountsRowActions } from '@/features/admin-accounts/presentation/composables/useAccountsRowActions'
@@ -122,6 +123,11 @@ const {
 
 const { statusSummary, statusSummaryLoading, refreshStatusSummary } = useAccountStatusSummary({
   getParams: () => params as Record<string, unknown>
+})
+const authorizationGuard = useAccountAuthorizationGuard({
+  getAccounts: () => accounts.value,
+  getAdminID: () => authStore.user?.id ?? null,
+  isDialogOpen: () => dialogs.isAnyModalOpen.value,
 })
 
 const {
@@ -421,6 +427,7 @@ const toggleSelectAllVisible = (event: Event) => {
 }
 
 const tableViewContext: AccountTableViewContext = {
+  authorizationGuard: { ...authorizationGuard, open: rowActions.handleReAuth },
   filters: { params, groups, debouncedReload, resetAllFilters, statusSummary, statusSummaryLoading, selectStatusFromSummary },
   toolbar: {
     loading,

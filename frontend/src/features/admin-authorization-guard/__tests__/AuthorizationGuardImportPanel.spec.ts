@@ -1,0 +1,69 @@
+import { mount } from '@vue/test-utils'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import AuthorizationGuardImportPanel from '../presentation/widgets/AuthorizationGuardImportPanel.vue'
+import { createAuthorizationGuardImportRequest } from '../authorizationGuardImport'
+
+vi.mock('vue-i18n', async importOriginal => ({
+  ...await importOriginal<typeof import('vue-i18n')>(),
+  useI18n: () => ({ t: (key: string) => key }),
+}))
+
+describe('AuthorizationGuardImportPanel', () => {
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('reuses the request ID until input changes or the parent confirms success', async () => {
+    const wrapper = mount(AuthorizationGuardImportPanel)
+    await wrapper.get('textarea').setValue('user@example.com\t password \tJBSWY3DPEHPK3PXP')
+    await wrapper.get('button').trigger('click')
+    await wrapper.get('button').trigger('click')
+    const requests = wrapper.emitted('submit')!.map(([request]) => request as ReturnType<typeof createAuthorizationGuardImportRequest>)
+    expect(requests[0].client_request_id).toBe(requests[1].client_request_id)
+    expect(requests[0].entries[0].password).toBe(' password ')
+    await wrapper.get('textarea').setValue('user@example.com\tnew password\tJBSWY3DPEHPK3PXP')
+    await wrapper.get('button').trigger('click')
+    const changed = wrapper.emitted('submit')![2][0] as ReturnType<typeof createAuthorizationGuardImportRequest>
+    expect(changed.client_request_id).not.toBe(requests[0].client_request_id)
+    await wrapper.setProps({ resetKey: 1 })
+    expect(wrapper.get<HTMLTextAreaElement>('textarea').element.value).toBe('')
+    expect(wrapper.get<HTMLButtonElement>('button').element.disabled).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('uses a new request for changed account options', async () => {
+    const wrapper = mount(AuthorizationGuardImportPanel, { props: { options: { name: 'first' } } })
+    await wrapper.get('textarea').setValue('user@example.com\tpassword\tJBSWY3DPEHPK3PXP')
+    await wrapper.get('button').trigger('click')
+    await wrapper.setProps({ options: { name: 'second' } })
+    await wrapper.get('button').trigger('click')
+    const requests = wrapper.emitted('submit')!.map(([request]) => request as ReturnType<typeof createAuthorizationGuardImportRequest>)
+    expect(requests[1].client_request_id).not.toBe(requests[0].client_request_id)
+    expect(requests[1].options.name).toBe('second')
+    wrapper.unmount()
+  })
+
+  it('requires invalid lines to be corrected before submitting any entry', async () => {
+    const wrapper = mount(AuthorizationGuardImportPanel)
+    await wrapper.get('textarea').setValue('user@example.com\tpassword\tJBSWY3DPEHPK3PXP\nbroken line')
+    expect(wrapper.get<HTMLButtonElement>('button').element.disabled).toBe(true)
+    await wrapper.get('button').trigger('click')
+    expect(wrapper.emitted('submit')).toBeUndefined()
+    wrapper.unmount()
+  })
+
+  it('locks input while a submitted batch is pending', async () => {
+    const wrapper = mount(AuthorizationGuardImportPanel, { props: { submitting: true } })
+    for (const input of wrapper.findAll('input, textarea')) {
+      expect((input.element as HTMLInputElement).disabled).toBe(true)
+    }
+    await wrapper.setProps({ submitting: false })
+    expect(wrapper.get<HTMLTextAreaElement>('textarea').element.disabled).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('generates a valid UUID without depending on secure-context randomUUID', () => {
+    const getRandomValues = crypto.getRandomValues.bind(crypto)
+    vi.stubGlobal('crypto', { getRandomValues })
+    const request = createAuthorizationGuardImportRequest([], { name: 'import' })
+    expect(request.client_request_id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+  })
+})

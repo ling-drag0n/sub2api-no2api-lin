@@ -9,6 +9,7 @@ import (
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain/adminaccess"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	infraerrors "github.com/DR-lin-eng/sub2api-no2api/internal/shared/errors"
 )
 
@@ -26,10 +27,6 @@ func (s *OpenAIQuotaService) quotaQueryError(ctx context.Context, refresh bool, 
 	return err
 }
 
-type openAIQuotaAuthErrorRepository interface {
-	SetOpenAIOAuthErrorIfCredentialsUnchanged(ctx context.Context, id int64, credentials map[string]any, proxyID *int64, message string) (bool, error)
-}
-
 func (s *OpenAIQuotaService) quotaTokenRevokedError(ctx context.Context, owner *domain.Account, accessToken string, upstreamErr *infraerrors.ApplicationError) error {
 	const message = "Token revoked (401): OpenAI OAuth authorization is invalid. Please reauthorize this account."
 	upstreamErr.Message = message
@@ -39,7 +36,21 @@ func (s *OpenAIQuotaService) quotaTokenRevokedError(ctx context.Context, owner *
 		accessToken == "" || owner.GetOpenAIAccessToken() != accessToken {
 		return upstreamErr
 	}
-	repo, ok := s.accountRepo.(openAIQuotaAuthErrorRepository)
+	handled, handoffErr := s.handoffOpenAIAuthorizationFailure(ctx, owner, "token_revoked")
+	if handoffErr == nil && handled {
+		if upstreamErr.Metadata == nil {
+			upstreamErr.Metadata = make(map[string]string)
+		}
+		upstreamErr.Metadata["authorization_guard"] = "queued"
+		return upstreamErr
+	} else if handoffErr != nil {
+		slog.Error("openai_quota.authorization_guard_handoff_failed",
+			"account_id", owner.ID,
+			"reason", "token_revoked",
+			"error", handoffErr,
+		)
+	}
+	repo, ok := s.accountRepo.(ports.OpenAIOAuthErrorRepository)
 	if !ok {
 		slog.Warn("openai_quota_conditional_error_update_unavailable", "account_id", owner.ID)
 		return upstreamErr

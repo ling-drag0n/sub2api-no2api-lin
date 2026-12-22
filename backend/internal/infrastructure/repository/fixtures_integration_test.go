@@ -203,6 +203,9 @@ func mustCreateAccount(t *testing.T, client *dbent.Client, a *service.Account) *
 		SetStatus(a.Status).
 		SetSchedulable(a.Schedulable).
 		SetErrorMessage(a.ErrorMessage)
+	if a.EgressMode != "" {
+		create.SetEgressMode(string(a.EgressMode))
+	}
 
 	if a.ProxyID != nil {
 		create.SetProxyID(*a.ProxyID)

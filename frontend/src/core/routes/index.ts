@@ -686,6 +686,18 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/account-authorization-guard',
+    name: 'AdminAccountAuthorizationGuard',
+    component: () => import('@/features/admin-authorization-guard/presentation/pages/AuthorizationGuardPage.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Authorization Guard',
+      titleKey: 'admin.authorizationGuard.title',
+      descriptionKey: 'admin.authorizationGuard.description'
+    }
+  },
+  {
     path: '/admin/account-quality',
     name: 'AdminAccountQuality',
     component: () => import('@/features/admin-account-quality/presentation/pages/AccountQualityPage.vue'),

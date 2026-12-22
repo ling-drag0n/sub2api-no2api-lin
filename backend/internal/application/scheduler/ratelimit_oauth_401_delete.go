@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"sync/atomic"
@@ -10,6 +11,7 @@ import (
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
+	"github.com/tidwall/gjson"
 )
 
 const oauth401PostDeleteCleanupTimeout = 2 * time.Second
@@ -56,6 +58,30 @@ func (s *RateLimitService) TryAutoDeleteOAuthAccountOnAuthError(ctx context.Cont
 		(!gatewayprotocol.IsOpenAIOAuthAccount(account) || !gatewayprotocol.IsOpenAIWorkspaceDeactivatedError(statusCode, responseBody)) {
 		return false
 	}
+
+	// Registered OpenAI/Codex owners are handed to authguard before the
+	// historical auto-delete policy. A successful handoff owns the account
+	// pause and external job; an unavailable handoff stops this request without
+	// deleting the account. Unregistered accounts retain the existing cleanup
+	// behavior below.
+	if gatewayprotocol.IsOpenAIOAuthAccount(account) {
+		reason, ok := openAIAuthorizationFailureReason(statusCode, responseBody)
+		if ok {
+			handled, err := s.handoffOpenAIAuthorizationFailure(ctx, account, reason)
+			if err != nil {
+				slog.Error("openai_authorization_guard_handoff_failed",
+					"account_id", account.ID,
+					"reason", reason,
+					"error", err,
+				)
+				s.handleAuthError(ctx, account, "Authorization guard handoff failed")
+				return true
+			}
+			if handled {
+				return true
+			}
+		}
+	}
 	if markOAuth401CleanupAttempted(ctx) || !s.oauth401CleanupEnabled(ctx) {
 		return false
 	}
@@ -69,6 +95,11 @@ func (s *RateLimitService) TryAutoDeleteOAuthAccountOnAuthError(ctx context.Cont
 	deletedIDs, deleted, err := repo.DeleteOAuthAccountIfCredentialsUnchanged(deleteCtx, account.ID, account.Credentials)
 	cancel()
 	if err != nil {
+		if errors.Is(err, ports.ErrOAuthAccountManagedByAuthorizationGuard) {
+			// A registered account is retained by authguard. The 401 itself may
+			// still be recoverable by the ordinary refresh/cooldown path.
+			return false
+		}
 		slog.Error("oauth_401_auto_delete_failed", "account_id", account.ID, "platform", account.Platform, "error", err)
 		return false
 	}
@@ -102,6 +133,25 @@ func (s *RateLimitService) TryAutoDeleteOAuthAccountOnAuthError(ctx context.Cont
 	}
 	slog.Warn("oauth_401_account_auto_deleted", "account_id", account.ID, "platform", account.Platform, "deleted_account_count", len(deletedIDs))
 	return true
+}
+
+func openAIAuthorizationFailureReason(statusCode int, responseBody []byte) (string, bool) {
+	switch statusCode {
+	case http.StatusPaymentRequired:
+		if gatewayprotocol.IsOpenAIWorkspaceDeactivatedError(statusCode, responseBody) {
+			return "workspace_deactivated", true
+		}
+	case http.StatusUnauthorized:
+		code := gatewayprotocol.ExtractUpstreamErrorCode(responseBody)
+		if code == "token_invalidated" || code == "token_revoked" ||
+			gjson.GetBytes(responseBody, "detail").String() == "Unauthorized" {
+			if code == "token_revoked" || code == "token_invalidated" {
+				return "token_revoked", true
+			}
+			return "authentication_failed", true
+		}
+	}
+	return "", false
 }
 
 func (s *RateLimitService) oauth401CleanupEnabled(ctx context.Context) bool {

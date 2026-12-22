@@ -87,6 +87,7 @@ temp/
 .cache/
 .dev/
 .serena/
+.bce-tool/
 
 # ===================
 # 构建产物

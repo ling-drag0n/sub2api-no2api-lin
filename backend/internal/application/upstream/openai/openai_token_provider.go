@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	rand "math/rand/v2"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -72,6 +73,8 @@ type OpenAITokenProvider struct {
 	tokenCache         ports.OpenAITokenCache
 	openAIOAuthService *OpenAIOAuthService
 	runtimeBlocker     scheduler.AccountRuntimeBlocker
+	authFailureMu      sync.RWMutex
+	authFailureSink    ports.OpenAIAuthorizationFailureSink
 	metrics            *openAITokenRuntimeMetricsStore
 	refreshAPI         OpenAIRefreshCoordinator
 	executor           ports.OAuthRefreshExecutor
@@ -427,6 +430,21 @@ func (p *OpenAITokenProvider) disableAccountMissingRefreshToken(account *domain.
 	}
 	p.blockAccountScheduling(account, "missing_refresh_token")
 	bgCtx := context.Background()
+	handled, handoffErr := p.handoffOpenAIAuthorizationFailure(bgCtx, account, "authentication_failed")
+	if handoffErr == nil && handled {
+		p.evictAccessToken(bgCtx, account)
+		slog.Warn("openai_token_provider.authorization_guard_queued",
+			"account_id", account.ID,
+			"reason", "authentication_failed",
+		)
+		return
+	} else if handoffErr != nil {
+		slog.Error("openai_token_provider.authorization_guard_handoff_failed",
+			"account_id", account.ID,
+			"reason", "authentication_failed",
+			"error", handoffErr,
+		)
+	}
 	if err := p.accountRepo.SetError(bgCtx, account.ID, reason); err != nil {
 		slog.Warn("openai_token_provider.set_error_failed",
 			"account_id", account.ID,

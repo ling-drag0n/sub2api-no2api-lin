@@ -25,9 +25,12 @@ export function useOpenAIOAuth() {
   const oauthState = ref('')
   const loading = ref(false)
   const error = ref('')
+  // 重置或重新申请授权链接后，上一次手动授权的异步响应不再属于当前页面。
+  let manualVersion = 0
 
   // Reset state
   const resetState = () => {
+    manualVersion++
     authUrl.value = ''
     sessionId.value = ''
     oauthState.value = ''
@@ -41,6 +44,7 @@ export function useOpenAIOAuth() {
     redirectUri?: string,
     flow?: 'codex' | 'siwc'
   ): Promise<boolean> => {
+    const version = ++manualVersion
     loading.value = true
     authUrl.value = ''
     sessionId.value = ''
@@ -58,6 +62,7 @@ export function useOpenAIOAuth() {
       }
 
       const response = await generateOpenAIAuthUrl(payload)
+      if (version !== manualVersion) return false
       authUrl.value = response.auth_url
       sessionId.value = response.session_id
       try {
@@ -68,11 +73,12 @@ export function useOpenAIOAuth() {
       }
       return true
     } catch (err: any) {
+      if (version !== manualVersion) return false
       error.value = extractApiErrorMessage(err, t('admin.accounts.oauth.openai.failedToGenerateUrl'))
       appStore.showError(error.value)
       return false
     } finally {
-      loading.value = false
+      if (version === manualVersion) loading.value = false
     }
   }
 
@@ -88,6 +94,7 @@ export function useOpenAIOAuth() {
       return null
     }
 
+    const version = ++manualVersion
     loading.value = true
     error.value = ''
 
@@ -102,8 +109,9 @@ export function useOpenAIOAuth() {
       }
 
       const tokenInfo = await exchangeOpenAICode(payload)
-      return tokenInfo as OpenAITokenInfo
+      return version === manualVersion ? tokenInfo : null
     } catch (err: any) {
+      if (version !== manualVersion) return null
       error.value = extractI18nErrorMessage(
         err,
         t,
@@ -113,7 +121,7 @@ export function useOpenAIOAuth() {
       appStore.showError(error.value)
       return null
     } finally {
-      loading.value = false
+      if (version === manualVersion) loading.value = false
     }
   }
 

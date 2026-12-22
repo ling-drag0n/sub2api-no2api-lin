@@ -209,6 +209,8 @@ describe('sidebarNavigation model & filtering', () => {
       'admin-account-diagnostics',
       'admin-network-egress',
     ])
+    const diagnostics = resources?.items.find((i) => i.id === 'admin-account-diagnostics')
+    expect(diagnostics?.children?.some((child) => child.path === '/admin/account-authorization-guard')).toBe(false)
   })
 
   it('matches nested campaign routes while keeping exact /admin/orders and sibling /activity-center rules', () => {

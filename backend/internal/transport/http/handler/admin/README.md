@@ -12,6 +12,11 @@
 
 账号基础读写位于 `account_handler.go`。列表筛选和 ETag 在 `account_list.go`，调度评分查询在 `account_scheduler_scores.go`。批量写入、OAuth、用量与运行状态、模型发现分别由 `account_batch_operations.go`、`account_oauth.go`、`account_runtime.go` 和 `account_models.go` 处理。
 
+`authorization_guard_handler.go` 提供 `/accounts/authorization-guard` 下的 `/settings`、`/imports`、
+`/registrations`、`/jobs` 管理接口，委托独立 [authguard 模块](../../../../modules/authguard/README.md)。
+新接口仅完整管理员会话可访问，不接受 Admin API Key；JSON 限长且错误为固定代码。
+导入、设置和秘密更新的请求体整体不入审计，所有响应禁止缓存。
+
 `account_emails.go` 只投影勾选账号的 ID 和邮箱，每批最多 500 个，响应禁止缓存。`proxy_handler.go` 的 `view=assignment` 返回不含代理凭据的候选节点。`account_proxy_balance_handler.go` 分开预览与执行，执行要求 `plan_token` 和 `Idempotency-Key`；范围与事务语义见[账号批量操作](../../../../../../docs/REQUEST_LIFECYCLES.md#勾选账号复制邮箱和代理均分)。
 
 `redeem_secrets.go` 统一管理端卡密投影：没有显式 `admin.redeem.secrets` 的机器密钥读取脱敏码，包含用户余额历史和支付订单副本。返回明文的生成、创建兑换、导出及卡密搜索在幂等缓存前检查该权限；普通资源读写权限继续由管理鉴权检查。

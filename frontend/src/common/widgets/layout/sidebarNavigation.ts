@@ -253,6 +253,13 @@ export function buildAdminNavigationSections(ctx: BuildNavigationContext): NavSe
               icon: 'clipboard',
             },
             {
+              id: 'admin-authorization-guard',
+              path: '/admin/account-authorization-guard',
+              label: t('nav.authorizationGuard'),
+              keywords: ['authorization', 'oauth', 'guard', 'token', 'diagnostics'],
+              icon: 'shield',
+            },
+            {
               id: 'admin-account-quality',
               path: '/admin/account-quality',
               label: t('nav.accountQuality'),

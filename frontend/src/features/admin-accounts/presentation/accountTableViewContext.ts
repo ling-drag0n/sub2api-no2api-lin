@@ -13,6 +13,7 @@ import type { AccountStatusSummary } from '@/features/admin-accounts/data/dataso
 import type { OpenAIQuotaRefreshResult, OpenAIQuotaUsage } from '@/features/admin-accounts/data/dtos/openAIQuotaDtos'
 import type { OpenAIUsageLiveTransport } from '@/features/admin-accounts/presentation/composables/useAccountsOpenAIUsagePush'
 import type { AccountTableDensity, AccountViewPreset } from '@/features/admin-accounts/presentation/composables/useAccountColumnPreferences'
+import type { useAccountAuthorizationGuard } from './composables/useAccountAuthorizationGuard'
 
 type UpstreamFeedback = 'success' | 'error'
 
@@ -43,6 +44,7 @@ export interface AccountToolsDropdownPosition {
 }
 
 export interface AccountTableViewContext {
+  authorizationGuard: ReturnType<typeof useAccountAuthorizationGuard> & { open: (account: Account) => void }
   filters: {
     params: AccountTableParams
     groups: Ref<AdminGroup[]>

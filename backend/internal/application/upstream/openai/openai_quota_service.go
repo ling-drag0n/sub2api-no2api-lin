@@ -60,6 +60,8 @@ type OpenAIQuotaService struct {
 	accountRepo          ports.AccountRepository
 	proxyRepo            ports.ProxyRepository
 	tokenProvider        *OpenAITokenProvider
+	authFailureMu        sync.RWMutex
+	authFailureSink      ports.OpenAIAuthorizationFailureSink
 	privacyClientFactory gatewayprotocol.PrivacyClientFactory
 	httpUpstream         ports.HTTPUpstream
 	tlsFPProfileService  OpenAIQuotaTLSProfileResolver

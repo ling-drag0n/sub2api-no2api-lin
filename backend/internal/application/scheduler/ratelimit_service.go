@@ -20,7 +20,6 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/logger"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/nilcontract"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/upstreamerror"
-	"github.com/tidwall/gjson"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -40,6 +39,7 @@ type RateLimitService struct {
 	tokenCacheInvalidator     ports.TokenCacheInvalidator
 	runtimeBlocker            AccountRuntimeBlocker
 	runtimeStateCleaner       ports.AccountRuntimeStateCleaner
+	authFailureSink           ports.OpenAIAuthorizationFailureSink
 	usageCacheMu              sync.RWMutex
 	usageCache                map[int64]*GeminiUsageCacheEntry
 	usageCacheLastCleanup     time.Time
@@ -99,6 +99,16 @@ func (s *RateLimitService) SetAccountRuntimeBlocker(blocker AccountRuntimeBlocke
 
 func (s *RateLimitService) SetAccountRuntimeStateCleaner(cleaner ports.AccountRuntimeStateCleaner) {
 	s.runtimeStateCleaner = cleaner
+}
+
+// SetOpenAIAuthorizationFailureSink installs the short failure handoff used by
+// the external authorization guard. The sink is optional so existing
+// deployments and test doubles retain their current behavior.
+func (s *RateLimitService) SetOpenAIAuthorizationFailureSink(sink ports.OpenAIAuthorizationFailureSink) {
+	if s == nil {
+		return
+	}
+	s.authFailureSink = sink
 }
 
 func (s *RateLimitService) SnapshotOpenAIStreamDegradation(accountID int64) (gatewayprotocol.OpenAIStreamDegradationSnapshot, bool) {
@@ -279,8 +289,8 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *dom
 			authAccount = resolved
 		}
 		// OpenAI: token_invalidated / token_revoked 表示 token 被永久作废（非过期），直接标记 error
-		openai401Code := gatewayprotocol.ExtractUpstreamErrorCode(responseBody)
-		if authAccount.Platform == domain.PlatformOpenAI && (openai401Code == "token_invalidated" || openai401Code == "token_revoked") {
+		openai401Reason, _ := openAIAuthorizationFailureReason(statusCode, responseBody)
+		if authAccount.Platform == domain.PlatformOpenAI && openai401Reason == "token_revoked" {
 			msg := "Token revoked (401): account authentication permanently revoked"
 			if upstreamMsg != "" {
 				msg = "Token revoked (401): " + upstreamMsg
@@ -290,7 +300,7 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *dom
 			break
 		}
 		// OpenAI: {"detail":"Unauthorized"} 表示 token 完全无效（非标准 OpenAI 错误格式），直接标记 error
-		if authAccount.Platform == domain.PlatformOpenAI && gjson.GetBytes(responseBody, "detail").String() == "Unauthorized" {
+		if authAccount.Platform == domain.PlatformOpenAI && openai401Reason == "authentication_failed" {
 			msg := "Unauthorized (401): account authentication failed permanently"
 			if upstreamMsg != "" {
 				msg = "Unauthorized (401): " + upstreamMsg
@@ -313,6 +323,20 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *dom
 				msg := "Authentication failed (401): refresh_token missing, cannot recover"
 				if upstreamMsg != "" {
 					msg = "OAuth 401 (no refresh_token): " + upstreamMsg
+				}
+				if gatewayprotocol.IsOpenAIOAuthAccount(authAccount) {
+					handled, handoffErr := s.handoffOpenAIAuthorizationFailure(ctx, authAccount, "authentication_failed")
+					if handoffErr == nil && handled {
+						shouldDisable = true
+						break
+					} else if handoffErr != nil {
+						slog.Error("openai_authorization_guard_handoff_failed",
+							"account_id", authAccount.ID,
+							"reason", "authentication_failed",
+							"error", handoffErr,
+						)
+						msg = "Authorization guard handoff failed"
+					}
 				}
 				s.handleAuthError(ctx, authAccount, msg)
 				shouldDisable = true

@@ -476,7 +476,7 @@ func TestOpenAIRefreshWorkspaceDenialDoesNotTripProvider(t *testing.T) {
 		for _, status := range []int{429, 503} {
 			for _, code := range []string{"invalid_grant", "invalid_client"} {
 				temporary := gatewayprotocol.OpenAIAuthenticatedError(502, reason, "refresh failed", status, nil, []byte(`{"error":"`+code+`"}`))
-				require.False(t, isNonRetryableRefreshError(temporary))
+				require.False(t, gatewayprotocol.IsPermanentOAuthRefreshError(temporary))
 				require.False(t, isSharedProviderRefreshError(temporary))
 			}
 		}
@@ -617,10 +617,13 @@ func TestTokenRefreshService_RefreshWithRetry_NonRetryableErrorAllPlatforms(t *t
 			}
 			service := NewTokenRefreshService(repo, nil, nil, nil, nil, invalidator, nil, cfg, nil)
 			account := &domain.Account{
-				ID:       16,
-				Platform: tt.platform,
-				Type:     domain.AccountTypeOAuth,
+				ID:          16,
+				Platform:    tt.platform,
+				Type:        domain.AccountTypeOAuth,
+				Status:      domain.StatusActive,
+				Credentials: map[string]any{},
 			}
+			repo.AccountsByID = map[int64]*domain.Account{account.ID: account}
 			refresher := &tokenRefresherStub{
 				err: errors.New("invalid_grant: token revoked"),
 			}
@@ -642,10 +645,13 @@ func TestTokenRefreshService_RefreshWithRetry_NoRefreshTokenDoesNotTempUnschedul
 	}
 	service := NewTokenRefreshService(repo, nil, nil, nil, nil, nil, nil, cfg, nil)
 	account := &domain.Account{
-		ID:       18,
-		Platform: domain.PlatformOpenAI,
-		Type:     domain.AccountTypeOAuth,
+		ID:          18,
+		Platform:    domain.PlatformOpenAI,
+		Type:        domain.AccountTypeOAuth,
+		Status:      domain.StatusActive,
+		Credentials: map[string]any{},
 	}
+	repo.AccountsByID = map[int64]*domain.Account{account.ID: account}
 	refresher := &tokenRefresherStub{
 		err: errors.New("no refresh token available"),
 	}
@@ -683,7 +689,7 @@ func TestIsNonRetryableRefreshError(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := isNonRetryableRefreshError(tt.err)
+			result := gatewayprotocol.IsPermanentOAuthRefreshError(tt.err)
 			require.Equal(t, tt.expected, result)
 		})
 	}

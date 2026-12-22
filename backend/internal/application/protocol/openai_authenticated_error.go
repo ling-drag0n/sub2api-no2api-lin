@@ -33,6 +33,29 @@ func IsOpenAIRefreshTemporary(err error) bool {
 	return status == http.StatusTooManyRequests || (status >= 500 && status <= 599)
 }
 
+// IsPermanentOAuthRefreshError is the shared terminal classifier used by the
+// refresh worker and authorization inspection. Temporary OpenAI issuer errors
+// remain retryable; all other providers retain the existing bounded text rules.
+func IsPermanentOAuthRefreshError(err error) bool {
+	if err == nil || IsOpenAIRefreshTemporary(err) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"invalid_grant", "invalid_refresh_token", "token_expired",
+		"app_session_terminated", "refresh_token_reused", "refresh_token_invalidated",
+		"token_revoked", "token_invalidated",
+		"invalid_client", "unauthorized_client", "access_denied", "missing_project_id",
+		"no refresh token available", "grok_oauth_entitlement_denied", "entitlement_denied",
+		"invalid_scope", "unknown scope", "subscription required", "no active grok subscription",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 // OpenAIAuthRetryAfter reads only the validated delay carried by the error
 // envelope. Other OAuth providers and unrelated errors retain their policy.
 func OpenAIAuthRetryAfter(err error) time.Duration {

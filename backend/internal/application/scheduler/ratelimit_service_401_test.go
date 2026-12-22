@@ -14,6 +14,7 @@ import (
 	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -182,6 +183,32 @@ func TestRateLimitService_HandleUpstreamError_OAuth401AutoDeleteFailureFallsBack
 	require.True(t, shouldDisable)
 	require.Equal(t, 1, repo.DeleteCalls)
 	require.Equal(t, 1, repo.TempCalls, "a failed delete must retain the existing containment policy")
+	require.Zero(t, repo.SetErrorCalls)
+}
+
+func TestRateLimitService_HandleUpstreamError_ManagedOAuth401FallsBackToCooldown(t *testing.T) {
+	repo := &testutil.RateLimitAccountRepoStub{
+		DeleteErr: ports.ErrOAuthAccountManagedByAuthorizationGuard,
+	}
+	svc := NewRateLimitService(repo, nil, &config.Config{}, nil, nil)
+	svc.SetSettingService(oauth401AutoDeleteSettingService(t, true))
+	account := &domain.Account{
+		ID:          904,
+		Platform:    domain.PlatformOpenAI,
+		Type:        domain.AccountTypeOAuth,
+		Status:      domain.StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{"access_token": "expired", "refresh_token": "rt-904"},
+	}
+
+	shouldDisable := svc.HandleUpstreamError(
+		context.Background(), account, http.StatusUnauthorized, http.Header{},
+		[]byte(`{"error":{"message":"unauthorized"}}`),
+	)
+
+	require.True(t, shouldDisable)
+	require.Equal(t, 1, repo.DeleteCalls)
+	require.Equal(t, 1, repo.TempCalls, "managed account must continue through normal OAuth 401 cooldown")
 	require.Zero(t, repo.SetErrorCalls)
 }
 

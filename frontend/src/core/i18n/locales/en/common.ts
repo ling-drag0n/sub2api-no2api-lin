@@ -283,6 +283,7 @@ export default {
     subscriptions: 'Subscriptions',
     accounts: 'Accounts',
     accountInspection: 'Account Inspection',
+    authorizationGuard: 'Authorization Guard',
     accountQuality: 'Account Quality',
     stateDiagnostics: 'State Diagnostics',
     customModelConfig: 'Custom Model Config',

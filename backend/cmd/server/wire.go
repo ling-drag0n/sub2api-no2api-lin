@@ -19,7 +19,9 @@ import (
 	notifyapp "github.com/DR-lin-eng/sub2api-no2api/internal/modules/adminnotify/usecase"
 
 	"github.com/DR-lin-eng/sub2api-no2api/ent"
+	appadmin "github.com/DR-lin-eng/sub2api-no2api/internal/application/admin"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/infrastructure/externalauth/subconvert"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/infrastructure/repository"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/chat"
 	moduleegress "github.com/DR-lin-eng/sub2api-no2api/internal/modules/egress"
@@ -56,6 +58,12 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 
 		// Business layer ProviderSets
 		repository.ProviderSet,
+		repository.NewAuthorizationGuardStore,
+		subconvert.ProviderSet,
+		appadmin.NewAuthorizationGuardAccounts,
+		provideAuthorizationGuardDuplicateWriter,
+		provideAuthorizationGuard,
+		provideAuthorizationGuardRuntime,
 		service.ProviderSet,
 		securityaudit.ProviderSet,
 		payment.ProviderSet,
@@ -94,6 +102,7 @@ func provideServiceBuildInfo(buildInfo handler.BuildInfo) service.BuildInfo {
 }
 
 func provideCleanup(
+	authorizationGuard *authorizationGuardRuntime,
 	channelService *service.ChannelService,
 	entClient *ent.Client,
 	rdb *redis.Client,
@@ -165,6 +174,7 @@ func provideCleanup(
 	migrationPanel *sitemigration.Panel,
 ) *appLifecycle {
 	stopBackground := sync.OnceFunc(func() {
+		authorizationGuard.Stop()
 		if migrationPanel != nil {
 			migrationPanel.Stop()
 		}

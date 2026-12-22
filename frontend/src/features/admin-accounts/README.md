@@ -4,6 +4,12 @@
 
 桌面端在筛选行右侧分页，勾选后保留普通工具栏，在筛选区下方、表格上方显示独立的批量操作栏，「更多操作」仍可导出已选账号。手机保留底部分页和单行批量栏。表头勾选只影响本页；点击已选数量可仅选本页、追加本页或选择全部筛选结果。翻页保留勾选，修改筛选清空勾选。全选结果返回前手动改选会取消旧请求。跨页停止调度时，先确认选中总数和其他页数量，再按确认时展示的范围提交。
 
+OpenAI 普通 OAuth 账号在「重新授权」中复用授权守护的外部授权面板，已有加密登记直接重试，
+未登记时可补录账密/TOTP 并绑定当前账号；原手动 OAuth 作为另一种方式保留。
+`useAccountAuthorizationGuard.ts` 按当前页账号 ID 批量读取独立守护投影，状态徽标可打开同一弹窗；
+不扩展普通 Account DTO、不逐行请求。仅活跃任务轮询，弹窗打开时暂停列表轮询。
+提交任务只刷新守护投影，后台确实完成后才刷新账号，不将排队误报为凭据已更新。
+
 勾选后，`AccountBulkActionsBar.vue` 显示「复制邮箱」和「代理均分」。`useAccountEmailCopy.ts` 按跨页勾选顺序取邮箱，`accountEmailsDatasource.ts` 每次请求至多 500 个 ID。邮箱格式由服务端判定，前端跳过空值和多行值，忽略大小写去重，全部成功后才按行复制。选择改变、离开页面或请求失败时不写剪贴板。
 
 `AccountProxyBalanceDialog.vue` 与 `useAccountProxyBalance.ts` 展示服务端筛选的候选代理，负责搜索、选择和确认。默认保留明确出口与回退，重新均衡会提示将覆盖的出口和清除的回退。预览按 ID 核对节点和负载行，分配计算由服务端负责。选择变化作废旧预览，刷新代理只保留原选择与可用池的交集。结果未知、仍在执行或退避时用同一幂等键重试。成功后刷新列表，仅在勾选仍与提交一致时清空，取消时保留。详见[勾选账号批量操作](../../../../docs/REQUEST_LIFECYCLES.md#勾选账号复制邮箱和代理均分)。
@@ -53,6 +59,8 @@ OpenAI OAuth 授权步骤可选择 Sign in with ChatGPT（SIWC）。完整回调
 OAuth composable 和创建账号的 OAuth 兑换编排直接依赖账号 OAuth Action、账号 Action owner 或对应平台 datasource。授权 URL、state/session、代理参数、code exchange、cookie 授权、refresh token 和旧服务器 capabilities fallback 的请求语义保留在 feature data；composable 继续拥有 loading、错误反馈和凭据组装。
 
 两个重新授权对话框直接依赖账号 Action 与 OAuth Action owner：普通对话框保留 `update + clear-error` 的原有写入顺序，管理员对话框保留 `apply-oauth-credentials` 的增量 extra 合并和服务端 token 缓存失效语义；成功后仍分别发出原有 `reauthorized` 事件并关闭对话框。
+
+OpenAI 管理员弹窗关闭、卸载，或账号、代理、认证方式、管理员变化时，会使已有链接和兑换操作的异步响应失效；弹窗仍打开时切换上下文也会清空旧表单输入。`useOpenAIOAuth.ts` 在重置或重新申请链接时递增代次；旧请求不得补回新弹窗的链接、错误或加载状态，也不再触发尚未发送的账号凭据写入。已经发出的写请求不回滚；其迟到响应不会触发提示、事件或页面更新。此保护限定 OpenAI 手动 OAuth 流程。
 
 创建和编辑对话框拥有各自的 reactive form，并在 setup 中同步装配 watcher、授权和提交 composable。字段组件只通过明确的 typed context 读写表单与触发动作，不持有 API 或 Store。
 

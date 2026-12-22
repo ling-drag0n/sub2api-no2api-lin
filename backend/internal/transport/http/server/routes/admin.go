@@ -53,6 +53,7 @@ func RegisterAdminRoutes(
 
 		// 账号管理
 		registerAccountRoutes(admin, h, stepUpAuth)
+		registerAuthorizationGuardRoutes(admin, h)
 
 		// 公告管理
 		registerAnnouncementRoutes(admin, h)

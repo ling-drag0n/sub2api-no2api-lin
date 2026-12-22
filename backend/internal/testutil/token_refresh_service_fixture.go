@@ -177,6 +177,18 @@ func (r *TokenRefreshAccountRepo) SetGrokOAuthRefreshErrorIfCredentialsUnchanged
 	expectedProxyID *int64,
 	errorMsg string,
 ) (bool, error) {
+	return r.setOAuthErrorIfUnchanged(domain.PlatformGrok, id, expectedCredentials, expectedProxyID, errorMsg)
+}
+
+func (r *TokenRefreshAccountRepo) SetOpenAIOAuthErrorIfCredentialsUnchanged(
+	_ context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string,
+) (bool, error) {
+	return r.setOAuthErrorIfUnchanged(domain.PlatformOpenAI, id, expectedCredentials, expectedProxyID, errorMsg)
+}
+
+func (r *TokenRefreshAccountRepo) setOAuthErrorIfUnchanged(
+	platform string, id int64, expectedCredentials map[string]any, expectedProxyID *int64, errorMsg string,
+) (bool, error) {
 	r.ConditionalErrorCalls++
 	if r.ConditionalErrorErr != nil {
 		return false, r.ConditionalErrorErr
@@ -200,7 +212,7 @@ func (r *TokenRefreshAccountRepo) SetGrokOAuthRefreshErrorIfCredentialsUnchanged
 		proxyID := int64(902)
 		account.ProxyID = &proxyID
 	}
-	if account.Status != domain.StatusActive || account.Platform != domain.PlatformGrok || account.Type != domain.AccountTypeOAuth ||
+	if account.Status != domain.StatusActive || account.Platform != platform || account.Type != domain.AccountTypeOAuth ||
 		!reflect.DeepEqual(account.Credentials, expectedCredentials) || !reflect.DeepEqual(account.ProxyID, expectedProxyID) {
 		return false, nil
 	}
@@ -283,6 +295,18 @@ func (r *TokenRefreshAccountRepo) SetGrokOAuthRefreshTempUnschedulableIfCredenti
 	until time.Time,
 	reason string,
 ) (bool, error) {
+	return r.setOAuthCooldownIfUnchanged(domain.PlatformGrok, id, expectedCredentials, expectedProxyID, until, reason)
+}
+
+func (r *TokenRefreshAccountRepo) SetOpenAIOAuthRefreshTempUnschedulableIfCredentialsUnchanged(
+	_ context.Context, id int64, expectedCredentials map[string]any, expectedProxyID *int64, until time.Time, reason string,
+) (bool, error) {
+	return r.setOAuthCooldownIfUnchanged(domain.PlatformOpenAI, id, expectedCredentials, expectedProxyID, until, reason)
+}
+
+func (r *TokenRefreshAccountRepo) setOAuthCooldownIfUnchanged(
+	platform string, id int64, expectedCredentials map[string]any, expectedProxyID *int64, until time.Time, reason string,
+) (bool, error) {
 	r.ConditionalTempCalls++
 	if r.ConditionalTempErr != nil {
 		return false, r.ConditionalTempErr
@@ -306,7 +330,9 @@ func (r *TokenRefreshAccountRepo) SetGrokOAuthRefreshTempUnschedulableIfCredenti
 		proxyID := int64(902)
 		account.ProxyID = &proxyID
 	}
-	if account.Status != domain.StatusActive || account.Platform != domain.PlatformGrok || account.Type != domain.AccountTypeOAuth ||
+	if account.Status != domain.StatusActive || account.Platform != platform || account.Type != domain.AccountTypeOAuth ||
+		(platform == domain.PlatformOpenAI && account.IsCredentialShadow()) ||
+		(account.TempUnschedulableUntil != nil && !account.TempUnschedulableUntil.Before(until)) ||
 		!reflect.DeepEqual(account.Credentials, expectedCredentials) || !reflect.DeepEqual(account.ProxyID, expectedProxyID) {
 		return false, nil
 	}

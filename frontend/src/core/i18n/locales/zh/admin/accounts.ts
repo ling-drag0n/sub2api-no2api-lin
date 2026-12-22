@@ -16,9 +16,11 @@ import channelMessages from './accounts.channels'
 import providerSetup from './accounts.provider-setup'
 import quotaControl from './accounts.quota-control'
 import crsSyncMessages from './accounts.crs-sync'
+import authorizationGuard from './authorizationGuard'
 
 export default {
     ...accountTools,
+    authorizationGuard,
     accounts: {
       ...accountLabels,
       providerSetup,

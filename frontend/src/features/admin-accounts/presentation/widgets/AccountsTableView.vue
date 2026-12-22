@@ -131,6 +131,10 @@
         @select-all-results="selection.handleSelectAllResults"
         @toggle-schedulable="bulk.handleBulkToggleSchedulable"
       />
+      <div v-if="authorizationGuard.error.value" role="alert" class="mt-2 flex items-center justify-between gap-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
+        <span>{{ t('admin.authorizationGuard.accountStatusLoadFailed') }}</span>
+        <button type="button" class="font-medium underline" :disabled="authorizationGuard.loading.value" @click="authorizationGuard.refresh">{{ t('common.retry') }}</button>
+      </div>
     </template>
 
     <template #table>
@@ -275,6 +279,11 @@
             <template #cell-status="{ row }">
               <div class="flex flex-wrap items-center gap-1.5" @click.stop>
                 <AccountStatusIndicator :account="row" @show-temp-unsched="rowActions.handleShowTempUnsched" />
+                <AuthorizationGuardAccountBadge
+                  v-if="isAuthorizationGuardAccount(row) && (authorizationGuard.registrations.value.has(row.id) || (!authorizationGuard.loading.value && !authorizationGuard.error.value))"
+                  :registration="authorizationGuard.registrations.value.get(row.id) ?? null"
+                  @authorize="authorizationGuard.open(row)"
+                />
                 <div
                   v-if="row.stream_degraded"
                   class="flex flex-col items-start gap-0.5"
@@ -544,9 +553,11 @@ import { formatDateTime, formatRelativeTime } from '@/core/utils/format'
 import { formatMultiplier } from '@/core/utils/formatters'
 import { useAccountTableViewContext } from '@/features/admin-accounts/presentation/accountTableViewContext'
 import type { Account } from '@/types'
+import { AuthorizationGuardAccountBadge, isAuthorizationGuardAccount } from '@/features/admin-authorization-guard/authorizationGuardAccounts'
 
 const { t } = useI18n()
 const {
+  authorizationGuard,
   filters,
   toolbar,
   selection,

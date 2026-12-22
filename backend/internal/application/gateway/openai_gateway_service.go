@@ -268,23 +268,24 @@ type OpenAIGatewayService struct {
 	sessionIDRateMetrics           *ops.OpenAISessionIDRateMetrics
 	distillationCounterSource      distillationCounter
 
-	openaiWSFallbackUntil               sync.Map // key: int64(accountID), value: time.Time
-	openaiAccountRuntimeBlockUntil      sync.Map // key: int64(accountID), value: time.Time
-	openaiAccountRuntimeBlockReason     sync.Map // key: int64(accountID), value: string
-	openaiAccountRuntimeBlockLocks      sync.Map // key: int64(accountID), value: *sync.Mutex
-	openaiAccountRuntimeBlockGeneration sync.Map // key: int64(accountID), value: uint64
-	openaiAccountRuntimeBlockSequence   atomic.Uint64
-	grokCredentialMutationLocks         sync.Map // key: int64(accountID), value: *sync.Mutex
-	openaiAccountRuntimeTempUnsched     sync.Map // key: int64(accountID), value: struct{}
-	openaiOAuth429WindowStartUnixNano   atomic.Int64
-	openaiOAuth429WindowCount           atomic.Int64
-	openaiWSRetryMetrics                openAIWSRetryMetrics
-	responseHeaderFilter                *responseheaders.CompiledHeaderFilter
-	codexSnapshotThrottle               *accountWriteThrottle
-	tlsFPProfileService                 GatewayTLSProfileResolver
-	codexModelsManifestCache            codexModelsManifestCache
-	openaiCompatSessionResponses        boundedOpenAICompatSessionCache
-	openaiCompatAnthropicDigestSessions boundedOpenAICompatSessionCache
+	openaiWSFallbackUntil                 sync.Map // key: int64(accountID), value: time.Time
+	openaiAccountRuntimeBlockUntil        sync.Map // key: int64(accountID), value: time.Time
+	openaiAccountRuntimeBlockReason       sync.Map // key: int64(accountID), value: string
+	openaiAccountRuntimeBlockTokenVersion sync.Map // key: int64(accountID), value: int64; auth block creation version
+	openaiAccountRuntimeBlockLocks        sync.Map // key: int64(accountID), value: *sync.Mutex
+	openaiAccountRuntimeBlockGeneration   sync.Map // key: int64(accountID), value: uint64
+	openaiAccountRuntimeBlockSequence     atomic.Uint64
+	grokCredentialMutationLocks           sync.Map // key: int64(accountID), value: *sync.Mutex
+	openaiAccountRuntimeTempUnsched       sync.Map // key: int64(accountID), value: struct{}
+	openaiOAuth429WindowStartUnixNano     atomic.Int64
+	openaiOAuth429WindowCount             atomic.Int64
+	openaiWSRetryMetrics                  openAIWSRetryMetrics
+	responseHeaderFilter                  *responseheaders.CompiledHeaderFilter
+	codexSnapshotThrottle                 *accountWriteThrottle
+	tlsFPProfileService                   GatewayTLSProfileResolver
+	codexModelsManifestCache              codexModelsManifestCache
+	openaiCompatSessionResponses          boundedOpenAICompatSessionCache
+	openaiCompatAnthropicDigestSessions   boundedOpenAICompatSessionCache
 	// Tracks the account that minted the latest turn-state for each downstream
 	// API-key/session pair so failover cannot echo a known cross-account value.
 	openaiCodexTurnStateOrigins   sync.Map

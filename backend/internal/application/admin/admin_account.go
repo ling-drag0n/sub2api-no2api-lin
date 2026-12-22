@@ -757,25 +757,26 @@ func BuildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 	return account, nil
 }
 
-func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccountInput) (*domain.Account, error) {
+// prepareAccountForCreate 复用账号创建规则，只校验并构造草稿，不写入账号或执行授权。
+func (s *adminServiceImpl) prepareAccountForCreate(ctx context.Context, input *CreateAccountInput) (*domain.Account, []int64, error) {
 	proxyID, forced, err := s.forcedProxyAssignment(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if forced {
 		input.ProxyID = proxyID
 	}
 	accountExtra, err := NormalizeOpenAIAutoResetCreditExtra(input.Platform, input.Type, false, input.Extra)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	accountExtra, err = NormalizeOpenAILongContextBillingExtra(input.Platform, accountExtra)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	accountExtra, err = NormalizeOpenAIIgnoreDefaultServiceTierDowngradeExtra(input.Platform, input.Type, accountExtra)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if input.Platform == domain.PlatformOpenAI && input.Type == domain.AccountTypeOAuth &&
 		s.settingService != nil && s.settingService.CodexSimulationSettingsSnapshot(ctx).CodexPrewarmContinuationForceEnabled {
@@ -786,10 +787,10 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	}
 	accountExtra, err = NormalizeGrokMediaEligibilityExtra(input.Platform, accountExtra)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := ValidateUpstreamRequestIDHeaderExtra(accountExtra); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// 绑定分组
@@ -808,40 +809,48 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 		}
 	}
 	if policy := adminaccess.PolicyFromContext(ctx); !policy.AllowsPlacement(input.Type, input.Platform, groupIDs) {
-		return nil, infraerrors.Forbidden("ADMIN_API_KEY_RESOURCE_SCOPE", "Admin API key resource policy does not cover this operation")
+		return nil, nil, infraerrors.Forbidden("ADMIN_API_KEY_RESOURCE_SCOPE", "Admin API key resource policy does not cover this operation")
 	}
 
 	// 检查混合渠道风险（除非用户已确认）
 	if len(groupIDs) > 0 && !input.SkipMixedChannelCheck {
 		if err := s.checkMixedChannelRisk(ctx, 0, input.Platform, groupIDs); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	// 校验并规范化请求头覆写配置（header 名小写化、格式检查）
 	if err := appaccounts.NormalizeHeaderOverrideCredentials(input.Credentials); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := domain.ValidateHeaderOverrideVariableUsage(input.Type, input.Credentials); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if domain.IsModelRoutedProvider(input.Platform) {
 		if input.Type != domain.AccountTypeAPIKey {
-			return nil, infraerrors.BadRequest("OPENCODE_GO_REQUIRES_API_KEY", ModelRoutedProviderLabel(input.Platform)+" accounts require API-key credentials")
+			return nil, nil, infraerrors.BadRequest("OPENCODE_GO_REQUIRES_API_KEY", ModelRoutedProviderLabel(input.Platform)+" accounts require API-key credentials")
 		}
 		if err := NormalizeOpenCodeGoProtocolRulesCredentials(input.Credentials); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if err := appscheduler.NormalizeCPACredentials(input.Type, input.Credentials); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	account, err := BuildAccountForCreate(input, accountExtra)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := s.validateOllamaPricing(account); err != nil {
+		return nil, nil, err
+	}
+	return account, groupIDs, nil
+}
+
+func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccountInput) (*domain.Account, error) {
+	account, groupIDs, err := s.prepareAccountForCreate(ctx, input)
+	if err != nil {
 		return nil, err
 	}
 	if err := s.accountRepo.Create(ctx, account); err != nil {
@@ -856,8 +865,14 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 	}
 	appaccounts.ScheduleNewAccountProbe(ctx, s.qualityQueue, account)
 
-	// OAuth 账号：创建后异步设置隐私。
-	// 使用 Ensure（幂等）而非 Force：新建账号 Extra 为空时效果相同，但更安全。
+	s.scheduleAccountPrivacy(account)
+	s.invalidatePlazaCache()
+	s.invalidateVideoOptIn()
+	return account, nil
+}
+
+// scheduleAccountPrivacy 供普通创建和外部授权提交共用；Ensure 会跳过已成功设置的账号。
+func (s *adminServiceImpl) scheduleAccountPrivacy(account *domain.Account) {
 	if account.Type == domain.AccountTypeOAuth {
 		switch account.Platform {
 		case domain.PlatformOpenAI:
@@ -880,10 +895,6 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 			}()
 		}
 	}
-
-	s.invalidatePlazaCache()
-	s.invalidateVideoOptIn()
-	return account, nil
 }
 
 func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *UpdateAccountInput) (*domain.Account, error) {

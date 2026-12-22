@@ -235,6 +235,7 @@ func (s *OpenAIGatewayService) blockAccountSchedulingLocked(account *domain.Acco
 			if !stored {
 				s.openaiAccountRuntimeBlockReason.Store(account.ID, strings.TrimSpace(reason))
 				s.setOpenAIAccountRuntimeBlockReasonLocked(account.ID, reason)
+				s.setOpenAIAccountRuntimeBlockTokenVersionLocked(account, reason)
 				return generation, true
 			}
 			current = actual
@@ -245,16 +246,23 @@ func (s *OpenAIGatewayService) blockAccountSchedulingLocked(account *domain.Acco
 			if s.openaiAccountRuntimeBlockUntil.CompareAndSwap(account.ID, current, blockUntil) {
 				s.openaiAccountRuntimeBlockReason.Store(account.ID, strings.TrimSpace(reason))
 				s.setOpenAIAccountRuntimeBlockReasonLocked(account.ID, reason)
+				s.setOpenAIAccountRuntimeBlockTokenVersionLocked(account, reason)
 				return generation, true
 			}
 			continue
 		}
 		if !blockUntil.After(currentUntil) {
+			// 保留更晚的截止时间，同时记住新凭据也已发生认证故障。
+			if isOpenAIAuthorizationRuntimeBlockReason(reason) &&
+				isOpenAIAuthorizationRuntimeBlockReason(runtimeBlockReason(s, account.ID)) {
+				s.setOpenAIAccountRuntimeBlockTokenVersionLocked(account, reason)
+			}
 			return generation, false
 		}
 		if s.openaiAccountRuntimeBlockUntil.CompareAndSwap(account.ID, current, blockUntil) {
 			s.openaiAccountRuntimeBlockReason.Store(account.ID, strings.TrimSpace(reason))
 			s.setOpenAIAccountRuntimeBlockReasonLocked(account.ID, reason)
+			s.setOpenAIAccountRuntimeBlockTokenVersionLocked(account, reason)
 			return generation, true
 		}
 	}
@@ -268,6 +276,33 @@ func (s *OpenAIGatewayService) setOpenAIAccountRuntimeBlockReasonLocked(accountI
 	s.openaiAccountRuntimeTempUnsched.Delete(accountID)
 }
 
+func (s *OpenAIGatewayService) setOpenAIAccountRuntimeBlockTokenVersionLocked(account *domain.Account, reason string) {
+	if s == nil || account == nil || !isOpenAIAuthorizationRuntimeBlockReason(reason) {
+		s.openaiAccountRuntimeBlockTokenVersion.Delete(accountIDOf(account))
+		return
+	}
+	version := account.GetCredentialAsInt64("_token_version")
+	if current, ok := s.openaiAccountRuntimeBlockTokenVersion.Load(account.ID); ok {
+		if known, ok := current.(int64); ok && known >= version {
+			return
+		}
+	}
+	if version > 0 {
+		s.openaiAccountRuntimeBlockTokenVersion.Store(account.ID, version)
+		return
+	}
+	// A block created before token-version publication is intentionally kept
+	// unversioned. It must not be cleared by a later account snapshot.
+	s.openaiAccountRuntimeBlockTokenVersion.Delete(account.ID)
+}
+
+func accountIDOf(account *domain.Account) int64 {
+	if account == nil {
+		return 0
+	}
+	return account.ID
+}
+
 func (s *OpenAIGatewayService) ClearAccountSchedulingBlock(accountID int64) {
 	if s == nil || accountID <= 0 {
 		return
@@ -277,6 +312,7 @@ func (s *OpenAIGatewayService) ClearAccountSchedulingBlock(accountID int64) {
 	defer mu.Unlock()
 	s.openaiAccountRuntimeBlockUntil.Delete(accountID)
 	s.openaiAccountRuntimeBlockReason.Delete(accountID)
+	s.openaiAccountRuntimeBlockTokenVersion.Delete(accountID)
 	s.openaiAccountRuntimeTempUnsched.Delete(accountID)
 	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
 }
@@ -299,6 +335,25 @@ func (s *OpenAIGatewayService) ClearAccountSchedulingBlockIfReason(accountID int
 	s.clearOpenAIAccountRuntimeBlockLocked(accountID)
 }
 
+// ClearRecoveredAuthorizationBlock 清理已完成授权恢复的旧阻断。
+// 已有版本的阻断必须早于恢复凭据；无版本的旧阻断在确认授权成功后也可清理。
+func (s *OpenAIGatewayService) ClearRecoveredAuthorizationBlock(account *domain.Account) {
+	if s == nil || account == nil || account.ID <= 0 || account.GetCredentialAsInt64("_token_version") <= 0 {
+		return
+	}
+	mu := s.openAIAccountRuntimeBlockLock(account.ID)
+	mu.Lock()
+	defer mu.Unlock()
+	if !isOpenAIAuthorizationRuntimeBlockReason(runtimeBlockReason(s, account.ID)) {
+		return
+	}
+	if _, versioned := s.openaiAccountRuntimeBlockTokenVersion.Load(account.ID); versioned &&
+		!s.openAIAccountRuntimeBlockTokenVersionAdvanced(account) {
+		return
+	}
+	s.clearOpenAIAccountRuntimeBlockLocked(account.ID)
+}
+
 func (s *OpenAIGatewayService) DeleteAccountRuntimeState(accountID int64) {
 	if s == nil || accountID <= 0 {
 		return
@@ -307,6 +362,7 @@ func (s *OpenAIGatewayService) DeleteAccountRuntimeState(accountID int64) {
 	mu.Lock()
 	s.openaiAccountRuntimeBlockUntil.Delete(accountID)
 	s.openaiAccountRuntimeBlockReason.Delete(accountID)
+	s.openaiAccountRuntimeBlockTokenVersion.Delete(accountID)
 	s.openaiAccountRuntimeTempUnsched.Delete(accountID)
 	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
 	mu.Unlock()
@@ -348,11 +404,17 @@ func (s *OpenAIGatewayService) IsOpenAIAccountRuntimeBlocked(account *domain.Acc
 	value, ok := s.openaiAccountRuntimeBlockUntil.Load(account.ID)
 	if !ok {
 		s.openaiAccountRuntimeBlockReason.Delete(account.ID)
+		s.openaiAccountRuntimeBlockTokenVersion.Delete(account.ID)
 		s.openaiAccountRuntimeTempUnsched.Delete(account.ID)
 		return false
 	}
 	cooldownUntil, ok := value.(time.Time)
 	if !ok || cooldownUntil.IsZero() {
+		s.clearOpenAIAccountRuntimeBlockLocked(account.ID)
+		return false
+	}
+	if isOpenAIAuthorizationRuntimeBlockReason(runtimeBlockReason(s, account.ID)) &&
+		s.openAIAccountRuntimeBlockTokenVersionAdvanced(account) {
 		s.clearOpenAIAccountRuntimeBlockLocked(account.ID)
 		return false
 	}
@@ -366,8 +428,44 @@ func (s *OpenAIGatewayService) IsOpenAIAccountRuntimeBlocked(account *domain.Acc
 func (s *OpenAIGatewayService) clearOpenAIAccountRuntimeBlockLocked(accountID int64) {
 	s.openaiAccountRuntimeBlockUntil.Delete(accountID)
 	s.openaiAccountRuntimeBlockReason.Delete(accountID)
+	s.openaiAccountRuntimeBlockTokenVersion.Delete(accountID)
 	s.openaiAccountRuntimeTempUnsched.Delete(accountID)
 	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
+}
+
+func runtimeBlockReason(s *OpenAIGatewayService, accountID int64) string {
+	if s == nil {
+		return ""
+	}
+	value, _ := s.openaiAccountRuntimeBlockReason.Load(accountID)
+	reason, _ := value.(string)
+	return strings.TrimSpace(reason)
+}
+
+func (s *OpenAIGatewayService) openAIAccountRuntimeBlockTokenVersionAdvanced(account *domain.Account) bool {
+	if s == nil || account == nil {
+		return false
+	}
+	currentVersion := account.GetCredentialAsInt64("_token_version")
+	if currentVersion <= 0 {
+		return false
+	}
+	value, ok := s.openaiAccountRuntimeBlockTokenVersion.Load(account.ID)
+	if !ok {
+		return false
+	}
+	blockVersion, ok := value.(int64)
+	return ok && blockVersion > 0 && currentVersion > blockVersion
+}
+
+func isOpenAIAuthorizationRuntimeBlockReason(reason string) bool {
+	switch strings.TrimSpace(reason) {
+	case "authorization_guard", "oauth_401", "missing_refresh_token",
+		"token_refresh_retry_exhausted", "token_refresh_non_retryable":
+		return true
+	default:
+		return false
+	}
 }
 
 func isOpenAI429RuntimeBlockReason(reason string) bool {

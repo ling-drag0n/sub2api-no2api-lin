@@ -26,7 +26,7 @@ import type {
 } from './accountFormPolicy'
 
 type Translate = ReturnType<typeof useI18n>['t']
-type AccountCategory = 'oauth-based' | 'apikey' | 'bedrock' | 'service_account'
+type AccountCategory = 'oauth-based' | 'password_totp' | 'apikey' | 'bedrock' | 'service_account'
 type AddMethod = 'oauth' | 'setup-token'
 type ResetMode = 'rolling' | 'fixed' | null
 type RPMStrategy = 'tiered' | 'sticky_exempt'

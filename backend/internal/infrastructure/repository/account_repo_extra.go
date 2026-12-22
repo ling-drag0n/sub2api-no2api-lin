@@ -599,6 +599,17 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 	}
 	if rows > 0 {
+		if updates.Schedulable != nil || updates.Status != nil {
+			// Explicit scheduling/status commands take over an existing guard
+			// pause even when the requested boolean already equals the value.
+			if _, err := exec.ExecContext(ctx, `
+				UPDATE external_authorization_registrations
+				   SET pause_version=NULL, updated_at=NOW()
+				 WHERE account_id=ANY($1)
+			`, pgsql.Array(ids)); err != nil {
+				return 0, err
+			}
+		}
 		payload := map[string]any{"account_ids": ids}
 		if err := enqueueSchedulerOutbox(ctx, exec, domain.SchedulerOutboxEventAccountBulkChanged, nil, nil, payload); err != nil {
 			return 0, err

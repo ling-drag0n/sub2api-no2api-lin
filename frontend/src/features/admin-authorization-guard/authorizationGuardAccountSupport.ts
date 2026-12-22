@@ -1,0 +1,49 @@
+import {
+  listAuthorizationGuardRegistrations,
+  type AuthorizationGuardRegistration,
+} from './data/datasources/authorizationGuardQueries'
+
+export type AuthorizationGuardAccount = {
+  id: number
+  name: string
+  platform?: string
+  type?: string
+  parent_account_id?: number | null
+  credentials?: Record<string, unknown> | null
+}
+
+export function credentialString(account: AuthorizationGuardAccount, ...keys: string[]): string {
+  const credentials = account.credentials
+  if (!credentials) return ''
+  for (const key of keys) {
+    const value = credentials[key]
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  return ''
+}
+
+export function isAuthorizationGuardAccount(account: AuthorizationGuardAccount | null | undefined): boolean {
+  if (!account || account.id <= 0 || account.parent_account_id != null) return false
+  if (account.platform !== 'openai' || account.type !== 'oauth') return false
+  const authMode = credentialString(account, 'auth_mode', 'openai_auth_mode').toLowerCase()
+  return !['personalaccesstoken', 'personal_access_token', 'agentidentity', 'siwc'].includes(authMode)
+}
+
+export async function listAuthorizationGuardAccounts(
+  accountIDs: number[],
+  signal?: AbortSignal,
+): Promise<AuthorizationGuardRegistration[]> {
+  const ids = [...new Set(accountIDs.filter(id => Number.isSafeInteger(id) && id > 0))]
+  if (!ids.length) return []
+
+  const registrations: AuthorizationGuardRegistration[] = []
+  for (let offset = 0; offset < ids.length; offset += 100) {
+    const chunk = ids.slice(offset, offset + 100)
+    const result = await listAuthorizationGuardRegistrations(
+      { page: 1, page_size: 100, account_ids: chunk.join(',') },
+      signal,
+    )
+    registrations.push(...result.items)
+  }
+  return registrations
+}

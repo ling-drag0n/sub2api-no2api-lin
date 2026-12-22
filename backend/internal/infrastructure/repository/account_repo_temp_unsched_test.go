@@ -226,6 +226,152 @@ func TestAccountRepository_SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnch
 	require.Contains(t, normalized, "INSERT INTO scheduler_outbox")
 }
 
+func TestAccountRepository_SetOpenAIOAuthRefreshTempUnschedulableIfCredentialsUnchanged(t *testing.T) {
+	proxyID := int64(23)
+	until := time.Date(2026, time.December, 21, 12, 10, 0, 0, time.UTC)
+	for _, tt := range []struct {
+		name     string
+		affected int64
+		proxyID  *int64
+	}{
+		{name: "no_match_without_proxy"},
+		{name: "no_match_with_proxy", proxyID: &proxyID},
+		{name: "applied_without_proxy", affected: 1},
+		{name: "applied_with_proxy", affected: 1, proxyID: &proxyID},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			exec := &recordingSQLExecutor{result: rowsAffectedResult(tt.affected)}
+			repo := newAccountRepositoryWithSQL(nil, exec, nil)
+
+			applied, err := repo.SetOpenAIOAuthRefreshTempUnschedulableIfCredentialsUnchanged(
+				context.Background(), 42,
+				map[string]any{"refresh_token": "attempted", "_token_version": int64(8)},
+				tt.proxyID, until, "token refresh retry exhausted: temporary",
+			)
+
+			require.NoError(t, err)
+			require.Equal(t, tt.affected == 1, applied)
+			require.Len(t, exec.execQueries, 1, "the conditional cooldown and outbox must be one statement")
+			normalized := normalizeSQLWhitespace(exec.execQueries[0])
+			require.Contains(t, normalized, "WITH updated AS ( UPDATE accounts AS a")
+			require.Contains(t, normalized, "a.deleted_at IS NULL")
+			require.Contains(t, normalized, "a.platform = $4")
+			require.Contains(t, normalized, "a.type = $5")
+			require.Contains(t, normalized, "a.status = $6")
+			require.Contains(t, normalized, "a.credentials = $7::jsonb")
+			require.Contains(t, normalized, "a.proxy_id IS NOT DISTINCT FROM $8")
+			require.Contains(t, normalized, "a.parent_account_id IS NULL")
+			require.Contains(t, normalized, "a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until < $1",
+				"an equal or longer existing cooldown must win")
+			require.Contains(t, normalized, "NOT EXISTS ( SELECT 1 FROM settings WHERE key = $10 AND value = 'false' )",
+				"the database must enforce the latest global disable setting")
+			require.Contains(t, normalized, "RETURNING a.id ) INSERT INTO scheduler_outbox")
+			require.Contains(t, normalized, "SELECT $9, updated.id, NULL, NULL FROM updated",
+				"a CAS miss or disabled policy must not insert a separate outbox event")
+			require.Equal(t, []any{
+				until, "token refresh retry exhausted: temporary", int64(42),
+				service.PlatformOpenAI, service.AccountTypeOAuth, service.StatusActive,
+				`{"_token_version":8,"refresh_token":"attempted"}`, tt.proxyID,
+				service.SchedulerOutboxEventAccountChanged, service.SettingKeyGlobalTempUnschedulableEnabled,
+			}, exec.execArgs[0])
+		})
+	}
+}
+
+func TestAccountRepository_SetOpenAIOAuthRefreshTempUnschedulableIfCredentialsUnchanged_ErrorsDoNotApply(t *testing.T) {
+	sentinel := errors.New("conditional cooldown failed")
+	for _, tt := range []struct {
+		name   string
+		result sql.Result
+		err    error
+	}{
+		{name: "outbox_or_update_failure", err: sentinel},
+		{name: "rows_affected_failure", result: openAIRefreshCooldownResultError{err: sentinel}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			exec := &recordingSQLExecutor{result: tt.result, err: tt.err}
+			repo := newAccountRepositoryWithSQL(nil, exec, nil)
+
+			applied, err := repo.SetOpenAIOAuthRefreshTempUnschedulableIfCredentialsUnchanged(
+				context.Background(), 42, map[string]any{"refresh_token": "attempted"}, nil,
+				time.Now().Add(time.Minute), "retry exhausted",
+			)
+
+			require.ErrorIs(t, err, sentinel)
+			require.False(t, applied)
+			require.Len(t, exec.execQueries, 1)
+			require.Contains(t, normalizeSQLWhitespace(exec.execQueries[0]), "INSERT INTO scheduler_outbox")
+		})
+	}
+}
+
+func TestAccountRepository_SetOpenAIOAuthRefreshTempUnschedulableIfCredentialsUnchanged_InvalidRepositoryOrSnapshot(t *testing.T) {
+	for _, repo := range []*accountRepository{nil, {}} {
+		applied, err := repo.SetOpenAIOAuthRefreshTempUnschedulableIfCredentialsUnchanged(
+			context.Background(), 42, nil, nil, time.Now().Add(time.Minute), "retry exhausted",
+		)
+		require.Error(t, err)
+		require.False(t, applied)
+	}
+
+	exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
+	repo := newAccountRepositoryWithSQL(nil, exec, nil)
+	applied, err := repo.SetOpenAIOAuthRefreshTempUnschedulableIfCredentialsUnchanged(
+		context.Background(), 42, map[string]any{"invalid": func() {}}, nil,
+		time.Now().Add(time.Minute), "retry exhausted",
+	)
+	require.Error(t, err)
+	require.False(t, applied)
+	require.Empty(t, exec.execQueries)
+}
+
+func TestAccountRepository_SetOpenAIOAuthRefreshTempUnschedulableIfCredentialsUnchanged_CommitSurvivesCallerCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	exec := &recordingSQLExecutor{result: rowsAffectedResult(1), afterExec: cancel}
+	repo := newAccountRepositoryWithSQL(nil, exec, nil)
+
+	applied, err := repo.SetOpenAIOAuthRefreshTempUnschedulableIfCredentialsUnchanged(
+		ctx, 42, map[string]any{"refresh_token": "attempted"}, nil,
+		time.Now().Add(time.Minute), "retry exhausted",
+	)
+
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+	require.Len(t, exec.execQueries, 1)
+	require.Contains(t, normalizeSQLWhitespace(exec.execQueries[0]), "INSERT INTO scheduler_outbox")
+}
+
+func TestAccountRepository_SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnchanged_PreservesPolicyAndParameters(t *testing.T) {
+	exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
+	repo := newAccountRepositoryWithSQL(nil, exec, nil)
+	proxyID := int64(19)
+	until := time.Date(2026, time.December, 21, 12, 10, 0, 0, time.UTC)
+
+	applied, err := repo.SetGrokOAuthRefreshTempUnschedulableIfCredentialsUnchanged(
+		context.Background(), 42, map[string]any{"refresh_token": "attempted"}, &proxyID,
+		until, "retry exhausted",
+	)
+
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.Len(t, exec.execQueries, 1)
+	normalized := normalizeSQLWhitespace(exec.execQueries[0])
+	require.NotContains(t, normalized, "FROM settings")
+	require.NotContains(t, normalized, "parent_account_id")
+	require.Contains(t, normalized, "SELECT $9, updated.id, NULL, NULL FROM updated")
+	require.Equal(t, []any{
+		until, "retry exhausted", int64(42), service.PlatformGrok, service.AccountTypeOAuth,
+		service.StatusActive, `{"refresh_token":"attempted"}`, &proxyID, service.SchedulerOutboxEventAccountChanged,
+	}, exec.execArgs[0])
+}
+
+type openAIRefreshCooldownResultError struct{ err error }
+
+func (r openAIRefreshCooldownResultError) LastInsertId() (int64, error) { return 0, nil }
+func (r openAIRefreshCooldownResultError) RowsAffected() (int64, error) { return 0, r.err }
+
 func TestAccountRepository_UpdateGrokOAuthCredentialsIfUnchanged_UsesExactAttemptStateAndAtomicOutbox(t *testing.T) {
 	exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
 	repo := newAccountRepositoryWithSQL(nil, exec, nil)

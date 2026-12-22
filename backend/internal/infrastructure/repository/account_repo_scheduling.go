@@ -808,6 +808,12 @@ func (r *accountRepository) SetSchedulableWithReasonAndAutoEnable(
 			WHERE a.id = $8
 				AND a.deleted_at IS NULL
 			RETURNING a.id
+		), guard_revoked AS (
+			UPDATE external_authorization_registrations AS guard
+			SET pause_version = NULL, updated_at = NOW()
+			FROM updated
+			WHERE guard.account_id = updated.id
+			RETURNING guard.id
 		)
 		INSERT INTO scheduler_outbox (event_type, account_id, group_id, payload)
 		SELECT $9, updated.id, NULL, NULL FROM updated

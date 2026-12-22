@@ -12,6 +12,7 @@ import (
 	dbbinding "github.com/DR-lin-eng/sub2api-no2api/ent/accountegressbinding"
 	dbaccountgroup "github.com/DR-lin-eng/sub2api-no2api/ent/accountgroup"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/pgsql"
 )
 
@@ -56,6 +57,19 @@ func (r *accountRepository) DeleteOAuthAccountIfCredentialsUnchanged(
 	}
 	if len(matched) == 0 {
 		return nil, false, nil
+	}
+	var managed bool
+	if err := scanSingleRow(ctx, txClient, `
+		SELECT EXISTS (
+			SELECT 1
+			  FROM external_authorization_registrations
+			 WHERE account_id = $1 AND enabled = TRUE
+		)
+	`, []any{id}, &managed); err != nil {
+		return nil, false, err
+	}
+	if managed {
+		return nil, false, ports.ErrOAuthAccountManagedByAuthorizationGuard
 	}
 
 	shadowIDs, err := queryLockedAccountIDs(ctx, txClient, `

@@ -48,6 +48,25 @@
         </div>
       </div>
 
+      <div v-if="canUseExternalAuthorization" class="flex gap-2" role="group" :aria-label="t('admin.accounts.inputMethod')">
+        <button type="button" class="btn flex-1" :class="reauthMode === 'external' ? 'btn-primary' : 'btn-secondary'"
+          data-testid="reauth-mode-external" :aria-pressed="reauthMode === 'external'" @click="reauthMode = 'external'">
+          {{ t('admin.authorizationGuard.externalAuthorization') }}
+        </button>
+        <button type="button" class="btn flex-1" :class="reauthMode === 'manual' ? 'btn-primary' : 'btn-secondary'"
+          data-testid="reauth-mode-manual" :aria-pressed="reauthMode === 'manual'" @click="reauthMode = 'manual'">
+          {{ t('admin.authorizationGuard.manualOAuth') }}
+        </button>
+      </div>
+
+      <AuthorizationGuardAccountPanel
+        v-if="show && useExternalAuthorization && account"
+        :key="`${account.id}:${authStore.user?.id ?? ''}`"
+        :account="account"
+        @changed="emit('authorizationChanged')"
+        @completed="emit('authorizationCompleted')"
+      />
+
       <!-- Add Method Selection (Claude only) -->
       <fieldset v-if="isAnthropic" class="border-0 p-0">
         <legend class="input-label">{{ t('admin.accounts.oauth.authMethod') }}</legend>
@@ -121,6 +140,7 @@
       </div>
 
       <OAuthAuthorizationFlow
+        v-if="!useExternalAuthorization"
         ref="oauthFlowRef"
         :add-method="addMethod"
         :auth-url="currentAuthUrl"
@@ -149,7 +169,7 @@
           {{ t('common.cancel') }}
         </button>
         <button
-          v-if="isManualInputMethod"
+          v-if="!useExternalAuthorization && isManualInputMethod"
           type="button"
           :disabled="!canExchangeCode"
           class="btn btn-primary"
@@ -187,9 +207,10 @@
 </template>
 
 <script setup lang="ts">
-import { ref, computed, watch } from 'vue'
+import { ref, computed, onBeforeUnmount, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/core/stores/appStore'
+import { useAuthStore } from '@/features/auth'
 import {
   applyOAuthCredentials,
   clearAccountError,
@@ -212,6 +233,7 @@ import type { Account } from '@/types'
 import BaseDialog from '@/common/widgets/feedback/BaseDialog.vue'
 import Icon from '@/common/widgets/icons/Icon.vue'
 import OAuthAuthorizationFlow from '@/features/admin-accounts/presentation/widgets/OAuthAuthorizationFlow.vue'
+import { AuthorizationGuardAccountPanel, isAuthorizationGuardAccount } from '@/features/admin-authorization-guard/authorizationGuardAccounts'
 
 // Type for exposed OAuthAuthorizationFlow component
 // Note: defineExpose automatically unwraps refs, so we use the unwrapped types
@@ -226,16 +248,19 @@ interface OAuthFlowExposed {
 
 interface Props {
   show: boolean
-  account: Account | null
+  account: Pick<Account, 'id' | 'name' | 'platform' | 'type' | 'proxy_id' | 'credentials' | 'parent_account_id'> | null
 }
 
 const props = defineProps<Props>()
 const emit = defineEmits<{
   close: []
   reauthorized: [account: Account]
+  authorizationChanged: []
+  authorizationCompleted: []
 }>()
 
 const appStore = useAppStore()
+const authStore = useAuthStore()
 const { t } = useI18n()
 
 // OAuth composables
@@ -247,6 +272,43 @@ const grokOAuth = useGrokOAuth()
 
 // Refs
 const oauthFlowRef = ref<OAuthFlowExposed | null>(null)
+const openAIExchangePending = ref(false)
+const reauthMode = ref<'external' | 'manual'>('external')
+const canUseExternalAuthorization = computed(() => Boolean(props.account && isAuthorizationGuardAccount(props.account)))
+const useExternalAuthorization = computed(() => canUseExternalAuthorization.value && reauthMode.value === 'external')
+let openAIExchangeVersion = 0
+let disposed = false
+
+// 关闭、换号或切换管理员后，旧兑换结果不得继续写入账号或更新新页面。
+function invalidateOpenAIExchange() {
+  openAIExchangeVersion++
+  openAIExchangePending.value = false
+  openaiOAuth.resetState()
+}
+
+watch(
+  [
+    () => props.show, () => props.account?.id, () => props.account?.platform,
+    () => props.account?.proxy_id, () => props.account?.credentials?.auth_mode, () => authStore.user?.id,
+  ],
+  ([shown, , platform], [wasShown, , previousPlatform]) => {
+    invalidateOpenAIExchange()
+    reauthMode.value = 'external'
+    // 弹窗复用时子表单不会卸载；切换操作者或授权目标也要清空上一次输入。
+    if (shown && wasShown && (platform === 'openai' || previousPlatform === 'openai')) {
+      oauthFlowRef.value?.reset()
+    }
+  },
+  { flush: 'sync' }
+)
+watch(reauthMode, () => {
+  invalidateOpenAIExchange()
+  oauthFlowRef.value?.reset()
+}, { flush: 'sync' })
+onBeforeUnmount(() => {
+  disposed = true
+  invalidateOpenAIExchange()
+})
 
 // State
 const addMethod = ref<AddMethod>('oauth')
@@ -277,7 +339,7 @@ const currentSessionId = computed(() => {
   return claudeOAuth.sessionId.value
 })
 const currentLoading = computed(() => {
-  if (isOpenAILike.value) return openaiOAuth.loading.value
+  if (isOpenAILike.value) return openaiOAuth.loading.value || openAIExchangePending.value
   if (isGemini.value) return geminiOAuth.loading.value
   if (isAntigravity.value) return antigravityOAuth.loading.value
   if (isGrok.value) return grokOAuth.loading.value
@@ -309,7 +371,6 @@ const resetState = () => {
   addMethod.value = 'oauth'
   geminiOAuthType.value = 'code_assist'
   claudeOAuth.resetState()
-  openaiOAuth.resetState()
   geminiOAuth.resetState()
   antigravityOAuth.resetState()
   grokOAuth.resetState()
@@ -345,6 +406,7 @@ watch(
 )
 
 const handleClose = () => {
+  invalidateOpenAIExchange()
   emit('close')
 }
 
@@ -352,6 +414,7 @@ const handleGenerateUrl = async () => {
   if (!props.account) return
 
   if (isOpenAILike.value) {
+    if (!props.show || disposed || !authStore.user?.id || openAIExchangePending.value) return
     await openaiOAuth.generateAuthUrl(props.account.proxy_id, undefined, isSIWC.value ? 'siwc' : undefined)
   } else if (isGemini.value) {
     const creds = (props.account.credentials || {}) as Record<string, unknown>
@@ -375,6 +438,7 @@ const handleExchangeCode = async () => {
 
   if (isOpenAILike.value) {
     // OpenAI OAuth flow
+    if (!props.show || disposed || !authStore.user?.id || openAIExchangePending.value) return
     const oauthClient = openaiOAuth
     const sessionId = oauthClient.sessionId.value
     if (!sessionId) return
@@ -385,31 +449,44 @@ const handleExchangeCode = async () => {
       return
     }
 
-    const tokenInfo = await oauthClient.exchangeAuthCode(
-      authCode.trim(),
-      sessionId,
-      stateToUse,
-      props.account.proxy_id
-    )
-    if (!tokenInfo) return
-
-    // Build credentials and extra info
-    const credentials = oauthClient.buildCredentials(tokenInfo)
-    const extra = oauthClient.buildExtraInfo(tokenInfo)
+    const accountID = props.account.id
+    const proxyID = props.account.proxy_id
+    const wasSIWC = isSIWC.value
+    const actorID = authStore.user.id
+    const version = ++openAIExchangeVersion
+    const isCurrent = () =>
+      !disposed && props.show && version === openAIExchangeVersion &&
+      authStore.user?.id === actorID && props.account?.id === accountID &&
+      props.account.proxy_id === proxyID && isSIWC.value === wasSIWC
+    openAIExchangePending.value = true
 
     try {
-      const updatedAccount = await applyOAuthCredentials(props.account.id, {
+      const tokenInfo = await oauthClient.exchangeAuthCode(
+        authCode.trim(),
+        sessionId,
+        stateToUse,
+        proxyID
+      )
+      if (!tokenInfo || !isCurrent()) return
+
+      const credentials = oauthClient.buildCredentials(tokenInfo)
+      const extra = oauthClient.buildExtraInfo(tokenInfo)
+      const updatedAccount = await applyOAuthCredentials(accountID, {
         type: 'oauth',
         credentials,
         extra
       })
+      if (!isCurrent()) return
 
       appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
       emit('reauthorized', updatedAccount)
       handleClose()
     } catch (error: any) {
+      if (!isCurrent()) return
       oauthClient.error.value = error.response?.data?.detail || t('admin.accounts.oauth.authFailed')
       appStore.showError(oauthClient.error.value)
+    } finally {
+      if (version === openAIExchangeVersion) openAIExchangePending.value = false
     }
   } else if (isGemini.value) {
     const sessionId = geminiOAuth.sessionId.value

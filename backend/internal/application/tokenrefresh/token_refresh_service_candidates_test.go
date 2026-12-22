@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
@@ -123,6 +124,42 @@ func (r *tokenRefreshCandidateRepo) SetError(context.Context, int64, string) err
 	defer r.mu.Unlock()
 	r.setErrorCalls++
 	return nil
+}
+
+func (r *tokenRefreshCandidateRepo) SetOpenAIOAuthErrorIfCredentialsUnchanged(
+	_ context.Context, id int64, credentials map[string]any, proxy *int64, message string,
+) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.accounts {
+		a := &r.accounts[i]
+		if a.ID == id && a.IsOpenAIOAuth() && a.IsActive() &&
+			reflect.DeepEqual(a.Credentials, credentials) && reflect.DeepEqual(a.ProxyID, proxy) {
+			a.Status, a.Schedulable, a.ErrorMessage = domain.StatusError, false, message
+			r.setErrorCalls++
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (r *tokenRefreshCandidateRepo) SetOpenAIOAuthRefreshTempUnschedulableIfCredentialsUnchanged(
+	_ context.Context, id int64, credentials map[string]any, proxy *int64, until time.Time, reason string,
+) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := range r.accounts {
+		a := &r.accounts[i]
+		if a.ID == id && a.IsOpenAIOAuth() && a.IsActive() && !a.IsCredentialShadow() &&
+			(a.TempUnschedulableUntil == nil || a.TempUnschedulableUntil.Before(until)) &&
+			reflect.DeepEqual(a.Credentials, credentials) && reflect.DeepEqual(a.ProxyID, proxy) {
+			a.TempUnschedulableUntil, a.TempUnschedulableReason = &until, reason
+			r.setTempUnschedCalls++
+			r.lastTempUnschedReason = reason
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (r *tokenRefreshCandidateRepo) SetTempUnschedulable(_ context.Context, _ int64, _ time.Time, reason string) error {
@@ -263,16 +300,18 @@ func TestTokenRefreshService_RefreshFailureDoesNotCallPrivacy(t *testing.T) {
 				ID:       11,
 				Platform: domain.PlatformOpenAI,
 				Type:     domain.AccountTypeOAuth,
+				Status:   domain.StatusActive,
 				Credentials: map[string]any{
 					"access_token":  "old-access-token",
 					"refresh_token": "refresh-token",
 				},
 			}
 
+			repo.accounts = []domain.Account{*account}
 			err := svc.RefreshWithRetry(context.Background(), account, &tokenRefreshTestRefresher{err: tt.err}, nil, time.Hour)
 
 			require.Error(t, err)
-			if isNonRetryableRefreshError(tt.err) {
+			if gatewayprotocol.IsPermanentOAuthRefreshError(tt.err) {
 				require.Equal(t, 1, repo.setErrorCalls)
 				require.Zero(t, repo.setTempUnschedCalls)
 			} else {

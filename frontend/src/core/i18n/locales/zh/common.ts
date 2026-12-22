@@ -283,6 +283,7 @@ export default {
     subscriptions: '订阅管理',
     accounts: '账号管理',
     accountInspection: '账号巡检',
+    authorizationGuard: '授权守护',
     accountQuality: '质量巡检',
     stateDiagnostics: 'State 诊断',
     customModelConfig: '自定义模型配置',
