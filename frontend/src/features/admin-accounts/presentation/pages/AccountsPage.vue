@@ -1,5 +1,5 @@
 <template>
-  <AppLayout>
+  <AppLayout class="accounts-page">
     <AccountsTableView />
     <AccountsDialogsHost
       :dialogs="dialogs"
@@ -293,6 +293,13 @@ const toolbarMenus = useAccountToolbarMenus({
   onOpenBulkEditFiltered: () => bulkActions.openBulkEditFiltered()
 })
 
+// 工具栏切换时关闭旧浮层（含挂到 body 的更多操作菜单）。
+watch(() => selectedSet.value.size > 0, () => {
+  autoRefresh.showAutoRefreshDropdown.value = false
+  toolbarMenus.showViewSettingsPopover.value = false
+  toolbarMenus.showAccountToolsDropdown.value = false
+})
+
 const rowActions = useAccountsRowActions({
   accounts,
   pagination,
@@ -443,6 +450,7 @@ const tableViewContext: AccountTableViewContext = {
   },
   selection: {
     selIds,
+    pageSelected: bulkActions.pageSelected,
     selectingAllResults: bulkActions.selectingAllResults,
     allResultsSelected: bulkActions.allResultsSelected,
     allVisibleSelected,
@@ -451,6 +459,7 @@ const tableViewContext: AccountTableViewContext = {
     toggleSel,
     clearSelection: bulkActions.clearSelection,
     selectPage: bulkActions.selectPage,
+    selectOnlyPage: bulkActions.selectOnlyPage,
     handleSelectAllResults: bulkActions.handleSelectAllResults
   },
   bulk: { ...upstreamBilling, ...bulkActions },
@@ -528,3 +537,13 @@ onUnmounted(() => {
   toolbarMenus.detachToolbarListeners()
 })
 </script>
+
+<style scoped>
+@media (min-width: 768px) {
+  /* AppHeader 的 h-16 和底边框以外，剩余空间全部交给账号表。 */
+  .accounts-page :deep(main) {
+    @apply flex flex-col pb-3 pt-6;
+    height: calc(100dvh - 4rem - 1px);
+  }
+}
+</style>

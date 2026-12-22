@@ -83,6 +83,7 @@ const DataTableStub = {
   emits: ['rowClick'],
   template: `
     <div data-test="data-table">
+      <slot name="header-select" />
       <div
         v-for="row in data"
         :key="row.id"
@@ -174,6 +175,35 @@ describe('AccountsPage P0-P3 optimizations', () => {
     document.body.innerHTML = ''
   })
 
+  it('presents mixed selection, lets keyboard users reach batch actions and returns to the original row', async () => {
+    listAccounts.mockResolvedValueOnce({
+      items: [sampleAccount, { ...sampleAccount, id: 12, name: 'beta-acc' }],
+      total: 2, page: 1, page_size: 20, pages: 1
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+
+    const all = wrapper.get<HTMLInputElement>('[data-test="data-table"] > label input')
+    const first = wrapper.get<HTMLInputElement>('[data-test="row-11"] input')
+    expect(all.element.indeterminate).toBe(false)
+    first.element.focus()
+    await first.setValue(true)
+    expect(all.element.indeterminate).toBe(true)
+    expect(all.element.checked).toBe(false)
+    await wrapper.get('[data-test="row-11"] .jump-to-batch').trigger('click')
+    expect(document.activeElement).toBe(wrapper.get('[data-test="bulk-scope"]').element)
+    await wrapper.get('[data-test="bulk-clear-selection"]').trigger('click')
+    await flushPromises()
+    expect(document.activeElement).toBe(first.element)
+    expect(all.element.indeterminate).toBe(false)
+    expect(wrapper.find('[data-test="account-bulk-actions-dock"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="inspector-stub"]').exists()).toBe(false)
+    await all.setValue(true)
+    expect(first.element.checked).toBe(true)
+    expect(all.element.checked).toBe(true)
+    wrapper.unmount()
+  })
+
   it('replaces native window.confirm with ConfirmDialog for bulk delete, reset status, and refresh token', async () => {
     const nativeConfirm = vi.fn(() => true)
     vi.stubGlobal('confirm', nativeConfirm)
@@ -181,7 +211,7 @@ describe('AccountsPage P0-P3 optimizations', () => {
     const wrapper = mountPage()
     await flushPromises()
 
-    // Select row 11 to reveal floating bulk dock
+    // Select row 11 to reveal the batch actions
     await wrapper.get('[data-test="row-11"] input[type="checkbox"]').trigger('change')
     await flushPromises()
 

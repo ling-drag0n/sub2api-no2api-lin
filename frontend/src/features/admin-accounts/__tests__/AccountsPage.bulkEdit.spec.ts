@@ -352,11 +352,11 @@ describe('admin AccountsView bulk edit scope', () => {
     const wrapper = mount(AccountsView, {
       global: { stubs: {
         AppLayout: { template: '<div><slot /></div>' },
-        TablePageLayout: { template: '<div><slot name="table" /><slot name="pagination" /></div>' },
+        TablePageLayout: { template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>' },
         DataTable: DataTableStub,
         Pagination: PaginationStub,
         AccountTableActions: true,
-        AccountTableFilters: true,
+        AccountTableFilters: { template: '<div><slot name="pagination" /></div>' },
         AccountActionMenu: true,
         AccountProxyBalanceDialog: {
           props: ['accountIds'],
@@ -416,12 +416,12 @@ describe('admin AccountsView bulk edit scope', () => {
       global: {
         stubs: {
           AppLayout: { template: '<div><slot /></div>' },
-          TablePageLayout: { template: '<div><slot name="table" /><slot name="pagination" /></div>' },
+          TablePageLayout: { template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>' },
           DataTable: DataTableStub,
           Pagination: PaginationStub,
           ConfirmDialog: true,
           AccountTableActions: true,
-          AccountTableFilters: true,
+          AccountTableFilters: { template: '<div><slot name="pagination" /></div>' },
           AccountBulkActionsBar: AccountBulkActionsBarStub,
           AccountActionMenu: true,
           ImportDataModal: true,
@@ -505,7 +505,7 @@ describe('admin AccountsView bulk edit scope', () => {
       global: {
         stubs: {
           AppLayout: { template: '<div><slot /></div>' },
-          TablePageLayout: { template: '<div><slot name="table" /></div>' },
+          TablePageLayout: { template: '<div><slot name="filters" /><slot name="table" /></div>' },
           DataTable: DataTableStub,
           AccountBulkActionsBar: AccountBulkActionsBarStub,
           AccountTableActions: true,

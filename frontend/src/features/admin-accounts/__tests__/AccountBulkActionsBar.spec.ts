@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { enableAutoUnmount, mount } from '@vue/test-utils'
 
 import AccountBulkActionsBar from '@/features/admin-accounts/presentation/widgets/AccountBulkActionsBar.vue'
 
@@ -7,8 +7,11 @@ vi.mock('vue-i18n', () => ({
   useI18n: () => ({ t: (key: string) => key })
 }))
 
+enableAutoUnmount(afterEach)
+
 const mountBar = (props: Record<string, unknown>) =>
   mount(AccountBulkActionsBar, {
+    attachTo: document.body,
     props: {
       selectedIds: [],
       ...props
@@ -18,13 +21,54 @@ const mountBar = (props: Record<string, unknown>) =>
     }
   })
 
-describe('AccountBulkActionsBar floating dock', () => {
+describe('AccountBulkActionsBar', () => {
   it('stays completely hidden when no accounts are selected', () => {
     const wrapper = mountBar({ selectedIds: [], totalResults: 45 })
     expect(wrapper.find('[data-test="account-bulk-actions-dock"]').exists()).toBe(false)
   })
 
-  it('allows selecting all matching results from the floating dock', async () => {
+  it('preserves all seven actions in order and all nine actions in their original groups', async () => {
+    const wrapper = mountBar({ selectedIds: [1] })
+    const ids = (selector: string) => wrapper.findAll(selector).map(button => button.attributes('data-test'))
+    expect(ids('[data-test="bulk-actions"] button')).toEqual([
+      'bulk-action-edit', 'bulk-action-copy-emails', 'bulk-action-proxy-balance',
+      'bulk-group-schedule', 'bulk-group-quota', 'bulk-group-sync', 'bulk-action-delete'
+    ])
+
+    const groups = {
+      schedule: ['enable-scheduling', 'disable-scheduling', 'reset-status'],
+      quota: ['query-upstream-quota', 'query-openai-quota', 'probe-upstream-billing', 'reset-openai-quota'],
+      sync: ['refresh-token', 'sync-upstream-models']
+    }
+    for (const [group, actions] of Object.entries(groups)) {
+      const trigger = wrapper.get(`[data-test="bulk-group-${group}"]`)
+      await trigger.trigger('click')
+      const menu = `[data-test="bulk-menu-${group}"]`
+      expect(ids(`${menu} button`)).toEqual(actions.map(action => `bulk-action-${action}`))
+      const first = wrapper.get(`${menu} button`)
+      expect(document.activeElement).toBe(first.element)
+      await first.trigger('keydown', { key: 'Escape' })
+      expect(wrapper.find(menu).exists()).toBe(false)
+      expect(document.activeElement).toBe(trigger.element)
+    }
+  })
+
+  it('keeps replace, add and clear distinct and allows cancelling a pending select-all', async () => {
+    const wrapper = mountBar({ selectedIds: [1, 3], pageSelected: 1, pageCount: 2, totalResults: 12 })
+    const scope = wrapper.get('[data-test="bulk-scope"]')
+    await scope.trigger('click')
+    await wrapper.get('[data-test="bulk-select-only-page"]').trigger('click')
+    expect(wrapper.emitted('select-only-page')).toHaveLength(1)
+    await scope.trigger('click')
+    await wrapper.get('[data-test="bulk-select-page"]').trigger('click')
+    expect(wrapper.emitted('select-page')).toHaveLength(1)
+    await wrapper.setProps({ selectingAll: true })
+    expect(wrapper.findAll('[data-test="bulk-actions"] button:disabled')).toHaveLength(7)
+    await wrapper.get('[data-test="bulk-clear-selection"]').trigger('click')
+    expect(wrapper.emitted('clear')).toHaveLength(1)
+  })
+
+  it('allows selecting all matching results from the scope menu', async () => {
     const wrapper = mountBar({
       selectedIds: [1],
       totalResults: 45,
@@ -32,6 +76,7 @@ describe('AccountBulkActionsBar floating dock', () => {
       allResultsSelected: false
     })
 
+    await wrapper.get('[data-test="bulk-scope"]').trigger('click')
     const selectAllBtn = wrapper.get('[data-test="bulk-select-all-results"]')
     await selectAllBtn.trigger('click')
     expect(wrapper.emitted('select-all-results')).toHaveLength(1)
@@ -54,7 +99,6 @@ describe('AccountBulkActionsBar floating dock', () => {
     await balance.trigger('click')
     expect(wrapper.emitted('proxy-balance')).toHaveLength(1)
     expect(wrapper.emitted('clear')).toBeUndefined()
-    wrapper.unmount()
   })
 
   it('syncs selected accounts from Sync & Refresh group and blocks duplicate clicks while running', async () => {

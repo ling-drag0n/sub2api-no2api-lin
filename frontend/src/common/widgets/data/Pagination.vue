@@ -1,6 +1,9 @@
 <template>
   <div
-    class="flex items-center justify-between border-t border-gray-200 bg-white px-4 py-3 dark:border-dark-700 dark:bg-dark-800 sm:px-6"
+    class="flex items-center justify-between"
+    :class="compact
+      ? 'pagination-compact-root'
+      : 'border-t border-gray-200 bg-white px-4 py-3 dark:border-dark-700 dark:bg-dark-800 sm:px-6'"
   >
     <div class="flex flex-1 items-center justify-between sm:hidden">
       <!-- Mobile pagination -->
@@ -23,7 +26,76 @@
       </button>
     </div>
 
-    <div class="hidden sm:flex sm:flex-1 sm:flex-wrap sm:items-center sm:justify-between sm:gap-3">
+    <nav
+      v-if="compact"
+      data-test="pagination-compact"
+      class="hidden min-w-0 flex-1 items-center justify-end gap-1.5 whitespace-nowrap text-sm tabular-nums text-gray-600 dark:text-dark-300 sm:flex"
+      :aria-label="t('pagination.pageOf', { page, total: totalPages })"
+    >
+      <span data-test="pagination-compact-range" class="pagination-compact-range mr-2 truncate">
+        {{ fromItem }}–{{ toItem }} / {{ total }}
+      </span>
+      <template v-if="showPageSizeSelector">
+        <span class="pagination-compact-label">{{ t('pagination.perPage') }}</span>
+        <div data-test="pagination-compact-page-size" class="page-size-select w-[4.5rem] shrink-0">
+          <Select
+            :model-value="effectivePageSize"
+            :options="pageSizeSelectOptions"
+            :aria-label="t('pagination.perPage')"
+            @update:model-value="handlePageSizeChange"
+          />
+        </div>
+      </template>
+      <button
+        data-test="pagination-compact-prev"
+        type="button"
+        class="compact-page"
+        :disabled="page === 1"
+        :aria-label="t('pagination.previous')"
+        @click="goToPage(page - 1)"
+      >
+        <Icon name="chevronLeft" size="sm" />
+      </button>
+      <!-- 常规页数直接选页，大列表只渲染一个数字输入框。 -->
+      <select
+        v-if="totalPages <= 100"
+        data-test="pagination-compact-picker"
+        class="compact-page px-2"
+        :aria-label="t('pagination.jumpTo')"
+        :value="page"
+        @change="goToPage(Number(($event.target as HTMLSelectElement).value))"
+      >
+        <option v-for="n in totalPages" :key="n" :value="n">{{ n }} / {{ totalPages }}</option>
+      </select>
+      <input
+        v-else
+        v-model="jumpPage"
+        data-test="pagination-compact-jump"
+        type="number"
+        min="1"
+        :max="totalPages"
+        inputmode="numeric"
+        class="compact-page w-20 px-1 text-center"
+        :placeholder="String(page)"
+        :aria-label="t('pagination.goToPage', { page })"
+        :title="t('pagination.pageOf', { page, total: totalPages })"
+        @keyup.enter="submitJump"
+        @keydown.esc="jumpPage = ''"
+        @blur="jumpPage = ''"
+      />
+      <button
+        data-test="pagination-compact-next"
+        type="button"
+        class="compact-page"
+        :disabled="page >= totalPages"
+        :aria-label="t('pagination.next')"
+        @click="goToPage(page + 1)"
+      >
+        <Icon name="chevronRight" size="sm" />
+      </button>
+    </nav>
+
+    <div v-else class="hidden sm:flex sm:flex-1 sm:flex-wrap sm:items-center sm:justify-between sm:gap-3">
       <!-- Desktop pagination info -->
       <div class="flex flex-wrap items-center gap-x-4 gap-y-2">
         <p class="text-sm text-gray-700 dark:text-gray-300">
@@ -134,6 +206,7 @@ interface Props {
   pageSizeOptions?: number[]
   showPageSizeSelector?: boolean
   showJump?: boolean
+  compact?: boolean
 }
 
 interface Emits {
@@ -144,7 +217,8 @@ interface Emits {
 const props = withDefaults(defineProps<Props>(), {
   pageSizeOptions: () => getConfiguredTablePageSizeOptions(),
   showPageSizeSelector: true,
-  showJump: false
+  showJump: false,
+  compact: false
 })
 
 const emit = defineEmits<Emits>()
@@ -275,7 +349,37 @@ const submitJump = () => {
 </script>
 
 <style scoped>
+.pagination-compact-root {
+  container-type: inline-size;
+  flex: 1 0 14.5rem;
+}
+
+.compact-page {
+  @apply inline-flex h-9 min-w-9 shrink-0 items-center justify-center rounded-xl border border-gray-200 bg-white text-sm text-gray-700 transition-colors hover:border-gray-300 focus-visible:ring-2 focus-visible:ring-primary-500 disabled:cursor-not-allowed disabled:opacity-50 dark:border-dark-600 dark:bg-dark-800 dark:text-dark-200;
+}
+
 .page-size-select :deep(.select-trigger) {
   @apply px-3 py-1.5 text-sm;
+}
+
+.pagination-compact-root .page-size-select :deep(.select-trigger) {
+  @apply h-9 gap-1 px-2;
+}
+
+@container (max-width: 25rem) {
+  .pagination-compact-label {
+    display: none;
+  }
+}
+@container (max-width: 22rem) {
+  .pagination-compact-range {
+    display: none;
+  }
+  .pagination-compact-root nav {
+    @apply gap-1 text-xs;
+  }
+  .pagination-compact-root .compact-page {
+    @apply min-w-8 px-1 text-xs;
+  }
 }
 </style>

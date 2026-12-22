@@ -93,6 +93,7 @@ export interface AccountTableViewContext {
   }
   selection: {
     selIds: ComputedRef<number[]>
+    pageSelected: ComputedRef<number>
     selectingAllResults: Ref<boolean>
     allResultsSelected: ComputedRef<boolean>
     allVisibleSelected: ComputedRef<boolean>
@@ -101,6 +102,7 @@ export interface AccountTableViewContext {
     toggleSel: (accountID: number) => void
     clearSelection: () => void
     selectPage: () => void
+    selectOnlyPage: () => void
     handleSelectAllResults: () => Promise<void>
   }
   bulk: {

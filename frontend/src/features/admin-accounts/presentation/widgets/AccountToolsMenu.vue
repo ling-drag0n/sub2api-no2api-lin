@@ -6,12 +6,16 @@
       data-test="account-tools-trigger"
       class="btn btn-secondary px-2 md:px-3"
       :title="t('admin.accounts.moreActions')"
+      :aria-label="t('admin.accounts.moreActions')"
+      :disabled="selectingAll"
       :aria-expanded="show"
       @click="$emit('toggle')"
     >
-      <Icon name="more" size="sm" class="md:mr-1.5" />
-      <span class="hidden md:inline">{{ t('admin.accounts.moreActions') }}</span>
-      <Icon name="chevronDown" size="xs" class="ml-1 hidden md:inline" />
+      <Icon name="more" size="sm" :class="{ 'md:mr-1.5': !selectedCount }" />
+      <template v-if="!selectedCount">
+        <span class="hidden md:inline">{{ t('admin.accounts.moreActions') }}</span>
+        <Icon name="chevronDown" size="xs" class="ml-1 hidden md:inline" />
+      </template>
     </button>
     <Teleport to="body">
       <div
@@ -97,6 +101,7 @@ import Icon from '@/common/widgets/icons/Icon.vue'
 defineProps<{
   show: boolean
   selectedCount: number
+  selectingAll?: boolean
   dropdownStyle: CSSProperties
   maxHeight: number
 }>()

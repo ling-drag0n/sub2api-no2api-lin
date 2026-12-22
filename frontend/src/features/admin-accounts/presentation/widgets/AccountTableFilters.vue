@@ -1,17 +1,17 @@
 <template>
   <div class="min-w-0 w-full space-y-2">
-    <div class="grid grid-cols-2 items-center gap-2 sm:flex sm:flex-wrap">
+    <div class="account-filter-row grid grid-cols-2 items-center gap-2 sm:flex sm:flex-wrap md:flex-nowrap">
       <SearchInput
         :model-value="searchQuery"
         :placeholder="t('admin.accounts.searchAccounts')"
-        class="col-span-2 min-w-0 w-full sm:w-56"
+        class="col-span-2 min-w-0 w-full sm:w-56 md:min-w-24"
         @update:model-value="$emit('update:searchQuery', $event)"
         @search="$emit('change')"
       />
       <Select
         :model-value="filters.platform"
         :aria-label="t('admin.accounts.allPlatforms')"
-        class="min-w-0 w-full sm:w-36"
+        class="min-w-0 w-full sm:w-36 md:min-w-28"
         :options="pOpts"
         @update:model-value="updatePlatform"
         @change="$emit('change')"
@@ -19,14 +19,14 @@
       <Select
         :model-value="filters.status"
         :aria-label="t('admin.accounts.allStatus')"
-        class="min-w-0 w-full sm:w-36"
+        class="min-w-0 w-full sm:w-36 md:min-w-28"
         :options="sOpts"
         @update:model-value="updateStatus"
         @change="$emit('change')"
       />
       <button
         type="button"
-        class="btn btn-secondary col-span-2 min-w-0 w-full sm:w-auto"
+        class="btn btn-secondary col-span-2 w-full shrink-0 sm:w-auto"
         :aria-expanded="moreFiltersOpen"
         :aria-controls="moreFiltersId"
         :aria-label="activeSecondaryCount ? t('admin.accounts.moreFiltersActive', { count: activeSecondaryCount }) : t('admin.accounts.moreFilters')"
@@ -41,6 +41,7 @@
           {{ activeSecondaryCount }}
         </span>
       </button>
+      <slot name="pagination" />
     </div>
 
     <div v-show="moreFiltersOpen" :id="moreFiltersId" class="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-3">
@@ -367,3 +368,36 @@ const clearAllFilters = () => {
   emit('change')
 }
 </script>
+
+<style scoped>
+.account-filter-row :deep(.select-trigger) {
+  @apply gap-1 px-3;
+}
+@container accounts (max-width: 56rem) {
+  .account-filter-row {
+    @apply gap-1.5;
+  }
+  .account-filter-row > .btn {
+    @apply px-2;
+  }
+  .account-filter-row :deep(.select-trigger) {
+    @apply px-2;
+  }
+}
+@container accounts (max-width: 50rem) {
+  .account-filter-row :deep(.select-trigger) {
+    @apply h-[2.625rem] gap-0.5 px-1.5 text-xs;
+  }
+  .account-filter-row :deep(.select-icon svg) {
+    @apply h-4 w-4;
+  }
+  .account-filter-row > .btn {
+    @apply h-[2.625rem] text-xs;
+  }
+}
+@media (max-width: 360px) {
+  .account-filter-row :deep(.select-trigger) {
+    @apply px-2;
+  }
+}
+</style>

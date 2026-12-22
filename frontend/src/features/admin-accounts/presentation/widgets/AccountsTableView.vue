@@ -1,5 +1,9 @@
 <template>
-  <TablePageLayout :density="table.rowDensity.value">
+  <TablePageLayout
+    class="accounts-layout"
+    :class="{ 'has-selection': hasSelection }"
+    :density="table.rowDensity.value"
+  >
     <template #actions>
       <AccountStatusSummaryBar
         :summary="filters.statusSummary.value"
@@ -10,23 +14,48 @@
     </template>
 
     <template #filters>
-      <div class="flex flex-wrap-reverse items-start justify-between gap-3">
-        <AccountTableFilters
-          v-model:searchQuery="filters.params.search"
-          :filters="filters.params"
-          :groups="filters.groups.value"
-          @update:filters="(newFilters) => Object.assign(filters.params, newFilters)"
-          @change="filters.debouncedReload"
-          @update:searchQuery="filters.debouncedReload"
-          @reset-all="filters.resetAllFilters"
+      <div class="mb-3 flex items-center gap-2" data-test="accounts-toolbar">
+        <AccountBulkActionsBar
+          ref="bulkBar"
+          :page-count="table.accounts.value.length"
+          :page-selected="pageSelected"
+          :page-loading="toolbar.loading.value"
+          :selected-ids="selection.selIds.value"
+          :total-results="table.pagination.total"
+          :selecting-all="selection.selectingAllResults.value"
+          :all-results-selected="selection.allResultsSelected.value"
+          :copying-emails="bulk.copyingEmails.value"
+          @copy-emails="bulk.handleCopyEmails"
+          @proxy-balance="bulk.openProxyBalance"
+          :querying-upstream-quota="bulk.bulkQueryingUpstreamQuota.value"
+          :querying-openai-quota="bulk.bulkQueryingOpenAIQuota.value"
+          :resetting-openai-quota="bulk.bulkResettingOpenAIQuota.value"
+          :syncing-upstream-models="bulk.syncingUpstreamModels.value"
+          @delete="bulk.handleBulkDelete"
+          @reset-status="bulk.handleBulkResetStatus"
+          @refresh-token="bulk.handleBulkRefreshToken"
+          @sync-upstream-models="bulk.handleBulkSyncUpstreamModels"
+          @query-upstream-quota="bulk.handleBulkQueryUpstreamQuota"
+          @query-openai-quota="bulk.handleBulkQueryOpenAIQuota"
+          @reset-openai-quota="bulk.handleBulkResetOpenAIQuota"
+          @probe-upstream-billing="bulk.handleBulkProbeUpstreamBilling"
+          @edit-selected="bulk.openBulkEditSelected"
+          @edit-filtered="bulk.openBulkEditFiltered"
+          @clear="clearFromBar"
+          @select-only-page="selection.selectOnlyPage"
+          @select-page="selection.selectPage"
+          @select-all-results="selection.handleSelectAllResults"
+          @toggle-schedulable="bulk.handleBulkToggleSchedulable"
         />
         <AccountTableActions
           :loading="toolbar.loading.value"
+          :batch-active="inlineBatch"
           @refresh="toolbar.handleManualRefresh"
           @create="toolbar.openCreate"
         >
           <template #after>
             <AccountAutoRefreshMenu
+              v-if="!inlineBatch"
               :ref="bindAutoRefreshRef"
               :show="toolbar.showAutoRefreshDropdown.value"
               :enabled="toolbar.autoRefreshEnabled.value"
@@ -39,6 +68,7 @@
               @update:interval="toolbar.setAutoRefreshInterval"
             />
             <AccountViewSettingsPopover
+              v-if="!inlineBatch"
               :ref="bindViewSettingsRef"
               :show="toolbar.showViewSettingsPopover.value"
               :active-preset="toolbar.activeViewPreset.value"
@@ -55,6 +85,7 @@
               :ref="bindToolsMenuRef"
               :show="toolbar.showAccountToolsDropdown.value"
               :selected-count="selection.selIds.value.length"
+              :selecting-all="selection.selectingAllResults.value"
               :dropdown-style="toolbar.accountToolsDropdownStyle.value"
               :max-height="toolbar.accountToolsDropdownPosition.maxHeight"
               @toggle="toolbar.toggleAccountToolsDropdown"
@@ -68,6 +99,27 @@
           </template>
         </AccountTableActions>
       </div>
+      <AccountTableFilters
+        v-model:searchQuery="filters.params.search"
+        :filters="filters.params"
+        :groups="filters.groups.value"
+        @update:filters="(newFilters) => Object.assign(filters.params, newFilters)"
+        @change="filters.debouncedReload"
+        @update:searchQuery="filters.debouncedReload"
+        @reset-all="filters.resetAllFilters"
+      >
+        <template v-if="desktop && table.pagination.total > 0" #pagination>
+          <Pagination
+            compact
+            class="ml-auto min-w-0 shrink-0"
+            :page="table.pagination.page"
+            :total="table.pagination.total"
+            :page-size="table.pagination.page_size"
+            @update:page="changePage"
+            @update:pageSize="changePageSize"
+          />
+        </template>
+      </AccountTableFilters>
       <div
         v-if="toolbar.hasPendingListSync.value"
         class="mt-2 flex items-center justify-between rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-700/40 dark:bg-amber-900/20 dark:text-amber-200"
@@ -119,22 +171,37 @@
             :virtualize-threshold="50"
           >
             <template #header-select>
-              <input
-                type="checkbox"
-                class="h-4 w-4 cursor-pointer rounded border-gray-300 text-primary-600 focus:ring-primary-500"
-                :checked="selection.allVisibleSelected.value"
-                @click.stop
-                @change="selection.toggleSelectAllVisible($event)"
-              />
+              <label class="account-check" @click.stop>
+                <input
+                  ref="headerCheck"
+                  type="checkbox"
+                  :aria-label="t('admin.accounts.bulkActions.togglePage')"
+                  :checked="selection.allVisibleSelected.value"
+                  :indeterminate="pageSelected > 0 && !selection.allVisibleSelected.value"
+                  :disabled="!table.accounts.value.length || toolbar.loading.value"
+                  @focus="rememberCheck"
+                  @change="selection.toggleSelectAllVisible($event)"
+                />
+              </label>
             </template>
             <template #cell-select="{ row }">
-              <input
-                type="checkbox"
-                :checked="selection.isSelected(row.id)"
-                class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
-                @click.stop
-                @change="selection.toggleSel(row.id)"
-              />
+              <label class="account-check" @click.stop>
+                <input
+                  type="checkbox"
+                  :aria-label="t('admin.accounts.bulkActions.selectRow', { name: row.name || row.id })"
+                  :checked="selection.isSelected(row.id)"
+                  @focus="rememberCheck"
+                  @change="selection.toggleSel(row.id)"
+                />
+              </label>
+              <button
+                v-if="selection.isSelected(row.id)"
+                type="button"
+                class="jump-to-batch"
+                @click.stop="bulkBar?.focusScope()"
+              >
+                {{ t('admin.accounts.bulkActions.jumpToBar') }}
+              </button>
             </template>
             <template #cell-id="{ value }">
               <span class="font-mono text-xs text-gray-500 dark:text-gray-400">#{{ value }}</span>
@@ -435,52 +502,23 @@
           </DataTable>
         </div>
       </div>
-
-      <AccountBulkActionsBar
-        :selected-ids="selection.selIds.value"
-        :total-results="table.pagination.total"
-        :selecting-all="selection.selectingAllResults.value"
-        :all-results-selected="selection.allResultsSelected.value"
-        :copying-emails="bulk.copyingEmails.value"
-        @copy-emails="bulk.handleCopyEmails"
-        @proxy-balance="bulk.openProxyBalance"
-        :querying-upstream-quota="bulk.bulkQueryingUpstreamQuota.value"
-        :querying-openai-quota="bulk.bulkQueryingOpenAIQuota.value"
-        :resetting-openai-quota="bulk.bulkResettingOpenAIQuota.value"
-        :syncing-upstream-models="bulk.syncingUpstreamModels.value"
-        @delete="bulk.handleBulkDelete"
-        @reset-status="bulk.handleBulkResetStatus"
-        @refresh-token="bulk.handleBulkRefreshToken"
-        @sync-upstream-models="bulk.handleBulkSyncUpstreamModels"
-        @query-upstream-quota="bulk.handleBulkQueryUpstreamQuota"
-        @query-openai-quota="bulk.handleBulkQueryOpenAIQuota"
-        @reset-openai-quota="bulk.handleBulkResetOpenAIQuota"
-        @probe-upstream-billing="bulk.handleBulkProbeUpstreamBilling"
-        @edit-selected="bulk.openBulkEditSelected"
-        @edit-filtered="bulk.openBulkEditFiltered"
-        @clear="selection.clearSelection"
-        @select-page="selection.selectPage"
-        @select-all-results="selection.handleSelectAllResults"
-        @toggle-schedulable="bulk.handleBulkToggleSchedulable"
-      />
     </template>
 
-    <template #pagination>
-      <div :class="{ 'pb-52 sm:pb-36 lg:pb-28': selection.selIds.value.length > 0 }">
-        <Pagination
-          v-if="table.pagination.total > 0"
-          :page="table.pagination.page"
-          :total="table.pagination.total"
-          :page-size="table.pagination.page_size"
-          @update:page="table.handlePageChange"
-          @update:pageSize="table.handlePageSizeChange"
-        />
-      </div>
+    <template v-if="!desktop && table.pagination.total > 0" #pagination>
+      <Pagination
+        :page="table.pagination.page"
+        :total="table.pagination.total"
+        :page-size="table.pagination.page_size"
+        @update:page="changePage"
+        @update:pageSize="changePageSize"
+      />
     </template>
   </TablePageLayout>
 </template>
 
 <script setup lang="ts">
+import { computed, nextTick, ref } from 'vue'
+import { useMediaQuery } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import TablePageLayout from '@/common/widgets/layout/TablePageLayout.vue'
 import DataTable from '@/common/widgets/data/DataTable.vue'
@@ -521,6 +559,27 @@ const {
   rowActions
 } = useAccountTableViewContext()
 
+// 与 DataTable 的卡片断点保持一致。
+const desktop = useMediaQuery('(min-width: 768px)')
+const hasSelection = computed(() => selection.selIds.value.length > 0)
+const inlineBatch = computed(() => desktop.value && hasSelection.value)
+const { pageSelected } = selection
+const bulkBar = ref<InstanceType<typeof AccountBulkActionsBar> | null>(null)
+const headerCheck = ref<HTMLInputElement | null>(null)
+let lastCheck: HTMLInputElement | null = null
+
+const rememberCheck = (event: FocusEvent) => {
+  lastCheck = event.currentTarget as HTMLInputElement
+}
+
+const clearFromBar = async () => {
+  selection.clearSelection()
+  await nextTick()
+  const fallback = headerCheck.value ?? table.accountTableRef.value?.querySelector<HTMLInputElement>('.account-check input')
+  const target = lastCheck?.isConnected ? lastCheck : fallback
+  target?.focus()
+}
+
 const toggleAutoRefreshDropdown = () => {
   toolbar.showAutoRefreshDropdown.value = !toolbar.showAutoRefreshDropdown.value
   toolbar.showAccountToolsDropdown.value = false
@@ -548,6 +607,23 @@ const bindDataTableRef = (instance: any) => {
   table.dataTableRef.value = instance ?? null
 }
 
+// 只在手动翻页或切换每页条数时回到第一行，保留横向列位置和自动刷新时的阅读位置。
+const scrollToFirstRow = () => {
+  const wrapper = table.dataTableRef.value?.tableWrapperEl
+  if (wrapper) wrapper.scrollTop = 0
+  else table.accountTableRef.value?.scrollIntoView?.({ block: 'start', behavior: 'instant' })
+}
+
+const changePage = (page: number) => {
+  scrollToFirstRow()
+  table.handlePageChange(page)
+}
+
+const changePageSize = (size: number) => {
+  scrollToFirstRow()
+  table.handlePageSizeChange(size)
+}
+
 const handleRowClick = (row: Account) => {
   if (typeof window !== 'undefined' && window.getSelection()?.toString()) return
   table.openInspector(row)
@@ -555,6 +631,86 @@ const handleRowClick = (row: Account) => {
 </script>
 
 <style scoped>
+.accounts-layout.table-page-layout {
+  height: auto;
+}
+
+/* 只滚动表体，筛选、批量操作和页码不会随账号行滚走。 */
+@media (min-width: 768px) {
+  .accounts-layout.table-page-layout {
+    @apply min-h-0 flex-1;
+    container: accounts / inline-size;
+  }
+  .accounts-layout.table-page-layout:not(.density-compact) {
+    @apply gap-4;
+  }
+
+  /* 共享布局在 1024px 才切桌面，账号表从 768px 就是表格。 */
+  .accounts-layout.table-page-layout :deep(.layout-section-scrollable) {
+    @apply min-h-48 flex-1;
+  }
+  .accounts-layout.mobile-mode :deep(.table-scroll-container) {
+    @apply h-full overflow-hidden border border-solid bg-white dark:bg-dark-800;
+  }
+  .accounts-layout.mobile-mode :deep(.table-wrapper table) {
+    min-width: max-content;
+  }
+  .accounts-grid :deep(.table-wrapper) {
+    /* 勾选框 1rem，加上共享表格标准/紧凑密度的左右内边距。 */
+    --select-col-width: 3.5rem;
+    scroll-padding-block: 3.75rem 0.75rem;
+  }
+  .accounts-layout.density-compact .accounts-grid :deep(.table-wrapper) {
+    --select-col-width: 2.75rem;
+  }
+}
+
+@container accounts (max-width: 50rem) {
+  .accounts-layout :deep([role="tablist"] button) {
+    @apply gap-1 px-1;
+  }
+  .accounts-layout :deep([role="tablist"] button > div) {
+    @apply gap-1;
+  }
+}
+
+.account-check {
+  @apply -m-2 inline-flex h-8 w-8 cursor-pointer items-center justify-center align-middle;
+}
+.account-check input {
+  @apply h-4 w-4 cursor-pointer rounded border-gray-300 accent-primary-700 focus-visible:ring-2 focus-visible:ring-primary-500;
+}
+.accounts-grid :deep(tr:has(.account-check input:checked) > td) {
+  @apply bg-primary-50 dark:bg-primary-950;
+}
+.accounts-grid :deep(tr:has(.account-check input:checked) > td:first-child) {
+  @apply shadow-[inset_3px_0] shadow-primary-600 dark:shadow-primary-400;
+}
+.jump-to-batch {
+  @apply sr-only;
+}
+.jump-to-batch:focus {
+  @apply not-sr-only fixed left-1/2 top-20 z-50 -translate-x-1/2 rounded-lg bg-white px-3 py-2 text-sm text-primary-800 ring-2 ring-primary-500 dark:bg-dark-900 dark:text-primary-200;
+}
+
+@media (max-width: 767px) {
+  .accounts-grid {
+    scroll-margin-top: 4.75rem;
+  }
+  .accounts-layout.has-selection {
+    padding-bottom: calc(4.5rem + env(safe-area-inset-bottom));
+  }
+  .account-check {
+    @apply -m-3 h-11 w-11;
+  }
+  .accounts-grid :deep(.space-y-3 > div:has([data-field="select"] .account-check input:checked)) {
+    @apply border-primary-400 bg-primary-50 shadow-[inset_3px_0] shadow-primary-600 dark:border-primary-700 dark:bg-primary-950;
+  }
+  .accounts-layout.has-selection :deep(:is(input, button, a, [tabindex])) {
+    scroll-margin-bottom: calc(4.75rem + env(safe-area-inset-bottom));
+  }
+}
+
 /* 手机卡片中的用量窗口独占整行，给点阵和倒计时留出宽度。 */
 .accounts-grid :deep([data-field="usage"]) {
   flex-direction: column;

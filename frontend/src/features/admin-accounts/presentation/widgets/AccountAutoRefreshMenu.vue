@@ -4,6 +4,7 @@
       type="button"
       class="btn btn-secondary px-2 md:px-3"
       :title="t('admin.accounts.autoRefresh')"
+      :aria-expanded="show"
       @click="$emit('toggle')"
     >
       <Icon name="refresh" size="sm" :class="[enabled ? 'animate-spin' : '']" />
@@ -17,7 +18,7 @@
     </button>
     <div
       v-if="show"
-      class="absolute right-0 z-50 mt-2 w-56 origin-top-right rounded-lg border border-gray-200 bg-white shadow-lg dark:border-dark-700 dark:bg-dark-800"
+      class="absolute left-0 top-full z-50 mt-2 w-56 origin-top-left rounded-lg border border-gray-200 bg-white shadow-lg dark:border-dark-700 dark:bg-dark-800"
     >
       <div class="p-2">
         <button

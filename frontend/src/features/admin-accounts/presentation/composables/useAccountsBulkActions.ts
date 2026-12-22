@@ -1,4 +1,4 @@
-import { computed, ref, toRaw, type ComputedRef, type Ref } from 'vue'
+import { computed, onScopeDispose, ref, shallowRef, toRaw, watch, type ComputedRef, type Ref } from 'vue'
 import * as accountQueries from '@/features/admin-accounts/data/datasources/adminAccountQueries'
 import * as accountActions from '@/features/admin-accounts/data/datasources/adminAccountActions'
 import { fetchAllAccountIds } from '@/features/admin-accounts/presentation/composables/accountSelection'
@@ -101,18 +101,34 @@ export function normalizeBulkSchedulableResult(
 export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
   const { t } = options
 
-  const selectingAllResults = ref(false)
-  const selectedAllResultIDs = ref<Set<number> | null>(null)
-  const selectionRequestVersion = ref(0)
+  const selectAllRequest = shallowRef<AbortController>()
+  const selectingAllResults = computed(() => !!selectAllRequest.value)
+  const selectedAll = ref(false)
   const exportingData = ref(false)
   const accountExportStepUp = useStepUp()
   const emailCopy = useAccountEmailCopy(options)
 
-  const allResultsSelected = computed(() => {
-    const snapshot = selectedAllResultIDs.value
-    if (!snapshot || snapshot.size === 0 || snapshot.size !== options.selectedSet.value.size) return false
-    return Array.from(snapshot).every(id => options.selectedSet.value.has(id))
-  })
+  const cancelSelectAll = () => {
+    selectAllRequest.value?.abort()
+    selectAllRequest.value = undefined
+  }
+
+  // 单选、表头、拖选都会替换 Set。同步取消旧请求，避免迟到的全选覆盖新勾选。
+  watch(options.selectedSet, () => {
+    cancelSelectAll()
+    selectedAll.value = false
+  }, { flush: 'sync' })
+  onScopeDispose(cancelSelectAll)
+
+  // 当前页完整数据包含虚拟滚动尚未渲染的行；提示和停调确认共用一个计数。
+  const pageSelected = computed(() =>
+    options.accounts.value.reduce((count, row) => count + Number(options.isSelected(row.id)), 0)
+  )
+
+  const allResultsSelected = computed(() =>
+    selectedAll.value && options.selectedSet.value.size === options.pagination.total &&
+    pageSelected.value === options.accounts.value.length
+  )
 
   const selPlatforms = computed<AccountPlatform[]>(() => {
     const platforms = new Set(
@@ -133,29 +149,28 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
   })
 
   const clearSelection = () => {
-    selectionRequestVersion.value++
-    selectingAllResults.value = false
-    selectedAllResultIDs.value = null
+    cancelSelectAll()
     options.clearSelectedIds()
   }
 
-  const selectPage = () => {
-    options.selectCurrentPage()
-  }
+  const selectPage = () => options.selectCurrentPage()
+  const selectOnlyPage = () => options.setSelectedIds(options.accounts.value.map(row => row.id))
 
   const openProxyBalance = () => {
     if (selectingAllResults.value || !options.selIds.value.length) return
     options.showProxyBalance.value = true
   }
 
+  // 慢响应只处理提交时的勾选，不能覆盖用户之后选择的另一批账号。
+  const isCurrentSelection = (submittedIds: number[]) => {
+    const selected = options.selectedSet.value
+    return !selectingAllResults.value && submittedIds.length === selected.size && submittedIds.every(id => selected.has(id))
+  }
+
   const handleProxyBalanceApplied = (changed: number, submittedIds: number[]) => {
     options.showProxyBalance.value = false
     options.invalidateUpstreamQuotaState()
-    // 只消费提交时的勾选。较慢的分配响应不能清空用户之后选择的另一批账号。
-    const selected = options.selectedSet.value
-    if (!selectingAllResults.value && submittedIds.length === selected.size && submittedIds.every(id => selected.has(id))) {
-      clearSelection()
-    }
+    if (isCurrentSelection(submittedIds)) clearSelection()
     options.showSuccess(t('admin.accounts.proxyBalance.applied', { count: changed }))
     void options.loadAccounts()
   }
@@ -177,7 +192,6 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
       successIDs.forEach(id => options.invalidateUpstreamQuotaState(id))
       if (result.failed > 0) {
         options.showError(t('admin.accounts.bulkDeletePartial', { success: result.success, failed: result.failed }))
-        selectedAllResultIDs.value = null
         options.setSelectedIds(result.failed_ids?.length ? result.failed_ids : accountIDs)
       } else {
         options.showSuccess(t('admin.accounts.bulkDeleteSuccess', { count: result.success }))
@@ -281,15 +295,13 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
     })
   }
 
-  const handleBulkToggleSchedulable = async (schedulable: boolean) => {
-    const accountIds = [...options.selIds.value]
+  const executeBulkToggleSchedulable = async (accountIds: number[], schedulable: boolean) => {
     try {
       const result = await accountActions.bulkUpdate(accountIds, { schedulable })
       const { successIds, failedIds, successCount, failedCount, hasIds, hasCounts } =
         normalizeBulkSchedulableResult(result, accountIds)
       if (!hasIds && !hasCounts) {
         options.showError(t('admin.accounts.bulkSchedulableResultUnknown'))
-        options.setSelectedIds(accountIds)
         options.loadAccounts().catch((error) => {
           console.error('Failed to refresh accounts:', error)
         })
@@ -310,16 +322,34 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
           ? t('admin.accounts.bulkSchedulablePartial', { success: successCount, failed: failedCount })
           : t('admin.accounts.bulkSchedulableResultUnknown')
         options.showError(message)
-        options.setSelectedIds(failedIds.length > 0 ? failedIds : accountIds)
-      } else if (hasIds) {
+        if (failedIds.length > 0 && isCurrentSelection(accountIds)) options.setSelectedIds(failedIds)
+      } else if (hasIds && isCurrentSelection(accountIds)) {
         clearSelection()
-      } else {
-        options.setSelectedIds(accountIds)
       }
     } catch (error) {
       console.error('Failed to bulk toggle schedulable:', error)
       options.showError(t('common.error'))
     }
+  }
+
+  const handleBulkToggleSchedulable = async (schedulable: boolean) => {
+    const accountIds = [...options.selIds.value]
+    if (accountIds.length === 0) return
+
+    const other = accountIds.length - pageSelected.value
+    if (!schedulable && other > 0) {
+      options.openActionConfirm({
+        title: t('admin.accounts.bulkActions.disableScheduling'),
+        message: t('admin.accounts.bulkActions.disableAcrossPagesConfirm', { count: accountIds.length, other }),
+        confirmText: t('common.confirm'),
+        cancelText: t('common.cancel'),
+        danger: true,
+        onConfirm: () => executeBulkToggleSchedulable(accountIds, false)
+      })
+      return
+    }
+
+    await executeBulkToggleSchedulable(accountIds, schedulable)
   }
 
   const buildBulkEditFilterSnapshot = () => {
@@ -347,30 +377,30 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
   const handleSelectAllResults = async () => {
     if (selectingAllResults.value || options.pagination.total === 0) return
 
-    const requestVersion = ++selectionRequestVersion.value
+    const request = new AbortController()
     const filters = buildBulkEditFilterSnapshot()
-    selectingAllResults.value = true
+    selectAllRequest.value = request
     try {
       const ids = await fetchAllAccountIds(
         (page, pageSize, requestFilters) =>
           accountQueries.list(
             page,
             pageSize,
-            requestFilters as Parameters<typeof accountQueries.list>[2]
+            requestFilters as Parameters<typeof accountQueries.list>[2],
+            { signal: request.signal }
           ),
         filters
       )
-      if (requestVersion !== selectionRequestVersion.value) return
+      if (request.signal.aborted) return
+      selectAllRequest.value = undefined
       options.setSelectedIds(ids)
-      selectedAllResultIDs.value = new Set(ids)
+      selectedAll.value = ids.length > 0
     } catch (error) {
-      if (requestVersion !== selectionRequestVersion.value) return
+      if (request.signal.aborted) return
       console.error('Failed to select all account results:', error)
       options.showError(t('admin.accounts.bulkActions.selectAllFailed'))
     } finally {
-      if (requestVersion === selectionRequestVersion.value) {
-        selectingAllResults.value = false
-      }
+      if (selectAllRequest.value === request) selectAllRequest.value = undefined
     }
   }
 
@@ -489,9 +519,11 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
     selPlatforms,
     selTypes,
     selectingAllResults,
+    pageSelected,
     allResultsSelected,
     clearSelection,
     selectPage,
+    selectOnlyPage,
     updateSchedulableInList,
     syncingUpstreamModels,
     showModelSyncResults,

@@ -1,5 +1,5 @@
 <template>
-  <div class="relative" ref="containerRef" data-test="view-settings-popover">
+  <div class="md:relative" ref="containerRef" data-test="view-settings-popover">
     <button
       type="button"
       data-test="view-settings-trigger"
@@ -12,7 +12,7 @@
       <span class="hidden md:inline">{{ t('admin.accounts.viewSettings.button') }}</span>
       <span
         v-if="activePreset !== 'operations' || density === 'compact'"
-        class="ml-1 hidden rounded bg-primary-100 px-1.5 py-0.5 text-[10px] font-medium text-primary-700 dark:bg-primary-900/40 dark:text-primary-300 lg:inline"
+        class="ml-1 hidden rounded bg-primary-100 px-1.5 py-0.5 text-[10px] font-medium leading-4 text-primary-700 dark:bg-primary-900/40 dark:text-primary-300 xl:inline"
       >
         {{ presetBadgeLabel }}
       </span>
@@ -22,7 +22,7 @@
     <div
       v-if="show"
       data-test="view-settings-panel"
-      class="absolute right-0 z-50 mt-2 w-72 origin-top-right rounded-xl border border-gray-200 bg-white p-3 shadow-xl dark:border-dark-700 dark:bg-dark-800"
+      class="absolute left-0 top-full z-50 mt-2 max-h-[48dvh] w-72 max-w-full origin-top-left overflow-y-auto overscroll-contain rounded-xl border border-gray-200 bg-white p-3 shadow-xl dark:border-dark-700 dark:bg-dark-800 md:max-h-[max(12rem,calc(100dvh-16rem))] md:max-w-none"
       @click.stop
     >
       <!-- View Presets -->
