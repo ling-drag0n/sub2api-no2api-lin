@@ -95,33 +95,56 @@ type httpToolSnapshot struct {
 // 跨请求只保留不可变副本，绝不持有 gin.Context、原始请求缓冲区或账号对象。
 type httpToolHistory struct {
 	mu    sync.Mutex
-	slots map[httpToolScope]*httpToolSlot
+	slots map[httpToolScope]*httpToolSession
 }
 
+// 同一会话可有多个在途请求。每个请求只能结算一次，只有最后开始的请求能留下正文。
 type httpToolSlot struct {
-	until     time.Time
-	timer     *time.Timer
-	pending   *httpToolSnapshot
-	displaced map[[sha256.Size]byte]bool
+	session *httpToolSession
+	issued  map[[sha256.Size]byte]struct{}
+}
+
+// 只在当前转发中收集摘要。即使帧互相冲突，任一已发出的 ID 都可能有迟到的回执。
+func (slot *httpToolSlot) noteCall(id string) {
+	if id == "" || len(slot.issued) > httpToolHistoryMaxCalls {
+		return
+	}
+	if slot.issued == nil {
+		slot.issued = make(map[[sha256.Size]byte]struct{})
+	}
+	slot.issued[sha256.Sum256([]byte(id))] = struct{}{}
+}
+
+type httpToolSession struct {
+	active       int
+	latest       *httpToolSlot
+	pending      *httpToolSnapshot
+	pendingUntil time.Time
+	// 正文只保留一轮。ID 摘要必须跨过已消费、无工具或不留存的中间轮。
+	recent       map[[sha256.Size]byte]time.Time
+	blockedUntil time.Time
+	scheduled    bool
+}
+
+func (s *httpToolSession) available() *httpToolSnapshot {
+	if s != nil && s.active == 0 && time.Now().Before(s.pendingUntil) {
+		return s.pending
+	}
+	return nil
 }
 
 func (h *httpToolHistory) lookup(key httpToolScope) *httpToolSnapshot {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if slot := h.slots[key]; slot != nil && time.Now().Before(slot.until) {
-		return slot.pending
-	}
-	return nil
+	return h.slots[key].available()
 }
 
 func (h *httpToolHistory) invalidate(key httpToolScope) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if slot := h.slots[key]; slot != nil {
-		if slot.timer != nil {
-			slot.timer.Stop()
-		}
-		delete(h.slots, key)
+	if s := h.slots[key]; s != nil {
+		// 不留存的请求只淘汰旧正文，既不登记新 ID，也不延长原窗口。
+		s.latest, s.pending = nil, nil
 	}
 }
 
@@ -130,51 +153,125 @@ func (h *httpToolHistory) invalidate(key httpToolScope) {
 func (h *httpToolHistory) begin(key httpToolScope, previous *httpToolSnapshot) (*httpToolSlot, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	old := h.slots[key]
-	if previous != nil && (old == nil || old.pending != previous || !time.Now().Before(old.until)) {
+	s := h.slots[key]
+	if previous != nil && s.available() != previous {
 		return nil, false
 	}
-	if old == nil && len(h.slots) >= httpToolHistorySessions {
-		return nil, true // 容量不足只关闭本轮记录，不阻塞正常对话
-	}
-	if old != nil && old.timer != nil {
-		old.timer.Stop()
-	}
-	if h.slots == nil {
-		h.slots = make(map[httpToolScope]*httpToolSlot)
-	}
-	slot := &httpToolSlot{}
-	if previous == nil && old != nil && old.pending != nil {
-		// 新任务占用同一会话并复用旧调用 ID 时，裸回执无法辨认所属轮次。
-		slot.displaced = make(map[[sha256.Size]byte]bool, len(old.pending.calls))
-		for id := range old.pending.calls {
-			slot.displaced[sha256.Sum256([]byte(id))] = true
+	if s == nil {
+		if len(h.slots) >= httpToolHistorySessions {
+			return nil, true // 容量不足只关闭本轮记录，不阻塞正常对话
 		}
+		if h.slots == nil {
+			h.slots = make(map[httpToolScope]*httpToolSession)
+		}
+		s = &httpToolSession{}
+		h.slots[key] = s
 	}
-	h.slots[key] = slot
-	return slot, true
+	s.active++
+	s.pending = nil
+	s.latest = &httpToolSlot{session: s}
+	return s.latest, true
 }
 
 func (h *httpToolHistory) finish(key httpToolScope, slot *httpToolSlot, pending *httpToolSnapshot) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if slot == nil || h.slots[key] != slot {
+	s := h.slots[key]
+	if slot == nil || s == nil || slot.session != s {
 		return
 	}
-	if pending == nil {
-		delete(h.slots, key)
-		return
-	}
-	for id := range pending.calls {
-		if slot.displaced[sha256.Sum256([]byte(id))] {
-			delete(h.slots, key)
-			return
+	slot.session = nil
+	s.active--
+	now := time.Now()
+	if pending != nil {
+		for id := range pending.calls {
+			slot.noteCall(id)
 		}
 	}
-	slot.displaced = nil
-	slot.pending = pending
-	slot.until = time.Now().Add(httpToolHistoryTTL)
-	slot.timer = time.AfterFunc(httpToolHistoryTTL, func() { h.finish(key, slot, nil) })
+	if pending != nil || len(slot.issued) > 0 {
+		// 去重与发布分开：迟到或矛盾的响应也要登记，但绝不能发布正文。
+		unique := s.recordCalls(slot.issued, now)
+		if unique && slot == s.latest && pending != nil && len(slot.issued) == len(pending.calls) {
+			s.pending, s.pendingUntil = pending, now.Add(httpToolHistoryTTL)
+		}
+	}
+	if slot == s.latest {
+		s.latest = nil
+	}
+	h.scheduleExpiry(key, s)
+}
+
+// 仅在持锁时调用。即使只有一个 ID 冲突，也要登记整轮的其他 ID，避免随后误接。
+func (s *httpToolSession) recordCalls(calls map[[sha256.Size]byte]struct{}, now time.Time) bool {
+	expires := now.Add(httpToolHistoryTTL)
+	if now.Before(s.blockedUntil) || len(calls) > httpToolHistoryMaxCalls {
+		s.recent, s.pending, s.blockedUntil = nil, nil, expires
+		return false
+	}
+	if s.recent == nil {
+		s.recent = make(map[[sha256.Size]byte]time.Time, len(calls))
+	}
+	s.expire(now)
+	unique := true
+	for digest := range calls {
+		if _, used := s.recent[digest]; used {
+			unique = false
+		} else if len(s.recent) >= httpToolHistoryItems {
+			// 不驱逐仍有效的 ID。达到上限时本会话只能用完整原文续接。
+			s.recent, s.pending, s.blockedUntil = nil, nil, expires
+			return false
+		}
+		s.recent[digest] = expires
+	}
+	if !unique && s.pending != nil {
+		for id := range s.pending.calls {
+			if _, overlap := calls[sha256.Sum256([]byte(id))]; overlap {
+				s.pending = nil
+				break
+			}
+		}
+	}
+	return unique
+}
+
+// 各自到期，不因另一轮结束而延长正文或其他调用的寿命。
+func (s *httpToolSession) expire(now time.Time) time.Time {
+	next := s.blockedUntil
+	if now.Before(s.pendingUntil) && s.pending != nil {
+		next = s.pendingUntil
+	} else {
+		s.pending = nil
+	}
+	for digest, until := range s.recent {
+		if !now.Before(until) {
+			delete(s.recent, digest)
+		} else if !now.Before(next) || until.Before(next) {
+			next = until
+		}
+	}
+	return next
+}
+
+// 每会话只挂一个计时器。新增记录的期限不会早于当前计时器。
+func (h *httpToolHistory) scheduleExpiry(key httpToolScope, s *httpToolSession) {
+	if s.scheduled {
+		return
+	}
+	now := time.Now()
+	next := s.expire(now)
+	if !now.Before(next) {
+		if s.active == 0 {
+			delete(h.slots, key)
+		}
+		return
+	}
+	s.scheduled = true
+	time.AfterFunc(next.Sub(now), func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		s.scheduled = false
+		h.scheduleExpiry(key, s)
+	})
 }
 
 // 仅保存可在普通 Responses HTTP 输入中完整表示的历史。托管工具、外部引用、

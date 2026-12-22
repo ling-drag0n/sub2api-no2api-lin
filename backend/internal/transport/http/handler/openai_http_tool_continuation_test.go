@@ -293,6 +293,67 @@ func TestHTTPToolContinuationDoesNotRetainStatelessTurns(t *testing.T) {
 	}
 }
 
+func TestHTTPToolContinuationCallIDReuseAcrossTurns(t *testing.T) {
+	const middle = `{"role":"user","content":"intervening message"}`
+	const next = `{"role":"user","content":"second task"}`
+	other := strings.NewReplacer("resp_parent", "resp_other", "msg_fixture", "msg_other",
+		"fc_fixture", "fc_other", "call_fixture", "call_other").Replace(toolRetryParent)
+	for _, tc := range []struct {
+		name            string
+		store           bool
+		input, response string
+	}{
+		{"plain", true, middle, toolRetryCompleted},
+		{"plain_stateless", false, middle, toolRetryCompleted},
+		{"another_call", true, middle, other},
+		{"another_call_stateless", false, middle, other},
+		{"consumed", true, toolRetryResult, toolRetryCompleted},
+	} {
+		for _, id := range []string{"call_fixture", "call_second"} {
+			t.Run(tc.name+"/"+id, func(t *testing.T) {
+				second := strings.NewReplacer("resp_parent", "resp_second", "msg_fixture", "msg_second",
+					"fc_fixture", "fc_second", "call_fixture", id, `"name":"read"`, `"name":"read_second"`).Replace(toolRetryParent)
+				u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{
+					httpToolResponse(toolRetryParent), httpToolResponse(tc.response),
+					httpToolResponse(second), httpToolResponse(toolRetryCompleted),
+				}}
+				h := httpToolHandler(t, u, false)
+				useSecond := compatReplace(t, `"name":"read"`, `"name":"read_second"`)
+				status, first := httpToolRequest(t, h, false, true, httpToolFirst)
+				require.Equal(t, http.StatusOK, status, first)
+				require.Equal(t, "call_fixture", gjson.Get(first, "output.1.call_id").Str)
+				require.Equal(t, "fc_fixture", gjson.Get(first, "output.1.id").Str)
+				status, wire := httpToolRequest(t, h, false, tc.store, tc.input)
+				require.Equal(t, http.StatusOK, status, wire)
+				status, wire = httpToolRequest(t, h, false, true, next, useSecond)
+				require.Equal(t, http.StatusOK, status, wire)
+				require.Equal(t, id, gjson.Get(wire, "output.1.call_id").Str)
+				require.Equal(t, "fc_second", gjson.Get(wire, "output.1.id").Str)
+
+				// 旧回执迟到时，不能仅凭复用的 call_id 把它交给 read_second。
+				status, wire = httpToolRequest(t, h, false, true, toolRetryResult, useSecond)
+				require.Equal(t, http.StatusBadRequest, status, wire)
+				require.Len(t, u.Bodies, 3)
+
+				wantName, wantOutput := "read", "already read once"
+				if id == "call_fixture" {
+					full := httpToolFirst + "," + gjson.Get(first, "output.0").Raw + "," + toolRetryCall + "," + toolRetryResult
+					status, wire = httpToolRequest(t, h, false, false, full)
+				} else {
+					wantName, wantOutput = "read_second", "fresh result"
+					result := `{"type":"function_call_output","call_id":"call_second","output":"fresh result"}`
+					status, wire = httpToolRequest(t, h, false, true, result, useSecond)
+				}
+				require.Equal(t, http.StatusOK, status, wire)
+				require.Len(t, u.Bodies, 4)
+				sent := gjson.GetBytes(u.LastBody, "input")
+				require.Equal(t, wantName, sent.Get(`#(type=="function_call").name`).Str)
+				require.Equal(t, wantOutput, sent.Get(`#(type=="function_call_output").output`).Str)
+			})
+		}
+	}
+}
+
 func TestHTTPToolContinuationJSONAPIKey(t *testing.T) {
 	jsonResponse := func(event string) *http.Response {
 		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},

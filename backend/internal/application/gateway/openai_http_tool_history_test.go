@@ -78,6 +78,115 @@ func TestHTTPToolHistoryBoundsAndExpiry(t *testing.T) {
 	})
 }
 
+func TestHTTPToolHistoryReuseWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var h httpToolHistory
+		var key httpToolScope
+		publish := func(scope httpToolScope, ids ...string) *httpToolSnapshot {
+			slot, ok := h.begin(scope, nil)
+			require.True(t, ok)
+			require.NotNil(t, slot)
+			calls := make(map[string]string)
+			for _, id := range ids {
+				calls[id] = "item_" + id
+			}
+			h.finish(scope, slot, &httpToolSnapshot{calls: calls})
+			return h.lookup(scope)
+		}
+
+		require.NotNil(t, publish(key, "a"))
+		h.invalidate(key)
+		require.Nil(t, h.lookup(key))
+		require.NotNil(t, publish(httpToolScope{1}, "a"), "IDs belong to one session")
+		require.NotNil(t, publish(key, "b"))
+		time.Sleep(httpToolHistoryTTL / 2)
+		require.Nil(t, publish(key, "a", "c"), "one reused ID invalidates the whole round")
+		require.Nil(t, publish(key, "c"), "the rest of an ambiguous round cannot become new IDs")
+		require.NotNil(t, publish(key, "d"))
+		time.Sleep(httpToolHistoryTTL / 2)
+		synctest.Wait()
+		require.NotNil(t, h.lookup(key), "an old timer cannot remove a newer snapshot")
+		require.NotNil(t, publish(key, "b"), "an unrelated turn must not extend an old ID's deadline")
+		require.Nil(t, publish(key, "a"), "repeated IDs restart their own ambiguity window")
+		time.Sleep(httpToolHistoryTTL)
+		synctest.Wait()
+		require.Empty(t, h.slots)
+		require.NotNil(t, publish(key, "a"))
+	})
+}
+
+func TestHTTPToolHistoryOverlappingTurns(t *testing.T) {
+	for _, latestFirst := range []bool{false, true} {
+		for _, reused := range []bool{false, true} {
+			t.Run(fmt.Sprintf("latestFirst=%t/reused=%t", latestFirst, reused), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					var h httpToolHistory
+					var key httpToolScope
+					first, _ := h.begin(key, nil)
+					latest, _ := h.begin(key, nil)
+					old := &httpToolSnapshot{calls: map[string]string{"old": "fc_first"}}
+					id := "new"
+					if reused {
+						id = "old"
+					}
+					current := &httpToolSnapshot{calls: map[string]string{id: "fc_latest"}}
+					if latestFirst {
+						h.finish(key, latest, current)
+						require.Nil(t, h.lookup(key), "another response can still issue the same ID")
+						time.Sleep(httpToolHistoryTTL / 2)
+						h.finish(key, first, old)
+					} else {
+						h.finish(key, first, old)
+						require.Nil(t, h.lookup(key))
+						h.finish(key, latest, current)
+					}
+					if reused {
+						require.Nil(t, h.lookup(key), "neither overlapping call has an unambiguous receipt")
+					} else {
+						require.Same(t, current, h.lookup(key), "a late response must not supersede the latest turn")
+					}
+					if latestFirst {
+						time.Sleep(httpToolHistoryTTL / 2)
+						synctest.Wait()
+						require.Nil(t, h.lookup(key), "a late response cannot extend the latest snapshot")
+					}
+					next, _ := h.begin(key, nil)
+					h.finish(key, next, old)
+					require.Nil(t, h.lookup(key), "even a superseded response can have late receipts")
+				})
+			})
+		}
+	}
+}
+
+func TestHTTPToolHistoryWindowCapacity(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var h httpToolHistory
+		var key httpToolScope
+		for i := 0; i < httpToolHistoryItems; i += httpToolHistoryMaxCalls {
+			calls := make(map[string]string)
+			for j := range httpToolHistoryMaxCalls {
+				calls[fmt.Sprint(i+j)] = "fc"
+			}
+			slot, _ := h.begin(key, nil)
+			h.finish(key, slot, &httpToolSnapshot{calls: calls})
+			require.NotNil(t, h.lookup(key))
+		}
+		fresh := &httpToolSnapshot{calls: map[string]string{"fresh": "fc"}}
+		slot, _ := h.begin(key, nil)
+		h.finish(key, slot, fresh)
+		require.Nil(t, h.lookup(key), "do not silently evict live IDs on overflow")
+		time.Sleep(httpToolHistoryTTL / 2)
+		h.invalidate(key)
+		time.Sleep(httpToolHistoryTTL / 2)
+		synctest.Wait()
+		require.Empty(t, h.slots, "stateless turns must not prolong the window")
+		slot, _ = h.begin(key, nil)
+		h.finish(key, slot, fresh)
+		require.Same(t, fresh, h.lookup(key))
+	})
+}
+
 func TestHTTPToolHistoryRestoresOnlyExactRounds(t *testing.T) {
 	const reasoning = `{"type":"reasoning","id":"rs_1","encrypted_content":"encrypted","summary":[]}`
 	const refs = `{"type":"item_reference","id":"fc_123"},{"id":"fc_456"}`

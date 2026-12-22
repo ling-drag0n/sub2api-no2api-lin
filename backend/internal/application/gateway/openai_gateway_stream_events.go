@@ -250,6 +250,12 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 			}
 		}
 		if normalizedData, normalized := gatewayprotocol.NormalizeResponsesStreamingTerminalOutput(dataBytes, &f.outputAccumulator, &f.doneItems, f.imageOutputs); normalized {
+			// 展示层可能用 done 覆盖不完整的非空终态。这不是缺省输出，不能据此恢复历史。
+			if turn := activeHTTPToolTurn(f.c); turn != nil && turn.slot != nil {
+				if output := gjson.GetBytes(dataBytes, "response.output"); output.Exists() && (!output.IsArray() || output.Get("#").Int() != 0) {
+					discardHTTPToolResponse(f.c)
+				}
+			}
 			reconstructedOutput = true
 			dataBytes = normalizedData
 			data = string(normalizedData)

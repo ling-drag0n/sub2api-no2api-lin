@@ -179,10 +179,179 @@ func TestHTTPToolCompatNoWrongCallResume(t *testing.T) {
 	}
 }
 
+const (
+	httpToolCreated = `{"type":"response.created","response":{"id":"resp_retry","status":"in_progress"}}`
+	httpToolAdded   = `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_fixture","type":"function_call","name":"read","arguments":"","call_id":"call_fixture"}}`
+	httpToolDone    = `{"type":"response.output_item.done","output_index":0,"item":` + toolRetryCall + `}`
+)
+
+func TestHTTPToolCompatFullTerminalMustMatchFrames(t *testing.T) {
+	terminal := strings.Replace(toolRetryCompleted, `"output":[]`, `"output":[`+toolRetryCall+`]`, 1)
+	const args = `{"type":"response.function_call_arguments.done","item_id":"fc_fixture","output_index":0,"arguments":"{}"}`
+	full := func(created, final string) []string {
+		return []string{created, httpToolAdded, httpToolDone, final}
+	}
+	for _, tc := range []struct {
+		name   string
+		events []string
+		ok     bool
+	}{
+		{"matching", full(httpToolCreated, terminal), true},
+		{"name", full(httpToolCreated, strings.Replace(terminal, `"name":"read"`, `"name":"read_second"`, 1)), false},
+		{"arguments", full(httpToolCreated, strings.Replace(terminal, `"arguments":"{}"`, `"arguments":"{\"n\":2}"`, 1)), false},
+		{"response_id", full(strings.Replace(httpToolCreated, "resp_retry", "resp_other", 1), terminal), false},
+		{"namespace", full(httpToolCreated, strings.Replace(terminal, `"name":"read"`, `"namespace":"other","name":"read"`, 1)), false},
+		{"done_only", []string{httpToolDone, terminal}, true},
+		{"args_done", []string{httpToolCreated, httpToolAdded, args, httpToolDone, terminal}, true},
+		{"args_conflict", []string{httpToolCreated, httpToolAdded, strings.Replace(args, "{}", "[]", 1), httpToolDone, terminal}, false},
+		{"args_identity", []string{strings.Replace(args, "fc_fixture", "fc_other", 1), terminal}, false},
+		{"duplicate_terminal", []string{terminal, terminal}, false},
+		{"late_item", []string{terminal, httpToolDone}, false},
+	} {
+		events := strings.Join(tc.events, "\n\ndata: ")
+		for _, pass := range []bool{false, true} {
+			for _, stream := range []bool{false, true} {
+				for _, ref := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/pass=%t/stream=%t/ref=%t", tc.name, pass, stream, ref), func(t *testing.T) {
+						u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{httpToolResponse(events), httpToolResponse(toolRetryLast)}}
+						h := httpToolHandler(t, u, pass)
+						status, wire := httpToolRequest(t, h, stream, true, httpToolFirst)
+						require.Equal(t, http.StatusOK, status, wire)
+						require.Contains(t, wire, "call_fixture")
+						require.Contains(t, wire, "fc_fixture")
+						require.Len(t, u.Bodies, 1)
+
+						// 真流式在第一个终态的空行处就关闭上游，边界之后的帧从未交付。
+						// 缓冲路径拿到整段 SSE，则必须拒绝重复终态和终态后的工具帧。
+						stopAtFirst := stream && tc.events[0] == terminal
+						if stopAtFirst {
+							require.Equal(t, 1, strings.Count(wire, "call_fixture"), wire)
+						}
+						result := toolRetryResult
+						if ref {
+							result = `{"type":"item_reference","id":"fc_fixture"},` + result
+						}
+						status, wire = httpToolRequest(t, h, false, true, result)
+						if !tc.ok && !stopAtFirst {
+							require.Equal(t, http.StatusBadRequest, status, wire)
+							require.Len(t, u.Bodies, 1, "conflicting frames must not publish tool history")
+							return
+						}
+						require.Equal(t, http.StatusOK, status, wire)
+						require.Len(t, u.Bodies, 2)
+						sent := gjson.GetBytes(u.LastBody, "input").Array()
+						require.Len(t, sent, 3)
+						require.Equal(t, "read fixture", sent[0].Get("content").Str)
+						require.Equal(t, "read", sent[1].Get("name").Str)
+						require.Equal(t, "{}", sent[1].Get("arguments").Str)
+						require.NotEmpty(t, sent[1].Get("call_id").Str)
+						require.Equal(t, sent[1].Get("call_id").Str, sent[2].Get("call_id").Str)
+						require.Equal(t, "already read once", sent[2].Get("output").Str)
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestHTTPToolCompatDiscardedCallsCannotBeReused(t *testing.T) {
+	conflicting := strings.Replace(toolRetryCall, "call_fixture", "call_alternate", 1)
+	final := strings.Replace(toolRetryCompleted, `"output":[]`, `"output":[`+conflicting+`]`, 1)
+	events := strings.Join([]string{httpToolCreated, httpToolAdded, httpToolDone, final}, "\n\ndata: ")
+	for _, id := range []string{"call_fixture", "call_alternate", "call_fresh"} {
+		t.Run(id, func(t *testing.T) {
+			next := strings.NewReplacer("call_fixture", id, "fc_fixture", "fc_new").Replace(toolRetryParent)
+			u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{httpToolResponse(events), httpToolResponse(next), httpToolResponse(toolRetryLast)}}
+			h := httpToolHandler(t, u, false)
+			status, wire := httpToolRequest(t, h, true, true, httpToolFirst)
+			require.Equal(t, http.StatusOK, status, wire)
+			require.Contains(t, wire, "call_fixture")
+			require.Contains(t, wire, "call_alternate")
+			status, wire = httpToolRequest(t, h, false, true, httpToolFirst)
+			require.Equal(t, http.StatusOK, status, wire)
+			status, wire = httpToolRequest(t, h, false, true, strings.Replace(toolRetryResult, "call_fixture", id, 1))
+			if id == "call_fresh" {
+				require.Equal(t, http.StatusOK, status, wire)
+				require.Len(t, u.Bodies, 3)
+				return
+			}
+			require.Equal(t, http.StatusBadRequest, status, wire)
+			require.Len(t, u.Bodies, 2, "neither ID seen by the client can identify a new call unambiguously")
+		})
+	}
+}
+
+func TestHTTPToolCompatInterruptedCallIDCannotBeReused(t *testing.T) {
+	for _, pass := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pass=%t", pass), func(t *testing.T) {
+			events := strings.Join([]string{httpToolCreated, httpToolAdded, httpToolDone}, "\n\ndata: ")
+			u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{httpToolResponse(events), httpToolResponse(toolRetryParent), httpToolResponse(toolRetryLast)}}
+			h := httpToolHandler(t, u, pass)
+			_, wire := httpToolRequest(t, h, true, true, httpToolFirst)
+			require.Contains(t, wire, "response.output_item.done")
+			require.Contains(t, wire, "call_fixture")
+			status, wire := httpToolRequest(t, h, false, true, toolRetryResult)
+			require.Equal(t, http.StatusBadRequest, status, wire)
+			require.Len(t, u.Bodies, 1, "a truncated stream must never publish a snapshot")
+			status, wire = httpToolRequest(t, h, false, true, httpToolFirst)
+			require.Equal(t, http.StatusOK, status, wire)
+			status, wire = httpToolRequest(t, h, false, true, toolRetryResult)
+			require.Equal(t, http.StatusBadRequest, status, wire)
+			require.Len(t, u.Bodies, 2, "an already delivered tool call can still have a late receipt")
+		})
+	}
+}
+
+func TestHTTPToolCompatBufferedSSEKeepsClientArguments(t *testing.T) {
+	// 正文转换会去掉上游重复拼出的参数。应先核对原件，再保存客户端看到的值。
+	done := strings.Replace(httpToolDone, `"arguments":"{}"`, `"arguments":"{}{}"`, 1)
+	for _, pass := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pass=%t", pass), func(t *testing.T) {
+			events := strings.Join([]string{httpToolCreated, httpToolAdded, done, toolRetryCompleted}, "\n\ndata: ")
+			u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{httpToolResponse(events), httpToolResponse(toolRetryLast)}}
+			h := httpToolHandler(t, u, pass)
+			status, wire := httpToolRequest(t, h, false, true, httpToolFirst)
+			require.Equal(t, http.StatusOK, status, wire)
+			require.Equal(t, "{}", gjson.Get(wire, "output.0.arguments").Str)
+			status, wire = httpToolRequest(t, h, false, true, toolRetryResult)
+			require.Equal(t, http.StatusOK, status, wire)
+			require.Len(t, u.Bodies, 2)
+			require.Equal(t, "{}", gjson.GetBytes(u.LastBody, "input.1.arguments").Str)
+		})
+	}
+}
+
+func TestHTTPToolCompatPartialTerminalDoesNotHideConflicts(t *testing.T) {
+	const result2 = `{"type":"function_call_output","call_id":"call_second","output":"second result"}`
+	second := strings.NewReplacer(`"output_index":0`, `"output_index":1`, "fc_fixture", "fc_second", "call_fixture", "call_second")
+	for _, partial := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partial=%t", partial), func(t *testing.T) {
+			final := toolRetryCompleted
+			if partial {
+				wrong := strings.Replace(toolRetryCall, `"read"`, `"other"`, 1)
+				final = strings.Replace(final, `"output":[]`, `"output":[`+wrong+`]`, 1)
+			}
+			events := strings.Join([]string{httpToolCreated, httpToolAdded, second.Replace(httpToolAdded),
+				second.Replace(httpToolDone), httpToolDone, final}, "\n\ndata: ")
+			u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{httpToolResponse(events), httpToolResponse(toolRetryLast)}}
+			h := httpToolHandler(t, u, false)
+			status, wire := httpToolRequest(t, h, true, true, httpToolFirst)
+			require.Equal(t, http.StatusOK, status, wire)
+			require.Contains(t, wire, "call_second")
+			status, wire = httpToolRequest(t, h, false, true, result2+","+toolRetryResult)
+			if partial {
+				require.Equal(t, http.StatusBadRequest, status, wire)
+				require.Len(t, u.Bodies, 1, "display reconstruction must not conceal conflicting source items")
+				return
+			}
+			require.Equal(t, http.StatusOK, status, wire)
+			require.Len(t, u.Bodies, 2)
+		})
+	}
+}
+
 func TestHTTPToolCompatSparseTerminalNeedsCompleteItems(t *testing.T) {
-	const created = `{"type":"response.created","response":{"id":"resp_retry","status":"in_progress"}}`
-	const added = `{"type":"response.output_item.added","output_index":0,"item":{"id":"fc_fixture","type":"function_call","name":"read","arguments":"","call_id":"call_fixture"}}`
-	const done = `{"type":"response.output_item.done","output_index":0,"item":` + toolRetryCall + `}`
+	const created, added, done = httpToolCreated, httpToolAdded, httpToolDone
 	const delta = `{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_fixture","delta":"{}"}`
 	for _, tc := range []struct {
 		name   string

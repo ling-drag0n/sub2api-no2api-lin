@@ -123,6 +123,7 @@ func (t *HTTPToolTurn) begin() bool {
 // Close 在请求结束时清理失败、取消或未产生可用历史的占位。
 func (t *HTTPToolTurn) Close() {
 	if t.slot != nil {
+		t.slot.issued = nil
 		t.history.finish(t.scope, t.slot, nil)
 		t.slot = nil
 	}
@@ -196,17 +197,28 @@ func (s *OpenAIGatewayService) ForwardHTTPToolTurn(ctx context.Context, c *gin.C
 		ctx = context.WithValue(ctx, httpToolWireKey{}, &httpToolWireGuard{ids: turn.results, restored: turn.Restored()})
 	}
 	turn.frames, turn.response, turn.output = httpToolSSEItems{}, "", ""
+	if turn.slot != nil {
+		turn.slot.issued = nil
+	}
 	c.Set(httpToolTurnKey, turn)
 	defer c.Set(httpToolTurnKey, nil)
 	result, err := s.Forward(ctx, c, account, body)
-	if record && err == nil && result != nil && !result.ClientDisconnect && !result.OpenAIWSMode && ctx.Err() == nil &&
+	if !record || !turn.current(s) {
+		return result, err
+	}
+	var snapshot *httpToolSnapshot
+	if err == nil && result != nil && !result.ClientDisconnect && !result.OpenAIWSMode && ctx.Err() == nil &&
 		c.Request.Context().Err() == nil && !c.IsAborted() && len(c.Errors) == 0 && c.Writer.Status() == http.StatusOK && GetOpsCyberPolicy(c) == nil &&
-		turn.response != "" && turn.response == result.ResponseID && turn.current(s) {
-		if snapshot := buildHTTPToolSnapshot(turn.input, turn.output); snapshot != nil {
+		!turn.frames.invalid && turn.response != "" && turn.response == result.ResponseID {
+		snapshot = buildHTTPToolSnapshot(turn.input, turn.output)
+		if snapshot != nil {
 			snapshot.accountID, snapshot.principal = account.ID, principal
-			turn.history.finish(turn.scope, turn.slot, snapshot)
-			turn.slot = nil
 		}
+	}
+	// 已写出调用后即使断流也可能收到回执。只登记 ID 摘要，绝不发布半截正文。
+	if snapshot != nil || (len(turn.slot.issued) != 0 && c.Writer.Written()) {
+		turn.history.finish(turn.scope, turn.slot, snapshot)
+		turn.slot = nil
 	}
 	return result, err
 }
@@ -222,6 +234,7 @@ func activeHTTPToolTurn(c *gin.Context) *HTTPToolTurn {
 
 func discardHTTPToolResponse(c *gin.Context) {
 	if turn := activeHTTPToolTurn(c); turn != nil {
+		turn.frames = httpToolSSEItems{invalid: true}
 		turn.output = ""
 	}
 }
@@ -230,13 +243,12 @@ func discardHTTPToolResponse(c *gin.Context) {
 // 仅在显式存储的请求中解析一次，普通 SSE token 不进入这里。
 func captureHTTPToolResponse(c *gin.Context, body []byte, stream, reconstructed bool) {
 	turn := activeHTTPToolTurn(c)
-	if turn == nil || turn.slot == nil || !turn.input.Exists() {
+	if turn == nil || turn.slot == nil || !turn.input.Exists() || turn.frames.invalid {
 		return
 	}
 	root := jsonview.ParseRaw(body)
 	if stream {
-		if kind := root.Get("type").Str; (kind != "response.completed" && kind != "response.done") || hasDuplicateJSONObjectKeys(root) {
-			turn.output = ""
+		if !turn.frames.terminal {
 			return
 		}
 		root = root.Get("response")

@@ -10,85 +10,196 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// 终态缺少 output 时，只信任本次响应中成对出现的 added/done 原件。
-// 客户端展示层可以拼接 delta；这里没有原件就放弃续接，不猜缺失参数。
+// 完整终态可以单独出现，但不能与已收到的调用冲突。缺失终态输出时，
+// 只有同一响应连续、成对的 added/done 原件可以补全，绝不猜测 delta。
 type httpToolSSEItems struct {
 	response string
-	items    []string
-	done     []bool
+	items    []httpToolSSEItem
 	size     int
+	unpaired bool
+	terminal bool
 	invalid  bool
+}
+
+type httpToolSSEItem struct {
+	raw       string // added，收到 done 并核对后由 done 替换
+	arguments string // 可选的 function_call_arguments.done，核对后立即释放
+	done      bool
 }
 
 func observeHTTPToolFrame(c *gin.Context, kind string, data []byte) {
 	switch kind {
-	case "response.created", "response.output_item.added", "response.output_item.done":
+	case "response.created", "response.output_item.added", "response.output_item.done", "response.function_call_arguments.done":
 	default:
-		return
+		if !openAIStreamEventTypeIsTerminal(kind) && kind != "error" {
+			return
+		}
 	}
 	t := activeHTTPToolTurn(c)
-	if t == nil || t.slot == nil || !t.input.Exists() || t.frames.invalid {
+	if t == nil || t.slot == nil || !t.input.Exists() {
 		return
 	}
-	if !t.frames.observe(kind, data) {
+	// 客户端可能已经按中间帧执行工具。终态若与之矛盾，两边的 ID 都需防复用。
+	root := jsonview.ParseRaw(data)
+	switch kind {
+	case "response.output_item.added", "response.output_item.done":
+		t.slot.noteCall(root.Get("item.call_id").Str)
+	case "response.function_call_arguments.done":
+		t.slot.noteCall(root.Get("call_id").Str)
+	case "response.completed", "response.done":
+		root.Get("response.output").ForEach(func(_, item gjson.Result) bool {
+			t.slot.noteCall(item.Get("call_id").Str)
+			return len(t.slot.issued) <= httpToolHistoryMaxCalls
+		})
+	}
+	if !t.frames.invalid && !t.frames.observe(kind, data) {
 		t.frames = httpToolSSEItems{invalid: true}
 	}
 }
 
 func (f *httpToolSSEItems) observe(kind string, data []byte) bool {
 	root := jsonview.ParseRaw(data)
-	if root.Get("type").Str != kind || hasDuplicateJSONObjectKeys(root) || !gjson.ValidBytes(data) {
+	if f.terminal || root.Get("type").Str != kind || hasDuplicateJSONObjectKeys(root) || !gjson.ValidBytes(data) {
+		return false
+	}
+	switch kind {
+	case "response.output_item.added", "response.output_item.done", "response.function_call_arguments.done":
+		return f.observeItem(kind, root)
+	case "response.created", "response.completed", "response.done":
+	default:
+		return false
+	}
+	response := root.Get("response")
+	id := response.Get("id").Str
+	if declared := root.Get("response_id"); declared.Exists() && declared.Str != id {
+		return false
+	}
+	if id == "" || len(id) > httpToolHistoryBytes || hasDuplicateJSONObjectKeys(response) ||
+		(f.response != "" && id != f.response) {
 		return false
 	}
 	if kind == "response.created" {
-		response := root.Get("response")
-		id := response.Get("id").Str
-		if f.response != "" || id == "" || len(id) > httpToolHistoryBytes || hasDuplicateJSONObjectKeys(response) {
+		if f.response != "" || len(f.items) != 0 {
 			return false
 		}
 		f.response = strings.Clone(id)
 		return true
 	}
-	if id := root.Get("response_id"); id.Exists() && id.Str != f.response {
-		return false
+	f.terminal = true
+	output := response.Get("output")
+	return !output.Exists() || (output.IsArray() && (output.Get("#").Int() == 0 || f.matches(output, false)))
+}
+
+func (f *httpToolSSEItems) observeItem(kind string, root gjson.Result) bool {
+	if f.response == "" {
+		f.unpaired = true // 无 created 时仍可核对完整终态，但不能重建。
 	}
-	index, item := root.Get("output_index"), root.Get("item")
-	i := int(index.Int())
-	if f.response == "" || index.Type != gjson.Number || index.Raw != strconv.Itoa(i) || i < 0 || i >= httpToolHistoryItems ||
-		!item.IsObject() || item.Get("id").Str == "" || hasDuplicateJSONObjectKeys(item) {
-		return false
-	}
-	if kind == "response.output_item.added" {
-		if i != len(f.items) || f.size+len(item.Raw) > httpToolHistoryBytes {
+	if id := root.Get("response_id"); id.Exists() {
+		if id.Str == "" || len(id.Str) > httpToolHistoryBytes || (f.response != "" && id.Str != f.response) {
 			return false
 		}
-		f.items = append(f.items, strings.Clone(item.Raw))
-		f.done = append(f.done, false)
-		f.size += len(item.Raw)
-		return true
+		if f.response == "" {
+			f.response = strings.Clone(id.Str)
+		}
 	}
-	if i >= len(f.items) || f.done[i] || !sameHTTPToolItem(gjson.Parse(f.items[i]), item) || !httpToolCompleted(item) {
+	index := root.Get("output_index")
+	i := int(index.Int())
+	if index.Type != gjson.Number || index.Raw != strconv.Itoa(i) || i < 0 || i >= httpToolHistoryItems {
 		return false
 	}
-	f.size += len(item.Raw) - len(f.items[i])
+	if i >= len(f.items) {
+		f.unpaired = f.unpaired || i != len(f.items) || kind != "response.output_item.added"
+		for i >= len(f.items) {
+			f.items = append(f.items, httpToolSSEItem{})
+		}
+	}
+	frame := &f.items[i]
+	if frame.done {
+		return false
+	}
+	if kind == "response.function_call_arguments.done" {
+		if frame.arguments != "" || root.Get("item_id").Str == "" || root.Get("arguments").Type != gjson.String ||
+			f.size+len(root.Raw) > httpToolHistoryBytes {
+			return false
+		}
+		frame.arguments = strings.Clone(root.Raw)
+		f.size += len(root.Raw)
+		return true
+	}
+	item := root.Get("item")
+	done := kind == "response.output_item.done"
+	if !item.IsObject() || item.Get("id").Str == "" || hasDuplicateJSONObjectKeys(item) ||
+		(!done && (frame.raw != "" || frame.arguments != "")) ||
+		(done && (!httpToolCompleted(item) || !frame.matches(item))) {
+		return false
+	}
+	f.size += len(item.Raw) - len(frame.raw) - len(frame.arguments)
 	if f.size > httpToolHistoryBytes {
 		return false
 	}
-	f.items[i], f.done[i] = strings.Clone(item.Raw), true
+	*frame = httpToolSSEItem{raw: strings.Clone(item.Raw), done: done}
 	return true
 }
 
-func sameHTTPToolItem(a, b gjson.Result) bool {
-	return a.Get("id").Str == b.Get("id").Str && a.Get("type").Str == b.Get("type").Str &&
-		a.Get("call_id").Str == b.Get("call_id").Str && a.Get("name").Str == b.Get("name").Str
+func (f httpToolSSEItem) matches(item gjson.Result) bool {
+	if f.raw != "" && !sameHTTPToolItem(gjson.Parse(f.raw), item, f.done) {
+		return false
+	}
+	if f.arguments == "" {
+		return true
+	}
+	args := gjson.Parse(f.arguments)
+	if item.Get("type").Str != "function_call" || args.Get("item_id").Str != item.Get("id").Str ||
+		item.Get("arguments").Type != gjson.String || args.Get("arguments").Str != item.Get("arguments").Str {
+		return false
+	}
+	for _, key := range []string{"call_id", "name", "namespace"} {
+		if field := args.Get(key); field.Exists() && field.Str != item.Get(key).Str {
+			return false
+		}
+	}
+	return true
+}
+
+func sameHTTPToolItem(a, b gjson.Result, done bool) bool {
+	if a.Get("id").Str != b.Get("id").Str || a.Get("type").Str != b.Get("type").Str ||
+		a.Get("call_id").Str != b.Get("call_id").Str || a.Get("name").Str != b.Get("name").Str ||
+		a.Get("namespace").Str != b.Get("namespace").Str {
+		return false
+	}
+	if a.Get("type").Str != "function_call" {
+		return true
+	}
+	args := a.Get("arguments")
+	// added 的空参数是占位。done 是已经交给客户端执行的原件，必须逐字相同。
+	return (!done && (!args.Exists() || args.Raw == `""`)) ||
+		(args.Type == gjson.String && b.Get("arguments").Type == gjson.String && args.Str == b.Get("arguments").Str)
+}
+
+// 完整终态只需与有证据的下标一致；重建时还须证明每一项都有来源。
+func (f *httpToolSSEItems) matches(output gjson.Result, exact bool) bool {
+	if len(output.Raw) > httpToolHistoryBytes {
+		return false
+	}
+	n, valid := 0, true
+	output.ForEach(func(_, item gjson.Result) bool {
+		if n == len(f.items) {
+			valid = !exact
+			return false
+		}
+		valid = !hasDuplicateJSONObjectKeys(item) && f.items[n].matches(item)
+		n++
+		return valid
+	})
+	return valid && n == len(f.items)
 }
 
 func (f *httpToolSSEItems) complete(id string, visible gjson.Result) gjson.Result {
-	if f.invalid || f.response != id || len(f.items) == 0 || len(visible.Raw) > httpToolHistoryBytes {
+	if f.invalid || f.unpaired || f.response != id || len(f.items) == 0 || len(visible.Raw) > httpToolHistoryBytes {
 		return gjson.Result{}
 	}
-	for _, done := range f.done {
-		if !done {
+	for _, frame := range f.items {
+		if !frame.done {
 			return gjson.Result{}
 		}
 	}
@@ -96,39 +207,36 @@ func (f *httpToolSSEItems) complete(id string, visible gjson.Result) gjson.Resul
 	if visible.Exists() && !visible.IsArray() {
 		return gjson.Result{}
 	}
-	n, valid := 0, true
-	visible.ForEach(func(_, item gjson.Result) bool {
-		if n >= len(f.items) {
-			valid = false
-			return false
+	if visible.Get("#").Int() != 0 {
+		if !f.matches(visible, true) {
+			return gjson.Result{}
 		}
-		original := gjson.Parse(f.items[n])
-		n++
-		valid = sameHTTPToolItem(original, item) && original.Get("arguments").Str == item.Get("arguments").Str
-		return valid
-	})
-	if !valid || (n != 0 && n != len(f.items)) {
-		return gjson.Result{}
-	}
-	if n != 0 {
 		return visible
 	}
 	// 流式透传不改客户端终态；调用原件已经通过 output_item.done 送达。
-	return gjson.Parse("[" + strings.Join(f.items, ",") + "]")
+	raw := make([]string, len(f.items))
+	for i, frame := range f.items {
+		raw[i] = frame.raw
+	}
+	return gjson.Parse("[" + strings.Join(raw, ",") + "]")
 }
 
-func captureHTTPToolBufferedSSE(c *gin.Context, body []byte, events string, hasFinalOutput bool) {
+func observeHTTPToolBufferedSSE(c *gin.Context, response []byte, events string, hasFinalOutput bool) {
 	t := activeHTTPToolTurn(c)
 	if t == nil || t.slot == nil || !t.input.Exists() {
 		return
 	}
-	if !hasFinalOutput {
-		if !jsonview.ParseRaw(body).Get(`output.#(type=="function_call")`).Exists() {
-			return
-		}
-		gatewayprotocol.ForEachOpenAISSEDataPayload(events, func(data []byte) {
-			observeHTTPToolFrame(c, jsonview.ParseRaw(data).Get("type").Str, data)
-		})
+	root := jsonview.ParseRaw(response)
+	output := root.Get("output")
+	if !output.Get(`#(type=="function_call")`).Exists() {
+		t.frames.invalid = true
+		return
 	}
-	captureHTTPToolResponse(c, body, false, !hasFinalOutput)
+	// 完整与补全终态都在规范化参数、还原命名空间前核对；留存时仍用客户端正文。
+	gatewayprotocol.ForEachOpenAISSEDataPayload(events, func(data []byte) {
+		observeHTTPToolFrame(c, jsonview.ParseRaw(data).Get("type").Str, data)
+	})
+	if !t.frames.terminal || (!hasFinalOutput && !t.frames.complete(root.Get("id").Str, output).Exists()) {
+		t.frames.invalid = true
+	}
 }

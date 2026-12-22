@@ -170,7 +170,6 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSONWithAccount(
 		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, account, failurePayload, failedMessage)
 	}
 	finalResponse, ok := ExtractOpenAINonStreamingFinalResponse(bodyText)
-	hasFinalOutput := false
 
 	usage := &domain.OpenAIUsage{}
 	if ok {
@@ -179,7 +178,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSONWithAccount(
 		}
 		// When the terminal event has an empty output array, reconstruct
 		// output from accumulated delta events so the client gets full content.
-		hasFinalOutput = len(gjson.GetBytes(finalResponse, "output").Array()) > 0
+		hasFinalOutput := len(gjson.GetBytes(finalResponse, "output").Array()) > 0
 		if !hasFinalOutput {
 			if outputJSON, reconstructed := reconstructResponseOutputFromSSE(bodyText); reconstructed {
 				if patched, err := sjson.SetRawBytes(finalResponse, "output", outputJSON); err == nil {
@@ -187,6 +186,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSONWithAccount(
 				}
 			}
 		}
+		observeHTTPToolBufferedSSE(c, finalResponse, bodyText, hasFinalOutput)
 		finalResponse = supplementCompactionItemFromSSE(c, finalResponse, bodyText)
 		body = finalResponse
 		if originalModel != "" && mappedModel != "" && originalModel != mappedModel {
@@ -235,7 +235,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSONWithAccount(
 	}
 
 	if ok {
-		captureHTTPToolBufferedSSE(c, body, bodyText, hasFinalOutput)
+		captureHTTPToolResponse(c, body, false, false)
 	}
 	return &openaiNonStreamingResultPassthrough{
 		OpenAIUsage:      usage,
