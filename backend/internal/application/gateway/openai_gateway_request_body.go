@@ -981,7 +981,7 @@ func normalizeOpenAIPassthroughOAuthBody(body []byte, compact bool) ([]byte, boo
 		}
 	}
 
-	next, stripped, err := stripResponseHints(normalized, inputMetadataOnly)
+	next, stripped, err := stripResponseHints(normalized, codexInputHints)
 	if err != nil {
 		return body, false, err
 	}

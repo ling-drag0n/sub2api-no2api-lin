@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/mediaprotocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/pgsql"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -98,6 +99,76 @@ func TestVideoBalanceReserveRollbackLeavesNoOrphan(t *testing.T) {
 	require.Zero(t, rows)
 	balance, frozen := videoBalanceForTest(t, record)
 	require.InDelta(t, 1, balance, 1e-8)
+	require.Zero(t, frozen)
+}
+
+func TestVideoBalanceSeedanceSnapshotSurvivesReadAndReplay(t *testing.T) {
+	repo, hold := newVideoBillingFixture(t, 50)
+	hold.Model, hold.Resolution, hold.DurationSeconds = "seedance-example", "4k", 30
+	hold.Currency, hold.BillingMode, hold.ReservedOutputTokens = "CNY", "token", 12345678
+	created := reserveBoundVideo(t, repo, hold)
+	got, err := repo.GetBalanceHoldByUpstreamRequestID(t.Context(), created.UpstreamRequestID)
+	require.NoError(t, err)
+	require.Equal(t, hold.ReservedOutputTokens, got.ReservedOutputTokens)
+	require.Equal(t, hold.Currency, got.Currency)
+	require.Equal(t, hold.Resolution, got.Resolution)
+	require.Equal(t, hold.DurationSeconds, got.DurationSeconds)
+	capture := videoCaptureForTest(got, .5)
+	capture.UsageLog.BillingMode = &hold.BillingMode
+	capture.UsageLog.OutputTokens = 12345
+	for _, applied := range []bool{true, false} {
+		result, err := repo.CaptureVideoBalance(t.Context(), capture)
+		require.NoError(t, err)
+		require.Equal(t, applied, result.Billing.Applied)
+		require.Equal(t, hold.ReservedOutputTokens, result.Record.ReservedOutputTokens)
+		require.Equal(t, "CNY", result.Record.Currency)
+	}
+	balance, frozen := videoBalanceForTest(t, hold)
+	require.Equal(t, 49.5, balance)
+	require.Zero(t, frozen)
+}
+
+func TestVideoBalanceCaptureLongProviderTaskIDs(t *testing.T) {
+	ctx := t.Context()
+	repo, fixture := newVideoBillingFixture(t, 50)
+	driver, err := mediaprotocol.Select(mediaprotocol.ThirdPartyVideo)
+	require.NoError(t, err)
+	for _, length := range []int{24, 25, 34, 200} {
+		record := *fixture
+		record.HoldKey = uuid.NewString()
+		created, err := repo.ReserveVideoBalance(ctx, &record)
+		require.NoError(t, err)
+		id, err := mediaprotocol.PublicTaskID(driver, created.AccountID, strings.Repeat("v", length))
+		require.NoError(t, err)
+		require.NoError(t, repo.BindBalanceHoldUpstreamRequest(ctx, created.HoldKey, id, created.AccountID))
+		created.UpstreamRequestID = id
+		path := "/v1/videos/" + id + "/content"
+		capture := videoCaptureForTest(created, .2)
+		capture.UsageLog.InboundEndpoint = &path
+		for _, wantApplied := range []bool{true, false} {
+			result, err := repo.CaptureVideoBalance(ctx, capture)
+			require.NoError(t, err)
+			require.Equal(t, wantApplied, result.Billing.Applied)
+			require.Equal(t, id, result.Record.UpstreamRequestID)
+		}
+		require.Equal(t, id, capture.UsageLog.RequestID)
+		require.Equal(t, path, *capture.UsageLog.InboundEndpoint)
+		loaded, err := repo.GetBalanceHoldByUpstreamRequestID(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, service.BalanceHoldStatusSettled, loaded.Status)
+		var recordedPath string
+		require.NoError(t, integrationDB.QueryRowContext(ctx, `
+			SELECT inbound_endpoint FROM usage_logs WHERE api_key_id=$1 AND request_id =
+			CASE WHEN length($2::text) <= 64 THEN $2 ELSE encode(sha256(convert_to($2, 'UTF8')), 'hex') END`,
+			created.APIKeyID, id).Scan(&recordedPath))
+		if len(path) > 128 {
+			require.Equal(t, "/v1/videos/{task_id}/content", recordedPath)
+		} else {
+			require.Equal(t, path, recordedPath)
+		}
+	}
+	balance, frozen := videoBalanceForTest(t, fixture)
+	require.InDelta(t, 49.2, balance, 1e-8)
 	require.Zero(t, frozen)
 }
 

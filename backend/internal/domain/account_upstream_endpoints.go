@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/mediaprotocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/typesafe"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/xai"
 )
@@ -230,11 +231,20 @@ func (a *Account) GetCodingPlanProvider() string {
 		return PlatformKimi
 	case strings.Contains(baseURL, "bigmodel.cn"), strings.Contains(baseURL, "api.z.ai"):
 		return PlatformZhipu
-	case strings.Contains(baseURL, "minimax.io"), strings.Contains(baseURL, "minimaxi.com"), strings.Contains(baseURL, "minimax.com"):
+	case IsMiniMaxCNBaseURL(baseURL), strings.Contains(baseURL, "minimax.io"), strings.Contains(baseURL, "minimaxi.com"), strings.Contains(baseURL, "minimax.com"):
 		return PlatformMiniMax
 	default:
 		return ""
 	}
+}
+
+func IsMiniMaxCNBaseURL(baseURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || parsed.Scheme != "https" || parsed.User != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Host)
+	return host == "api.minimax.cn" || host == "api.minimax.cn:443"
 }
 
 func isKimiCodingBaseURL(baseURL string) bool {
@@ -301,15 +311,32 @@ func (a *Account) GetGrokMediaBaseURL() string {
 	return baseURL
 }
 
-// GetMultimodalBaseURL returns the upstream root of the multimodal relay.
-// The relay exposes OpenAI-style paths under /v1, so callers append the
-// endpoint path directly (see multimodalMediaURL). The base URL is always
-// account-configured; there is no built-in default endpoint.
+// GetMultimodalBaseURL never infers a provider from a key or model name.
+// The editor saves the explicitly selected official or custom endpoint.
 func (a *Account) GetMultimodalBaseURL() string {
 	if a == nil || !a.IsMultimodal() {
 		return ""
 	}
 	return strings.TrimSpace(a.GetCredential("base_url"))
+}
+
+const ThirdPartyVideoProtocol = mediaprotocol.ThirdPartyVideo
+
+func (a *Account) IsThirdPartyVideoProvider() bool {
+	return a.IsMultimodal() && a.Type == AccountTypeAPIKey && strings.TrimSpace(a.GetCredential("media_protocol")) == ThirdPartyVideoProtocol
+}
+
+func (a *Account) IsArkMediaAccount() bool {
+	return a.IsMultimodal() && a.Type == AccountTypeAPIKey &&
+		strings.TrimSpace(a.GetCredential("media_protocol")) == mediaprotocol.ArkProtocol
+}
+
+// SeedanceModelDefaults is a display fallback, never a routing restriction.
+func (a *Account) SeedanceModelDefaults() []string {
+	if !a.IsArkMediaAccount() || a.HasExplicitModelMapping() {
+		return nil
+	}
+	return mediaprotocol.SeedanceModels(a.GetMultimodalBaseURL())
 }
 
 func (a *Account) GetGrokAccessToken() string {

@@ -155,18 +155,20 @@ func TestQualityProbeRejectsConfiguredImageModelBeforeDispatch(t *testing.T) {
 	require.ErrorContains(t, svc.TestOpenAIAccountConnection(c, account, "custom", "question", ""), "text model")
 }
 
-func TestQualityProbeRejectsIncompleteStreamsWithoutChangingManualTest(t *testing.T) {
+func TestQualityProbeRejectsIncompleteStreams(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		read   func(*AccountTestService, *gin.Context, io.Reader) error
-		stream string
+		name          string
+		read          func(*AccountTestService, *gin.Context, io.Reader) error
+		stream        string
+		manualRejects bool
 	}{
-		{"gemini missing finish", (*AccountTestService).processGeminiStream, `data: {"candidates":[{"content":{"parts":[{"text":"2"}]}}]}`},
-		{"gemini max tokens", (*AccountTestService).processGeminiStream, `data: {"candidates":[{"finishReason":"MAX_TOKENS"}]}`},
-		{"chat truncated", (*AccountTestService).processOpenAIChatCompletionsStream, `data: {"choices":[{"delta":{"content":"2"},"finish_reason":"length"}]}`},
-		{"chat no stop", (*AccountTestService).processOpenAIChatCompletionsStream, "data: {\"choices\":[{\"delta\":{\"content\":\"2\"}}]}\n\ndata: [DONE]"},
-		{"responses incomplete", (*AccountTestService).processOpenAIStream, `data: {"type":"response.done","response":{"status":"incomplete"}}`},
-		{"responses missing delta", (*AccountTestService).processOpenAIStream, "data: {broken}\n\ndata: {\"type\":\"response.completed\"}"},
+		{"gemini missing finish", (*AccountTestService).processGeminiStream, `data: {"candidates":[{"content":{"parts":[{"text":"2"}]}}]}`, false},
+		{"gemini max tokens", (*AccountTestService).processGeminiStream, `data: {"candidates":[{"finishReason":"MAX_TOKENS"}]}`, false},
+		{"chat truncated", (*AccountTestService).processOpenAIChatCompletionsStream, `data: {"choices":[{"delta":{"content":"2"},"finish_reason":"length"}]}`, false},
+		{"chat no stop", (*AccountTestService).processOpenAIChatCompletionsStream, "data: {\"choices\":[{\"delta\":{\"content\":\"2\"}}]}\n\ndata: [DONE]", false},
+		// Responses 手动测试沿用上游的新约束：失败终态和空文本不再算连接成功。
+		{"responses incomplete", (*AccountTestService).processOpenAIStream, `data: {"type":"response.done","response":{"status":"incomplete"}}`, true},
+		{"responses missing delta", (*AccountTestService).processOpenAIStream, "data: {broken}\n\ndata: {\"type\":\"response.completed\"}", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, quality := range []bool{false, true} {
@@ -177,7 +179,7 @@ func TestQualityProbeRejectsIncompleteStreamsWithoutChangingManualTest(t *testin
 					c.Request = c.Request.WithContext(withQualityProbe(c.Request.Context(), "default"))
 				}
 				err := tc.read(&AccountTestService{}, c, strings.NewReader(tc.stream+"\n\n"))
-				if quality {
+				if quality || tc.manualRejects {
 					require.Error(t, err)
 					_, message := parseTestSSEOutput(rec.Body.String())
 					require.NotEmpty(t, message)

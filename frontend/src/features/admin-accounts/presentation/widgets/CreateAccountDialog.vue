@@ -29,30 +29,7 @@
           >
             <CreateAccountPlatformFields :context="createAccountPlatformContext" section="name" />
             <CreateAccountCredentialFields :context="createAccountCredentialContext" />
-            <div v-if="isPasswordTotpMode" class="space-y-4 rounded-lg border border-primary-200 bg-primary-50/50 p-4 dark:border-primary-800/50 dark:bg-primary-900/10">
-              <div>
-                <h3 class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('admin.authorizationGuard.passwordTotpTitle') }}</h3>
-                <p class="mt-1 text-xs leading-5 text-gray-600 dark:text-gray-300">{{ t('admin.authorizationGuard.passwordTotpHint') }}</p>
-              </div>
-              <div>
-                <label for="create-openai-login-email" class="input-label">{{ t('admin.authorizationGuard.email') }}</label>
-                <input id="create-openai-login-email" v-model="passwordTotpEmail" type="email" class="input" autocomplete="username" required />
-              </div>
-              <div>
-                <label for="create-openai-login-password" class="input-label">{{ t('admin.authorizationGuard.password') }}</label>
-                <input id="create-openai-login-password" v-model="passwordTotpPassword" type="password" class="input" autocomplete="current-password" required />
-                <p class="input-hint">{{ t('admin.authorizationGuard.passwordWhitespaceHint') }}</p>
-              </div>
-              <div>
-                <label for="create-openai-login-totp" class="input-label">{{ t('admin.authorizationGuard.totpSecret') }}</label>
-                <input id="create-openai-login-totp" v-model="passwordTotpSecret" type="password" class="input font-mono" autocomplete="one-time-code" required />
-                <p class="input-hint">{{ t('admin.authorizationGuard.totpSecretHint') }}</p>
-              </div>
-              <div>
-                <label for="create-openai-login-workspace" class="input-label">{{ t('admin.authorizationGuard.workspace') }}</label>
-                <input id="create-openai-login-workspace" v-model="passwordTotpWorkspace" type="text" class="input font-mono" autocomplete="off" />
-              </div>
-            </div>
+            <CreateAccountPasswordTotpFields :enabled="isPasswordTotpMode" :fields="passwordTotpFields" />
             <CreateAccountPlatformFields :context="createAccountPlatformContext" section="platform" />
             <div
               v-if="isOAuthFlow && form.platform !== 'anthropic' && form.platform !== 'grok'"
@@ -88,22 +65,12 @@
             />
           </template>
           <template #oauth-extra>
-            <div v-if="form.type === 'oauth'" class="space-y-2 border-t border-gray-100 pt-4 dark:border-dark-700">
-              <label class="input-label">{{ t('admin.accounts.openai.planType') }}</label>
-              <Select v-model="planType" :aria-label="t('admin.accounts.openai.planType')" :options="planTypeOptions" />
-              <p class="input-hint">{{ t('admin.accounts.providerSetup.oauthPlanHint') }}</p>
-            </div>
-            <div v-if="form.type === 'oauth'" class="flex items-center justify-between gap-4 border-t border-gray-100 pt-4 dark:border-dark-700">
-              <div class="min-w-0">
-                <label class="input-label mb-0">{{ t('admin.accounts.openai.excelBpsEnabled') }}</label>
-                <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.openai.excelBpsEnabledDesc') }}</p>
-              </div>
-              <Toggle
-                v-model="excelBpsEnabled"
-                data-testid="create-excel-bps"
-                :aria-label="t('admin.accounts.openai.excelBpsEnabled')"
-              />
-            </div>
+            <CreateOpenAIOAuthExtraFields
+              v-if="form.type === 'oauth'"
+              v-model:plan-type="planType"
+              v-model:excel-bps-enabled="excelBpsEnabled"
+              :plan-type-options="planTypeOptions"
+            />
           </template>
         </CreateOpenAISettings>
       </div>
@@ -253,18 +220,18 @@ import {
 import OAuthAuthorizationFlow from './OAuthAuthorizationFlow.vue'
 import AccountSectionCard from './AccountSectionCard.vue'
 import Icon from '@/common/widgets/icons/Icon.vue'
-import Toggle from '@/common/widgets/forms/Toggle.vue'
 import CreateAccountPlatformFields from './create/CreateAccountPlatformFields.vue'
 import CreateAccountCredentialFields from './create/CreateAccountCredentialFields.vue'
 import CreateAccountScheduleCard from './create/CreateAccountScheduleCard.vue'
 import CreateAccountPolicyFields from './create/CreateAccountPolicyFields.vue'
 import VideoReadPolicy from './VideoReadPolicy.vue'
 import OpenAIImageToolPolicy from './OpenAIImageToolPolicy.vue'
-import Select from '@/common/widgets/forms/Select.vue'
 import OpenAIQuotaPauseFields from './OpenAIQuotaPauseFields.vue'
 import CreateOpenAISettings from './create/CreateOpenAISettings.vue'
 import CreateAccountAdvancedFields from './create/CreateAccountAdvancedFields.vue'
 import OpenAIImageSizeTiersField from './OpenAIImageSizeTiersField.vue'
+import CreateAccountPasswordTotpFields from './create/CreateAccountPasswordTotpFields.vue'
+import CreateOpenAIOAuthExtraFields from './create/CreateOpenAIOAuthExtraFields.vue'
 import { buildCreateOpenAIExtra } from '../accountCreateOpenAIExtra'
 import { OPENAI_IMAGE_SIZE_TIERS, type OpenAIImageSizeTier } from '../openaiImageSizeTiers'
 import CreateAccountStepIndicator from './create/CreateAccountStepIndicator.vue'
@@ -293,12 +260,8 @@ import type {
 import { isUpstreamBillingProbeEligible } from '@/features/admin-accounts/presentation/upstreamBillingProbeEligibility'
 import { applyCreateCNProviderCredentials } from '@/features/admin-accounts/presentation/createCNProviderCredentials'
 import { useCNAccountEditorState } from '@/features/admin-accounts/presentation/composables/useCNAccountEditorState'
-import {
-  createAuthorizationGuardImportRequest,
-  importAuthorizationGuard,
-  parseAuthorizationGuardImportText,
-  type AuthorizationGuardImportRequest,
-} from '@/features/admin-authorization-guard/authorizationGuardImport'
+import type { MediaProtocol } from '../seedance'
+import { useCreateAccountPasswordTotp } from '@/features/admin-accounts/presentation/composables/useCreateAccountPasswordTotp'
 
 const { t } = useI18n()
 const authStore = useAuthStore()
@@ -318,6 +281,7 @@ const apiKeyHint = computed(() => accountAPIKeyFieldHint(t, form.platform, 'apiK
 
 interface Props {
   platform: AccountPlatform
+  seedance?: boolean
   show: boolean
   proxies: Proxy[]
   groups: AdminGroup[]
@@ -387,14 +351,9 @@ const oauthFlowRef = ref<OAuthFlowExposed | null>(null)
 const step = ref(1)
 const submitting = ref(false)
 const accountCategory = ref<'oauth-based' | 'password_totp' | 'apikey' | 'bedrock' | 'service_account'>('apikey') // UI selection for account category
-const passwordTotpEmail = ref('')
-const passwordTotpPassword = ref('')
-const passwordTotpSecret = ref('')
-const passwordTotpWorkspace = ref('')
-const isPasswordTotpMode = computed(() => form.platform === 'openai' && accountCategory.value === 'password_totp')
-let passwordTotpPendingRequest: AuthorizationGuardImportRequest | undefined
 const addMethod = ref<AddMethod>('oauth') // For oauth-based: 'oauth' or 'setup-token'
 const apiKeyBaseUrl = ref(defaultAPIKeyBaseURL(props.platform))
+const mediaProtocol = ref<MediaProtocol>(props.platform === 'multimodal' && props.seedance ? 'ark' : 'relay')
 const openAIIgnoreDefaultServiceTierDowngradeEnabled = ref(false)
 watch([apiKeyBaseUrl, accountCategory, () => props.show], () => {
   openAIIgnoreDefaultServiceTierDowngradeEnabled.value = false
@@ -404,11 +363,12 @@ const upstreamBillingAutoProbeEnabled = ref(true)
 const autoDisableOnUpstreamInsufficientBalance = ref(false)
 
 const syncPreviewCredentials = computed(() => {
-  if (!apiKeyValue.value) return undefined
+  if (!apiKeyValue.value || mediaProtocol.value === 'ark') return undefined
   return {
     platform: form.platform,
     type: form.type,
     base_url: apiKeyBaseUrl.value || undefined,
+    ...(form.platform === 'multimodal' && { media_protocol: mediaProtocol.value }),
     api_key: apiKeyValue.value
   }
 })
@@ -512,9 +472,11 @@ const {
 } = useQuotaNotifyState()
 
 // Load global feature states once
-getWebSearchEmulationConfig().then(cfg => {
-  webSearchGlobalEnabled.value = cfg?.enabled === true && (cfg?.providers?.length ?? 0) > 0
-}).catch(() => { webSearchGlobalEnabled.value = false })
+if (props.platform !== 'multimodal') {
+  getWebSearchEmulationConfig().then(cfg => {
+    webSearchGlobalEnabled.value = cfg?.enabled === true && (cfg?.providers?.length ?? 0) > 0
+  }).catch(() => { webSearchGlobalEnabled.value = false })
+}
 
 loadQuotaNotifyGlobal()
 const mixedScheduling = ref(false) // For antigravity accounts: enable mixed scheduling
@@ -780,20 +742,18 @@ const form = reactive({
   expires_at: null as number | null
 })
 
-function clearPasswordTotp() {
-  passwordTotpEmail.value = ''
-  passwordTotpPassword.value = ''
-  passwordTotpSecret.value = ''
-  passwordTotpWorkspace.value = ''
-  passwordTotpPendingRequest = undefined
-}
-
-watch(accountCategory, category => {
-  if ((category as string) !== 'password_totp') clearPasswordTotp()
+const passwordTotp = useCreateAccountPasswordTotp({
+  accountCategory,
+  isShown: () => props.show,
+  form,
+  autoPauseOnExpired,
+  submitting,
+  onSuccess: () => {
+    emit('created')
+    handleClose()
+  },
 })
-watch(() => props.show, show => {
-  if (!show) clearPasswordTotp()
-})
+const { fields: passwordTotpFields, isPasswordTotpMode } = passwordTotp
 
 const {
   cnAccountMode, ollamaCloudAccountMode, cnAPIProtocol, cnAdaptiveBaseURLs, openCodeAccountMode,
@@ -861,6 +821,7 @@ const {
   removeTempUnschedRule,
   toggleErrorCode,
 } = useCreateAccountEditorPolicy({
+  mediaProtocol,
   cnAPIProtocol,
   accountCategory, addMethod, allowOverages, allowedModels, anthropicAPIKeyAuthScheme,
   anthropicPassthroughEnabled, antigravityAccountType, antigravityModelMappings,
@@ -996,7 +957,7 @@ const submitCreateAccount = async (payload: CreateAccountRequest) => {
 const handleClose = () => {
   antigravityMixedChannelConfirmed.value = false
   clearMixedChannelDialog()
-  clearPasswordTotp()
+  passwordTotp.clear()
   emit('close')
 }
 
@@ -1149,56 +1110,7 @@ const handleSubmit = async () => {
   }
 
   if (isPasswordTotpMode.value) {
-    if (submitting.value) return
-    const email = passwordTotpEmail.value.trim().toLowerCase()
-    const parsed = parseAuthorizationGuardImportText(
-      `${email}\t${passwordTotpPassword.value}\t${passwordTotpSecret.value}`,
-    )
-    if (parsed.errors.length || parsed.entries.length !== 1) {
-      appStore.showError(t('admin.authorizationGuard.invalidCredentials'))
-      return
-    }
-    submitting.value = true
-    try {
-      const payload = {
-        entries: [{
-          email,
-          password: passwordTotpPassword.value,
-          totp_secret: parsed.entries[0].totp_secret,
-          name: form.name.trim() || email,
-          expected_workspace_id: passwordTotpWorkspace.value.trim() || undefined,
-        }],
-        options: {
-          name: form.name.trim() || email,
-          notes: form.notes || undefined,
-          proxy_id: form.proxy_id,
-          group_ids: [...form.group_ids],
-          concurrency: form.concurrency,
-          priority: form.priority,
-          rate_multiplier: form.rate_multiplier,
-          expires_at: form.expires_at,
-          auto_pause_on_expired: autoPauseOnExpired.value,
-        },
-      }
-      const pending = passwordTotpPendingRequest
-      const request = pending && JSON.stringify({ entries: pending.entries, options: pending.options }) === JSON.stringify(payload)
-        ? pending : createAuthorizationGuardImportRequest(payload.entries, payload.options)
-      passwordTotpPendingRequest = request
-      const result = await importAuthorizationGuard(request)
-      const item = result.items[0]
-      if (!item?.registration || !item.job) {
-        const key = `admin.authorizationGuard.reasonCodes.${item?.reason || 'authorization_failed'}`
-        appStore.showError(t(key) === key ? t('admin.authorizationGuard.importFailed') : t(key))
-        return
-      }
-      appStore.showSuccess(t('admin.authorizationGuard.importSubmitted'))
-      emit('created')
-      handleClose()
-    } catch (error: any) {
-      appStore.showError(error?.response?.data?.message || error?.response?.data?.detail || t('admin.authorizationGuard.importFailed'))
-    } finally {
-      submitting.value = false
-    }
+    await passwordTotp.submit()
     return
   }
 
@@ -1346,7 +1258,7 @@ const handleSubmit = async () => {
     appStore.showError(t('admin.accounts.pleaseEnterApiKey'))
     return
   }
-  // 多模态平台没有内置上游端点，Base URL 必须由管理员填写
+  // Multimodal credentials always store an explicit endpoint.
   if (form.platform === 'multimodal' && !apiKeyBaseUrl.value.trim()) {
     appStore.showError(t('admin.accounts.pleaseEnterBaseUrl'))
     return
@@ -1360,6 +1272,9 @@ const handleSubmit = async () => {
     base_url: apiKeyBaseUrl.value.trim() || defaultBaseUrl,
     api_key: apiKeyValue.value.trim()
     }
+  if (form.platform === 'multimodal' && mediaProtocol.value !== 'relay') {
+    credentials.media_protocol = mediaProtocol.value
+  }
   applyCreateCNProviderCredentials(credentials, {
     platform: form.platform, ollamaCloudAccountMode: ollamaCloudAccountMode.value, cnAccountMode: cnAccountMode.value, cnAPIProtocol: cnAPIProtocol.value,
     adaptiveBaseURLs: cnAdaptiveBaseURLs.value, openCodeAccountMode: openCodeAccountMode.value,
@@ -1488,6 +1403,7 @@ const createAccountPlatformContext = {
 } satisfies CreateAccountPlatformContext
 
 const createAccountCredentialContext = {
+  mediaProtocol,
   DEFAULT_POOL_MODE_RETRY_COUNT, DEFAULT_POOL_MODE_RETRY_STATUS_CODES, MAX_POOL_MODE_RETRY_COUNT,
   accountCategory, addCustomErrorCode, addMethod, addModelMapping, addPresetMapping, allowedModels,
   apiKeyBaseUrl, apiKeyHint, apiKeyValue, autoDisableOnUpstreamInsufficientBalance, baseUrlHint,
@@ -1577,5 +1493,5 @@ const createAccountStepIndicatorContext = {
 const geminiAccountHelpContext = {
   geminiHelpLinks, geminiQuotaDocs, showGeminiHelpDialog, t,
 } satisfies GeminiAccountHelpContext
-defineExpose({ step, submitting, footer: createAccountFooterContext, close: handleClose })
+defineExpose({ step, submitting, mediaProtocol, footer: createAccountFooterContext, close: handleClose })
 </script>

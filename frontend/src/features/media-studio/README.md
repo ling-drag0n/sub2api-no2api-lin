@@ -2,6 +2,8 @@
 
 媒体工坊 feature 提供图片、视频与模型对话（含视觉问答和文档分析）能力的用户端工作台。
 
+[第三方视频供应商](../../../../docs/CUSTOM_MODELS_AND_MEDIA.md#第三方视频供应商)通过模型限制 `video_provider` 提供固定分辨率、时长范围和参考素材要求。`MediaStudioReferenceLink.vue` 接受公网素材链接，浏览器不向外站发起预览请求。取片失败或轮询超时时保留任务号，继续查询原任务。
+
 - `presentation/pages/MediaStudioPage.vue`: 按已登录用户 ID 挂载独立工作区，切换账号或登出时卸载旧工作区并中止进行中的流式对话与视频生成请求。
 - `presentation/widgets/`: `MediaStudioWorkspace` 组合创作面板、会话与作品库；`MediaStudioCanvas` 拆分为 `MediaStudioMessageList`、`MediaStudioComposer`、`MediaStudioModelMenu`、`MediaStudioAdvancedParamsPopover`、`MediaStudioLightbox`；`MediaStudioGallery` 每页最多 12 个作品，仅加载当前页的素材，仅归档图片/视频结果。
 - `presentation/utils/`: `mediaStudioFormatters.ts` 复用费用/耗时/错误分类格式化（与 `MediaStudioJobBar` 共享）；`mediaStudioMarkdown.ts` 基于 `marked` + `DOMPurify` 安全渲染对话 Markdown。
@@ -16,6 +18,10 @@
 App 流恢复由后端负责，没有新增客户端异步任务入口；版本选择与限制见 [App 生图](../../../../docs/CHATGPT_APP_IMAGES.md)。
 视频继续提交上游任务、轮询及认证读取内容，完成后将 Blob 写入浏览器缓存。参考素材在浏览器编码，随生成请求提交；
 单个参考素材上限 20 MiB，合计 32 MiB，同时遵循模型配置的更低限额。
+
+后端为已识别的原生 Seedance 型号返回 `video_resolutions` 和 `max_video_seconds`，控制可选的 4K 与 30 秒规格。预估金额和币种来自服务器。浏览器可上传图片、WAV 或 MP3，参考视频需通过[视频 API](../../../../docs/MEDIA_API.md) 提供 HTTPS 地址。
+
+方舟任务成功后先展示实际结算金额。浏览器向网关请求已结算任务的签名地址，再以不带凭据的请求下载视频。跨域预览受限或视频过大时，可以打开供应商原片。签名地址不写入本地历史。轮询或取片中断时沿用原分组和任务号，避免重新下单。
 
 GPT Image 2.6 的原生通道提供 SVG/GIF 格式、GIF 帧数和帧时长、可选 SVG 作者与推理强度；参数随生成、编辑、预估、历史和重试保留。SVG 仅支持无参考图的单文件生成，ChatGPT App 分组隐藏原生格式控件。开启实际张数计费时 GIF 按帧计费，Token 计费保留上游实际用量。
 

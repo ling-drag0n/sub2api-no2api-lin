@@ -42,6 +42,9 @@ type VideoBalanceHoldRequest struct {
 	Model           string
 	Resolution      string
 	DurationSeconds int
+	SeedanceModel   string
+	VideoHasInput   bool
+	ThirdPartyVideo bool
 	// TierBilling is the handler's resolved per-request pricing decision.
 	// Passing it through avoids another pricing lookup during reservation.
 	TierBilling bool
@@ -80,24 +83,20 @@ func (s *OpenAIGatewayService) ReserveMultimodalVideoBalance(ctx context.Context
 	if repo == nil || req.APIKey == nil || req.APIKey.ID <= 0 || req.UserID <= 0 || strings.TrimSpace(req.Model) == "" {
 		return nil, appbilling.ErrBalanceHoldFailed
 	}
-	resolution := multimodalVideoHoldResolution(s, ctx, req)
-	durationSeconds := domain.NormalizeVideoBillingDurationSecondsOrDefault(req.DurationSeconds)
-	multiplier := s.MultimodalVideoRateMultiplier(ctx, req.APIKey, req.UserID, req.GroupID)
-	cost, err := s.CalculateOpenAIVideoCost(ctx, strings.TrimSpace(req.Model), req.APIKey, &domain.OpenAIForwardResult{
-		VideoCount: 1, VideoResolution: resolution, VideoDurationSeconds: durationSeconds,
-	}, multiplier)
-	if err != nil || cost == nil {
-		return nil, s.VideoPriceNotConfiguredError(ctx, req.APIKey, strings.TrimSpace(req.Model), req.Resolution, err)
+	cost, multiplier, err := s.quoteMultimodalVideo(ctx, &req)
+	if err != nil {
+		return nil, err
 	}
 	now := time.Now()
 	record := &domain.BalanceHoldRecord{
 		HoldKey: uuid.NewString(), UserID: req.UserID, APIKeyID: req.APIKey.ID,
 		GroupID: req.GroupID, AccountID: req.AccountID, Model: strings.TrimSpace(req.Model),
-		Resolution: resolution, DurationSeconds: durationSeconds,
+		Resolution: req.Resolution, DurationSeconds: req.DurationSeconds,
 		BillingMode: string(cost.BillingMode),
 		HoldAmount:  domain.QuantizeUsageBillingAmount(cost.ActualCost),
 		BaseAmount:  domain.QuantizeUsageBillingAmount(cost.TotalCost), RateMultiplier: multiplier,
-		Currency: VideoBalanceHoldCurrency, Status: appbilling.BalanceHoldStatusPending,
+		ReservedOutputTokens: cost.ReservedOutputTokens,
+		Currency:             cost.Currency, Status: appbilling.BalanceHoldStatusPending,
 		ExpiresAt: now.Add(videoBalanceHoldTTL), CreatedAt: now, UpdatedAt: now,
 	}
 	created, err := repo.ReserveVideoBalance(ctx, record)
@@ -262,6 +261,15 @@ func (s *OpenAIGatewayService) applyMultimodalVideoBilling(
 		}
 		if strings.TrimSpace(record.Currency) != "" {
 			currency = record.Currency
+		}
+		if strings.HasPrefix(requestID, "s2m1."+mediaprotocol.ThirdPartyVideo+".") && multimodalVideoResponseSeconds(responseBody) == 0 {
+			seconds := record.DurationSeconds
+			if record.SettledDurationSeconds > 0 {
+				seconds = record.SettledDurationSeconds
+			}
+			if updated, err := sjson.SetBytes(responseBody, "seconds", seconds); err == nil {
+				responseBody = updated
+			}
 		}
 		found = true
 		switch record.Status {
@@ -490,62 +498,42 @@ func (s *OpenAIGatewayService) lookupMultimodalVideoBalance(ctx context.Context,
 	return record, nil
 }
 
-// ValidateMultimodalVideoPricing 在提交上游前校验视频单价可解析。
-// 订阅制分组和简单模式不冻结余额、也不在创建期直扣，必须在这里拦截无价请求，
-// 否则要等视频生成完成后才会发现无法计费。
+// QuoteMultimodalVideoPricing snapshots the amount for accounts that bill
+// at submission (subscription and simple modes). Simple mode never debits.
+func (s *OpenAIGatewayService) QuoteMultimodalVideoPricing(ctx context.Context, req VideoBalanceHoldRequest) (*appbilling.CostBreakdown, error) {
+	if s == nil || s.billingService == nil || req.APIKey == nil {
+		return nil, nil
+	}
+	cost, _, err := s.quoteMultimodalVideo(ctx, &req)
+	if err != nil && s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+		return nil, nil
+	}
+	return cost, err
+}
+
 func (s *OpenAIGatewayService) ValidateMultimodalVideoPricing(ctx context.Context, req VideoBalanceHoldRequest) error {
-	if s == nil || s.billingService == nil || req.APIKey == nil {
-		return nil
-	}
-	// 简单模式只记录用量、不扣费，不因缺少价格拒绝生成。
-	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
-		return nil
-	}
-	_, err := s.multimodalVideoHoldAmount(
-		ctx,
-		req,
-		// Per-request video pricing must retain the raw tier decision; per-second
-		// pricing keeps the legacy normalized resolution behavior.
-		multimodalVideoHoldResolution(s, ctx, req),
-		domain.NormalizeVideoBillingDurationSecondsOrDefault(req.DurationSeconds),
-	)
-	if err != nil {
-		return s.VideoPriceNotConfiguredError(ctx, req.APIKey, strings.TrimSpace(req.Model), req.Resolution, err)
-	}
-	return nil
+	_, err := s.QuoteMultimodalVideoPricing(ctx, req)
+	return err
 }
 
-func multimodalVideoHoldResolution(s *OpenAIGatewayService, ctx context.Context, req VideoBalanceHoldRequest) string {
-	if s != nil && s.videoHoldTierBilling(ctx, req) {
-		return VideoBillingResolutionTier(req.Resolution)
-	}
-	return domain.NormalizeVideoBillingResolutionOrDefault(req.Resolution)
-}
-
-// multimodalVideoHoldAmount 复用与 RecordUsage 完全一致的视频定价链路计算冻结金额。
-// 定价缺失时返回错误，由调用方拒绝本次生成。
-func (s *OpenAIGatewayService) multimodalVideoHoldAmount(
-	ctx context.Context,
-	req VideoBalanceHoldRequest,
-	resolution string,
-	durationSeconds int,
-) (float64, error) {
-	if s == nil || s.billingService == nil || req.APIKey == nil {
-		return 0, nil
+func (s *OpenAIGatewayService) quoteMultimodalVideo(ctx context.Context, req *VideoBalanceHoldRequest) (*appbilling.CostBreakdown, float64, error) {
+	if req.SeedanceModel == "" || req.ThirdPartyVideo {
+		if s.videoHoldTierBilling(ctx, *req) {
+			req.Resolution = VideoBillingResolutionTier(req.Resolution)
+		} else {
+			req.Resolution = domain.NormalizeVideoBillingResolutionOrDefault(req.Resolution)
+		}
+		req.DurationSeconds = domain.NormalizeMultimodalVideoDuration(req.DurationSeconds)
 	}
 	multiplier := s.MultimodalVideoRateMultiplier(ctx, req.APIKey, req.UserID, req.GroupID)
-	cost, err := s.CalculateOpenAIVideoCost(ctx, strings.TrimSpace(req.Model), req.APIKey, &domain.OpenAIForwardResult{
-		VideoCount:           1,
-		VideoResolution:      resolution,
-		VideoDurationSeconds: durationSeconds,
-	}, multiplier)
-	if err != nil {
-		return 0, err
+	cost, err := s.CalculateOpenAIVideoCost(ctx, strings.TrimSpace(req.Model), req.APIKey, req.billingResult(), multiplier)
+	if err != nil || cost == nil {
+		return nil, 0, s.VideoPriceNotConfiguredError(ctx, req.APIKey, req.Model, req.Resolution, err)
 	}
-	if cost == nil {
-		return 0, nil
+	if cost.Currency == "" {
+		cost.Currency = VideoBalanceHoldCurrency
 	}
-	return cost.ActualCost, nil
+	return cost, multiplier, nil
 }
 
 func (s *OpenAIGatewayService) MultimodalVideoRateMultiplier(
@@ -671,7 +659,7 @@ func multimodalVideoStatusFailed(status string) bool {
 	}
 }
 
-// multimodalVideoResponseCompletionTokens reads Ark-reported output usage.
+// multimodalVideoResponseCompletionTokens reads provider-reported output usage.
 func multimodalVideoResponseCompletionTokens(responseBody []byte) int {
 	if !gjson.ValidBytes(responseBody) {
 		return 0

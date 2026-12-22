@@ -87,6 +87,16 @@ describe('ModelWhitelistSelector', () => {
     expect(copyToClipboard).not.toHaveBeenCalled()
   })
 
+  it('uses only the supplied region catalog for Seedance suggestions and fill', async () => {
+    const suggestedModels = ['dreamina-seedance-2-6-261215', 'dreamina-seedance-2-0-260128']
+    const wrapper = mountSelector({ platform: 'multimodal', suggestedModels, modelValue: ['custom'] })
+    await wrapper.get('div.cursor-pointer').trigger('click')
+    expect(wrapper.findAll('[data-testid="model-option"]').map(row => row.text())).toEqual(suggestedModels)
+    await wrapper.findAll('button').find(button => button.text().includes('fillRelatedModels'))!.trigger('click')
+    expect(wrapper.emitted('update:modelValue')).toEqual([[['custom', ...suggestedModels]]])
+    expect(wrapper.text()).not.toContain('syncUpstreamModels')
+  })
+
   it.each(['openai', 'multimodal'])('lists both GPT Image 2.6 models for %s accounts', async (platform) => {
     const wrapper = mountSelector({ platform })
     await wrapper.get('div.cursor-pointer').trigger('click')
@@ -181,6 +191,20 @@ it('ignores an upstream result after the selector unmounts', async () => {
   expect(messages.showInfo).not.toHaveBeenCalled()
   expect(messages.showSuccess).not.toHaveBeenCalled()
   expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+})
+
+it('loads third-party video choices from the configured provider and retains exact IDs', async () => {
+  syncMock.mockResolvedValueOnce({ models: ['channel/clip-15s-gz', 'channel/clip-2img'] })
+  const credentials = { platform: 'multimodal', media_protocol: 'third_party_video', type: 'apikey', base_url: 'https://video.example', api_key: 'test-key' }
+  const wrapper = mountSelector({ platform: 'multimodal', videoProvider: true, syncCredentials: credentials })
+  await wrapper.get('div.cursor-pointer').trigger('click')
+  expect(wrapper.findAll('[data-testid="model-option"]')).toHaveLength(0)
+  await wrapper.findAll('button').find(button => button.text() === 'admin.accounts.syncUpstreamModels')!.trigger('click')
+  await flushPromises()
+  expect(syncMock).toHaveBeenCalledWith(credentials)
+  expect(wrapper.emitted('update:modelValue')).toEqual([[['channel/clip-15s-gz', 'channel/clip-2img']]])
+  expect(wrapper.text()).not.toContain('gpt-image')
+  expect(wrapper.text()).toContain('channel/clip-15s-gz')
 })
 
 it('offers upstream model sync for DeepSeek accounts', () => {

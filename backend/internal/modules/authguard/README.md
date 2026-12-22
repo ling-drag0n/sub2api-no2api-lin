@@ -3,7 +3,7 @@
 `authguard` 负责 OpenAI/Codex OAuth 的外部授权任务，不执行浏览器授权本身。
 
 - 设置存于独立 `external_authorization_guard_v1`；注册与任务使用迁移
-  `392_external_authorization_guard.sql` 的独立表，不扩大账号通用 JSON。
+  `393_external_authorization_guard.sql` 的独立表，不扩大账号通用 JSON。
 - 服务 Key、密码/TOTP 及旧凭据基线使用现有 `SecretEncryptor` 加密，
   要求稳定的 TOTP 加密主密钥；列表、任务、审计不返回这些字段。
 - `service.go` 处理配置、导入、注册和手动操作；`worker.go` 执行持久检查点：

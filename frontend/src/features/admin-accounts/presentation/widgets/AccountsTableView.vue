@@ -253,6 +253,14 @@
                     :privacy-mode="row.extra?.privacy_mode || row.parent_privacy_mode"
                     :subscription-expires-at="row.credentials?.subscription_expires_at || row.parent_subscription_expires_at"
                   />
+                  <span v-if="row.platform === 'multimodal' && mediaProtocolFromCredentials(row.credentials) === 'ark'"
+                    class="rounded bg-fuchsia-50 px-1.5 py-0.5 text-[10px] font-medium text-fuchsia-700 dark:bg-fuchsia-900/30 dark:text-fuchsia-300">
+                    Ark
+                  </span>
+                  <span
+                    v-if="row.platform === 'multimodal' && row.credentials?.media_protocol === 'third_party_video'"
+                    class="text-xs text-gray-500 dark:text-gray-400"
+                  >{{ t('admin.accounts.multimodal.thirdPartyVideo') }}</span>
                   <span
                     v-if="presentation.getAntigravityTierLabel(row)"
                     :class="['inline-block rounded px-1.5 py-0.5 text-[10px] font-medium', presentation.getAntigravityTierClass(row)]"
@@ -552,6 +560,7 @@ import Icon from '@/common/widgets/icons/Icon.vue'
 import { formatDateTime, formatRelativeTime } from '@/core/utils/format'
 import { formatMultiplier } from '@/core/utils/formatters'
 import { useAccountTableViewContext } from '@/features/admin-accounts/presentation/accountTableViewContext'
+import { mediaProtocolFromCredentials } from '../seedance'
 import type { Account } from '@/types'
 import { AuthorizationGuardAccountBadge, isAuthorizationGuardAccount } from '@/features/admin-authorization-guard/authorizationGuardAccounts'
 

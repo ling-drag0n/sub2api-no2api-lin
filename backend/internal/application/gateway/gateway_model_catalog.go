@@ -40,12 +40,28 @@ func (s *GatewayService) ListGroupModelCatalogAccounts(ctx context.Context, grou
 // GetAvailableModels returns the list of models available for a group
 // It aggregates model_mapping keys from all schedulable accounts in the group
 func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64, platform string) []string {
+	ids, _ := s.GetAvailableModelsWithVideoSources(ctx, groupID, platform)
+	return ids
+}
+
+// AvailableMediaModels shares the normal model-list cache and invalidation.
+// Only a model identity is cached, never credentials or private endpoint IDs.
+func (s *GatewayService) AvailableMediaModels(ctx context.Context, groupID int64) ([]string, map[string]string) {
+	ids, native := s.GetAvailableModelsWithVideoSources(ctx, &groupID, domain.PlatformMultimodal)
+	return ids, native.SeedanceModels()
+}
+
+func (s *GatewayService) GetAvailableModelsWithVideoSources(ctx context.Context, groupID *int64, platform string) ([]string, VideoSources) {
 	cacheKey := modelsListCacheKey(groupID, platform)
 	if s.modelsListCache != nil {
 		if cached, found := s.modelsListCache.Get(cacheKey); found {
-			if models, ok := cached.([]string); ok {
+			switch models := cached.(type) {
+			case []string:
 				appbilling.ModelsListCacheHitTotal.Add(1)
-				return cloneStringSlice(models)
+				return cloneStringSlice(models), VideoSources{}
+			case multimodalCatalog:
+				appbilling.ModelsListCacheHitTotal.Add(1)
+				return cloneStringSlice(models.ids), models.sources
 			}
 		}
 	}
@@ -54,7 +70,7 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	accounts, err := s.listModelCatalogAccounts(ctx, groupID)
 
 	if err != nil || len(accounts) == 0 {
-		return nil
+		return nil, VideoSources{}
 	}
 
 	// Filter by platform if specified
@@ -69,16 +85,25 @@ func (s *GatewayService) GetAvailableModels(ctx context.Context, groupID *int64,
 	}
 
 	models := s.deriveAvailableModels(accounts, platform)
+	var sources VideoSources
+	if platform == domain.PlatformMultimodal {
+		sources = multimodalVideoSources(accounts)
+		sources.seedance = seedanceCatalog(accounts, models)
+	}
 	if s.modelsListCache != nil {
-		s.storeModelsListCache(cacheKey, cloneStringSlice(models))
+		if platform == domain.PlatformMultimodal {
+			s.storeModelsListCache(cacheKey, multimodalCatalog{ids: cloneStringSlice(models), sources: sources})
+		} else {
+			s.storeModelsListCache(cacheKey, cloneStringSlice(models))
+		}
 		appbilling.ModelsListCacheStoreTotal.Add(1)
 	}
-	return models
+	return models, sources
 }
 
 // GroupModelCatalog loads one request-local snapshot. An absent key means no
 // schedulable account. A present nil value means use that platform's defaults,
-// and a non-nil empty OpenAI list suppresses the default catalog.
+// and a non-nil empty list suppresses the default catalog.
 func (s *GatewayService) GroupModelCatalog(ctx context.Context, groupID *int64) (map[string][]string, error) {
 	if s == nil || s.accountRepo == nil {
 		return nil, nil
@@ -108,7 +133,9 @@ func (s *GatewayService) deriveAvailableModels(accounts []domain.Account, platfo
 	hasSnapshot := false
 	hasUnobservedOAuth := false
 
+	onlyVideoProviders := platform == domain.PlatformMultimodal && len(accounts) > 0
 	for _, acc := range accounts {
+		onlyVideoProviders = onlyVideoProviders && acc.IsThirdPartyVideoProvider()
 		if acc.IsOpenAIPassthroughEnabled() && !acc.IsOpenAIPassthroughModelFilterEnabled() {
 			for _, model := range openai.DefaultModelIDs() {
 				modelSet[model] = struct{}{}
@@ -157,6 +184,24 @@ func (s *GatewayService) deriveAvailableModels(accounts []domain.Account, platfo
 	// expose even while another unrestricted account is waiting for its first
 	// probe.
 	if !hasExplicitMapping && (!hasSnapshot || hasUnobservedOAuth) {
+		if onlyVideoProviders {
+			// The relay's built-in images and videos are not a provider catalog.
+			return []string{}
+		}
+		// Prefer regional Seedance IDs only when the entire group uses
+		// official Ark endpoints. Keep mixed and relay catalogs unchanged.
+		if platform == domain.PlatformMultimodal && len(accounts) > 0 {
+			for i := range accounts {
+				models := accounts[i].SeedanceModelDefaults()
+				if len(models) == 0 {
+					return nil
+				}
+				for _, model := range models {
+					modelSet[model] = struct{}{}
+				}
+			}
+			return sortedModelIDs(modelSet)
+		}
 		if platform == domain.PlatformOpenAI {
 			defaults := openai.DefaultModelIDs()
 			filtered := filterRetiredOpenAIModelIDs(accounts, defaults)
@@ -167,16 +212,19 @@ func (s *GatewayService) deriveAvailableModels(accounts []domain.Account, platfo
 		return nil
 	}
 
-	// Convert to slice
+	models := sortedModelIDs(modelSet)
+	if platform == domain.PlatformOpenAI {
+		models = filterRetiredOpenAIModelIDs(accounts, models)
+	}
+	return models
+}
+
+func sortedModelIDs(modelSet map[string]struct{}) []string {
 	models := make([]string, 0, len(modelSet))
 	for model := range modelSet {
 		models = append(models, model)
 	}
 	sort.Strings(models)
-	if platform == domain.PlatformOpenAI {
-		models = filterRetiredOpenAIModelIDs(accounts, models)
-	}
-
 	return models
 }
 

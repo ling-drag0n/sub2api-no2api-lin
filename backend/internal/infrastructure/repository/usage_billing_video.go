@@ -8,6 +8,7 @@ import (
 	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	appbilling "github.com/DR-lin-eng/sub2api-no2api/internal/application/billing"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
@@ -20,7 +21,7 @@ var _ ports.VideoBalanceHoldRepository = (*queuedUsageBillingRepository)(nil)
 const videoBalanceHoldColumns = `hold_key, request_id, upstream_request_id, user_id, api_key_id,
  COALESCE(group_id, 0), COALESCE(account_id, 0), model, resolution, duration_seconds,
  hold_amount, actual_amount, currency, status, expires_at, created_at, updated_at,
- base_amount, rate_multiplier, settled_duration_seconds, billing_mode`
+ base_amount, rate_multiplier, settled_duration_seconds, billing_mode, reserved_output_tokens`
 
 func validVideoMoney(amount float64) bool {
 	return amount >= 0 && !math.IsNaN(amount) && !math.IsInf(amount, 0)
@@ -46,13 +47,13 @@ func (r *usageBillingRepository) ReserveVideoBalance(ctx context.Context, record
 		INSERT INTO video_balance_holds (
 		 hold_key, request_id, user_id, api_key_id, group_id, account_id,
 		 model, resolution, duration_seconds, hold_amount, currency, status, expires_at,
-		 base_amount, rate_multiplier, billing_mode)
+		 base_amount, rate_multiplier, billing_mode, reserved_output_tokens)
 		VALUES ($1, $2, $3, $4, NULLIF($5, 0), NULLIF($6, 0), $7, $8, $9, $10,
-		        $11, 'pending', $12, $13, $14, $15)
+		        $11, 'pending', $12, $13, $14, $15, $16)
 		RETURNING `+videoBalanceHoldColumns,
 		record.HoldKey, record.RequestID, record.UserID, record.APIKeyID, record.GroupID, record.AccountID,
 		record.Model, record.Resolution, record.DurationSeconds, record.HoldAmount, record.Currency,
-		expiresAt, record.BaseAmount, record.RateMultiplier, record.BillingMode))
+		expiresAt, record.BaseAmount, record.RateMultiplier, record.BillingMode, record.ReservedOutputTokens))
 	if err != nil {
 		return nil, err
 	}
@@ -155,6 +156,7 @@ func (r *usageBillingRepository) CaptureVideoBalance(ctx context.Context, input 
 			return nil, err
 		}
 	}
+	fitVideoUsageLog(&log)
 	if err := execUsageLogInsertNoResult(ctx, tx, prepareUsageLogInsert(&log)); err != nil {
 		return nil, err
 	}
@@ -172,6 +174,20 @@ func (r *usageBillingRepository) CaptureVideoBalance(ctx context.Context, input 
 	}
 	record.Status, record.ActualAmount, record.SettledDurationSeconds = appbilling.BalanceHoldStatusSettled, &amount, seconds
 	return result, nil
+}
+
+// The hold keeps the full public task ID (up to 255 characters). The usage
+// table predates provider-scoped IDs and has a 64-character idempotency key.
+// Hash the entire ID when necessary, never a shared prefix. Only the local
+// log copy changes, so ownership lookups and capture retries keep the same ID.
+func fitVideoUsageLog(log *domain.UsageLog) {
+	if log.InboundEndpoint != nil && utf8.RuneCountInString(*log.InboundEndpoint) > 128 && log.RequestID != "" {
+		path := strings.Replace(*log.InboundEndpoint, log.RequestID, "{task_id}", 1)
+		log.InboundEndpoint = &path
+	}
+	if utf8.RuneCountInString(log.RequestID) > 64 {
+		log.RequestID = appbilling.HashUsageRequestPayload([]byte(log.RequestID))
+	}
 }
 
 func (r *usageBillingRepository) ReleaseVideoBalance(ctx context.Context, snapshot *domain.BalanceHoldRecord) (*domain.BalanceHoldRecord, error) {

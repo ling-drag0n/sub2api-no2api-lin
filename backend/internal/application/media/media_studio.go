@@ -3,6 +3,7 @@ package media
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 
@@ -13,6 +14,7 @@ import (
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	approuting "github.com/DR-lin-eng/sub2api-no2api/internal/application/routing"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/mediaprotocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	infraerrors "github.com/DR-lin-eng/sub2api-no2api/internal/shared/errors"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/nilcontract"
@@ -50,6 +52,8 @@ type MediaStudioImagePricing struct {
 }
 
 type MediaStudioGroupOption struct {
+	seedanceModels       map[string]string // internal only, never expose the upstream mapping
+	videoSources         gatewaycore.VideoSources
 	OpenAIImagesProtocol string                             `json:"openai_images_protocol,omitempty"`
 	GroupID              int64                              `json:"group_id"`
 	GroupName            string                             `json:"group_name"`
@@ -69,15 +73,16 @@ type MediaStudioConfig struct {
 
 // MediaStudioCostEstimateRequest 描述媒体工坊提交前的计价输入。
 type MediaStudioCostEstimateRequest struct {
-	OutputFormat string `json:"output_format"`
-	FrameCount   *int   `json:"frame_count"`
-	MediaType    string `json:"media_type"`
-	GroupID      int64  `json:"group_id"`
-	Model        string `json:"model"`
-	Resolution   string `json:"resolution"`
-	Duration     int    `json:"duration"`
-	Size         string `json:"size"`
-	Count        int    `json:"count"`
+	HasVideoInput bool   `json:"has_video_input"` // preview only; admission reads actual media
+	OutputFormat  string `json:"output_format"`
+	FrameCount    *int   `json:"frame_count"`
+	MediaType     string `json:"media_type"`
+	GroupID       int64  `json:"group_id"`
+	Model         string `json:"model"`
+	Resolution    string `json:"resolution"`
+	Duration      int    `json:"duration"`
+	Size          string `json:"size"`
+	Count         int    `json:"count"`
 }
 
 // MediaStudioCostEstimate 是 sub2api 本地计价链路算出的预估消耗。
@@ -164,8 +169,21 @@ func (s *MediaStudioService) GetAvailableGroups(ctx context.Context, userID int6
 		if !group.IsActive() {
 			continue
 		}
-		models := s.resolveGroupModels(ctx, group)
-		byModality, err := s.classifyGroupModels(ctx, group, models)
+		var native map[string]string
+		var sources gatewaycore.VideoSources
+		var discovered []string
+		if catalog, ok := s.modelCatalog.(mediaVideoCatalog); ok && group.Platform == domain.PlatformMultimodal {
+			discovered, sources = catalog.GetAvailableModelsWithVideoSources(ctx, &group.ID, group.Platform)
+			native = sources.SeedanceModels()
+		} else if catalog, ok := s.modelCatalog.(interface {
+			AvailableMediaModels(context.Context, int64) ([]string, map[string]string)
+		}); ok && group.Platform == domain.PlatformMultimodal {
+			discovered, native = catalog.AvailableMediaModels(ctx, group.ID)
+		} else {
+			discovered, sources = s.discoverGroupModels(ctx, group)
+		}
+		models := resolveGroupModels(group, discovered)
+		byModality, err := s.classifyGroupModels(ctx, group, models, native, sources)
 		if err != nil {
 			return nil, err
 		}
@@ -179,6 +197,7 @@ func (s *MediaStudioService) GetAvailableGroups(ctx context.Context, userID int6
 				continue
 			}
 			option := MediaStudioGroupOption{
+				videoSources:   sources,
 				GroupID:        group.ID,
 				GroupName:      group.Name,
 				Platform:       group.Platform,
@@ -187,8 +206,11 @@ func (s *MediaStudioService) GetAvailableGroups(ctx context.Context, userID int6
 				Models:         modalityModels,
 			}
 			s.enrichGroupOptionPricing(ctx, userID, &option, group)
-			if mediaType == "image" {
+			switch mediaType {
+			case "image":
 				option.OpenAIImagesProtocol = s.imageProtocolForGroup(ctx, option, protocol)
+			case "video":
+				option.seedanceModels = native
 			}
 			groups = append(groups, option)
 		}
@@ -310,9 +332,12 @@ func (s *MediaStudioService) resolveImageModelUnitPricing(
 }
 
 type MediaStudioModel struct {
-	ID         string         `json:"id"`
-	Attributes map[string]any `json:"attributes,omitempty"`
-	Limits     map[string]any `json:"limits,omitempty"`
+	ID               string         `json:"id"`
+	VideoResolutions []string       `json:"video_resolutions,omitempty"`
+	MaxVideoSeconds  int            `json:"max_video_seconds,omitempty"`
+	Attributes       map[string]any `json:"attributes,omitempty"`
+	Limits           map[string]any `json:"limits,omitempty"`
+	OwnedBy          string         `json:"owned_by,omitempty"`
 }
 
 func (s *MediaStudioService) ListModels(
@@ -344,6 +369,11 @@ func (s *MediaStudioService) ListModels(
 	models := make([]MediaStudioModel, 0, len(selected.Models))
 	for _, model := range selected.Models {
 		item := MediaStudioModel{ID: model}
+		videoRules, thirdParty := selected.videoSources.StudioRules(model)
+		if target := selected.seedanceModels[model]; target != "" && !thirdParty {
+			item.VideoResolutions = mediaprotocol.SeedanceResolutions(target)
+			item.MaxVideoSeconds = mediaprotocol.SeedanceMaxSeconds(target)
+		}
 		if s.customModelCapabilities != nil {
 			raw, configured, err := s.customModelCapabilities.ResolveModelAttributes(ctx, model)
 			if err != nil {
@@ -361,6 +391,12 @@ func (s *MediaStudioService) ListModels(
 			if limitsConfigured {
 				item.Limits = limits
 			}
+		}
+		if thirdParty && mediaType == "video" {
+			if _, exclusive := selected.videoSources.Rules(model); exclusive {
+				item.OwnedBy = gatewaycore.ThirdPartyVideoSource
+			}
+			item.Limits = thirdPartyVideoLimits(item.Limits, videoRules)
 		}
 		models = append(models, item)
 	}
@@ -411,10 +447,19 @@ func (s *MediaStudioService) EstimateCost(
 
 	groupIDValue := group.ID
 	apiKey := &domain.APIKey{UserID: userID, GroupID: &groupIDValue, Group: group}
-	// token 计费必须等上游返回用量才能计价，提交前不做金额臆测。
+	// Seedance has a deterministic reservation estimate. Other token prices
+	// still require a completed response.
+	seedance := selected.seedanceModels[model]
+	videoRules, thirdPartyVideo := selected.videoSources.StudioRules(model)
+	if thirdPartyVideo && seedance == "" {
+		seedance = videoRules.SeedanceModel
+	}
+	if (seedance != "" || thirdPartyVideo) && !slices.Contains(selected.Models, model) {
+		return nil, ErrMediaStudioGroupUnavailable
+	}
 	// multimodal 是逐模型定价分组，没有条目时会退化成 LiteLLM/兜底 token 价，
 	// 这种情况交给图片/视频计价链路报“未配置价格”，不能误报为预估不可用。
-	if resolved := s.gatewayService.ResolveOpenAIChannelPricing(ctx, model, apiKey); resolved != nil &&
+	if resolved := s.gatewayService.ResolveOpenAIChannelPricing(ctx, model, apiKey); seedance == "" && resolved != nil &&
 		resolved.Mode == domain.BillingModeToken && (mediaType != "image" || !group.ImageCountBilling) &&
 		(!domain.IsMultimodal(group.Platform) ||
 			resolved.Source == appbilling.PricingSourceGroup ||
@@ -426,13 +471,33 @@ func (s *MediaStudioService) EstimateCost(
 	switch mediaType {
 	case "video":
 		resolution := domain.NormalizeVideoBillingResolutionOrDefault(req.Resolution)
-		if s.gatewayService.MultimodalVideoRequestTierBilling(ctx, apiKey, model) {
+		tierBilling := s.gatewayService.MultimodalVideoRequestTierBilling(ctx, apiKey, model)
+		if tierBilling {
 			// 按次计费的视频按请求分辨率档位取价；无法解析时保留空档位，
 			// 让统一计价链路返回缺价，而不是静默折成 480p。
 			resolution = gatewaycore.VideoBillingResolutionTier(req.Resolution)
 		}
 		durationSeconds := domain.NormalizeVideoBillingDurationSecondsOrDefault(req.Duration)
+		if seedance != "" && !thirdPartyVideo {
+			seconds := req.Duration
+			if seconds == 0 {
+				seconds = domain.VideoBillingDefaultDurationSeconds
+			}
+			resolution, durationSeconds, err = gatewaycore.SeedanceVideoDimensions(seedance, req.Resolution, seconds, tierBilling)
+			if err != nil {
+				return nil, ErrMediaStudioGroupRouteInvalid.WithCause(err)
+			}
+		} else if thirdPartyVideo {
+			if tierBilling && videoRules.Resolution == "" && strings.TrimSpace(req.Resolution) == "" {
+				return nil, ErrMediaStudioGroupRouteInvalid
+			}
+			durationSeconds, resolution, err = videoRules.Settings(req.Duration, req.Resolution)
+			if err != nil {
+				return nil, ErrMediaStudioGroupRouteInvalid.WithCause(err)
+			}
+		}
 		cost, err := s.gatewayService.CalculateOpenAIVideoCost(ctx, model, apiKey, &domain.OpenAIForwardResult{
+			SeedanceModel: seedance, VideoHasInput: req.HasVideoInput, ThirdPartyVideo: thirdPartyVideo,
 			VideoCount:           1,
 			VideoResolution:      resolution,
 			VideoDurationSeconds: durationSeconds,
@@ -443,9 +508,13 @@ func (s *MediaStudioService) EstimateCost(
 		if cost == nil {
 			return nil, s.videoPriceNotConfiguredError(ctx, model, req.Resolution, apiKey, nil)
 		}
+		currency := cost.Currency
+		if currency == "" {
+			currency = "USD"
+		}
 		return &MediaStudioCostEstimate{
 			Amount:          domain.QuantizeUsageBillingAmount(cost.ActualCost),
-			Currency:        "USD",
+			Currency:        currency,
 			BillingMode:     cost.BillingMode,
 			Model:           model,
 			Resolution:      resolution,
@@ -606,9 +675,11 @@ func (s *MediaStudioService) EnsureAPIKey(
 	return created, nil
 }
 
-func (s *MediaStudioService) resolveGroupModels(ctx context.Context, group domain.Group) []string {
-	discovered := s.discoverGroupModels(ctx, group)
+func resolveGroupModels(group domain.Group, discovered []string) []string {
 	defaults := approuting.DefaultModelsListCandidateIDs(group.Platform)
+	if group.Platform == domain.PlatformMultimodal && discovered != nil && len(discovered) == 0 {
+		defaults = nil
+	}
 
 	if group.ModelAllowlistEnabled() {
 		source := discovered
@@ -649,11 +720,20 @@ func (s *MediaStudioService) resolveGroupModels(ctx context.Context, group domai
 	return filterConcreteMediaStudioModels(defaults)
 }
 
-func (s *MediaStudioService) discoverGroupModels(ctx context.Context, group domain.Group) []string {
+func (s *MediaStudioService) discoverGroupModels(ctx context.Context, group domain.Group) ([]string, gatewaycore.VideoSources) {
+	var sources gatewaycore.VideoSources
 	if s.modelCatalog == nil {
-		return nil
+		return nil, sources
 	}
 	gid := group.ID
+	discover := func(platform string) []string {
+		if catalog, ok := s.modelCatalog.(mediaVideoCatalog); ok && platform == domain.PlatformMultimodal {
+			var ids []string
+			ids, sources = catalog.GetAvailableModelsWithVideoSources(ctx, &gid, platform)
+			return ids
+		}
+		return s.modelCatalog.GetAvailableModels(ctx, &gid, platform)
+	}
 	if group.Platform == domain.PlatformComposite {
 		schedulable := s.modelCatalog.GetSchedulablePlatforms(ctx, &gid)
 		var models []string
@@ -662,8 +742,8 @@ func (s *MediaStudioService) discoverGroupModels(ctx context.Context, group doma
 			domain.PlatformKimi, domain.PlatformZhipu, domain.PlatformDeepseek, domain.PlatformMiniMax,
 			domain.PlatformOpenCodeGo, domain.PlatformCommandCode, domain.PlatformCline, domain.PlatformTypeSafe, domain.PlatformMultimodal,
 		} {
-			pModels := s.modelCatalog.GetAvailableModels(ctx, &gid, platform)
-			if len(pModels) == 0 && (platform != domain.PlatformOpenAI || pModels == nil) {
+			pModels := discover(platform)
+			if pModels == nil {
 				if _, ok := schedulable[platform]; ok {
 					pModels = approuting.DefaultModelsListCandidateIDs(platform)
 				}
@@ -673,15 +753,18 @@ func (s *MediaStudioService) discoverGroupModels(ctx context.Context, group doma
 		if routeModels, err := s.modelCatalog.GetCompositeRouteModels(ctx, &gid, "", true); err == nil {
 			models = append(models, routeModels...)
 		}
-		return normalizeMediaStudioModels(models)
+		return normalizeMediaStudioModels(models), sources.ExplicitOnly()
 	}
-	return s.modelCatalog.GetAvailableModels(ctx, &gid, group.Platform)
+	models := discover(group.Platform)
+	return models, sources
 }
 
 func (s *MediaStudioService) classifyGroupModels(
 	ctx context.Context,
 	group domain.Group,
 	models []string,
+	native map[string]string,
+	sources gatewaycore.VideoSources,
 ) (map[string][]string, error) {
 	byModality := map[string][]string{
 		"image": nil,
@@ -725,7 +808,7 @@ func (s *MediaStudioService) classifyGroupModels(
 			continue
 		}
 
-		if isBuiltInMediaStudioVideoModel(model) {
+		if _, thirdParty := sources.Rules(model); thirdParty || native[model] != "" || isBuiltInMediaStudioVideoModel(model) {
 			if mediaStudioPlatformSupportsVideo(group.Platform) {
 				byModality["video"] = append(byModality["video"], model)
 			}

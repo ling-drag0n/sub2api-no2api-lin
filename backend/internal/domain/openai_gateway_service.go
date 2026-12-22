@@ -47,8 +47,10 @@ type OpenAIForwardResult struct {
 	// This is set by the Anthropic Messages conversion path where
 	// the mapped upstream model differs from the client-facing model.
 	BillingModel string
+	// HTTP passthrough records the actual outgoing ID even on identity mappings.
+	HTTPPassthrough bool `json:"-"`
 	// UpstreamModel is the actual model sent to the upstream provider after mapping.
-	// Empty when no mapping was applied (requested model was used as-is).
+	// Ordinary unmapped paths may leave this empty.
 	UpstreamModel string
 	// UpstreamResponseModel is the raw model declared by the upstream response.
 	UpstreamResponseModel string
@@ -93,10 +95,15 @@ type OpenAIForwardResult struct {
 	ResponsesImageUsage    json.RawMessage
 	VideoCount             int
 	VideoResolution        string
-	// VideoDurationSeconds 是提交时请求的生成时长（xAI 按输出秒数计费），已归一化到 1-15 秒。
+	// VideoDurationSeconds is the priced output duration or the upper bound for automatic duration.
 	VideoDurationSeconds int
-	// VideoCompletionTokens is Ark-reported output usage for token-priced video.
+	// VideoCompletionTokens is provider-reported output usage for token-priced video.
 	VideoCompletionTokens int
+	// SeedanceModel identifies a recognized price table shared by native Ark
+	// and same-named third-party video models. It does not imply Ark transport.
+	SeedanceModel   string
+	VideoHasInput   bool
+	ThirdPartyVideo bool
 	// WebSearchCalls 是 Codex alpha/search 网页搜索调用次数（每次成功请求为 1）。
 	// 上游不返回 usage 字段，>0 时走按次计费（分组单价 × 次数 × 倍率）。
 	WebSearchCalls int

@@ -65,11 +65,18 @@ func (h *MediaStudioHandler) ListModels(c *gin.Context) {
 			"object":   "model",
 			"owned_by": "media-studio",
 		}
+		if model.OwnedBy != "" {
+			entry["owned_by"] = model.OwnedBy
+		}
 		if len(model.Attributes) > 0 {
 			entry["attributes"] = model.Attributes
 		}
 		if len(model.Limits) > 0 {
 			entry["limits"] = model.Limits
+		}
+		if len(model.VideoResolutions) > 0 {
+			entry["video_resolutions"] = model.VideoResolutions
+			entry["max_video_seconds"] = model.MaxVideoSeconds
 		}
 		data = append(data, entry)
 	}

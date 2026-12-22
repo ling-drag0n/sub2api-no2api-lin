@@ -437,6 +437,9 @@ func (s *AccountTestService) buildOpenAIUpstreamModelsRequest(ctx context.Contex
 // buildMultimodalUpstreamModelsRequest 复用多模态媒体直通链路的 OpenAI 风格
 // /v1/models 约定：base_url + Bearer api_key。
 func (s *AccountTestService) buildMultimodalUpstreamModelsRequest(ctx context.Context, account *domain.Account) (*http.Request, error) {
+	if account.IsArkMediaAccount() {
+		return nil, newUpstreamModelSyncUnsupportedError("Ark inference keys cannot list the provider catalog. Select Seedance models or configure endpoint mappings.", nil)
+	}
 	if account.Type != domain.AccountTypeAPIKey {
 		return nil, newUpstreamModelSyncUnsupportedError(
 			fmt.Sprintf("Unsupported multimodal account type for upstream model sync: %s", account.Type), nil,
@@ -456,6 +459,9 @@ func (s *AccountTestService) buildMultimodalUpstreamModelsRequest(ctx context.Co
 		return nil, newUpstreamModelSyncConfigError("Invalid multimodal base URL", err)
 	}
 
+	if account.IsThirdPartyVideoProvider() {
+		ctx = accounttransport.WithHTTPUpstreamRedirectsDisabled(ctx)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, gatewayprotocol.BuildOpenAIModelsURL(normalizedBaseURL), nil)
 	if err != nil {
 		return nil, newUpstreamModelSyncConfigError("Invalid multimodal model list URL", err)

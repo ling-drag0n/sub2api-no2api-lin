@@ -76,6 +76,18 @@ describe('AuthorizationGuardPage', () => {
     wrapper.unmount()
   })
 
+  it('uses fixed locale keys for settings and registration load failures', async () => {
+    getSettings.mockRejectedValueOnce(new Error('private settings error'))
+    getRegistrations.mockRejectedValueOnce(new Error('private list error'))
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.text()).toContain('admin.authorizationGuard.loadSettingsFailed')
+    expect(wrapper.text()).toContain('admin.authorizationGuard.loadRegistrationsFailed')
+    expect(wrapper.text()).not.toContain('private settings error')
+    expect(wrapper.text()).not.toContain('private list error')
+    wrapper.unmount()
+  })
+
   it('submits an external import request and refreshes registrations', async () => {
     const wrapper = mountPage()
     await flushPromises()
@@ -127,6 +139,7 @@ describe('AuthorizationGuardPage', () => {
     await panel.get('button').trigger('click')
     await flushPromises()
     expect(panel.get<HTMLTextAreaElement>('textarea').element.value).not.toBe('')
+    expect(wrapper.text()).toContain('admin.authorizationGuard.importFailed')
     await panel.get('button').trigger('click')
     await flushPromises()
     expect(importBatch.mock.calls[1][0].client_request_id).toBe(importBatch.mock.calls[0][0].client_request_id)

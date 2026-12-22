@@ -15,6 +15,7 @@ OpenAI 普通 OAuth 账号在「重新授权」中复用授权守护的外部授
 `AccountProxyBalanceDialog.vue` 与 `useAccountProxyBalance.ts` 展示服务端筛选的候选代理，负责搜索、选择和确认。默认保留明确出口与回退，重新均衡会提示将覆盖的出口和清除的回退。预览按 ID 核对节点和负载行，分配计算由服务端负责。选择变化作废旧预览，刷新代理只保留原选择与可用池的交集。结果未知、仍在执行或退避时用同一幂等键重试。成功后刷新列表，仅在勾选仍与提交一致时清空，取消时保留。详见[勾选账号批量操作](../../../../docs/REQUEST_LIFECYCLES.md#勾选账号复制邮箱和代理均分)。
 
 编辑弹窗打开后保留账号初始快照，后台刷新不覆盖草稿。`accountEditUpdatePayload.ts` 只在明确改绑时发送 `proxy_id`，清除发送 `0`，影子账号不单独编辑代理。
+多模态账号在创建和编辑时复用 `MultimodalProviderFields.vue`。选择[第三方视频供应商](../../../../docs/CUSTOM_MODELS_AND_MEDIA.md#第三方视频供应商)后，通过 `/v1/models` 获取模型，连接测试只核对目录。切换新建账号的来源时清理未修改的内置中转模型，保留手动映射。
 
 `AccountsPage.vue` 通过 `useAccountUsageCache.ts` 为列表和检查面板共享用量数据。同一版本和来源复用查询，手动刷新令牌变化时重新获取。缓存和进行中的请求索引各最多 512 项，数据有效期 5 分钟，管理员切换或页面销毁时清理。
 
@@ -92,7 +93,7 @@ pnpm run typecheck
 
 临时不可调度规则的 scope 归一化、旧值解析和可选字段序列化由 `presentation/accountFormPolicy.ts` 维护，创建/编辑 advanced widget 共用该协议；自动范围省略 scope。显式范围须在所有节点升级后启用，详见 [同步与回退边界](../../../../docs/UPSTREAM_SYNC_20261013.md)。
 
-Claude 5.5 的原生白名单、Antigravity 分档模型和映射预设由 `presentation/composables/useModelWhitelist.ts` 维护。同步结果在原 `models` 列表之外可附带 `metadata`；已有列表调用保持兼容。
+Claude 5.5 和 5.6 的原生白名单、Bedrock 映射预设以及 Antigravity 自有分档模型由 `presentation/composables/useModelWhitelist.ts` 维护。同步结果在原 `models` 列表之外可附带 `metadata`；已有列表调用保持兼容。
 
 OpenAI 渠道的默认模型选项由同文件的 `openaiChannelModels` 独立维护，供创建表单、模型下拉和“填充相关模型”共用。平台下拉直接按平台清单生成选项及顺序；未指定平台时继续使用完整的 `allModels` 总目录。调整渠道清单不裁剪总目录，也不自动清理已保存或手动添加的模型。
 
@@ -123,3 +124,7 @@ OpenAI OAuth 的 `OpenAIQuotaResetCell.vue` 按采样时间合并推送、列表
 `presentation/accountAutoResetCredit.ts` 还原和校验自动重置草稿，`OpenAIAutoResetCreditFields.vue` 提供独立 5h/7d 条件和阈值，`OpenAIAutoResetCreditStatus.vue` 展示账号列表状态。缺省关闭；开启至少选一窗；不把服务运行态随编辑写回。`useAutoResetCreditSwitch.ts` 只在普通 OpenAI OAuth 账号上提供快捷开关，开启前确认当前条件。保存经单账号 `bulkUpdate` 按键合并 `extra.auto_reset_credit_enabled`，不回写阈值、探针历史或调度。已开启时，主动查询额度成功会通知后台按条件检查是否用卡。
 
 `AccountsDialogsHost.vue` 保持行操作菜单同步可用。检查抽屉和低频对话框直接按文件异步导入。风控页通过 `modelWhitelistSelector.ts` 使用模型选择器，模型数据与同步操作仍由账号模块持有。
+
+Seedance 厂商入口使用多模态分组和 `media_protocol=ark`。创建与编辑复用 `MultimodalProviderFields.vue`，区域地址和模型目录由 `seedance.ts` 维护。存量中转保持原协议，密钥只在创建或主动替换时提交。连接测试仅读取任务接口，不生成视频。参见[供应商设置与价格](../../../../docs/CUSTOM_MODELS_AND_MEDIA.md#seedance-价格和币种)。
+`CreateAccountPasswordTotpFields.vue` 只负责账密/TOTP 字段与原生校验，`useCreateAccountPasswordTotp.ts` 负责授权守护导入、幂等请求复用和成功回调；创建弹窗继续拥有表单与关闭编排。
+`CreateOpenAIOAuthExtraFields.vue` 承载普通 OAuth 的订阅档位与 Excel BPS 字段，不持有请求或改变创建 payload。

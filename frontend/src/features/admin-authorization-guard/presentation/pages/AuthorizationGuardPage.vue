@@ -20,7 +20,7 @@
       </header>
 
       <div v-if="settingsError" role="alert" class="rounded-xl bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950/30 dark:text-red-300">
-        {{ t(`admin.authorizationGuard.${settingsError}`) }}
+        {{ settingsErrorLabel(settingsError) }}
       </div>
       <div v-else-if="settings && !settings.encryption_ready" role="status" class="rounded-xl bg-amber-50 p-3 text-sm text-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
         {{ t('admin.authorizationGuard.encryptionNotReady') }}
@@ -44,7 +44,7 @@
           :reset-key="importResetKey"
           :disabled="!importReady"
           :submitting="importBusy"
-          :error="importError ? t(`admin.authorizationGuard.${importError}`) : ''"
+          :error="importError ? t('admin.authorizationGuard.importFailed') : ''"
           @submit="submitImport"
         />
         <ul v-if="importFailures.length" role="alert" class="mt-3 space-y-1 text-sm text-red-700 dark:text-red-300">
@@ -66,10 +66,10 @@
         </div>
 
         <div v-if="operationError && !editItem" role="alert" class="rounded-xl bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950/30 dark:text-red-300">
-          {{ t(`admin.authorizationGuard.${operationError}`) }}
+          {{ t('admin.authorizationGuard.operationFailed') }}
         </div>
         <div v-if="error" role="alert" class="rounded-xl bg-red-50 p-4 text-sm text-red-700 dark:bg-red-950/30 dark:text-red-300">
-          {{ t(`admin.authorizationGuard.${error}`) }}
+          {{ t('admin.authorizationGuard.loadRegistrationsFailed') }}
           <button type="button" class="ml-2 font-medium underline" @click="loadRegistrations()">{{ t('common.retry') }}</button>
         </div>
         <div v-else-if="!registrations.length" role="status" class="rounded-xl border border-dashed border-gray-300 p-10 text-center text-sm text-gray-500 dark:border-dark-600 dark:text-gray-400">
@@ -181,7 +181,7 @@
 
     <BaseDialog v-if="settingsOpen" :show="true" :title="t('admin.authorizationGuard.settings')" width="normal" @close="settingsOpen = false">
       <p v-if="settingsError" role="alert" class="mb-4 text-sm text-red-700 dark:text-red-300">
-        {{ t(`admin.authorizationGuard.${settingsError}`) }}
+        {{ settingsErrorLabel(settingsError) }}
       </p>
       <AuthorizationGuardSettingsPanel
         :settings="settings"
@@ -193,7 +193,7 @@
     <BaseDialog v-if="editItem" :show="true" :title="t('admin.authorizationGuard.editRegistration')" width="normal" @close="editItem = null">
       <div class="space-y-4">
         <p v-if="operationError" role="alert" class="text-sm text-red-700 dark:text-red-300">
-          {{ t(`admin.authorizationGuard.${operationError}`) }}
+          {{ t('admin.authorizationGuard.operationFailed') }}
         </p>
         <label class="flex items-center gap-2 text-sm">
           <input v-model="editDraft.enabled" type="checkbox" class="checkbox" /> {{ t('admin.authorizationGuard.registrationEnabled') }}
@@ -259,6 +259,12 @@ async function openExternalSettings() {
 
 function formatDate(value: string) {
   return formatDateTimeToMinute(value)
+}
+
+function settingsErrorLabel(code: string) {
+  if (code === 'service_key_required') return t('admin.authorizationGuard.service_key_required')
+  if (code === 'save_settings_failed') return t('admin.authorizationGuard.save_settings_failed')
+  return t('admin.authorizationGuard.loadSettingsFailed')
 }
 
 function activeJob(status: string) {

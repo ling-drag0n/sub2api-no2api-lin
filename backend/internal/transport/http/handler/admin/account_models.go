@@ -208,8 +208,25 @@ func (h *AccountHandler) GetAvailableModels(c *gin.Context) {
 	// mappings win; otherwise fall back to the built-in media model list.
 	if account.IsMultimodal() {
 		mapping := account.GetModelMapping()
+		if account.IsThirdPartyVideoProvider() && len(mapping) == 0 {
+			if h.accountTestService == nil {
+				response.InternalError(c, "Account test service is not configured")
+				return
+			}
+			ids, fetchErr := h.accountTestService.FetchUpstreamSupportedModels(c.Request.Context(), account)
+			if fetchErr != nil {
+				response.Error(c, http.StatusBadGateway, "Failed to load video provider models")
+				return
+			}
+			response.Success(c, multimodalAccountTestModels(ids))
+			return
+		}
 		if len(mapping) == 0 {
-			response.Success(c, multimodalAccountTestModels(approuting.DefaultMultimodalModelIDs()))
+			models := account.SeedanceModelDefaults()
+			if len(models) == 0 {
+				models = approuting.DefaultMultimodalModelIDs()
+			}
+			response.Success(c, multimodalAccountTestModels(models))
 			return
 		}
 		requestedModels := make([]string, 0, len(mapping))
@@ -371,10 +388,11 @@ func (h *AccountHandler) SyncUpstreamModels(c *gin.Context) {
 // POST /api/v1/admin/accounts/models/sync-upstream-preview
 func (h *AccountHandler) SyncUpstreamModelsPreview(c *gin.Context) {
 	var req struct {
-		Platform string `json:"platform" binding:"required"`
-		Type     string `json:"type" binding:"required"`
-		BaseURL  string `json:"base_url"`
-		APIKey   string `json:"api_key" binding:"required"`
+		Platform      string `json:"platform" binding:"required"`
+		Type          string `json:"type" binding:"required"`
+		BaseURL       string `json:"base_url"`
+		APIKey        string `json:"api_key" binding:"required"`
+		MediaProtocol string `json:"media_protocol"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil {
 		response.BadRequest(c, "Invalid request: "+err.Error())
@@ -385,8 +403,9 @@ func (h *AccountHandler) SyncUpstreamModelsPreview(c *gin.Context) {
 		Platform: req.Platform,
 		Type:     req.Type,
 		Credentials: map[string]any{
-			"api_key":  req.APIKey,
-			"base_url": req.BaseURL,
+			"api_key":        req.APIKey,
+			"base_url":       req.BaseURL,
+			"media_protocol": req.MediaProtocol,
 		},
 	}
 

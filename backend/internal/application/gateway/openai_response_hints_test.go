@@ -91,7 +91,7 @@ func TestResponseHintEditsPreserveUserData(t *testing.T) {
 		` {"prompt_cache_breakpoint":{}, "input":[{"content":[{"prompt_cache_breakpoint":1}]}],"prompt_cache_breakpoint":null} `,
 	} {
 		original := []byte(input)
-		prepared, _, err := stripResponseHints(original, inputMetadataOnly)
+		prepared, _, err := stripResponseHints(original, codexInputHints)
 		require.NoError(t, err)
 		out, changed, err := stripResponseHints(prepared, allResponseBreakpoints)
 		require.NoError(t, err)
@@ -108,4 +108,33 @@ func TestResponseHintEditsPreserveUserData(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, changed)
 	require.True(t, json.Valid(out))
+}
+
+func TestCodexInputHintsKeepCacheUntilEgress(t *testing.T) {
+	const raw = `{"max_tool_calls":2,"max_\u0074ool_calls":4,"prompt_cache_breakpoint":true,"input":[{"internal_chat_message_metadata_passthrough":true,"max_tool_calls":3,"prompt_cache_breakpoint":true,"content":[{"prompt_cache_breakpoint":true,"text":"max_tool_calls"}]}],"tools":[{"type":"none"},{"type":"function","name":"keep","parameters":{"max_tool_calls":1}}]}`
+	for _, oauth := range []bool{false, true} {
+		kind := domain.AccountTypeAPIKey
+		if oauth {
+			kind = domain.AccountTypeOAuth
+		}
+		t.Run(kind, func(t *testing.T) {
+			out, changed, err := normalizeOpenAIWSInputHints([]byte(raw), &domain.Account{Platform: domain.PlatformOpenAI, Type: kind})
+			require.NoError(t, err)
+			require.True(t, changed)
+			require.True(t, gjson.ValidBytes(out))
+			require.Equal(t, !oauth, gjson.GetBytes(out, "max_tool_calls").Exists())
+			require.Equal(t, !oauth, gjson.GetBytes(out, "input.0.internal_chat_message_metadata_passthrough").Exists())
+			require.True(t, gjson.GetBytes(out, "prompt_cache_breakpoint").Exists())
+			require.True(t, gjson.GetBytes(out, "input.0.prompt_cache_breakpoint").Exists())
+			require.True(t, gjson.GetBytes(out, "input.0.content.0.prompt_cache_breakpoint").Exists())
+			require.EqualValues(t, 3, gjson.GetBytes(out, "input.0.max_tool_calls").Int())
+			require.EqualValues(t, 1, gjson.GetBytes(out, "tools.0.parameters.max_tool_calls").Int())
+			if oauth {
+				again, changed, err := normalizeOpenAIWSInputHints(out, &domain.Account{Platform: domain.PlatformOpenAI, Type: kind})
+				require.NoError(t, err)
+				require.False(t, changed)
+				require.Equal(t, out, again)
+			}
+		})
+	}
 }

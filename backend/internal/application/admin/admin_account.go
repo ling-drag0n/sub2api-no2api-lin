@@ -716,6 +716,9 @@ func BuildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 		Status:      domain.StatusActive,
 		Schedulable: true,
 	}
+	if err := validateMediaAccount(account); err != nil {
+		return nil, err
+	}
 	if input.ProbeEnabled != nil && *input.ProbeEnabled {
 		if !gatewayprotocol.IsUpstreamBillingProbeAccount(account) {
 			return nil, appaccounts.ErrUpstreamBillingProbeAccountInvalid
@@ -961,6 +964,10 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 	}
 	previousTierEndpoint := account.GetCredential("base_url")
+	var previousMediaProtocol string
+	if account.IsArkMediaAccount() || account.IsThirdPartyVideoProvider() {
+		previousMediaProtocol = account.GetCredential("media_protocol")
+	}
 	previousProbeIdentity := UpstreamBillingProbeIdentity(account)
 	previousOllamaUsageIdentity := OllamaCloudUsageIdentity(account)
 	// 安全/身份不变量(影子账号):通用更新路径被 edit/re-auth/refresh/batch 共用,
@@ -1007,6 +1014,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		// 敏感子键采用"incoming 没提供就保留"的合并语义：前端响应已脱敏，
 		// 全对象 PUT 编辑时不会再带回 token，避免覆盖时清空已有凭证。
 		account.Credentials = appaccounts.MergePreservingSensitiveCreds(account.Credentials, input.Credentials)
+		if _, specified := account.Credentials["media_protocol"]; previousMediaProtocol != "" && !specified {
+			account.Credentials["media_protocol"] = previousMediaProtocol
+		}
 		// 校验并规范化请求头覆写配置（header 名小写化、格式检查）
 		if err := appaccounts.NormalizeHeaderOverrideCredentials(account.Credentials); err != nil {
 			return nil, err
@@ -1020,6 +1030,11 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 			}
 		}
 		if err := appscheduler.NormalizeCPACredentials(account.Type, account.Credentials); err != nil {
+			return nil, err
+		}
+	}
+	if len(input.Credentials) > 0 || input.Type != "" {
+		if err := validateMediaAccount(account); err != nil {
 			return nil, err
 		}
 	}
@@ -1615,6 +1630,9 @@ func (s *adminServiceImpl) BulkUpdateAccounts(ctx context.Context, input *gatewa
 			continue
 		}
 		if err := domain.ValidateHeaderOverrideVariableUsage(account.Type, input.Credentials); err != nil {
+			return nil, err
+		}
+		if err := validateBulkMediaCredentials(account, input.Credentials); err != nil {
 			return nil, err
 		}
 	}

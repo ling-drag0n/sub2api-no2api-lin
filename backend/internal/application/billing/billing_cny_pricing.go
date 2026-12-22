@@ -110,9 +110,12 @@ func (s *BillingService) cnyOfficialPricing(modelLower string) *domain.ModelPric
 	return card
 }
 
-// CNYOfficialPricing returns the RMB list price billed for model, or nil when
-// the model bills in USD (setting off, no RMB price, or an override file entry).
+// CNYOfficialPricing returns the RMB display card, or nil for USD.
+// Seedance's reference card is for 720p without input video.
 func (s *BillingService) CNYOfficialPricing(model string) *domain.ModelPricing {
+	if price, currency := s.SeedanceVideoPricing(model, "720p", false); currency == "CNY" {
+		return price
+	}
 	return s.cnyOfficialPricing(strings.ToLower(strings.TrimSpace(model)))
 }
 
@@ -144,10 +147,8 @@ func cnyOfficialPricingKey(modelLower string) string {
 		return "glm-5.1"
 	case contains("kimi-for-coding"):
 		return ""
-	case contains("k3.1-pro-highspeed", "k3-1-pro-highspeed"):
-		return "kimi-k3.1-pro-highspeed"
-	case contains("k3.1-pro", "k3-1-pro"):
-		return "kimi-k3.1-pro"
+	case kimiK31PriceID(modelLower) != "":
+		return kimiK31PriceID(modelLower)
 	case modelLower == "kimi-k3" || strings.HasSuffix(modelLower, "/kimi-k3") ||
 		modelLower == "k3" || modelLower == "k3-256k" ||
 		strings.HasSuffix(modelLower, "/k3") || strings.HasSuffix(modelLower, "/k3-256k"):

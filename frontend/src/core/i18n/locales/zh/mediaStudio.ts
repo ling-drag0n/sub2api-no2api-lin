@@ -177,8 +177,21 @@ export default {
         audio: '音频',
         chat: '图片'
       },
+      link: {
+        kind: '参考素材类型',
+        placeholder: '粘贴公网素材链接',
+        add: '添加链接',
+        remove: '移除参考素材',
+        hint: '第三方视频供应商只接受公开的图片、视频或音频链接。添加后随提示词一起发送。',
+        invalid: '请使用不含账号密码的公网 HTTP 或 HTTPS 链接。',
+        duplicate: '已添加该链接。',
+        minImages: '该模型至少需要 {count} 张参考图片。',
+        incompatible: '请移除本地文件或超出模型限制的素材，再添加公网链接。',
+        invalidDuration: '模型时长与分组限制不兼容，请切换模型。'
+      },
       upload: {
         addHint: '添加参考素材（图片 / 视频 / 音频）',
+        arkHint: '添加图片或 WAV、MP3 音频。参考视频请通过 API 传入 HTTPS 地址。',
         dropHint: '拖入参考素材（单个 20 MB，合计 32 MB）',
         disabled: '当前模型不允许上传文件',
         noTypes: '当前模型未开放任何可上传的文件类型',
@@ -198,6 +211,7 @@ export default {
         }
       },
       estimate: {
+        reservation: '预计预留 {amount}',
         loading: '正在预估消耗…',
         value: '预估 {amount}',
         failed: '预估不可用：{message}'
@@ -232,6 +246,11 @@ export default {
       costHeld: '预冻结 {amount}',
       editImage: '基于此图继续修改',
       noImageResult: '任务已完成，但没有返回可预览图片。',
+      resumePolling: '继续查询',
+      loadingVideo: '视频已生成，正在加载预览…',
+      previewUnavailable: '视频已生成，暂时无法预览。重新取片不会重复生成或扣费。',
+      reloadVideo: '重新取片',
+      openVideo: '打开供应商原片',
       noVideoResult: '任务已完成，但没有返回可预览视频。'
     },
     jobs: {

@@ -136,12 +136,20 @@ GIF 编辑显式填写默认复杂度/审核级别与省略保持同一选路；
 
 多模态账号选择原生媒体协议后，网关先按公开模型准入和计价，再由该账号的驱动转换上游请求。视频查询与取片先核对原任务归属，再从任务号恢复提交协议，完成结算后交付成片。方舟原生任务入口 `/api/v3/contents/generations/tasks` 只替换请求和响应的外层格式，同样走这条调度、冻结与结算链路。配置与可用操作见[多模态账号与火山方舟](CUSTOM_MODELS_AND_MEDIA.md#多模态账号与火山方舟)。
 
+方舟原生提交在调度阶段筛除中转账号。选定账号后再解析 Seedance 的真实型号、输入视频、分辨率与时长，优先使用公开模型的分组和渠道定价。缺省价使用同一国产模型币种开关。余额模式冻结时保存金额、币种、倍率和预留的输出 token 数。换号后若计价条件改变，先释放未绑定的旧冻结再重算。查询、下载和删除沿用提交时的快照，不按新币种追溯重算。旧记录的预留 token 数为 0，按旧算法结算。详见 [Seedance 价格和币种](CUSTOM_MODELS_AND_MEDIA.md#seedance-价格和币种)。
+
+媒体工坊用原任务号和对应分组会话查询方舟任务。收到已完成状态后保留结算金额，再向 `/content?response_format=url` 请求临时签名地址。浏览器以独立请求读取视频，下载失败可再次取片。轮询中断也可恢复原任务，这两种操作都不会重新提交生成。
+
+[第三方视频供应商](CUSTOM_MODELS_AND_MEDIA.md#第三方视频供应商)通过 `/v1/models` 同步账号模型。创建走兼容视频入口或限定来源的 `POST /v1/videos`。账号映射决定实际时长和分辨率，冻结与出站使用相同参数。映射目标或公开名与已知 Seedance 型号相同时复用方舟默认价，管理员显式定价优先。轮询确认完成且有可用地址后按原冻结规则结算，内容端点通过原账号出口和独立的公网下载策略反代视频，签名地址仅在服务端使用。
+
 ## 站内会话刷新
 
 `POST /api/v1/auth/refresh` 从请求或 HttpOnly cookie 读取 refresh credential，应用层先校验期限、用户状态、
 TokenVersion 和会话绑定，再通过 `RefreshTokenCache.ConsumeRefreshToken` 原子消费旧凭据。
 Redis repository 用 Lua 将 GET 与 DEL 合为一次操作；只有一个并发调用可签发后继令牌，消费失败则拒绝签发。
 原 key、JSON、TTL、家族与绑定格式继续兼容；混合版本部署边界见 [同步与升级说明](UPSTREAM_SYNC_20261112.md)。
+
+浏览器按登录会话复用一次刷新请求。登录、接管令牌、退出会替换会话，常规令牌轮换维持会话。多个资料查询乱序完成时，以已成功返回的最新请求更新余额、运行模式和权限。旧会话或已被后续请求替代的 401 不触发当前会话退出。跨标签页只用缓存用户的变化识别过期结果，不从缓存授予权限。
 
 2026-11-16 兼容同步中，Gemini Chat 结构化输出在转换后进入 `gemini_compat_response_format.go`；
 原生 Gemini 无显式 CLI 会话时由 `gemini_content_session.go` 按租户与稳定前缀派生粘性 hash。
@@ -1021,6 +1029,8 @@ Codex 模型证明、Desktop DeviceCheck 与 Live 的本地生成器按已选账
 
 Messages、count_tokens 和 Responses/Chat 桥接在访问凭据前按已映射上游模型校验 5.5 参数。Responses 推理块通过有界 `anthropic-thinking-v1:` 帧携带原始 thinking/signature 或 redacted data；网关不签发签名，最终校验仍由提供方负责。分片签名与文本使用线性 builder；超出回放边界显式返回失败状态。旧模型维持原有转换策略。
 
+Opus 和 Sonnet 5.6 复用上述签名链路。按已映射模型识别版本，原生请求允许省略思考设置或使用 adaptive，Responses 和 Chat 转换默认使用 medium。显式非空采样参数、手工预算、强制工具选择和禁用思考会收到 400。开启 Bedrock CC 兼容时，先转换旧的 enabled 并移除旧预算，再校验。稳定电脑或浏览器工具集在最终请求头或 Bedrock 请求体中移除冲突的旧流式 beta。模型目录、价格优先级与混跑限制见 [Claude 5.6 审查](reviews/upstream-sync-20261222/README.md)。
+
 管理端模型同步调用应用层 `SyncUpstreamModelCatalog`；预览调用无持久化的 Fetch。OAuth worker 复用同一有界探测与仓储端口。完整成功快照原子写入账号 Extra，并保护账号身份、刷新代次和未知版本；失败/分页不完整不替换旧数据。旧 `UpdateExtra` 写入保留新增键，普通账号编辑从行锁下读取最新快照。迁移 249 的行触发器同时保护旧节点从陈旧缓存替换 Extra 的写入，只读取 OLD/NEW 行，不新增查询；二进制回退时保留此兼容保护。
 
 Codex 模型发现的共享缓存只存上游结果。账号投影再合并已验证元数据，执行已有映射和分组限制，并按最终响应计算 ETag；显式管理员覆盖优先于上游字段，上游显式 false/空数组优先于回退值。此流程不为网关请求新增 DB 或外部目录访问。边界见 [modelcatalog](../backend/internal/modules/modelcatalog/README.md)。
@@ -1104,7 +1114,13 @@ OpenAI 普通推理保留 `max_output_tokens`。非 CLI 请求兼容 `max_tokens
 
 OAuth 的 HTTP、透传和 WS 只在协议限定位置清理 `prompt_cache_breakpoint` 与内部消息元数据。API Key 请求保留支持方可用的提示。普通 Responses 转发及使用 Responses 的 Chat、Messages 桥收到完整且未报告用量的 400 参数拒绝时，才允许按错误路径移除对应字段。每次重建请求沿用隔离会话，单个请求最多重试六次被拒字段。传输、授权恢复和 Grok 的错误重试沿用各自边界。
 
+Codex OAuth 的 HTTP、透传和 WS 请求会移除顶层 `max_tool_calls`。普通 OpenAI API Key 首次请求保留此字段，按上述 400 规则处理明确拒绝。OpenAI 只删除顶层工具数组中的空占位声明，保留 `tool_choice: "none"`、合法工具、嵌套参数和工具历史。HTTP 透传按每次实际出站模型重新观测响应，保留原始请求模型和真实映射链，直接透传也记录出站 ID。组合分组的本地 503 规则见[组合分组](COMPOSITE_GROUPS.md#account-selection-errors)。
+
 空 SSE 心跳在 JSON 文档拆分前识别。前缀最多缓冲 16 行、8 KiB，保留带内容的多行事件和明确的错误事件。
+
+## 管理端快速分页与文本测试
+
+管理端用量列表沿用多读一行的快速查询。只有读到额外一行才附加 `total_is_lower_bound=true`，此时条数和页数均显示为下限。末页和精确查询省略此字段，导出仍请求精确值。文本连接测试需收到可见正文和成功终止信号，只有末帧返回的正文也会展示。模型列表、计费和升级边界见[本批审查](reviews/upstream-sync-20261222-followup/README.md)。
 
 ## 订阅进度快照
 

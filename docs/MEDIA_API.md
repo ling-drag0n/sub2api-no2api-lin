@@ -1,20 +1,20 @@
 # 生图与视频 API 调用指南
 
-本文使用 Sub2API 的多模态分组和火山方舟上游。客户端只需网关地址、网关 API Key 和分组公开的模型名。图片结果可以返回 URL 或 Base64，视频生成先返回任务号，再按任务号查询和下载。
+本文使用 Sub2API 的多模态分组，适用于火山方舟和 BytePlus ModelArk。客户端只需网关地址、网关 API Key 和分组公开的模型名。图片结果可以返回 URL 或 Base64，视频生成先返回任务号，再按任务号查询和下载。第三方视频供应商的直连格式与代理下载见[下方示例](#第三方视频供应商)。
 
-**准备环境。** 示例使用 Bash、curl 7.82+ 和 jq。将下列值替换为你的站点、Key 和公开模型名。网关地址写到站点根路径，后面的命令已包含 `/v1`。管理员需为分组开通媒体生成权限、绑定账号并配置对应模型的价格。[账号与价格配置说明](CUSTOM_MODELS_AND_MEDIA.md#多模态账号与火山方舟)
+**准备环境。** 示例使用 Bash、curl 7.82+ 和 jq。将下列值替换为你的站点、Key 和公开模型名。网关地址写到站点根路径，后面的命令已包含 `/v1`。管理员需为分组开通媒体生成权限并绑定账号。已识别的原生 Seedance 型号和第三方视频供应商的同名型号默认使用人民币价，支持切换为美元。其他模型需单独配置价格。[账号与价格配置说明](CUSTOM_MODELS_AND_MEDIA.md#多模态账号与火山方舟)
 
 ```bash
 export SUB2API_BASE_URL='https://gateway.example.com'
 export SUB2API_API_KEY='your-gateway-api-key'
 export MEDIA_IMAGE_MODEL='my-image'
-export MEDIA_VIDEO_MODEL='my-video'
+export MEDIA_VIDEO_MODEL='doubao-seedance-2-6-261215'
 
 curl -fsS -H "Authorization: Bearer $SUB2API_API_KEY" \
   "$SUB2API_BASE_URL/v1/models" | jq -er '.data[].id'
 ```
 
-`my-image` 和 `my-video` 是示例别名。从返回的模型中选择分组已启用的图片模型和视频模型。下文所有请求都使用同一把 Key。
+从返回的模型中选择分组已启用的图片和视频模型。示例使用火山方舟的 Seedance 2.6，BytePlus 用户可以改用 `dreamina-seedance-2-6-261215` 或管理员配置的公开别名。提交、查询、取消和下载都使用同一把网关 Key。
 
 **生成图片。** 调用 `POST /v1/images/generations`，从 `data[0].url` 读取图片地址。方舟通道单次请求支持 `n=1`，`size` 需符合目标模型规格。示例使用 2048 × 2048。
 
@@ -71,7 +71,7 @@ data: [DONE]
 
 SSE 客户端以空行分隔事件，忽略 `data: {}` 心跳，从结果事件取图，遇到 `[DONE]` 结束。兼容中转也可能逐帧返回上游图片事件。方舟在完整结果及用量到齐后发送图片。非流式默认每 15 秒刷新一个换行，读取完整响应后按一个 JSON 对象解析。流式默认立即发送首拍，随后每 10 秒保活。**首拍会提交 HTTP 200**，所以还要检查 JSON 的 `error`，或 SSE 的 `upstream_error`、`proxy_error`、`error` 事件及其数据。连接在收到结果前中断时，结果仍未确认。
 
-**提交视频。** 使用 `POST /v1/videos/generations`。下例生成 8 秒、720p 的视频，并保存网关返回的任务号。图生视频可在同一个 JSON 对象中加入 `"images":["https://你的素材域名/first-frame.jpg"]`，方舟通道支持一张首帧图。若设置 `stream:true`，从 SSE 数据事件读取同一份任务回执；此处的 `[DONE]` 表示提交响应结束，成片状态仍需查询。
+**提交视频。** 使用 `POST /v1/videos/generations`。下例生成 8 秒、720p 的视频，并保存网关返回的任务号。若设置 `stream:true`，从 SSE 数据事件读取同一份任务回执。`[DONE]` 表示提交响应结束，成片状态仍需查询。
 
 ```bash
 MEDIA_TASK_ID=$(
@@ -83,7 +83,23 @@ MEDIA_TASK_ID=$(
 )
 ```
 
-将 `MEDIA_TASK_ID` 原样保存。方舟通道接受 1–15 秒的整数时长和 `480p`、`720p`、`1080p` 分辨率，可用组合取决于模型。按次计费的分组需要显式填写已定价的分辨率。余额模式下，任务回执中的 `cost` 表示冻结金额，完成后的 `cost` 表示实际结算金额，单位见 `currency`。
+将 `MEDIA_TASK_ID` 原样保存。已识别的 Seedance 2.0 系列支持 4–15 秒，2.5 和 2.6 支持 4–30 秒。省略时长时网关发送 8 秒，`duration:-1` 由模型决定时长。分辨率默认 `720p`，按次计费需显式提供档位。可选档位与[价格表](CUSTOM_MODELS_AND_MEDIA.md#seedance-价格和币种)一致，4K 使用 `"resolution":"4k"`。余额模式下兼容接口回执中的 `cost` 表示冻结金额，完成后的 `cost` 表示实际结算金额，单位见 `currency`。自动时长、参考视频会提高预留，完成后退还差额。
+
+**参考素材。** 向上面的请求加入 `images` 数组，一张图片作为首帧，两张依次作为首帧和尾帧。2.5、2.6 的首尾帧模式使用 `adaptive` 比例。多于两张或与视频、音频组合时，图片作为参考图。可用 `reference_images` 明确指定单张或多张参考图。图片支持 URL 或图片 data URL。参考视频使用 HTTPS 地址，音频支持 HTTPS 或 WAV、MP3 的 data URL。使用有权提供给该供应商的素材。下例展示完整的多模态请求体。
+
+```json
+{
+  "model": "dreamina-seedance-2-0-260128",
+  "prompt": "沿参考视频的运镜方式拍摄灯塔，使用参考图片的色调",
+  "reference_images": ["https://media.example.com/palette.jpg"],
+  "videos": ["https://media.example.com/motion.mp4"],
+  "audios": ["https://media.example.com/waves.wav"],
+  "duration": 6,
+  "resolution": "720p",
+  "generate_audio": true,
+  "watermark": false
+}
+```
 
 **查询任务。** 按下面的命令查询一次。状态为 `queued` 或 `in_progress` 时，稍后用相同的任务号和 Key 再查。收到 `completed` 后即可下载；`failed` 是终态，可从返回体读取错误详情。方舟取消或过期的任务也映射为 `failed`。网络中断后可用已保存的任务号续查，重新 POST 会创建另一份任务。
 
@@ -109,7 +125,41 @@ MEDIA_DOWNLOAD_URL=$(curl -fsS -o /dev/null -w '%{redirect_url}' \
   curl -fsS --proto '=https' "$MEDIA_DOWNLOAD_URL" -o video.mp4
 ```
 
-**使用方舟原生任务协议。** 已按火山 Ark 协议编写的客户端可以直接调用网关的 `/api/v3/contents/generations/tasks`，请求和响应保持方舟格式，计费与上面的视频任务相同。字段范围见[方舟原生任务协议](CUSTOM_MODELS_AND_MEDIA.md#方舟原生任务协议)。
+浏览器客户端可以使用 `GET /v1/videos/{id}/content?response_format=url`，方舟任务成功并结算后返回 `200` 和 `{"url":"https://…"}`，未完成时仍返回 `409`。下载时不带本站 Cookie、授权头或媒体工坊会话头。签名地址会过期，下载中断时使用原任务号再次取片即可，无需重新生成。
+
+## 第三方视频供应商
+
+管理员按[账号配置](CUSTOM_MODELS_AND_MEDIA.md#第三方视频供应商)启用新来源后，可以继续用上面的 `POST /v1/videos/generations`。也可用 `POST /v1/videos` 明确选择此来源，后者只调度使用该协议的多模态账号。以下命令在同一 Bash 会话中运行。
+
+```bash
+MEDIA_TASK_ID=$(
+  jq -n --arg model "$MEDIA_VIDEO_MODEL" \
+    '{model:$model,prompt:"海浪轻拍灯塔下的岩石",aspect_ratio:"16:9",seconds:"8",resolution:"720p"}' |
+  curl --fail-with-body -sS -H "Authorization: Bearer $SUB2API_API_KEY" \
+    --json @- "$SUB2API_BASE_URL/v1/videos" |
+  jq -er 'if .error then error(.error.message) else .id end'
+)
+
+curl -fsS -H "Authorization: Bearer $SUB2API_API_KEY" \
+  "$SUB2API_BASE_URL/v1/videos/$MEDIA_TASK_ID" | jq '{id,status,progress,url,cost,currency,error}'
+```
+
+可用整数 `duration` 代替 `seconds`。还可传 `reference_image_urls`、`reference_videos`、`reference_audios` 或对应的 `images`、`videos`、`audios` 公网链接数组。使用 `stream:true` 时从 SSE 结果事件获取任务号。供应商创建响应的 `id` 优先，缺失时取 `task_id`，网关对外只返回绑定后的任务号。
+
+查询返回 `queued` 或 `in_progress` 时继续轮询。上游暂时查不到任务、响应为空或完成但尚无成片地址时仍按处理中返回。只有查询确认失败或取消后才释放未结算的冻结。查询失败时保留原任务号，重新创建可能再次收费。可选的 `client_request_id` 最多 191 个字符，网关按用户、Key、分组和账号隔离后传给上游。创建超时、5xx 或缺少回执时网关在同账号按业务编号查询一次，结果无法确认时不会自动重发创建请求。
+
+上游提示业务编号重复时，网关返回 HTTP 409 并释放本次新冻结。若上游按编号找到的任务已经绑定当前用户、Key、分组和账号，非流式响应可从 `Location` 取得原任务的本站查询路径。业务编号用于同一上游账号内的查重，不能保证跨账号去重。
+
+收到 `completed` 后，用同一把网关 Key 直接下载。完成状态中的 `video_url`、`url`、`result_url`、`metadata.url` 都指向该内容端点。这里直接返回视频字节，支持单段 `Range`，无需跟随外站重定向。
+
+```bash
+curl -fsS -H "Authorization: Bearer $SUB2API_API_KEY" \
+  "$SUB2API_BASE_URL/v1/videos/$MEDIA_TASK_ID/content" -o video.mp4
+```
+
+## 方舟原生任务协议
+
+已按火山 Ark 协议编写的客户端可以直接调用网关的 `/api/v3/contents/generations/tasks`，请求和响应保持方舟格式，计费与上面的视频任务相同。字段范围见[方舟原生任务协议](CUSTOM_MODELS_AND_MEDIA.md#方舟原生任务协议)。
 
 ```bash
 ARK_TASK_ID=$(
@@ -124,7 +174,7 @@ curl --fail-with-body -sS -H "Authorization: Bearer $SUB2API_API_KEY" \
   jq '{id,status,video_url:.content.video_url}'
 ```
 
-状态为 `succeeded` 时 `content.video_url` 是上游签名地址，可直接下载。
+状态为 `succeeded` 时 `content.video_url` 是上游签名地址，可直接下载。可向同一任务路径发送 `DELETE` 取消排队任务。运行中任务会返回 409。网关不开放共享账号的任务列表。
 
 | 调用时遇到的情况 | 客户端处理 |
 | --- | --- |

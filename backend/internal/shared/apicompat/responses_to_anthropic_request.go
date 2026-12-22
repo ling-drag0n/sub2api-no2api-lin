@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/claude"
@@ -15,11 +16,14 @@ import (
 // enables Anthropic platform groups to accept OpenAI Responses API requests
 // by converting them to the native /v1/messages format before forwarding upstream.
 func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, error) {
-	isOpus55 := claude.IsOpus55(req.Model)
-	isSonnet55 := claude.IsSonnet55(req.Model)
-	isHaiku55 := claude.IsHaiku55(req.Model)
-	isFableOrMythos52 := claude.IsFable52(req.Model) || claude.IsMythos52(req.Model)
-	isAdaptiveModel := isOpus55 || isSonnet55 || isHaiku55 || isFableOrMythos52
+	id := claude.SignedThinkingModelID(req.Model)
+	if (id == claude.Opus56 || id == claude.Sonnet56) && (req.Temperature != nil || req.TopP != nil) {
+		return nil, fmt.Errorf("%s does not support temperature or top_p; omit both", req.Model)
+	}
+	isSonnet55 := id == "claude-sonnet-5-5"
+	isHaiku55 := id == "claude-haiku-5-5"
+	isFableOrMythos52 := id == "claude-fable-5-2" || id == "claude-mythos-5-2"
+	isAdaptiveModel := id != ""
 	system, messages, err := convertResponsesInputToAnthropic(req.Instructions, req.Input, isAdaptiveModel)
 	if err != nil {
 		return nil, err
@@ -60,7 +64,7 @@ func ResponsesToAnthropicRequest(req *ResponsesRequest) (*AnthropicRequest, erro
 		out.ToolChoice = tc
 	}
 
-	// The 5.5 models reject manual thinking. Opus/Sonnet 5.5 additionally reject
+	// These models reject manual thinking. Opus/Sonnet 5.5 and 5.6 also reject
 	// forced tool use; Haiku 5.5 accepts it (starts with the tool call, no thinking
 	// block). Sonnet 5.5 supports between_tools to disable up-front thinking;
 	// Haiku 5.5 uses disabled (at high effort or below) instead.
@@ -316,7 +320,7 @@ func responsesFunctionOutputToAnthropicContent(item ResponsesInputItem) json.Raw
 					blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: part.Text})
 				}
 			case "input_image":
-				if source := dataURIToAnthropicImageSource(part.ImageURL); source != nil {
+				if source := responsesImageSource(part.ImageURL); source != nil {
 					blocks = append(blocks, AnthropicContentBlock{Type: "image", Source: source})
 				}
 			}
@@ -416,7 +420,7 @@ func responsesMessageBlocks(role string, parts []ResponsesContentPart) []Anthrop
 				blocks = append(blocks, AnthropicContentBlock{Type: "text", Text: part.Text})
 			}
 		case role == "user" && part.Type == "input_image":
-			if src := dataURIToAnthropicImageSource(part.ImageURL); src != nil {
+			if src := responsesImageSource(part.ImageURL); src != nil {
 				blocks = append(blocks, AnthropicContentBlock{Type: "image", Source: src})
 			}
 		case role == "user" && part.Type == "input_file":
@@ -442,6 +446,19 @@ func fromResponsesCallIDToAnthropic(id string) string {
 		return "toolu_" + id
 	}
 	return id
+}
+
+// Keep HTTP(S) references on the wire. Document conversion remains data-only.
+func responsesImageSource(raw string) *AnthropicImageSource {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "data:") {
+		return dataURIToAnthropicImageSource(raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || u.User != nil {
+		return nil
+	}
+	return &AnthropicImageSource{Type: "url", URL: raw}
 }
 
 // dataURIToAnthropicImageSource parses a data URI into an AnthropicImageSource.
