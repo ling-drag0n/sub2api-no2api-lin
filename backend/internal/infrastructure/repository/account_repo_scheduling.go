@@ -394,6 +394,16 @@ func modelRateLimitPayload(resetAt time.Time, reason ...string) ([]byte, error) 
 }
 
 func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time, reason ...string) error {
+	return r.setModelRateLimit(ctx, id, scope, resetAt, false, reason...)
+}
+
+// SetModelRateLimitIfLater extends a model cooldown in the same SQL statement.
+// Explicit resets and recovery continue to use SetModelRateLimit.
+func (r *accountRepository) SetModelRateLimitIfLater(ctx context.Context, id int64, scope string, resetAt time.Time, reason ...string) error {
+	return r.setModelRateLimit(ctx, id, scope, resetAt, true, reason...)
+}
+
+func (r *accountRepository) setModelRateLimit(ctx context.Context, id int64, scope string, resetAt time.Time, onlyExtend bool, reason ...string) error {
 	if scope == "" {
 		return nil
 	}
@@ -413,27 +423,27 @@ func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, sco
 	}
 
 	client := clientFromContext(ctx, r.client)
-	result, err := client.ExecContext(
-		ctx,
-		`UPDATE accounts SET
+	// 兼容旧快照，按 PostgreSQL 的微秒精度比较。无有效截止时间时允许写入。
+	const currentReset = `(jsonb_path_query_first_tz(to_jsonb(replace(replace(regexp_replace(
+		extra->'model_rate_limits'->$1->>'rate_limit_reset_at', '(\.[0-9]{6})[0-9]+', '\1'),
+		'T', ' '), 'Z', '+00:00')), '$.datetime()', '{}', true) #>> '{}')::timestamptz`
+	query := `UPDATE accounts SET
 			extra = jsonb_set(
 				jsonb_set(COALESCE(extra, '{}'::jsonb), '{model_rate_limits}'::text[], COALESCE(extra->'model_rate_limits', '{}'::jsonb), true),
 				ARRAY['model_rate_limits', $1]::text[],
 				CASE WHEN $4::timestamptz IS NOT NULL AND extra->'model_rate_limits'->$1->>'reason' = $5
-					AND (jsonb_path_query_first_tz(to_jsonb(replace(replace(regexp_replace(
-						extra->'model_rate_limits'->$1->>'rate_limit_reset_at', '(\.[0-9]{6})[0-9]+', '\1'),
-						'T', ' '), 'Z', '+00:00')), '$.datetime()', '{}', true) #>> '{}')::timestamptz >= $4
+					AND ` + currentReset + ` >= $4
 					THEN extra->'model_rate_limits'->$1 ELSE $2::jsonb END,
 				true
 			),
 			updated_at = NOW()
-		WHERE id = $3 AND deleted_at IS NULL`,
-		scope,
-		raw,
-		id,
-		keepAfter,
-		domain.OpenAIModelRateLimitReason,
-	)
+		WHERE id = $3 AND deleted_at IS NULL`
+	args := []any{scope, raw, id, keepAfter, domain.OpenAIModelRateLimitReason}
+	if onlyExtend {
+		query += ` AND COALESCE(` + currentReset + ` < $6::timestamptz, true)`
+		args = append(args, resetAt)
+	}
+	result, err := client.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -443,6 +453,10 @@ func (r *accountRepository) SetModelRateLimit(ctx context.Context, id int64, sco
 		return err
 	}
 	if affected == 0 {
+		if onlyExtend {
+			r.syncSchedulerAccountSnapshot(ctx, id)
+			return nil
+		}
 		return domain.ErrAccountNotFound
 	}
 	if err := enqueueSchedulerOutbox(ctx, r.sql, domain.SchedulerOutboxEventAccountChanged, &id, nil, nil); err != nil {

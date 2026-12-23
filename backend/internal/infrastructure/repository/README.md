@@ -95,3 +95,5 @@ API Key 列表排序由 `api_key_repo_sort.go` 定义，在 SQL 分页前按第�
 `CreateWithAccountGroups`，在同一事务写入账号、分组、OAuth 凭据、登记状态和任务
 `sync` 检查点。授权守护迁移使用 393（`393_external_authorization_guard.sql`）；迁移 389 的账号触发器只为已登记账号推进 `schedule_version`，
 用于区分自动暂停与管理员手动停调。
+
+`account_repo_scheduling.go` 的 `SetModelRateLimitIfLater` 用单条条件 UPDATE 延长模型冷却，供猜测性的 429 兜底使用；显式重置和恢复继续使用原写入方法。无需先读取账号，也不新增迁移。

@@ -145,6 +145,14 @@ func (s *AccountRepoSuite) TestOpenAI429KeepsLongerAccountAndModelCooldowns() {
 		s.Require().True(ok)
 		s.Equal(before, current, "明确的 Retry-After 优先于较短的响应及本地兜底")
 	}
+	// 网关的原子延长入口也必须尊重明确的 Retry-After，即使默认兜底时间更长。
+	s.Require().NoError(s.repo.SetModelRateLimitIfLater(s.ctx, a.ID, model, later.Add(time.Hour), scheduler.OpenAIModelFallbackReason))
+	got, err = s.repo.GetByID(s.ctx, a.ID)
+	s.Require().NoError(err)
+	kept, ok := got.ModelRateLimitSnapshot(model)
+	s.Require().True(ok)
+	s.Equal(before, kept)
+
 	// 旧快照精确到秒，新一代即使只延长不到一秒也要生效。
 	extended := later.Add(50 * time.Millisecond)
 	s.Require().NoError(s.repo.SetModelRateLimit(s.ctx, a.ID, model, extended, domain.OpenAIModelRateLimitReason))
