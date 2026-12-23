@@ -31,7 +31,7 @@ export default {
   invalidLines: '无效 {count} 条',
   invalidLineHint: '请检查第 {lines} 行。',
   importName: '新账号名称（可选）',
-  importNamePlaceholder: '留空使用邮箱',
+  importNamePlaceholder: '留空使用邮箱-OpenAI OAuth',
   bindAccount: '绑定已有账号 ID（可选）',
   bindAccountPlaceholder: '例如 123',
   workspace: '预期工作区 ID（可选）',

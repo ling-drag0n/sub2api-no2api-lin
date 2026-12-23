@@ -20,6 +20,8 @@ describe('AuthorizationGuardImportPanel', () => {
     expect(requests[0].client_request_id).toBe(requests[1].client_request_id)
     expect(requests[0].entries[0].password).toBe(' password ')
     expect(requests[0].options.concurrency).toBe(20)
+    expect(requests[0].entries[0].name).toBeUndefined()
+    expect(requests[0].options.name).toBe('')
     await wrapper.get('textarea').setValue('user@example.com\tnew password\tJBSWY3DPEHPK3PXP')
     await wrapper.get('button').trigger('click')
     const changed = wrapper.emitted('submit')![2][0] as ReturnType<typeof createAuthorizationGuardImportRequest>
@@ -41,6 +43,32 @@ describe('AuthorizationGuardImportPanel', () => {
     expect(requests[1].options.name).toBe('second')
     expect(requests[0].options.concurrency).toBe(20)
     expect(requests[1].options.concurrency).toBe(7)
+    wrapper.unmount()
+  })
+
+  it('keeps an explicitly entered batch name while leaving the default to the backend', async () => {
+    const wrapper = mount(AuthorizationGuardImportPanel)
+    await wrapper.get('textarea').setValue('user@example.com\tpassword\tJBSWY3DPEHPK3PXP')
+    await wrapper.get('#authorization-guard-import-name').setValue('Custom OAuth')
+    await wrapper.get('button').trigger('click')
+
+    const request = wrapper.emitted('submit')![0][0] as ReturnType<typeof createAuthorizationGuardImportRequest>
+    expect(request.entries[0].name).toBe('Custom OAuth')
+    expect(request.options.name).toBe('Custom OAuth')
+    wrapper.unmount()
+  })
+
+  it('does not replace separate email-based names with a shared default for a batch', async () => {
+    const wrapper = mount(AuthorizationGuardImportPanel)
+    await wrapper.get('textarea').setValue(
+      'first@example.com\tpassword\tJBSWY3DPEHPK3PXP\nsecond@example.com\tpassword\tJBSWY3DPEHPK3PXP',
+    )
+    await wrapper.get('button').trigger('click')
+    const request = wrapper.emitted('submit')![0][0] as ReturnType<typeof createAuthorizationGuardImportRequest>
+    expect(request.entries.map(entry => entry.email)).toEqual(['first@example.com', 'second@example.com'])
+    expect(request.entries.every(entry => !entry.name)).toBe(true)
+    expect(request.options.name).toBe('')
+    expect(request.options.concurrency).toBe(20)
     wrapper.unmount()
   })
 

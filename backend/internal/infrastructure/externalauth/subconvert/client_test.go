@@ -87,7 +87,15 @@ func TestClientMapsChallengeAndRetryableErrors(t *testing.T) {
 		{"challenge", `{"type":"result","payload":{"status":"challenge_required"}}`, "additional_verification", false},
 		{"security verification", `{"type":"result","payload":{"status":"failed","error":{"code":"security_challenge_required","retryable":true}}}`, "additional_verification", false},
 		{"busy", `{"type":"result","payload":{"status":"failed","error":{"code":"external_busy","retryable":true}}}`, "external_busy", true},
+		{"terminal relogin failure is retryable", `{"type":"result","payload":{"status":"failed","error":{"code":"relogin_failed"}}}`, "authorization_failed", true},
+		{"native relogin failure flag", `{"type":"result","payload":{"status":"failed","error":{"code":"relogin_failed","retryable":false}}}`, "authorization_failed", true},
+		{"task timeout is retryable", `{"type":"result","payload":{"status":"failed","error":{"code":"task_timeout"}}}`, "upstream_unavailable", true},
+		{"explicit retryable failure", `{"type":"result","payload":{"status":"failed","error":{"code":"authorization_failed","retryable":true}}}`, "authorization_failed", true},
+		{"explicit terminal failure", `{"type":"result","payload":{"status":"failed","error":{"code":"authorization_failed","retryable":false}}}`, "authorization_failed", false},
 		{"failed", `{"type":"result","payload":{"status":"failed","error":{"code":"invalid_credentials","retryable":true}}}`, "invalid_credentials", false},
+		{"disabled", `{"type":"result","payload":{"status":"failed","error":{"code":"account_disabled","retryable":true}}}`, "account_disabled", false},
+		{"workspace deactivated", `{"type":"result","payload":{"status":"failed","error":{"code":"workspace_deactivated","retryable":true}}}`, "workspace_deactivated", false},
+		{"unknown error", `{"type":"result","payload":{"status":"failed","error":{"code":"unknown_secret_canary","retryable":true}}}`, "authorization_failed", false},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

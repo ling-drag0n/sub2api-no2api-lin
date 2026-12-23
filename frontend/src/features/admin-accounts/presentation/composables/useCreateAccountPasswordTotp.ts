@@ -73,11 +73,11 @@ export function useCreateAccountPasswordTotp(options: Options) {
           email: normalizedEmail,
           password: fields.password,
           totp_secret: parsed.entries[0].totp_secret,
-          name: options.form.name.trim() || normalizedEmail,
+          name: options.form.name.trim(),
           expected_workspace_id: fields.workspace.trim() || undefined,
         }],
         options: {
-          name: options.form.name.trim() || normalizedEmail,
+          name: options.form.name.trim(),
           notes: options.form.notes || undefined,
           proxy_id: options.form.proxy_id,
           group_ids: [...options.form.group_ids],

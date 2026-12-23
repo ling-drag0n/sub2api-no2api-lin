@@ -202,11 +202,11 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     createOpenAICodexPATMock.mockReset().mockResolvedValue({})
   })
 
-  async function fillPasswordTotp() {
+  async function fillPasswordTotp(name = 'External OAuth') {
     const wrapper = mountModal()
     await wrapper.get('[data-testid="account-platform-openai"]').trigger('click')
     await wrapper.get('input[name="create-account-auth-type"][value="password_totp"]').setValue(true)
-    await wrapper.get('#create-account-name').setValue('External OAuth')
+    await wrapper.get('#create-account-name').setValue(name)
     await wrapper.get('#create-openai-login-email').setValue('user@example.com')
     await wrapper.get('#create-openai-login-password').setValue(' password with spaces ')
     await wrapper.get('#create-openai-login-totp').setValue('JBSWY3DPEHPK3PXP')
@@ -236,11 +236,24 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(importAuthorizationGuardMock).toHaveBeenCalledTimes(1)
     expect(importAuthorizationGuardMock.mock.calls[0][0].entries[0]).toMatchObject({
       email: 'user@example.com', password: ' password with spaces ', totp_secret: 'JBSWY3DPEHPK3PXP',
+      name: 'External OAuth',
     })
+    expect(importAuthorizationGuardMock.mock.calls[0][0].options.name).toBe('External OAuth')
     expect(importAuthorizationGuardMock.mock.calls[0][0].options.concurrency).toBe(20)
     expect(createAccountMock).not.toHaveBeenCalled()
     expect(wrapper.emitted('created')).toHaveLength(1)
     expect(wrapper.emitted('close')).toHaveLength(1)
+    wrapper.unmount()
+  })
+
+  it('leaves a blank password/TOTP name for backend email-based naming', async () => {
+    const wrapper = await fillPasswordTotp('')
+    await wrapper.get('#create-account-form').trigger('submit')
+    await flushPromises()
+
+    const request = importAuthorizationGuardMock.mock.calls[0][0]
+    expect(request.entries[0].name).toBe('')
+    expect(request.options.name).toBe('')
     wrapper.unmount()
   })
 

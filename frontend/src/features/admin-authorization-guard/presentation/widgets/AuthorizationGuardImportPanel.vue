@@ -125,7 +125,7 @@ function submit() {
   }))
   const request = createAuthorizationGuardImportRequest(
     entries,
-    { concurrency: 20, ...(props.options ?? { name: name.value.trim() || 'OpenAI OAuth' }) },
+    { concurrency: 20, ...(props.options ?? { name: name.value.trim() }) },
     clientRequestID,
   )
   clientRequestID = request.client_request_id

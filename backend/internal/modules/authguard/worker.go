@@ -254,7 +254,7 @@ func (s *Service) authorizationFailure(ctx context.Context, job Job, cfg StoredS
 	var external *ExternalError
 	if errors.As(err, &external) {
 		reason := Reason(external.Reason)
-		if external.Retryable && (reason == "external_busy" || reason == "upstream_unavailable") && job.Attempt < cfg.MaxAttempts {
+		if external.Retryable && job.Attempt < cfg.MaxAttempts {
 			job.Attempt++
 			job.Status, job.Reason = "retry_wait", reason
 			job.NextRunAt = time.Now().Add(time.Duration(job.Attempt*job.Attempt) * 15 * time.Second)

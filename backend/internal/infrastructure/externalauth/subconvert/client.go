@@ -303,11 +303,20 @@ func normalizeChallenge(challenge *challengeWire) *authguard.ExternalChallenge {
 }
 
 func resultError(body errorWire) error {
-	reason := normalizeErrorReason(body.Code)
+	code := strings.TrimSpace(body.Code)
+	// 原生接口未给 relogin_failed 区分可重试性；明确失败后按本地次数上限重试。
+	switch code {
+	case "relogin_failed":
+		return &authguard.ExternalError{Reason: "authorization_failed", Retryable: true}
+	case "task_timeout":
+		return &authguard.ExternalError{Reason: "upstream_unavailable", Retryable: true}
+	}
+	reason := normalizeErrorReason(code)
 	if reason == "" {
 		reason = "authorization_failed"
 	}
-	return &authguard.ExternalError{Reason: reason, Retryable: body.Retryable && (reason == "external_busy" || reason == "upstream_unavailable")}
+	return &authguard.ExternalError{Reason: reason, Retryable: body.Retryable &&
+		(code == "external_busy" || code == "upstream_unavailable" || code == "authorization_failed")}
 }
 
 func normalizeErrorReason(code string) string {

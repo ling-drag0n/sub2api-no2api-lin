@@ -160,7 +160,7 @@ func (s *Service) importOne(ctx context.Context, actorID int64, cfg StoredSettin
 		draft.Name = strings.TrimSpace(batch.Options.Name)
 	}
 	if draft.Name == "" {
-		draft.Name = login.Email
+		draft.Name = login.Email + "-OpenAI OAuth"
 	}
 	if err := ValidateDraft(draft); err != nil {
 		return Registration{}, Job{}, err

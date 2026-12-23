@@ -31,7 +31,7 @@ export default {
   invalidLines: '{count} invalid',
   invalidLineHint: 'Check line {lines}.',
   importName: 'New account name (optional)',
-  importNamePlaceholder: 'Email is used when empty',
+  importNamePlaceholder: 'Leave empty to use email-OpenAI OAuth',
   bindAccount: 'Bind existing account ID (optional)',
   bindAccountPlaceholder: 'For example 123',
   workspace: 'Expected workspace ID (optional)',

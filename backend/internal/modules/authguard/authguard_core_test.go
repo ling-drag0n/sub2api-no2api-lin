@@ -745,6 +745,7 @@ func TestWorkerClassifiesExternalAuthorizationErrors(t *testing.T) {
 	}{
 		{"service_key_invalid", false, "action_required"},
 		{"external_busy", true, "retry_wait"},
+		{"authorization_failed", true, "retry_wait"},
 	} {
 		t.Run(test.reason, func(t *testing.T) {
 			service, store, authorizer, accounts, _ := newTestService(t)
@@ -1125,7 +1126,7 @@ func TestWorkerPermissionFailureAndTerminalExternalFailure(t *testing.T) {
 	t.Run("terminal external failure", func(t *testing.T) {
 		service, store, authorizer, accounts, _ := newTestService(t)
 		_, job := importExisting(t, service, accounts, validImportRequest())
-		authorizer.authorizeErr = &ExternalError{Reason: "account_disabled", Retryable: true}
+		authorizer.authorizeErr = &ExternalError{Reason: "account_disabled", Retryable: false}
 		require.NoError(t, service.runNext(context.Background()))
 		current, _ := store.GetJob(context.Background(), job.ID)
 		require.Equal(t, "action_required", current.Status)

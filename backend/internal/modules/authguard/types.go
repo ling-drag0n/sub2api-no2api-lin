@@ -20,7 +20,8 @@ var (
 	ErrSuperseded = errors.New("authorization guard account changed")
 )
 
-// ExternalError 只公开固定原因码；挑战句柄仅供内部加密保存，外部正文不进入管理接口。
+// ExternalError 只公开固定原因码；适配器仅对明确可重试的失败设置 Retryable。
+// 挑战句柄仅供内部加密保存，外部正文不进入管理接口。
 type ExternalError struct {
 	Reason    string
 	Retryable bool
