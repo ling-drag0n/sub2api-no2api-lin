@@ -336,9 +336,9 @@ func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Conte
 				uncertain = true
 			}
 			result.QualityError = strings.Join(stageErrors, "; ")
-			// 绘图遇冷却不重复计入已完成的答题；连续请求失败回到普通巡检，避免短周期重试。
+			// 绘图遇冷却不重复计入已完成的答题；同一版凭据连续请求失败才回到普通巡检。
 			if settings.Stage1Enabled && result.QualityAnswerOutcome != "error" ||
-				target.targeted && latestQualityEntry(account.Extra)["outcome"] == "error" {
+				target.targeted && latestQualityEntry(account.Extra)["outcome"] == "error" && !qualityProbeVersionChanged(account) {
 				target.retryAt = time.Time{}
 			}
 			// 先确定本轮处置依据，再统一更新结果页、账号持久状态和连续次数。
@@ -379,6 +379,9 @@ func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Conte
 			entry := map[string]any{"stage1_status": result.QualityStage1Status, "stage2_status": result.QualityStage2Status}
 			if target.targeted {
 				entry["targeted"] = true
+			}
+			if version := qualityOAuthVersion(account); version != "" {
+				entry["oauth_version"] = version
 			}
 			if details.Stage1 != nil {
 				settings.recordAnswer(entry, result.QualityAnswerOutcome, details.Stage1.Answer)

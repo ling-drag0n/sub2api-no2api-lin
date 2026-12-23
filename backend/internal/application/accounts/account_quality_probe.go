@@ -170,7 +170,7 @@ func (s AccountQualitySettings) planProbes(accounts []domain.Account, now time.T
 			continue
 		}
 		target := QualityProbeTarget{Account: *account, RequestedModel: requested, MappedModel: mapped, targeted: trigger == "targeted"}
-		if recentlyProbed(account.Extra, now, trigger) && qualityStreakKey(account.Extra) == s.streakKey(&target) {
+		if recentlyProbed(account, now, trigger) && qualityStreakKey(account.Extra) == s.streakKey(&target) {
 			continue
 		}
 		queue = append(queue, target)

@@ -84,6 +84,57 @@ func TestNewQualityProbeUsesSavedPolicyWithoutReplacingFullRun(t *testing.T) {
 	require.Zero(t, svc.pendingQualityRuns())
 }
 
+func TestReauthorizedAccountGetsOneProbeEvenAfterRecentAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, repo, probe, settings, q := queuedProbeFixture(t)
+		a := &repo.accounts[0]
+		probe.responses = []string{"21", "20", "20"}
+		_, err := svc.RunNow(t.Context(), "manual")
+		require.NoError(t, err)
+		time.Sleep(5 * time.Second)
+		a.Credentials = map[string]any{"_token_version": time.Now().UnixMilli()}
+		ScheduleNewAccountProbe(t.Context(), q, a)
+		time.Sleep(3 * time.Second)
+		require.NoError(t, svc.runQueuedProbes())
+		require.Len(t, probe.prompts, 2, "新授权不能沿用几秒前的旧答卷")
+		require.Equal(t, "wrong", latestQualityEntry(a.Extra)["answer_outcome"])
+
+		// 同一次授权的缓存同步重试以及紧邻的全量轮次都不重复累计。
+		_, err = svc.executeRun(t.Context(), "scheduled", nil, settings)
+		require.NoError(t, err)
+		time.Sleep(2 * time.Minute)
+		ScheduleNewAccountProbe(t.Context(), q, a)
+		require.NoError(t, svc.runQueuedProbes())
+		require.Len(t, probe.prompts, 2)
+		require.Empty(t, q)
+		require.Empty(t, repo.actions)
+	})
+}
+
+func TestQualityProbeAnswerBeforeGrantCommitDoesNotConsumeNewGrant(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, repo, probe, _, q := queuedProbeFixture(t)
+		a := &repo.accounts[0]
+		probe.responses = []string{"21", "20"}
+		next := map[string]any{"access_token": "second-grant"}
+		changed, err := a.StampOAuthGrant(next, time.Now())
+		require.NoError(t, err)
+		require.True(t, changed)
+
+		// 新凭据已生成，但事务尚未提交；此时全量巡检仍拿到旧凭据。
+		time.Sleep(time.Millisecond)
+		_, err = svc.RunNow(t.Context(), "scheduled")
+		require.NoError(t, err)
+		require.Len(t, probe.prompts, 1)
+		time.Sleep(time.Millisecond)
+		a.Credentials = next
+		ScheduleNewAccountProbe(t.Context(), q, a)
+		require.NoError(t, svc.runQueuedProbes())
+		require.Len(t, probe.prompts, 2, "不能用旧凭据的答卷抵扣新授权")
+		require.Empty(t, q)
+	})
+}
+
 func TestQueuedQualityProbeDropsIneligibleOrAlreadyObservedAccounts(t *testing.T) {
 	for _, reason := range []string{"deleted", "outside scope", "expired", "invalid", "already checked"} {
 		t.Run(reason, func(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	appadmin "github.com/DR-lin-eng/sub2api-no2api/internal/application/admin"
 	gatewaycore "github.com/DR-lin-eng/sub2api-no2api/internal/application/gateway"
@@ -211,7 +212,7 @@ func (h *AccountHandler) Refresh(c *gin.Context) {
 // ApplyOAuthCredentialsRequest is the payload for persisting re-authorized OAuth credentials.
 type ApplyOAuthCredentialsRequest struct {
 	Type        string         `json:"type" binding:"required,oneof=oauth setup-token"`
-	Credentials map[string]any `json:"credentials" binding:"required"`
+	Credentials map[string]any `json:"credentials" binding:"required,min=1"`
 	Extra       map[string]any `json:"extra"`
 }
 
@@ -262,6 +263,11 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		return
 	}
 
+	newGrant, err := existing.StampOAuthGrant(req.Credentials, time.Now())
+	if err != nil {
+		response.BadRequest(c, err.Error())
+		return
+	}
 	updatedAccount, err := h.adminService.UpdateAccount(ctx, accountID, &appadmin.UpdateAccountInput{
 		Type:        req.Type,
 		Credentials: req.Credentials,
@@ -289,7 +295,8 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		}
 	}
 
-	if cleared, clearErr := h.adminService.ClearAccountError(ctx, accountID); clearErr != nil {
+	cleared, clearErr := h.adminService.ClearAccountError(ctx, accountID)
+	if clearErr != nil {
 		slog.Warn("apply_oauth_credentials.clear_error_failed",
 			"account_id", accountID,
 			"err", clearErr,
@@ -298,13 +305,17 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		updatedAccount = cleared
 	}
 
+	var invalidateErr error
 	if h.tokenCacheInvalidator != nil && updatedAccount.IsOAuth() {
-		if invalidateErr := h.tokenCacheInvalidator.InvalidateToken(ctx, updatedAccount); invalidateErr != nil {
+		if invalidateErr = h.tokenCacheInvalidator.InvalidateToken(ctx, updatedAccount); invalidateErr != nil {
 			slog.Warn("apply_oauth_credentials.invalidate_token_failed",
 				"account_id", accountID,
 				"err", invalidateErr,
 			)
 		}
+	}
+	if newGrant && clearErr == nil && cleared != nil && invalidateErr == nil {
+		h.adminService.ScheduleAccountQualityProbe(ctx, cleared)
 	}
 
 	response.Success(c, h.buildAccountResponseWithRuntime(ctx, updatedAccount))

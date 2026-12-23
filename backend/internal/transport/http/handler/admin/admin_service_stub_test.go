@@ -40,6 +40,7 @@ type stubAdminService struct {
 	updateAccountCalls                  int
 	lastUpdateAccountInput              *service.UpdateAccountInput
 	updateAccountExtraCalls             int
+	scheduledQualityProbes              []*service.Account
 	checkMixedErr                       error
 	lastMixedCheck                      struct {
 		accountID int64
@@ -674,6 +675,10 @@ func (s *stubAdminService) RefreshAccountCredentials(ctx context.Context, id int
 func (s *stubAdminService) ClearAccountError(ctx context.Context, id int64) (*service.Account, error) {
 	account := service.Account{ID: id, Name: "account", Status: service.StatusActive}
 	return &account, nil
+}
+
+func (s *stubAdminService) ScheduleAccountQualityProbe(_ context.Context, account *service.Account) {
+	s.scheduledQualityProbes = append(s.scheduledQualityProbes, account)
 }
 
 func (s *stubAdminService) SetAccountError(ctx context.Context, id int64, errorMsg string) error {

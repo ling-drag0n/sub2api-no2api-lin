@@ -69,7 +69,7 @@ OpenAI OAuth 授权步骤可选择 Sign in with ChatGPT（SIWC）。完整回调
 
 OAuth composable 和创建账号的 OAuth 兑换编排直接依赖账号 OAuth Action、账号 Action owner 或对应平台 datasource。授权 URL、state/session、代理参数、code exchange、cookie 授权、refresh token 和旧服务器 capabilities fallback 的请求语义保留在 feature data；composable 继续拥有 loading、错误反馈和凭据组装。
 
-两个重新授权对话框直接依赖账号 Action 与 OAuth Action owner：普通对话框保留 `update + clear-error` 的原有写入顺序，管理员对话框保留 `apply-oauth-credentials` 的增量 extra 合并和服务端 token 缓存失效语义；成功后仍分别发出原有 `reauthorized` 事件并关闭对话框。
+账号管理页挂载的 `AdminReAuthAccountDialog.vue` 统一通过 `apply-oauth-credentials` 提交各平台的重新授权结果。服务端增量合并 extra、清理错误和 Token 缓存，并为符合条件的账号安排质量探针；弹窗成功后发出 `reauthorized` 事件并关闭。普通 Token 刷新不触发质量探针。未挂载的 `ReAuthAccountDialog.vue` 保留原有的 `update + clear-error` 流程。
 
 OpenAI 管理员弹窗关闭、卸载，或账号、代理、认证方式、管理员变化时，会使已有链接和兑换操作的异步响应失效；弹窗仍打开时切换上下文也会清空旧表单输入。`useOpenAIOAuth.ts` 在重置或重新申请链接时递增代次；旧请求不得补回新弹窗的链接、错误或加载状态，也不再触发尚未发送的账号凭据写入。已经发出的写请求不回滚；其迟到响应不会触发提示、事件或页面更新。此保护限定 OpenAI 手动 OAuth 流程。
 

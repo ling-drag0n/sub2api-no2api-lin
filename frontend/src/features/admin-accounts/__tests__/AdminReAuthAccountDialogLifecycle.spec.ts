@@ -335,14 +335,16 @@ describe('AdminReAuthAccountDialog OpenAI operation lifetime', () => {
     expect(wrapper.emitted('reauthorized')).toEqual([[updated]])
   })
 
-  it('keeps the existing Gemini update and clear-error sequence', async () => {
-    mocks.update.mockResolvedValue({})
-    mocks.clearError.mockResolvedValue(updated)
-    await render({ ...account, platform: 'gemini' })
-    await submit()
-    expect(mocks.update).toHaveBeenCalledExactlyOnceWith(17, { type: 'oauth', credentials: token })
-    expect(mocks.clearError).toHaveBeenCalledExactlyOnceWith(17)
-    expect(mocks.apply).not.toHaveBeenCalled()
-    expect(wrapper.emitted('reauthorized')).toEqual([[updated]])
-  })
+  it.each(['gemini', 'antigravity'] as const)(
+    'submits %s through the dedicated reauthorization action only',
+    async platform => {
+      await render({ ...account, platform })
+      await submit()
+      expect(mocks.apply).toHaveBeenCalledExactlyOnceWith(17, { type: 'oauth', credentials: token })
+      expect(mocks.update).not.toHaveBeenCalled()
+      expect(mocks.clearError).not.toHaveBeenCalled()
+      expect(wrapper.emitted('reauthorized')).toEqual([[updated]])
+      expect(wrapper.emitted('close')).toHaveLength(1)
+    },
+  )
 })
