@@ -36,6 +36,7 @@ export default {
     overloadedUntil: '负载过重，重置时间：{time}',
     viewTempUnschedDetails: '查看临时不可调度详情'
   },
+  copyName: '复制账号名称：{name}',
   columns: {
     name: '名称',
     id: '账号ID',

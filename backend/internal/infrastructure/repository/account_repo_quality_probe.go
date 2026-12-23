@@ -172,10 +172,10 @@ func (r *accountRepository) SaveQualityProbeResult(ctx context.Context, target *
 	result, err := client.ExecContext(ctx, `
 		UPDATE accounts AS a
 		SET extra = COALESCE(a.extra, '{}'::jsonb) || $1::jsonb ||
-			CASE WHEN EXISTS (
+			CASE WHEN $7::jsonb -> 'usage' = '{}'::jsonb OR EXISTS (
 				SELECT 1 FROM jsonb_each($7::jsonb -> 'seen_usage') AS field
 				WHERE COALESCE(a.extra -> field.key, 'null'::jsonb) <> field.value
-			) THEN '{}'::jsonb ELSE $7::jsonb -> 'usage' END,
+			) THEN '{}'::jsonb ELSE `+codexUsagePatchSQL("a.extra", "$7::jsonb -> 'usage'")+` END,
 			updated_at = NOW()
 		WHERE `+qualityProbeTargetSQL+` AND a.status = $8 AND a.schedulable = $9
 			AND (a.expires_at IS NULL OR a.expires_at > NOW())

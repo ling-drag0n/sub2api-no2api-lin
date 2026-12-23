@@ -317,11 +317,13 @@ func TestQueuedQualityProbeRetriesNew429OnceAfterExistingHistory(t *testing.T) {
 		upstream := test.httpUpstream.(*queuedHTTPUpstream)
 		upstream.responses = append(upstream.responses, limited())
 		a := &repo.accounts[0]
+		account.Credentials["_token_version"] = time.Now().UnixMilli()
 		a.Credentials = account.Credentials
 		ScheduleNewAccountProbe(t.Context(), q, a)
 		require.NoError(t, svc.runQueuedProbes())
 		require.Len(t, upstream.requests, 1)
 		require.Equal(t, time.Now().Add(20*time.Second).UTC(), health.reset.UTC())
+		ScheduleNewAccountProbe(t.Context(), q, a) // 授权同步重放，须保留原来的补测。
 		require.Equal(t, health.reset.UTC(), q[a.ID])
 		time.Sleep(19 * time.Second)
 		require.NoError(t, svc.runQueuedProbes())
@@ -335,6 +337,14 @@ func TestQueuedQualityProbeRetriesNew429OnceAfterExistingHistory(t *testing.T) {
 		failures, passes, _ := qualityCounters(a.Extra)
 		require.Zero(t, failures)
 		require.Equal(t, 1, passes)
+
+		// 新授权第一次遇到 429 不继承旧凭据的连续请求错误。
+		account.Credentials["_token_version"] = time.Now().UnixMilli()
+		upstream.responses = append(upstream.responses, limited())
+		ScheduleNewAccountProbe(t.Context(), q, a)
+		require.NoError(t, svc.runQueuedProbes())
+		require.Len(t, upstream.requests, 3)
+		require.Equal(t, time.Now().Add(20*time.Second).UTC(), q[a.ID])
 	})
 }
 

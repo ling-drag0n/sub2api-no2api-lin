@@ -48,7 +48,11 @@ func (r *accountRepository) UpdateExtra(ctx context.Context, id int64, updates m
 			client = tx.Client()
 		}
 	}
-	extraExpression := "COALESCE(extra, '{}'::jsonb) || $1::jsonb"
+	patch := "$1::jsonb"
+	if _, ok := updates["codex_usage_updated_at"]; ok {
+		patch = codexUsagePatchSQL("extra", patch)
+	}
+	extraExpression := "COALESCE(extra, '{}'::jsonb) || " + patch
 	extraExpression = applyVideoOverrideClear(extraExpression, updates)
 	if clearProbeSnapshot {
 		extraExpression = "(" + extraExpression + ") - 'upstream_billing_probe'"
@@ -414,6 +418,10 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 			pauseExtra = manualPauseExtraSQL
 		}
 	}
+	if updates.InspectionPause {
+		pauseExtra = `jsonb_build_object('` + domain.AccountAutoEnableSourceExtraKey + `', '` + domain.AccountAutoEnableSourceInspection + `',
+			'` + domain.AccountSchedulingDisabledReasonExtraKey + `', '健康巡检未通过')`
+	}
 	clearSchedulingDisabledReason := updates.Schedulable != nil && (*updates.Schedulable || pauseExtra != "")
 	clearAutoEnableMetadata := updates.Schedulable != nil
 	revokeQualityPause := (updates.Schedulable != nil && !*updates.Schedulable) || (updates.Status != nil && *updates.Status != domain.StatusActive)
@@ -535,6 +543,9 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	whereClause := " WHERE id = ANY($" + itoa(idx) + ") AND deleted_at IS NULL"
 	args = append(args, pgsql.Array(ids))
 	idx++
+	if updates.InspectionPause {
+		whereClause += " AND status = 'active' AND schedulable"
+	}
 	if updates.ExcelBPSEnabled != nil {
 		// Recheck eligibility at write time if the account changed since prefetch.
 		whereClause += " AND platform = 'openai' AND type = 'oauth' AND parent_account_id IS NULL" +
@@ -599,7 +610,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 		}
 	}
 	if rows > 0 {
-		if updates.Schedulable != nil || updates.Status != nil {
+		if !updates.InspectionPause && (updates.Schedulable != nil || updates.Status != nil) {
 			// Explicit scheduling/status commands take over an existing guard
 			// pause even when the requested boolean already equals the value.
 			if _, err := exec.ExecContext(ctx, `

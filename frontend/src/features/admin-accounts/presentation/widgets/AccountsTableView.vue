@@ -1,19 +1,15 @@
 <template>
-  <TablePageLayout
+  <div
     class="accounts-layout"
-    :class="{ 'has-selection': hasSelection }"
-    :density="table.rowDensity.value"
+    :class="{ 'has-selection': hasSelection, 'density-compact': table.rowDensity.value === 'compact' }"
   >
-    <template #actions>
+    <div ref="controls" class="accounts-controls">
       <AccountStatusSummaryBar
         :summary="filters.statusSummary.value"
         :active-status="filters.params.status"
         :loading="filters.statusSummaryLoading.value"
         @select="filters.selectStatusFromSummary"
       />
-    </template>
-
-    <template #filters>
       <AccountTableActions
         class="accounts-toolbar mb-3"
         data-test="accounts-toolbar"
@@ -70,21 +66,8 @@
         :groups="filters.groups.value"
         @update:filters="(newFilters) => Object.assign(filters.params, newFilters)"
         @change="filters.debouncedReload"
-        @update:searchQuery="filters.debouncedReload"
         @reset-all="filters.resetAllFilters"
-      >
-        <template v-if="desktop && table.pagination.total > 0" #pagination>
-          <Pagination
-            compact
-            class="ml-auto min-w-0 shrink-0"
-            :page="table.pagination.page"
-            :total="table.pagination.total"
-            :page-size="table.pagination.page_size"
-            @update:page="changePage"
-            @update:pageSize="changePageSize"
-          />
-        </template>
-      </AccountTableFilters>
+      />
       <div
         v-if="toolbar.hasPendingListSync.value"
         class="mt-2 flex items-center justify-between rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-700/40 dark:bg-amber-900/20 dark:text-amber-200"
@@ -98,63 +81,72 @@
           {{ t('admin.accounts.listPendingSyncAction') }}
         </button>
       </div>
-      <AccountBulkActionsBar
-        ref="bulkBar"
-        class="md:mt-1.5"
-        :page-count="table.accounts.value.length"
-        :page-selected="pageSelected"
-        :page-loading="toolbar.loading.value"
-        :selected-ids="selection.selIds.value"
-        :total-results="table.pagination.total"
-        :selecting-all="selection.selectingAllResults.value"
-        :all-results-selected="selection.allResultsSelected.value"
-        :copying-emails="bulk.copyingEmails.value"
-        @copy-emails="bulk.handleCopyEmails"
-        @proxy-balance="bulk.openProxyBalance"
-        :querying-upstream-quota="bulk.bulkQueryingUpstreamQuota.value"
-        :querying-openai-quota="bulk.bulkQueryingOpenAIQuota.value"
-        :resetting-openai-quota="bulk.bulkResettingOpenAIQuota.value"
-        :syncing-upstream-models="bulk.syncingUpstreamModels.value"
-        @delete="bulk.handleBulkDelete"
-        @reset-status="bulk.handleBulkResetStatus"
-        @refresh-token="bulk.handleBulkRefreshToken"
-        @sync-upstream-models="bulk.handleBulkSyncUpstreamModels"
-        @query-upstream-quota="bulk.handleBulkQueryUpstreamQuota"
-        @query-openai-quota="bulk.handleBulkQueryOpenAIQuota"
-        @reset-openai-quota="bulk.handleBulkResetOpenAIQuota"
-        @probe-upstream-billing="bulk.handleBulkProbeUpstreamBilling"
-        @edit-selected="bulk.openBulkEditSelected"
-        @edit-filtered="bulk.openBulkEditFiltered"
-        @clear="clearFromBar"
-        @select-only-page="selection.selectOnlyPage"
-        @select-page="selection.selectPage"
-        @select-all-results="selection.handleSelectAllResults"
-        @toggle-schedulable="bulk.handleBulkToggleSchedulable"
-      />
       <div v-if="authorizationGuard.error.value" role="alert" class="mt-2 flex items-center justify-between gap-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:bg-amber-900/20 dark:text-amber-200">
         <span>{{ t('admin.authorizationGuard.accountStatusLoadFailed') }}</span>
         <button type="button" class="font-medium underline" :disabled="authorizationGuard.loading.value" @click="authorizationGuard.refresh">{{ t('common.retry') }}</button>
       </div>
-    </template>
+    </div>
 
-    <template #table>
-      <div class="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-        <!-- Non-blocking refresh top progress bar -->
-        <div
-          v-if="toolbar.loading.value && table.accounts.value.length > 0"
-          data-test="accounts-refresh-progress"
-          class="accounts-refresh-bar pointer-events-none absolute inset-x-0 top-0 z-30 h-0.5 overflow-hidden bg-primary-100/80 dark:bg-primary-950/60"
-        >
-          <div class="accounts-refresh-bar-indicator h-full w-1/3 bg-primary-500" />
-        </div>
+    <TablePageLayout class="accounts-workspace" :density="table.rowDensity.value">
+      <template #filters>
+        <AccountBulkActionsBar
+          ref="bulkBar"
+          class="md:mb-1.5"
+          :page-count="table.accounts.value.length"
+          :page-selected="pageSelected"
+          :page-loading="toolbar.loading.value"
+          :selected-ids="selection.selIds.value"
+          :total-results="table.pagination.total"
+          :selecting-all="selection.selectingAllResults.value"
+          :all-results-selected="selection.allResultsSelected.value"
+          :copying-emails="bulk.copyingEmails.value"
+          @copy-emails="bulk.handleCopyEmails"
+          @proxy-balance="bulk.openProxyBalance"
+          :querying-upstream-quota="bulk.bulkQueryingUpstreamQuota.value"
+          :querying-openai-quota="bulk.bulkQueryingOpenAIQuota.value"
+          :resetting-openai-quota="bulk.bulkResettingOpenAIQuota.value"
+          :syncing-upstream-models="bulk.syncingUpstreamModels.value"
+          @delete="bulk.handleBulkDelete"
+          @reset-status="bulk.handleBulkResetStatus"
+          @refresh-token="bulk.handleBulkRefreshToken"
+          @sync-upstream-models="bulk.handleBulkSyncUpstreamModels"
+          @query-upstream-quota="bulk.handleBulkQueryUpstreamQuota"
+          @query-openai-quota="bulk.handleBulkQueryOpenAIQuota"
+          @reset-openai-quota="bulk.handleBulkResetOpenAIQuota"
+          @probe-upstream-billing="bulk.handleBulkProbeUpstreamBilling"
+          @edit-selected="bulk.openBulkEditSelected"
+          @edit-filtered="bulk.openBulkEditFiltered"
+          @clear="clearFromBar"
+          @select-only-page="selection.selectOnlyPage"
+          @select-page="selection.selectPage"
+          @select-all-results="selection.handleSelectAllResults"
+          @toggle-schedulable="bulk.handleBulkToggleSchedulable"
+        />
+      </template>
 
+      <template #table>
         <div
           :ref="bindAccountTableRef"
-          class="accounts-grid flex min-h-0 flex-1 flex-col overflow-hidden transition-opacity duration-150"
-          :class="{ 'opacity-75': toolbar.loading.value && table.accounts.value.length > 0 }"
+          tabindex="-1"
+          class="accounts-grid relative min-w-0 md:flex md:min-h-0 md:flex-auto md:flex-col"
           :aria-busy="toolbar.loading.value"
         >
+          <!-- Non-blocking refresh top progress bar -->
+          <div
+            v-if="toolbar.loading.value && table.accounts.value.length > 0"
+            data-test="accounts-refresh-progress"
+            class="accounts-refresh-bar pointer-events-none absolute inset-x-0 top-0 z-30 h-0.5 overflow-hidden bg-primary-100/80 dark:bg-primary-950/60"
+          >
+            <div class="accounts-refresh-bar-indicator h-full w-1/3 bg-primary-500" />
+          </div>
+          <!-- 切换表格/卡片时重建虚拟器，避免复用另一种滚动容器和行高缓存。 -->
           <DataTable
+            :key="desktop ? 'table' : 'cards'"
+            class="transition-opacity duration-150"
+            :class="{ 'opacity-75': toolbar.loading.value && table.accounts.value.length > 0 }"
+            role="region"
+            :aria-label="t('admin.accounts.title')"
+            :tabindex="desktop ? 0 : undefined"
             :ref="bindDataTableRef"
             :columns="table.cols.value"
             :data="table.accounts.value"
@@ -168,9 +160,11 @@
             default-sort-key="name"
             default-sort-order="asc"
             :sort-storage-key="table.accountSortStorageKey"
-            :estimate-row-height="table.estimateRowHeight.value"
+            :estimate-row-height="desktop ? table.estimateRowHeight.value : 600"
             :overscan="5"
-            :virtualize-threshold="50"
+            :virtualize-threshold="virtualizeThreshold"
+            virtual-anchor="end"
+            :window-scroll-margin="desktop ? undefined : scrollMargin"
           >
             <template #header-select>
               <label class="account-check" @click.stop>
@@ -209,34 +203,12 @@
               <span class="font-mono text-xs text-gray-500 dark:text-gray-400">#{{ value }}</span>
             </template>
             <template #cell-name="{ row, value }">
-              <div class="flex flex-col">
-                <HelpTooltip
-                  v-if="presentation.accountHomepageUrl(row)"
-                  :content="presentation.accountHomepageUrl(row)"
-                  width-class="w-max max-w-sm break-all"
-                  class="-ml-1 self-start"
-                >
-                  <template #trigger>
-                    <a
-                      :href="presentation.accountHomepageUrl(row)"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      class="border-b border-dotted border-gray-300 font-medium text-gray-900 dark:border-dark-600 dark:text-white"
-                      @click.stop
-                    >
-                      {{ value }}
-                    </a>
-                  </template>
-                </HelpTooltip>
-                <span v-else class="font-medium text-gray-900 dark:text-white">{{ value }}</span>
-                <span
-                  v-if="presentation.accountDisplayEmail(row)"
-                  class="max-w-[200px] truncate text-xs text-gray-500 dark:text-gray-400"
-                  :title="presentation.accountDisplayEmail(row) + (row.parent_chatgpt_account_id ? ' · ' + row.parent_chatgpt_account_id : '')"
-                >
-                  {{ presentation.accountDisplayEmail(row) }}
-                </span>
-              </div>
+              <AccountNameCell
+                :name="value"
+                :homepage-url="presentation.accountHomepageUrl(row)"
+                :email="presentation.accountDisplayEmail(row)"
+                :parent-id="row.parent_chatgpt_account_id"
+              />
             </template>
             <template #cell-notes="{ value }">
               <span v-if="value" :title="value" class="block max-w-xs truncate text-sm text-gray-600 dark:text-gray-300">{{ value }}</span>
@@ -285,7 +257,7 @@
               <AccountCapacityCell :account="row" />
             </template>
             <template #cell-status="{ row }">
-              <div class="flex flex-wrap items-center gap-1.5" @click.stop>
+              <div class="flex flex-col items-end gap-1 md:items-start" @click.stop>
                 <AccountStatusIndicator :account="row" @show-temp-unsched="rowActions.handleShowTempUnsched" />
                 <AuthorizationGuardAccountBadge
                   v-if="isAuthorizationGuardAccount(row) && (authorizationGuard.registrations.value.has(row.id) || (!authorizationGuard.loading.value && !authorizationGuard.error.value))"
@@ -309,6 +281,8 @@
             <template #cell-schedulable="{ row }">
               <button
                 type="button"
+                role="switch"
+                :aria-checked="row.schedulable"
                 :disabled="rowActions.togglingSchedulable.value === row.id"
                 class="relative inline-flex h-5 w-9 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-primary-500 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 dark:focus:ring-offset-dark-800"
                 :class="[row.schedulable ? 'bg-primary-500 hover:bg-primary-600' : 'bg-gray-200 hover:bg-gray-300 dark:bg-dark-600 dark:hover:bg-dark-500']"
@@ -516,19 +490,22 @@
             </template>
           </DataTable>
         </div>
-      </div>
-    </template>
+      </template>
 
-    <template v-if="!desktop && table.pagination.total > 0" #pagination>
-      <Pagination
-        :page="table.pagination.page"
-        :total="table.pagination.total"
-        :page-size="table.pagination.page_size"
-        @update:page="changePage"
-        @update:pageSize="changePageSize"
-      />
-    </template>
-  </TablePageLayout>
+      <template v-if="table.pagination.total > 0" #pagination>
+        <Pagination
+          class="accounts-pagination"
+          :page="table.pagination.page"
+          :total="table.pagination.total"
+          :page-size="table.pagination.page_size"
+          :page-size-options="pageSizeOptions"
+          show-mobile-page-size
+          @update:page="table.handlePageChange"
+          @update:pageSize="table.handlePageSizeChange"
+        />
+      </template>
+    </TablePageLayout>
+  </div>
 </template>
 
 <script setup lang="ts">
@@ -547,6 +524,8 @@ import AccountViewSettingsPopover from '@/features/admin-accounts/presentation/w
 import AccountToolsMenu from '@/features/admin-accounts/presentation/widgets/AccountToolsMenu.vue'
 import AccountBulkActionsBar from '@/features/admin-accounts/presentation/widgets/AccountBulkActionsBar.vue'
 import AccountStatusIndicator from '@/features/admin-accounts/presentation/widgets/AccountStatusIndicator.vue'
+import AccountNameCell from './AccountNameCell.vue'
+import { useAccountTableViewport } from '../composables/useAccountTableViewport'
 import AccountProbeSchedule from '@/features/admin-accounts/presentation/widgets/AccountProbeSchedule.vue'
 import AccountUsageCell from '@/features/admin-accounts/presentation/widgets/AccountUsageCell.vue'
 import AccountTodayStatsCell from '@/features/admin-accounts/presentation/widgets/AccountTodayStatsCell.vue'
@@ -559,6 +538,7 @@ import PlatformTypeBadge from '@/common/widgets/icons/PlatformTypeBadge.vue'
 import Icon from '@/common/widgets/icons/Icon.vue'
 import { formatDateTime, formatRelativeTime } from '@/core/utils/format'
 import { formatMultiplier } from '@/core/utils/formatters'
+import { getConfiguredTablePageSizeOptions } from '@/core/utils/tablePreferences'
 import { useAccountTableViewContext } from '@/features/admin-accounts/presentation/accountTableViewContext'
 import { mediaProtocolFromCredentials } from '../seedance'
 import type { Account } from '@/types'
@@ -577,8 +557,12 @@ const {
   rowActions
 } = useAccountTableViewContext()
 
-// 与 DataTable 的卡片断点保持一致。
 const desktop = useMediaQuery('(min-width: 768px)')
+const pageSizeOptions = [...getConfiguredTablePageSizeOptions(), 100, 200]
+const virtualizeThreshold = 50
+const { controls, scrollMargin } = useAccountTableViewport(
+  () => !desktop.value && table.accounts.value.length > virtualizeThreshold ? table.accountTableRef.value : null
+)
 const hasSelection = computed(() => selection.selIds.value.length > 0)
 const { pageSelected } = selection
 const bulkBar = ref<InstanceType<typeof AccountBulkActionsBar> | null>(null)
@@ -624,23 +608,6 @@ const bindDataTableRef = (instance: any) => {
   table.dataTableRef.value = instance ?? null
 }
 
-// 只在手动翻页或切换每页条数时回到第一行，保留横向列位置和自动刷新时的阅读位置。
-const scrollToFirstRow = () => {
-  const wrapper = table.dataTableRef.value?.tableWrapperEl
-  if (wrapper) wrapper.scrollTop = 0
-  else table.accountTableRef.value?.scrollIntoView?.({ block: 'start', behavior: 'instant' })
-}
-
-const changePage = (page: number) => {
-  scrollToFirstRow()
-  table.handlePageChange(page)
-}
-
-const changePageSize = (size: number) => {
-  scrollToFirstRow()
-  table.handlePageSizeChange(size)
-}
-
 const handleRowClick = (row: Account) => {
   if (typeof window !== 'undefined' && window.getSelection()?.toString()) return
   table.openInspector(row)
@@ -648,45 +615,56 @@ const handleRowClick = (row: Account) => {
 </script>
 
 <style scoped>
-.accounts-layout.table-page-layout {
-  height: auto;
+.accounts-layout {
+  --app-header-height: calc(4rem + 1px);
+  --section-gap: 1.5rem;
+}
+.accounts-layout.density-compact {
+  --section-gap: 0.75rem;
+}
+.accounts-toolbar,
+.accounts-pagination,
+.accounts-workspace.table-page-layout {
+  margin-top: var(--section-gap);
+}
+.accounts-workspace.table-page-layout {
+  @apply h-auto gap-0;
+}
+.accounts-workspace :deep(.layout-section-scrollable) {
+  /* 行高改变时不以表体为文档滚动锚点，让底部分页保持可见。 */
+  overflow-anchor: none;
+}
+.accounts-pagination {
+  @apply rounded-xl;
 }
 
-/* 只滚动表体，筛选、批量操作和页码不会随账号行滚走。 */
+/* 顶部工具区跟随页面滚动；批量栏和分页按实际高度占位，表体独占剩余空间。 */
 @media (min-width: 768px) {
-  .accounts-layout.table-page-layout {
-    @apply min-h-0 flex-1 gap-0;
+  .accounts-layout {
     --section-gap: 1rem;
     container: accounts / inline-size;
   }
-  .accounts-layout.table-page-layout.density-compact {
-    --section-gap: 0.75rem;
+  .accounts-workspace {
+    max-height: calc(100dvh - var(--app-header-height) - var(--accounts-bottom-gap));
   }
-  .accounts-toolbar {
-    margin-top: var(--section-gap);
+  /* 账号表从 768px 就是桌面表格，共享布局到 1024px 才退出 mobile-mode。 */
+  .accounts-workspace.table-page-layout :deep(.layout-section-scrollable) {
+    @apply min-h-0 flex-auto;
   }
-
-  /* 共享布局在 1024px 才切桌面，账号表从 768px 就是表格。 */
-  .accounts-layout.table-page-layout :deep(.layout-section-scrollable) {
-    @apply min-h-48 flex-1;
-    margin-top: var(--section-gap);
+  .accounts-workspace.table-page-layout :deep(.table-scroll-container) {
+    @apply h-auto min-h-0 flex-auto overflow-hidden border border-solid bg-white dark:bg-dark-800;
   }
-  .accounts-layout.has-selection :deep(.layout-section-scrollable) {
-    @apply mt-1.5;
-  }
-  .accounts-layout.mobile-mode :deep(.table-scroll-container) {
-    @apply h-full overflow-hidden border border-solid bg-white dark:bg-dark-800;
-  }
-  .accounts-layout.mobile-mode :deep(.table-wrapper table) {
+  .accounts-workspace.mobile-mode :deep(.table-wrapper table) {
     min-width: max-content;
   }
   .accounts-grid :deep(.table-wrapper) {
     /* 勾选框 1rem，加上共享表格标准/紧凑密度的左右内边距。 */
     --select-col-width: 3.5rem;
-    scroll-padding-block: 3.75rem 0.75rem;
+    scroll-padding-top: 3.75rem;
   }
   .accounts-layout.density-compact .accounts-grid :deep(.table-wrapper) {
     --select-col-width: 2.75rem;
+    scroll-padding-top: 2.75rem;
   }
 }
 
@@ -720,7 +698,10 @@ const handleRowClick = (row: Account) => {
 
 @media (max-width: 767px) {
   .accounts-grid {
-    scroll-margin-top: 4.75rem;
+    scroll-margin-top: var(--app-header-height);
+  }
+  .accounts-grid :deep([data-field="name"] > span) {
+    flex-shrink: 0;
   }
   .accounts-layout.has-selection {
     padding-bottom: calc(4.5rem + env(safe-area-inset-bottom));

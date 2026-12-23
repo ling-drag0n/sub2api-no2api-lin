@@ -178,7 +178,13 @@ func (s *RateLimitService) setOpenAIModelRateLimit(ctx context.Context, account 
 	if modelKey == "" || s == nil || s.accountRepo == nil {
 		return false
 	}
-	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, modelKey, resetAt, reason); err != nil {
+	setRateLimit := s.accountRepo.SetModelRateLimit
+	if fallback != "" {
+		if extender, ok := s.accountRepo.(modelRateLimitExtender); ok {
+			setRateLimit = extender.SetModelRateLimitIfLater
+		}
+	}
+	if err := setRateLimit(ctx, account.ID, modelKey, resetAt, reason); err != nil {
 		slog.Warn("openai_model_rate_limit_set_failed", "account_id", account.ID, "model", modelKey, "reset_at", resetAt, "error", err)
 		return true
 	}
@@ -202,7 +208,11 @@ func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, accoun
 	}
 	slog.Warn("rate_limit_429_fallback_used", "account_id", account.ID, "platform", account.Platform, "reason", reason, "using_default", cooldown.String())
 	s.notifyAccountSchedulingBlocked(account, resetAt, "429_fallback")
-	if err := s.accountRepo.SetRateLimited(ctx, account.ID, resetAt); err != nil {
+	setRateLimit := s.accountRepo.SetRateLimited
+	if extender, ok := s.accountRepo.(rateLimitIfLaterSetter); ok {
+		setRateLimit = extender.SetRateLimitedIfLater
+	}
+	if err := setRateLimit(ctx, account.ID, resetAt); err != nil {
 		slog.Warn("rate_limit_set_failed", "account_id", account.ID, "error", err)
 	}
 }
@@ -314,4 +324,10 @@ func PersistOpenAI429PlanType(ctx context.Context, repo ports.AccountRepository,
 	}
 	account.Credentials["plan_type"] = planType
 	slog.Info("openai_429_plan_type_synced", "account_id", account.ID, "previous_plan_type", current, "plan_type", planType)
+}
+
+// Implemented atomically by the repository; fallbacks must not overwrite a
+// longer reset discovered by another request or node.
+type modelRateLimitExtender interface {
+	SetModelRateLimitIfLater(context.Context, int64, string, time.Time, ...string) error
 }

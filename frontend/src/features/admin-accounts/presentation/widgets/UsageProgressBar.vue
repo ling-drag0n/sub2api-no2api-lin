@@ -30,7 +30,7 @@
           U ${{ formatUserCost }}
         </span>
         <span
-          v-if="estimatedTotalCost != null"
+          v-if="estimatedTotalCost != null && !expiredSnapshot"
           data-test="estimated-total-cost"
           class="rounded bg-gray-100 px-1.5 py-0.5 dark:bg-gray-800"
           :title="t('admin.accounts.usageWindow.estimatedTotalCostTooltip')"
@@ -56,6 +56,7 @@
         :class="stretch ? 'min-w-5 flex-1' : 'w-8 shrink-0'"
       >
         <div
+          v-if="!expiredSnapshot"
           :class="['h-full transition-all duration-300', barClass]"
           :style="{ width: barWidth }"
         ></div>
@@ -94,6 +95,7 @@ const props = defineProps<{
   estimatedTotalCost?: number | null
   statsOnly?: boolean
   showNowWhenIdle?: boolean
+  hideExpiredUsage?: boolean
   remainingCapacity?: boolean
   precisePercent?: boolean
   stretch?: boolean
@@ -129,6 +131,10 @@ watch(
   },
 )
 
+// 快照过期只说明上个窗口结束，不代表新窗口的用量已经归零。
+const expiredSnapshot = computed(() => props.hideExpiredUsage && !!props.resetsAt &&
+  Date.parse(props.resetsAt) <= now.value.getTime())
+
 // Label background colors
 const labelClass = computed(() => {
   const colors = {
@@ -161,6 +167,7 @@ const barClass = computed(() => {
 
 // Text color based on utilization
 const textClass = computed(() => {
+  if (expiredSnapshot.value) return 'text-gray-400'
   if (props.remainingCapacity) {
     if (props.utilization <= 20) {
       return 'text-red-600 dark:text-red-400'
@@ -185,6 +192,7 @@ const barWidth = computed(() => {
 
 // Display percentage (cap at 999% for readability)
 const displayPercent = computed(() => {
+  if (expiredSnapshot.value) return '—'
   if (props.precisePercent && props.utilization > 0 && props.utilization < 100) {
     if (props.utilization < 0.01) return '<0.01%'
     return `${Math.min(99.99, props.utilization).toFixed(2)}%`
@@ -214,7 +222,7 @@ const formatResetTime = computed(() => {
   // resetsAt 已过期：utilization>0 说明后端窗口数据还没刷新（active poll 没回写），
   // 显示「待刷新」以区别于真正可用的「现在」。
   if (diffMs <= 0) {
-    return props.utilization > 0 ? t('usage.resetPending') : t('usage.resetNow')
+    return expiredSnapshot.value || props.utilization > 0 ? t('usage.resetPending') : t('usage.resetNow')
   }
 
   const diffHours = Math.floor(diffMs / (1000 * 60 * 60))

@@ -24,8 +24,7 @@ func (h *AccountQualityHandler) Overview(c *gin.Context) {
 		response.ErrorFrom(c, appaccounts.ErrAccountInspectionUnavailable)
 		return
 	}
-	page, pageSize := parseQualityPagination(c)
-	overview, err := h.qualityService.GetOverview(c.Request.Context(), appaccounts.AccountInspectionListFilter{Page: page, PageSize: pageSize, Status: strings.TrimSpace(c.Query("status")), Type: strings.TrimSpace(c.Query("type")), Search: strings.TrimSpace(c.Query("search"))})
+	overview, err := h.qualityService.GetOverview(c.Request.Context(), qualityResultsFilter(c))
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -60,12 +59,7 @@ func (h *AccountQualityHandler) Run(c *gin.Context) {
 		response.ErrorFrom(c, err)
 		return
 	}
-	overview, err := h.qualityService.GetOverview(c.Request.Context(), appaccounts.AccountInspectionListFilter{Page: 1, PageSize: 50})
-	if err != nil {
-		response.ErrorFrom(c, err)
-		return
-	}
-	response.Success(c, overview)
+	h.Overview(c)
 }
 
 // DegradedAccounts returns OAuth accounts currently marked degraded and OAuth
@@ -81,6 +75,21 @@ func (h *AccountQualityHandler) DegradedAccounts(c *gin.Context) {
 		return
 	}
 	response.Success(c, result)
+}
+
+func qualityResultsFilter(c *gin.Context) appaccounts.AccountInspectionListFilter {
+	page, pageSize := parseQualityPagination(c)
+	return appaccounts.AccountInspectionListFilter{
+		Page:      page,
+		PageSize:  pageSize,
+		Status:    strings.TrimSpace(c.Query("status")),
+		Type:      strings.TrimSpace(c.Query("type")),
+		Search:    strings.TrimSpace(c.Query("search")),
+		SortBy:    strings.TrimSpace(c.Query("sort_by")),
+		SortOrder: strings.TrimSpace(c.Query("sort_order")),
+		Answer:    strings.TrimSpace(c.Query("answer")),
+		Action:    strings.TrimSpace(c.Query("action")),
+	}
 }
 
 func parseQualityPagination(c *gin.Context) (int, int) {

@@ -93,6 +93,40 @@ func (s *AccountRepoSuite) TestQualityProbeRoundsPersistAcrossServiceRestarts() 
 	}
 }
 
+func (s *AccountRepoSuite) TestLateFailureCircuitCannotClaimManualPause() {
+	for _, action := range []string{"single", "bulk"} {
+		s.Run(action, func() {
+			a := s.newProbeOAuthAccount("late-circuit-" + action)
+			// 请求发出时仍可调度，429/502 到达前管理员先关掉开关。
+			s.Require().True(a.Schedulable)
+			if action == "single" {
+				s.Require().NoError(appaccounts.SetAccountSchedulableManually(s.ctx, s.repo, a.ID, false))
+			} else {
+				off := false
+				_, err := s.repo.BulkUpdate(s.ctx, []int64{a.ID}, domain.AccountBulkUpdate{Schedulable: &off, ManualPause: true})
+				s.Require().NoError(err)
+			}
+			reset := time.Now().UTC().Add(time.Minute)
+			writeErr := s.repo.SetSchedulableWithReasonAndAutoEnable(s.ctx, a.ID, false, "late failure",
+				domain.AccountAutoEnableSourceOpenAIOAuthFailure, &reset)
+			got, err := s.repo.GetByID(s.ctx, a.ID)
+			s.Require().NoError(err)
+			s.True(got.ManuallyPaused(), "迟到的熔断不能接管人工停调")
+			s.NotContains(got.Extra, domain.AccountAutoEnableAtExtraKey)
+			s.ErrorIs(writeErr, domain.ErrAccountPauseSuperseded)
+			ids, err := s.repo.AutoEnableOpenAIOAuthAccountsAfterQuotaReset(s.ctx, reset.Add(time.Minute), 100)
+			s.Require().NoError(err)
+			s.NotContains(ids, a.ID)
+			enabled, err := s.repo.AutoEnableOpenAIOAuthAccountIfMarked(s.ctx, a.ID)
+			s.Require().NoError(err)
+			s.False(enabled)
+			got, err = s.repo.GetByID(s.ctx, a.ID)
+			s.Require().NoError(err)
+			s.True(got.ManuallyPaused())
+		})
+	}
+}
+
 func (s *AccountRepoSuite) TestQualityProbeManualResumeUsesExplicitSource() {
 	a := mustCreateAccount(s.T(), s.client, &domain.Account{Name: "manual-recovery", Platform: domain.PlatformOpenAI})
 	svc, probe := s.newQualityProbeForAccount(a.ID, "auto_pause", nil)
@@ -656,6 +690,13 @@ func (s *AccountRepoSuite) TestQualityProbePauseHonorsOtherOwners() {
 			return err
 		},
 		"quota": func(id int64) error {
+			// 探针仍持有停调时熔断不得抢占。重新开启后新熔断才可接管。
+			err := s.repo.SetSchedulableWithReasonAndAutoEnable(s.ctx, id, false,
+				"late failure", domain.AccountAutoEnableSourceOpenAIOAuthFailure, nil)
+			s.Require().ErrorIs(err, domain.ErrAccountPauseSuperseded)
+			if err := appaccounts.SetAccountSchedulableManually(s.ctx, s.repo, id, true); err != nil {
+				return err
+			}
 			return s.repo.SetSchedulableWithReasonAndAutoEnable(s.ctx, id, false,
 				"quota", domain.AccountAutoEnableSourceOpenAIOAuthFailure, nil)
 		},

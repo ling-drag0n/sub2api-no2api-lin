@@ -141,6 +141,7 @@ func (a *AuthorizationGuardAccounts) AfterCommit(ctx context.Context, account *d
 	}
 	a.admin.invalidatePlazaCache()
 	a.admin.invalidateVideoOptIn()
+	a.admin.ScheduleAccountQualityProbe(ctx, account)
 	a.admin.scheduleAccountPrivacy(account)
 	return nil
 }

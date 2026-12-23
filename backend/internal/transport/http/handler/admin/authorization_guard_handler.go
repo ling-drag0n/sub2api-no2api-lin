@@ -77,6 +77,8 @@ func (h *AuthorizationGuardHandler) List(c *gin.Context) {
 	}
 	value, err := h.service.List(c.Request.Context(), authguard.ListFilter{
 		Page: page, PageSize: pageSize, Search: c.Query("search"), AccountIDs: accountIDs,
+		Recovery: c.Query("recovery"), Binding: c.Query("binding"), JobStatus: c.Query("job_status"),
+		SortBy: c.Query("sort_by"), SortOrder: c.Query("sort_order"),
 	})
 	guardResponse(c, value, err)
 }
@@ -204,6 +206,7 @@ func guardResponse(c *gin.Context, value any, err error) {
 		case "actor_permission_changed":
 			status, reason = http.StatusForbidden, err.Error()
 		case "invalid_request", "invalid_id", "invalid_settings", "invalid_import", "invalid_search", "invalid_account_ids",
+			"invalid_recovery", "invalid_binding", "invalid_job_status",
 			"invalid_email", "invalid_password", "invalid_totp_secret", "invalid_workspace", "invalid_service_key",
 			"invalid_account_options", "invalid_account_groups", "account_expired", "workspace_mismatch",
 			"unsupported_account", "invalid_authorizer_url", "authorizer_https_required", "service_key_required":

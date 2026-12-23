@@ -12,6 +12,17 @@
 
 代码代理还应先读取根目录 [AGENTS.md](../AGENTS.md)。进入子树后继续读取 [backend/AGENTS.md](../backend/AGENTS.md) 或 [frontend/AGENTS.md](../frontend/AGENTS.md)；这些文件只保存高频、稳定的操作约束，细节以本目录和源码为准。
 
+## 公开文档站图文手册
+
+[文档站源目录](../docs-site/README.md) 按实际操作和角色组织。访问站点时可以从[功能与路径索引](../docs-site/guide/directory.md)按菜单名或路径查找。仓库专题继续说明实现、运行限制和验证依据。
+
+| 面向读者 | 主要入口 | 对照来源 |
+| --- | --- | --- |
+| 控制台用户 | [账号保护](../docs-site/guide/account.md)、[模型广场](../docs-site/guide/models.md)、[使用记录](../docs-site/guide/usage.md)、[媒体工坊和图生视频](../docs-site/guide/studio.md#links) | [前端路由](../frontend/src/core/routes/index.ts)、[功能索引](FEATURES.md) |
+| 站点管理员 | [首次配置](../docs-site/admin/start.md)、[厂商接入](../docs-site/admin/providers/index.md)、[运营和支付](../docs-site/admin/orders.md)、[运维与告警](../docs-site/admin/ops.md) | [部署说明](../deploy/README.md)、[管理路由](../backend/internal/transport/http/server/routes/admin.go) |
+| 调用方 | [端点总览](../docs-site/api/index.md)、[客户端和 SDK](../docs-site/clients/sdks.md)、[图片与视频接口](../docs-site/api/videos.md) | [网关路由](../backend/internal/transport/http/server/routes/gateway.go)、[请求链路](REQUEST_LIFECYCLES.md) |
+| 集成和开发人员 | [凭据选择](../docs-site/develop/index.md)、[架构图解](../docs-site/develop/architecture.md)、[开发与测试](../docs-site/develop/local.md)、[发布](../docs-site/develop/release.md) | [开发指南](../DEV_GUIDE.md)、[架构总览](ARCHITECTURE.md) |
+
 ## 按功能查阅
 
 从 [功能总览与文档索引](FEATURES.md) 查找用户端、管理端、网关和后台能力，以及每个前端 feature 和后端模块的目录 README。页面入口、嵌入式组件和后台接口在索引中分别标注。
@@ -106,6 +117,7 @@
 | [账号级 IPv6 出口](IPV6_EGRESS.md) | 稳定账号源地址、失败关闭、HE 6in4 和 Linux/Docker 路由边界 |
 | [支付系统（中文）](PAYMENT_CN.md) / [English](PAYMENT.md) | 支付服务商、订单、回调、升级与回退 |
 | [虚拟货币收款配置图解](crypto-payment/README.md) | 币安 ID、欧易 UID、TRC20 钱包、BEpusdt 和 Binance Pay 的凭据、填表示例、费率与到账核对 |
+| [上游主线审查（2026-12-23）](reviews/upstream-sync-20261223/README.md) | 三个增量 PR、心跳与额度换号、原子冷却、性能与同库升级回退 |
 | [上游同步审查记录（2026-08-19）](UPSTREAM_SYNC_20260819.md) | 冻结上游 SHA、语义移植、复用和迁移冲突决策 |
 | [上游同步审查记录（2026-08-21）](UPSTREAM_SYNC_20260821.md) | 最新上游 PR 的选择性移植、性能边界、Docker 与发布验证 |
 | [上游同步审查记录（2026-08-22）](UPSTREAM_SYNC_20260822.md) | 增量 PR 的兼容性筛选、性能边界、Docker 与精确 SHA 发布验证 |

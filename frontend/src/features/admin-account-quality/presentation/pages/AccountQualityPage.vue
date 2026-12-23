@@ -50,36 +50,21 @@
         <p class="mt-3 text-xs text-gray-400">{{ t('admin.accountQuality.reasoningMeasured', { measured: reasoningMeasured, unknown: reasoningUnknown }) }}</p>
       </section>
 
-      <section class="overflow-x-auto rounded-lg border border-gray-200 bg-white dark:border-dark-700 dark:bg-dark-800">
-        <table class="w-full min-w-[1450px] text-left text-sm">
-          <thead class="bg-gray-50 text-xs text-gray-500 dark:bg-dark-900/60"><tr><th class="px-4 py-3">{{ t('admin.accountInspection.results.account') }}</th><th class="px-4 py-3">{{ t('admin.accountQuality.stageResults') }}</th><th class="px-4 py-3">{{ t('admin.accountInspection.results.state') }}</th><th class="px-4 py-3">{{ t('admin.accountQuality.reasoningTokens') }}</th><th class="px-4 py-3">{{ t('admin.accountQuality.turnState') }}</th><th class="px-4 py-3">{{ t('admin.accountInspection.results.action') }}</th><th class="px-4 py-3">{{ t('admin.accountInspection.results.reason') }}</th><th class="px-4 py-3">{{ t('admin.accountQuality.probeLatency') }}</th></tr></thead>
-          <tbody class="divide-y divide-gray-100 dark:divide-dark-700">
-            <tr v-for="row in results" :key="row.account_id">
-              <td class="px-4 py-3 font-medium text-gray-900 dark:text-white">{{ row.name }} <span class="text-xs text-gray-400">#{{ row.account_id }} · {{ row.platform }}</span></td>
-              <td class="px-4 py-3 text-xs">
-                <p class="mb-2 text-primary-600 dark:text-primary-400">{{ phaseLabel(row.quality_phase) }} · {{ elapsed(row.quality_started_at, row.quality_completed_at) }}</p>
-                <p v-if="row.quality_answer_outcome" class="mb-1 font-medium">{{ answerLabel(row.quality_answer_outcome) }}</p>
-                <span class="mr-3">S1 {{ qualityStageLabel(row.quality_stage1_status) }}</span><span>S2 {{ qualityStageLabel(row.quality_stage2_status) }}</span>
-                <p v-if="row.quality_code_match" class="mt-2 text-gray-500">{{ t('admin.accountQuality.codeMatchScore', { score: row.quality_code_match.score, threshold: row.quality_code_match.threshold }) }}</p>
-              </td>
-              <td class="px-4 py-3"><span :class="qualityStatusClass(row.quality_status)">{{ qualityStatusLabel(row.quality_status) }}</span><span class="ml-2 text-xs text-gray-400">F{{ row.quality_consecutive_failures || 0 }} / P{{ row.quality_consecutive_passes || 0 }}</span></td>
-              <td class="px-4 py-3 tabular-nums">{{ row.quality_reasoning_tokens == null ? t('common.unknown') : row.quality_reasoning_tokens.toLocaleString() }}</td>
-              <td class="w-80 px-4 py-3 text-xs">
-                <div v-if="row.quality_turn_states?.length" class="space-y-1.5" data-testid="quality-captured-turn-states"><span class="font-medium text-emerald-700 dark:text-emerald-400">{{ t('admin.accountQuality.turnStateCaptured') }}</span><code v-for="state in row.quality_turn_states" :key="`captured-${state}`" class="block max-h-20 overflow-auto whitespace-pre-wrap break-all rounded bg-gray-50 p-1.5 text-[11px] text-gray-700 dark:bg-dark-900 dark:text-gray-300">{{ state }}</code></div>
-                <div v-if="row.quality_injected_turn_states?.length" class="mt-2 space-y-1.5" data-testid="quality-injected-turn-states"><span class="font-medium text-primary-700 dark:text-primary-400">{{ t('admin.accountQuality.turnStateInjected') }}</span><code v-for="state in row.quality_injected_turn_states" :key="`injected-${state}`" class="block max-h-20 overflow-auto whitespace-pre-wrap break-all rounded bg-gray-50 p-1.5 text-[11px] text-gray-700 dark:bg-dark-900 dark:text-gray-300">{{ state }}</code></div>
-                <span v-if="!row.quality_turn_states?.length && !row.quality_injected_turn_states?.length" class="text-gray-400">-</span>
-              </td>
-              <td class="px-4 py-3 text-xs">{{ actionLabel(row.quality_action) }}</td><td class="max-w-md truncate px-4 py-3 text-xs text-gray-500" :title="row.quality_error">{{ row.quality_error || row.quality_label || '-' }}</td><td class="px-4 py-3 tabular-nums">{{ row.quality_latency_ms ? `${Math.round(row.quality_latency_ms)}ms` : '-' }}</td>
-            </tr>
-            <tr v-if="!loading && !results.length"><td colspan="8" class="px-4 py-10 text-center text-gray-500">{{ run?.status === 'running' ? t('admin.accountQuality.progressPreparing') : t('admin.accountInspection.results.noResults') }}</td></tr>
-          </tbody>
-        </table>
-      </section>
-      <div class="flex items-center justify-between text-sm text-gray-500" v-if="(overview?.results.pages || 1) > 1">
-        <button class="btn btn-secondary" :disabled="page <= 1 || loading" @click="changePage(-1)">{{ t('common.back') }}</button>
-        <span>{{ page }} / {{ overview?.results.pages }} · {{ overview?.results.total }}</span>
-        <button class="btn btn-secondary" :disabled="page >= (overview?.results.pages || 1) || loading" @click="changePage(1)">{{ t('common.next') }}</button>
-      </div>
+      <AccountQualityResults
+        :run-id="run?.run_id"
+        :truncated="run?.results_truncated"
+        :results="overview?.results"
+        :error="listError"
+        :query="query"
+        :page-size="pageSize"
+        :loading="loading"
+        :running="run?.status === 'running'"
+        :elapsed="elapsed"
+        @retry="loadOverview(false, 1)"
+        @query="query = $event; loadOverview(false, 1)"
+        @page="loadOverview(false, $event)"
+        @page-size="pageSize = $event; loadOverview(false, 1)"
+      />
     </div>
   </AppLayout>
 </template>
@@ -89,15 +74,29 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import AppLayout from '@/common/widgets/layout/AppLayout.vue'
 import Icon from '@/common/widgets/icons/Icon.vue'
+import AccountQualityResults from '../widgets/AccountQualityResults.vue'
 import AccountQualitySettingsForm from '../widgets/AccountQualitySettingsForm.vue'
 import { useAppStore } from '@/core/stores/appStore'
 import { extractApiErrorMessage } from '@/core/utils/apiError'
 import { formatDateTime } from '@/core/utils/format'
 import { getAll as getAllGroups } from '@/features/admin-groups/data/datasources/adminGroupQueries'
 import { getOverview, runQualityMonitoring, updateSettings } from '../../data/datasources/accountQualityDatasource'
-import type { AccountQualityOverview, AccountQualityQuestion, AccountQualityResult, AccountQualitySettings } from '../../data/dtos/accountQualityDtos'
+import type { AccountQualityOverview, AccountQualityQuestion, AccountQualitySettings } from '../../data/dtos/accountQualityDtos'
 
-const { t } = useI18n(); const appStore = useAppStore(); const loading = ref(false); const saving = ref(false); const running = ref(false); const errorMessage = ref(''); const overview = ref<AccountQualityOverview | null>(null); const results = computed<AccountQualityResult[]>(() => overview.value?.results.items ?? []); const run = computed(() => overview.value?.run); const runProgress = computed(() => run.value?.progress ?? { total: 0, completed: 0 }); const progressPercent = computed(() => { const progress = runProgress.value; return progress.total <= 0 ? 0 : Math.min(100, Math.round((progress.completed / progress.total) * 100)) })
+const { t } = useI18n()
+const appStore = useAppStore()
+const loading = ref(false)
+const saving = ref(false)
+const running = ref(false)
+const errorMessage = ref('')
+const listError = ref('')
+const overview = ref<AccountQualityOverview | null>(null)
+const run = computed(() => overview.value?.run)
+const runProgress = computed(() => run.value?.progress ?? { total: 0, completed: 0 })
+const progressPercent = computed(() => {
+  const progress = runProgress.value
+  return progress.total <= 0 ? 0 : Math.min(100, Math.round((progress.completed / progress.total) * 100))
+})
 const settings = ref<AccountQualitySettings>()
 const presets = ref<AccountQualityQuestion[]>([])
 const groups = ref<Array<{ id: number; name: string; platform?: string }>>([])
@@ -105,57 +104,10 @@ let timer: ReturnType<typeof setInterval> | null = null
 const statusLabel = computed(() => run.value?.status === 'running' ? t('admin.accountInspection.status.running') : run.value?.status === 'failed' ? t('admin.accountInspection.status.failed') : run.value?.status === 'succeeded' ? t('admin.accountInspection.status.succeeded') : t('admin.accountInspection.status.idle')); const statusClass = computed(() => run.value?.status === 'failed' ? 'bg-red-50 text-red-700 dark:bg-red-950/40 dark:text-red-300' : run.value?.status === 'succeeded' ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300' : 'bg-gray-100 text-gray-600 dark:bg-dark-700 dark:text-gray-300'); const summaryItems = computed(() => { const s = run.value?.summary ?? { inspected: 0, passed: 0, degraded: 0, uncertain: 0, errors: 0, switched: 0, reasoning_token_distribution: { average_tokens: null, measured_accounts: 0, unknown_accounts: 0, buckets: [] } }; return [{ key: 'inspected', label: t('admin.accountInspection.summary.inspected'), value: s.inspected }, { key: 'passed', label: t('admin.accountQuality.passed'), value: s.passed }, { key: 'degraded', label: t('admin.accountInspection.summary.qualityDegraded'), value: s.degraded }, { key: 'uncertain', label: t('admin.accountQuality.uncertain'), value: s.uncertain }, { key: 'errors', label: t('admin.accountQuality.errors'), value: s.errors }, { key: 'switched', label: t('admin.accountInspection.summary.qualitySwitched'), value: s.switched }] })
 const reasoningDistribution = computed(() => run.value?.summary.reasoning_token_distribution ?? { average_tokens: null, measured_accounts: 0, unknown_accounts: 0, buckets: [] }); const reasoningBuckets = computed(() => reasoningDistribution.value.buckets); const reasoningAverage = computed(() => reasoningDistribution.value.average_tokens == null ? '-' : reasoningDistribution.value.average_tokens.toFixed(1)); const reasoningMeasured = computed(() => reasoningDistribution.value.measured_accounts); const reasoningUnknown = computed(() => reasoningDistribution.value.unknown_accounts)
 function reasoningBucketLabel(key: string): string { const labels: Record<string, string> = { '0_49': t('admin.accountQuality.reasoningBuckets.0_49'), '50_99': t('admin.accountQuality.reasoningBuckets.50_99'), '100_249': t('admin.accountQuality.reasoningBuckets.100_249'), '250_499': t('admin.accountQuality.reasoningBuckets.250_499'), '500_999': t('admin.accountQuality.reasoningBuckets.500_999'), '1000_plus': t('admin.accountQuality.reasoningBuckets.1000_plus') }; return labels[key] ?? key }
-function qualityStageLabel(status?: string): string {
-  switch (status) {
-    case 'passed': return t('admin.accountQuality.stagePassed')
-    case 'wrong': return t('admin.accountQuality.stageWrong')
-    case 'interrupted': return t('admin.accountQuality.outputInterrupted')
-    default: return qualityStatusLabel(status)
-  }
-}
-function qualityStatusLabel(status?: string): string {
-  switch (status) {
-    case 'running': return t('admin.accountInspection.running')
-    case 'queued': return t('admin.accountQuality.queued')
-    case 'disabled': return t('admin.accountQuality.stageDisabled')
-    case 'skipped': return t('admin.accountQuality.skipped')
-    case 'healthy': return t('admin.accountQuality.passed')
-    case 'degraded': return t('admin.accountInspection.summary.qualityDegraded')
-    case 'uncertain': return t('admin.accountQuality.uncertain')
-    case 'error': return t('admin.accountQuality.errors')
-    default: return '-'
-  }
-}
-function qualityStatusClass(status?: string): string {
-  if (status === 'degraded') return 'text-amber-600'
-  if (status === 'error') return 'text-red-600'
-  if (status === 'healthy') return 'text-emerald-600'
-  return 'text-gray-500'
-}
-function answerLabel(answer: string): string {
-  if (answer === 'passed') return t('admin.accountQuality.answerCorrect')
-  if (answer === 'wrong') return t('admin.accountQuality.answerWrong')
-  if (answer === 'error' || answer === 'uncertain') return t('admin.accountQuality.answerUnknown')
-  return t('common.unknown')
-}
-function actionLabel(action?: string): string {
-  switch (action) {
-    case 'auto_paused': return t('admin.accountQuality.autoPaused')
-    case 'auto_resumed': return t('admin.accountQuality.autoResumed')
-    case 'kept_last_account': return t('admin.accountQuality.keptLastAccount')
-    case 'auto_pause_failed': return t('admin.accountQuality.autoPauseFailed')
-    case 'switched_group': return t('admin.accountInspection.quality.switched')
-    case 'degraded_group_already_active': return t('admin.accountInspection.quality.alreadyDegraded')
-    case 'restored_group': return t('admin.accountInspection.quality.restored')
-    case 'manual_group_change_preserved': return t('admin.accountInspection.quality.manualChange')
-    case 'group_platform_skipped': return t('admin.accountQuality.groupPlatformSkipped')
-    case 'group_switch_failed': return t('admin.accountInspection.quality.switchFailed')
-    case 'degraded': return t('admin.accountInspection.quality.degraded')
-    case 'healthy': return t('admin.accountInspection.quality.healthy')
-    default: return action ? t('common.unknown') : '—'
-  }
-}
-const page = ref(1)
+
+const query = ref<Record<string, string>>({})
+const pageSize = ref(50)
+let listController: AbortController | undefined
 const now = ref(Date.now())
 let elapsedTimer: ReturnType<typeof setInterval> | undefined
 let disposed = false
@@ -165,37 +117,31 @@ function elapsed(start?: string | null, end?: string | null): string {
   const duration = Math.max(0, Math.floor(((end ? Date.parse(end) : now.value) - started) / 1000))
   return `${Math.floor(duration / 60)}m ${duration % 60}s`
 }
-function phaseLabel(phase?: string): string {
-  const labels: Record<string, string> = {
-    queued: t('admin.accountQuality.queued'),
-    stage1: t('admin.accountQuality.stage1Running'),
-    stage2: t('admin.accountQuality.stage2Running'),
-    rendering: t('admin.accountQuality.rendering'),
-    saving: t('admin.accountQuality.persisting'),
-    complete: t('admin.accountQuality.completed'),
-    skipped: t('admin.accountQuality.skipped'),
-    cancelled: t('admin.accountQuality.cancelled')
-  }
-  return labels[phase || ''] || '—'
-}
-async function loadOverview(refreshSettings = true) {
-  if (loading.value || disposed) return
+
+async function loadOverview(refreshSettings = true, page = overview.value?.results.page || 1) {
+  if (disposed || running.value) return
+  listController?.abort()
+  const controller = new AbortController()
+  listController = controller
   loading.value = true
+  listError.value = ''
   try {
-    const data = await getOverview({ page: page.value, page_size: 50 })
-    if (disposed) return
+    const data = await getOverview({ ...query.value, page, page_size: pageSize.value }, controller.signal)
+    if (controller.signal.aborted) return
     const priorStatus = run.value?.status
     overview.value = data
-    if (refreshSettings) {
+    if (refreshSettings || !settings.value) {
       settings.value = data.settings
       presets.value = data.question_presets ?? []
       errorMessage.value = ''
     }
     if (priorStatus === 'running' && data.run.status === 'succeeded') appStore.showSuccess(t('admin.accountQuality.runCompleted', { count: data.run.summary.degraded }))
-  } catch (error) { errorMessage.value = extractApiErrorMessage(error, t('admin.accountQuality.loadFailed')) }
-  finally { loading.value = false }
+  } catch (error) {
+    if (!controller.signal.aborted) listError.value = extractApiErrorMessage(error, t('admin.accountQuality.loadFailed'))
+  } finally {
+    if (!controller.signal.aborted) loading.value = false
+  }
 }
-async function changePage(delta: number) { page.value += delta; await loadOverview(false) }
 async function saveSettings(payload: AccountQualitySettings) {
   saving.value = true
   try { settings.value = await updateSettings(payload); errorMessage.value = ''; appStore.showSuccess(t('admin.accountQuality.saved')) }
@@ -205,19 +151,32 @@ async function saveSettings(payload: AccountQualitySettings) {
 async function runNow() {
   running.value = true
   errorMessage.value = ''
-  page.value = 1
+  const filters = query.value
+  const size = pageSize.value
   try {
-    overview.value = await runQualityMonitoring()
-    if (overview.value.run.status === 'running') appStore.showSuccess(t('admin.accountQuality.runStarted'))
-    else appStore.showSuccess(t('admin.accountQuality.runCompleted', { count: overview.value.run.summary.degraded }))
-  } catch (error) { errorMessage.value = extractApiErrorMessage(error, t('admin.accountQuality.runFailed')) }
-  finally { running.value = false }
+    const data = await runQualityMonitoring({ ...filters, page: 1, page_size: size })
+    if (disposed) return
+    listError.value = ''
+    overview.value = data
+    if (data.run.status === 'running') appStore.showSuccess(t('admin.accountQuality.runStarted'))
+    else appStore.showSuccess(t('admin.accountQuality.runCompleted', { count: data.run.summary.degraded }))
+  } catch (error) {
+    errorMessage.value = extractApiErrorMessage(error, t('admin.accountQuality.runFailed'))
+  } finally {
+    running.value = false
+    if (query.value !== filters || pageSize.value !== size) void loadOverview(false, 1)
+  }
 }
 onMounted(() => {
   void loadOverview()
   void getAllGroups().then(items => { groups.value = items.filter(item => item.status === 'active') }).catch(() => { groups.value = [] })
-  timer = setInterval(() => { if (run.value?.status === 'running') void loadOverview(false) }, 5000)
+  timer = setInterval(() => { if (!loading.value && run.value?.status === 'running') void loadOverview(false) }, 5000)
   elapsedTimer = setInterval(() => { now.value = Date.now() }, 1000)
 })
-onBeforeUnmount(() => { disposed = true; if (timer) clearInterval(timer); clearInterval(elapsedTimer) })
+onBeforeUnmount(() => {
+  disposed = true
+  listController?.abort()
+  if (timer) clearInterval(timer)
+  clearInterval(elapsedTimer)
+})
 </script>

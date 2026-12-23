@@ -2,11 +2,17 @@
 
 管理账号 feature 负责账号列表、创建/编辑、批量更新、授权和用量展示。
 
-桌面端在筛选行右侧分页，勾选后保留普通工具栏，在筛选区下方、表格上方显示独立的批量操作栏，「更多操作」仍可导出已选账号。手机保留底部分页和单行批量栏。表头勾选只影响本页；点击已选数量可仅选本页、追加本页或选择全部筛选结果。翻页保留勾选，修改筛选清空勾选。全选结果返回前手动改选会取消旧请求。跨页停止调度时，先确认选中总数和其他页数量，再按确认时展示的范围提交。
+桌面账号页的统计、工具栏和筛选随页面滚动；表格工作区最高为扣除应用顶栏和页底间距后的可用高度。表体使用原生横纵滚动，固定表头，批量栏和分页留在表体外。翻页、排序或筛选只重置表内纵向位置，刷新保留阅读位置。手机卡片随页面滚动，翻页回到首张卡片。
+
+每页超过 50 条时，桌面按表格视口、手机按页面视口虚拟渲染。桌面与手机共用底部分页，在站点配置的条数以外提供 100、200 条，不改变默认值。名称旁的复制按钮只复制完整账号名称，不跟随主页链接或打开详情。
+
+筛选改变立即清空勾选，账号列表与顶部统计共用 300ms 防抖。等待期间手动刷新、排序、切换状态或翻页会直接应用最新条件。切换列表时取消旧的自动刷新请求，旧响应即使迟到也不会写回账号或 ETag。
+
+勾选后保留普通工具栏，在筛选区下方、表格上方显示独立的批量操作栏，「更多操作」仍可导出已选账号。手机保留底部单行批量栏。表头勾选只影响本页；点击已选数量可仅选本页、追加本页或选择全部筛选结果。翻页保留勾选，修改筛选清空勾选。全选结果返回前手动改选会取消旧请求。跨页停止调度时，先确认选中总数和其他页数量，再按确认时展示的范围提交。
 
 OpenAI 普通 OAuth 账号在「重新授权」中复用授权守护的外部授权面板，已有加密登记直接重试，
 未登记时可补录账密/TOTP 并绑定当前账号；原手动 OAuth 作为另一种方式保留。
-`useAccountAuthorizationGuard.ts` 按当前页账号 ID 批量读取独立守护投影，状态徽标可打开同一弹窗；
+`useAccountAuthorizationGuard.ts` 按当前页账号 ID 批量读取独立守护投影，账号状态下方的盾牌和短状态可打开同一弹窗；
 不扩展普通 Account DTO、不逐行请求。仅活跃任务轮询，弹窗打开时暂停列表轮询。
 提交任务只刷新守护投影，后台确实完成后才刷新账号，不将排队误报为凭据已更新。
 
@@ -38,6 +44,7 @@ OpenAI OAuth 授权步骤可选择 Sign in with ChatGPT（SIWC）。完整回调
 - `data/datasources/scheduledTestsDatasource.ts`: 账号定时测试计划、启停、删除和结果查询。
 - `presentation/openAIServiceTierBilling.ts` 与 `presentation/widgets/BulkEditServiceTierOption.vue` 控制自定义 OpenAI API Key 中转的档位选项。服务端按生效地址再次校验。单个账号换址后需重新选择，批量编辑可保持原值、启用或关闭。
 - `presentation/pages/`: 列表查询、筛选、刷新和对话框编排。
+- `presentation/composables/useAccountTableInteraction.ts`: 处理表格拖选、表头勾选和列表渲染后的滚动定位，数据请求仍由页面管理。
 - `presentation/widgets/AccountPriorityCell.vue`: 优先级快捷调整、450ms 合并保存与卸载清理；直接调用账号 Action，成功后由列表 owner 合并返回账号。
 - `presentation/widgets/AccountProbeHistory.vue` 与 `AccountUsageProbeSection.vue` 在用量窗口首行展示 `extra.account_quality_history` 最近 24 次明确答题结果，最新在右。仅 `answer_outcome=passed/wrong` 显示绿/红点；请求异常、待确认及纯绘图不替代最近答案或时间。悬停、点按或左右键可查看题目、答案和时间。当前故障看账号状态，逐次请求详情看质量巡检。复用列表刷新，不逐行请求。
 - `AccountStatusIndicator.vue`、临时停调详情、操作菜单和抽屉共用 `useAccountStatusNow` 判断冷却是否到期，不把历史答题点当成当前故障。带状态码的临时停调与限流、过载重叠时保留详情入口和各自的状态标记。单独过载归入「临时不可调度」。自动刷新开启后，列表即使返回 304 也会重新读取按当前时间计算的状态汇总。
@@ -62,7 +69,7 @@ OpenAI OAuth 授权步骤可选择 Sign in with ChatGPT（SIWC）。完整回调
 
 OAuth composable 和创建账号的 OAuth 兑换编排直接依赖账号 OAuth Action、账号 Action owner 或对应平台 datasource。授权 URL、state/session、代理参数、code exchange、cookie 授权、refresh token 和旧服务器 capabilities fallback 的请求语义保留在 feature data；composable 继续拥有 loading、错误反馈和凭据组装。
 
-两个重新授权对话框直接依赖账号 Action 与 OAuth Action owner：普通对话框保留 `update + clear-error` 的原有写入顺序，管理员对话框保留 `apply-oauth-credentials` 的增量 extra 合并和服务端 token 缓存失效语义；成功后仍分别发出原有 `reauthorized` 事件并关闭对话框。
+账号管理页挂载的 `AdminReAuthAccountDialog.vue` 统一通过 `apply-oauth-credentials` 提交各平台的重新授权结果。服务端增量合并 extra、清理错误和 Token 缓存，并为符合条件的账号安排质量探针；弹窗成功后发出 `reauthorized` 事件并关闭。普通 Token 刷新不触发质量探针。未挂载的 `ReAuthAccountDialog.vue` 保留原有的 `update + clear-error` 流程。
 
 OpenAI 管理员弹窗关闭、卸载，或账号、代理、认证方式、管理员变化时，会使已有链接和兑换操作的异步响应失效；弹窗仍打开时切换上下文也会清空旧表单输入。`useOpenAIOAuth.ts` 在重置或重新申请链接时递增代次；旧请求不得补回新弹窗的链接、错误或加载状态，也不再触发尚未发送的账号凭据写入。已经发出的写请求不回滚；其迟到响应不会触发提示、事件或页面更新。此保护限定 OpenAI 手动 OAuth 流程。
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"slices"
+	"strconv"
 	"time"
 
 	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
@@ -33,13 +34,30 @@ func qualityRecheck(id int64, until, now time.Time) QualityProbeDue {
 	return QualityProbeDue{AccountID: id, DueAt: until.UTC()}
 }
 
+// 凭据版本生成在事务提交前，不能用版本的时间戳推断答卷使用了哪一版凭据。
+func qualityOAuthVersion(a *domain.Account) string {
+	if v := a.GetCredentialAsInt64("_token_version"); a.IsOAuth() && v > 0 {
+		return strconv.FormatInt(v, 10)
+	}
+	return ""
+}
+
+func qualityProbeVersionChanged(a *domain.Account) bool {
+	version := qualityOAuthVersion(a)
+	return version != "" && latestQualityEntry(a.Extra)["oauth_version"] != version
+}
+
 // 同一策略下，首测/补测与相邻的全量轮次不重复计数。请求失败没有答卷，不吞掉到期补测。
-func recentlyProbed(extra map[string]any, now time.Time, trigger string) bool {
-	last := qualityAccountLastCheckedAt(extra)
+func recentlyProbed(a *domain.Account, now time.Time, trigger string) bool {
+	last := qualityAccountLastCheckedAt(a.Extra)
 	if last == nil || now.Sub(*last) >= qualityRecheckInterval {
 		return false
 	}
-	entry := latestQualityEntry(extra)
+	// 只对已排期的定点任务区分新旧凭据，令牌轮换本身不会创建任务。
+	if trigger == "targeted" && qualityProbeVersionChanged(a) {
+		return false
+	}
+	entry := latestQualityEntry(a.Extra)
 	return entry["outcome"] != "error" && (trigger == "targeted" || trigger == "scheduled" && entry["targeted"] == true)
 }
 
@@ -52,10 +70,14 @@ func (s *AccountQualityMonitoringService) scheduleRechecks(ctx context.Context, 
 	}
 }
 
-// ScheduleNewAccountProbe 在新账号和分组保存成功后调用，不在导入请求中执行探测。
+// ScheduleNewAccountProbe 在账号创建或重新授权成功后排期，不在请求中发题。
 func ScheduleNewAccountProbe(ctx context.Context, queue QualityProbeQueue, a *domain.Account) {
 	now := time.Now().UTC()
 	if queue == nil || !qualityProbeAccountActive(a, now) || a.ID <= 0 || a.IsCredentialShadow() || a.IsSyntheticUITest() || !qualityTextProbePlatformSupported(a.Platform) {
+		return
+	}
+	// 同一授权的缓存同步重放，不重复发题，也不覆盖已排好的限流补测。
+	if version := qualityOAuthVersion(a); version != "" && latestQualityEntry(a.Extra)["oauth_version"] == version {
 		return
 	}
 	if err := queue.Schedule(ctx, []QualityProbeDue{{AccountID: a.ID, DueAt: now}}); err != nil {
@@ -107,7 +129,7 @@ func (s *AccountQualityMonitoringService) runQueuedProbes() error {
 	accounts := make([]domain.Account, 0, len(loaded))
 	for _, a := range loaded {
 		// 全量或上一个 Worker 已完成但尚未确认，重领不再发题。
-		if last := qualityAccountLastCheckedAt(a.Extra); last != nil && !last.Before(byID[a.ID]) {
+		if last := qualityAccountLastCheckedAt(a.Extra); last != nil && !last.Before(byID[a.ID]) && !qualityProbeVersionChanged(a) {
 			continue
 		}
 		accounts = append(accounts, *a)

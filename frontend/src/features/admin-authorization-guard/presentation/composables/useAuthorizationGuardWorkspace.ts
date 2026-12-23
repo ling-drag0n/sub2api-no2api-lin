@@ -25,6 +25,7 @@ export function useAuthorizationGuardWorkspace(dialogOpen: Ref<boolean>) {
   const total = ref(0)
   const page = ref(1)
   const pageSize = ref(20)
+  const query = ref<Record<string, string>>({})
   const loading = ref(false)
   const saving = ref(false)
   const error = ref('')
@@ -66,7 +67,7 @@ export function useAuthorizationGuardWorkspace(dialogOpen: Ref<boolean>) {
     error.value = ''
     try {
       const result = await listAuthorizationGuardRegistrations(
-        { page: nextPage, page_size: pageSize.value },
+        { ...query.value, page: nextPage, page_size: pageSize.value },
         controller.signal,
       )
       if (!active || controller.signal.aborted) return
@@ -137,6 +138,7 @@ export function useAuthorizationGuardWorkspace(dialogOpen: Ref<boolean>) {
     return runOperation(async () => {
       const job = await retryAuthorizationGuardRegistration(registration.id)
       replaceJob(registration.id, job)
+      if (query.value.job_status || query.value.sort_by === 'job_status') await loadRegistrations()
       return job
     })
   }
@@ -234,7 +236,7 @@ export function useAuthorizationGuardWorkspace(dialogOpen: Ref<boolean>) {
   })
 
   return {
-    settings, registrations, total, page, pageSize, loading, saving,
+    settings, registrations, total, page, pageSize, query, loading, saving,
     error, operationError, settingsError, importBusy, lastImport, activeJobs, hasActiveJobs,
     cancellingJobIDs, isCancelling,
     loadSettings, loadRegistrations, refresh, saveSettings, importBatch,

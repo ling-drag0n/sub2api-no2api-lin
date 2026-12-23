@@ -1,25 +1,27 @@
-import { mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { enableAutoUnmount, mount } from '@vue/test-utils'
+import { afterEach, describe, expect, it } from 'vitest'
+import { createI18n } from 'vue-i18n'
+import en from '@/core/i18n/locales/en/admin/authorizationGuard'
+import zh from '@/core/i18n/locales/zh/admin/authorizationGuard'
 import type { AuthorizationGuardJob, AuthorizationGuardRegistration } from '../data/datasources/authorizationGuardQueries'
-
-vi.mock('vue-i18n', async importOriginal => ({
-  ...await importOriginal<typeof import('vue-i18n')>(),
-  useI18n: () => ({
-    t: (key: string) => ({
-      'admin.authorizationGuard.accountGuardStatus': 'Guard',
-      'admin.authorizationGuard.accountNotRegistered': 'Not registered',
-      'admin.authorizationGuard.registrationDisabled': 'Disabled',
-      'admin.authorizationGuard.accountReady': 'Ready',
-      'admin.authorizationGuard.jobStatus.cancelled': 'Cancelled',
-      'admin.authorizationGuard.jobStatus.running': 'Running',
-      'admin.authorizationGuard.reasonCodes.external_cancel_pending': 'External cancellation pending',
-      'admin.authorizationGuard.reasonCodes.refresh_failed': 'Refresh failed',
-      'admin.authorizationGuard.reasonCodes.authorization_failed': 'Authorization failed',
-    }[key] || key),
-  }),
-}))
-
 import AuthorizationGuardAccountBadge from '../presentation/widgets/AuthorizationGuardAccountBadge.vue'
+
+enableAutoUnmount(afterEach)
+
+function render(registration?: AuthorizationGuardRegistration, locale = 'zh') {
+  const i18n = createI18n({
+    legacy: false,
+    locale,
+    messages: {
+      zh: { admin: { authorizationGuard: zh } },
+      en: { admin: { authorizationGuard: en } },
+    },
+  })
+  return mount(AuthorizationGuardAccountBadge, {
+    props: { registration },
+    global: { plugins: [i18n] },
+  })
+}
 
 function job(overrides: Partial<AuthorizationGuardJob> = {}): AuthorizationGuardJob {
   return {
@@ -58,48 +60,74 @@ function registration(overrides: Partial<AuthorizationGuardRegistration> = {}): 
 }
 
 describe('AuthorizationGuardAccountBadge', () => {
-  beforeEach(() => vi.clearAllMocks())
-
-  it('shows an unregistered guard status and emits authorize on click', async () => {
-    const wrapper = mount(AuthorizationGuardAccountBadge)
-    expect(wrapper.text()).toContain('Guard · Not registered')
-    await wrapper.get('[data-testid="guard-account-badge"]').trigger('click')
+  it.each([
+    ['zh', '未登记', '授权守护状态 · 未登记授权守护'],
+    ['en', 'Not registered', 'Authorization guard status · Authorization guard not registered'],
+  ])('keeps the negative visible and the full meaning accessible in %s', async (locale, short, full) => {
+    const wrapper = render(undefined, locale)
+    const button = wrapper.get('[data-testid="guard-account-badge"]')
+    expect(button.text()).toBe(short)
+    expect(button.get('svg').attributes('aria-hidden')).toBe('true')
+    expect(button.attributes('aria-label')).toBe(full)
+    expect(button.attributes('title')).toBe(full)
+    expect(button.attributes('aria-haspopup')).toBe('dialog')
+    await button.trigger('click')
     expect(wrapper.emitted('authorize')).toHaveLength(1)
   })
 
-  it('shows a concrete last reason instead of a generic status', () => {
-    const wrapper = mount(AuthorizationGuardAccountBadge, {
-      props: { registration: registration({ last_reason: 'refresh_failed' }) },
-    })
-    expect(wrapper.text()).toContain('Guard · Refresh failed')
+  it('uses the short ready label, not a completed job', () => {
+    const wrapper = render(registration())
+    expect(wrapper.text()).toBe('已登记')
+    expect(wrapper.attributes('title')).toContain('已登记，可授权')
+  })
+
+  it('shows a concrete reason before a generic status and preserves long details', () => {
+    const wrapper = render(registration({
+      last_reason: 'refresh_failed',
+      last_job: job({ status: 'action_required', reason: 'service_key_invalid' }),
+    }), 'en')
+    expect(wrapper.text()).toBe(en.reasonCodes.service_key_invalid)
+    expect(wrapper.attributes('aria-label')).toContain(en.reasonCodes.service_key_invalid)
+    expect(wrapper.attributes('title')).toBe(wrapper.attributes('aria-label'))
   })
 
   it('keeps a disabled registration with a pending cancellation clickable', async () => {
-    const wrapper = mount(AuthorizationGuardAccountBadge, {
-      props: {
-        registration: registration({
-          enabled: false,
-          last_job: job({ status: 'cancelled', reason: 'external_cancel_pending', can_cancel: true }),
-        }),
-      },
-    })
-    expect(wrapper.text()).toContain('Guard · External cancellation pending')
+    const wrapper = render(registration({
+      enabled: false,
+      last_job: job({ status: 'cancelled', reason: 'external_cancel_pending', can_cancel: true }),
+    }))
+    expect(wrapper.text()).toBe('取消待外部确认')
     await wrapper.get('[data-testid="guard-account-badge"]').trigger('click')
     expect(wrapper.emitted('authorize')).toHaveLength(1)
   })
 
   it('shows a disabled registration when it has no pending cancellation', () => {
-    const wrapper = mount(AuthorizationGuardAccountBadge, {
-      props: { registration: registration({ enabled: false }) },
-    })
-    expect(wrapper.text()).toContain('Guard · Disabled')
+    const wrapper = render(registration({ enabled: false, last_reason: 'refresh_failed' }))
+    expect(wrapper.text()).toBe('已禁用')
+    expect(wrapper.attributes('title')).toContain('登记已禁用')
     expect(wrapper.get('[data-testid="guard-account-badge"]').element.tagName).toBe('BUTTON')
   })
 
-  it('shows the latest job status when no concrete reason is available', () => {
-    const wrapper = mount(AuthorizationGuardAccountBadge, {
-      props: { registration: registration({ last_job: job({ status: 'running', reason: undefined }) }) },
-    })
-    expect(wrapper.text()).toContain('Guard · Running')
+  it.each([undefined, 'running', 'future_reason'])('uses the latest job for a non-specific reason: %s', reason => {
+    const wrapper = render(registration({ last_job: job({ status: 'running', reason }) }))
+    expect(wrapper.text()).toBe('执行中')
+  })
+
+  it('does not label an unknown job as ready or show untranslated server values', () => {
+    const lastJob = job({ status: 'future_status' as AuthorizationGuardJob['status'], reason: 'future_reason' })
+    const wrapper = render(registration({ last_job: lastJob }))
+    expect(wrapper.text()).toBe(zh.jobStatus.unknown)
+    expect(wrapper.attributes('title')).not.toContain('future_')
+  })
+
+  it.each([
+    ['zh', 'refresh_failed', zh.reasonCodes.refresh_failed],
+    ['zh', 'future_reason', zh.jobStatus.unknown],
+    ['en', 'future_reason', en.jobStatus.unknown],
+    ['en', 'constructor', en.jobStatus.unknown],
+  ])('shows only known reasons in %s, otherwise unknown: %s', (locale, last_reason, label) => {
+    const wrapper = render(registration({ last_reason }), locale)
+    expect(wrapper.text()).toBe(label)
+    expect(wrapper.attributes('title')).toContain(label)
   })
 })

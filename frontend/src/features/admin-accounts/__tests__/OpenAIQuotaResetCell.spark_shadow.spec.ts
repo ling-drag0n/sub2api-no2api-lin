@@ -785,29 +785,28 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
     wrapper.unmount()
   })
 
-  it('被动窗口已经重置时不继续显示旧占用比例', () => {
+  it('窗口已过重置点且没有新采样时，主被动数据都不当成现值，也不据此估算费用', () => {
     const wrapper = mount(OpenAIQuotaResetCell, {
       props: {
         account: makeAccount({
           id: 1903,
           extra: {
-            codex_5h_used_percent: 87,
-            codex_5h_reset_at: '2020-01-01T00:00:00Z'
+            codex_5h_used_percent: 0,
+            codex_5h_reset_at: '2020-01-01T00:00:00Z',
+            codex_rate_limit_snapshot: { fetched_at: 1, rate_limits_by_limit_id: {
+              codex: { primary: { used_percent: 100, window_duration_mins: 10080, resets_at: 2 } },
+            } },
           }
-        })
+        }),
+        localWindowStats: { seven_day: { requests: 13, tokens: 1000, cost: 4, user_cost: 2, standard_cost: 6 } },
       },
-      global: {
-        stubs: {
-          UsageProgressBar: {
-            props: ['label', 'utilization'],
-            template: '<div class="rate-limit-bar">{{ label }}|{{ utilization }}</div>'
-          }
-        }
-      }
     })
 
-    expect(wrapper.text()).toContain('5h|0')
-    expect(wrapper.text()).not.toContain('5h|87')
+    const bars = wrapper.get(windows).text()
+    expect(bars).toMatch(/5h.*—.*usage.resetPending.*7d.*—.*usage.resetPending/)
+    expect(bars).not.toContain('%')
+    expect(bars).toContain('A $4.00')
+    expect(wrapper.find(estimatedCost).exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -1085,6 +1084,81 @@ describe('OpenAIQuotaResetCell — 外审 F6:影子禁用重置', () => {
 describe('OpenAI quota observation freshness', () => {
   const quota = (fetched_at: number, used_percent: number) => ({
     fetched_at, rate_limits_by_limit_id: { codex: { primary: { used_percent, window_duration_mins: 300 } } },
+  })
+
+  const windows = '[data-testid="openai-rate-limit-buckets"]'
+  const at = Math.floor(Date.now() / 1000)
+  const iso = (seconds: number) => new Date(seconds * 1000).toISOString()
+  const cached = {
+    fetched_at: at - 600, rate_limits_by_limit_id: {
+      codex: {
+        primary: { used_percent: 100, window_duration_mins: 300, resets_at: at - 300 },
+        secondary: { used_percent: 28, window_duration_mins: 10080, resets_at: at + 604000 },
+      },
+      other: { primary: { used_percent: 77, window_duration_mins: 300 } },
+    },
+  }
+
+  it('历史停调账号跨窗后的 0% 覆盖旧 100%，不拿共享采样时间覆盖同一周的 28%', async () => {
+    const account = makeAccount({ schedulable: false, extra: {
+      codex_rate_limit_snapshot: cached, codex_usage_updated_at: iso(at),
+      codex_5h_used_percent: 0, codex_5h_reset_at: iso(at + 18000),
+      codex_7d_used_percent: 15, codex_7d_reset_at: iso(at + 604000),
+    } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    expect(wrapper.get(windows).text()).toMatch(/5h0%.*7d28%/)
+    expect(wrapper.get(windows).text()).not.toContain('usage.resetPending')
+    await wrapper.get(detailsToggle).trigger('click')
+    expect(wrapper.get('[data-testid="openai-extra-windows"]').text()).toContain('77%')
+    expect(wrapper.get('[data-testid="openai-quota-observed-at"] time').attributes('datetime')).toBe(iso(at))
+    expect(refreshOpenAIQuota).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('没有绝对截止时间时相对秒数从原采样时间计算', () => {
+    const account = makeAccount({ extra: {
+      codex_rate_limit_snapshot: { fetched_at: at - 300, rate_limits_by_limit_id: {
+        codex: { primary: { used_percent: 100, window_duration_mins: 300, reset_after_seconds: 120 } },
+      } },
+    } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    expect(wrapper.get(windows).text()).toContain('usage.resetPending')
+    expect(wrapper.get(windows).text()).not.toContain('100%')
+    wrapper.unmount()
+  })
+
+  it('上游明确返回 0% 且尚未开始下一周期时不等待刷新', () => {
+    const account = makeAccount({ extra: {
+      codex_5h_observed_at: iso(at - 60), codex_5h_reset_at: iso(at - 60), codex_5h_used_percent: 0,
+      codex_rate_limit_snapshot: { fetched_at: at - 120, rate_limits_by_limit_id: {
+        codex: { secondary: { used_percent: 0, window_duration_mins: 10080, resets_at: at - 120 } },
+      } },
+    } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account } })
+    expect(wrapper.get(windows).text()).toMatch(/5h0%usage.resetNow.*7d0%usage.resetNow/)
+    wrapper.unmount()
+  })
+
+  it('仅 5h 有更新时独立选取 7d，迟到的推送只更新有更新证据的窗口', async () => {
+    const extra = {
+      codex_rate_limit_snapshot: cached, codex_usage_updated_at: iso(at),
+      codex_5h_used_percent: 4, codex_5h_reset_at: iso(at + 18000), codex_5h_observed_at: iso(at),
+      codex_7d_used_percent: 14, codex_7d_observed_at: iso(at - 700),
+    }
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: makeAccount({ extra }) } })
+    expect(wrapper.get(windows).text()).toMatch(/5h.*4%.*7d.*28%/)
+    await wrapper.setProps({ liveQuotaResult: {
+      fetched_at: at - 1, rate_limits_by_limit_id: { codex: {
+        primary: { used_percent: 98, window_duration_mins: 300 },
+        secondary: { used_percent: 39, window_duration_mins: 10080 },
+      } },
+    } })
+    expect(wrapper.get(windows).text()).toMatch(/5h.*4%.*7d.*39%/)
+    await wrapper.setProps({ account: makeAccount({ extra: { ...extra, codex_7d_observed_at: undefined } }) })
+    expect(wrapper.get(windows).text()).toMatch(/5h.*4%.*7d.*39%/)
+    await wrapper.setProps({ account: makeAccount({ extra: { ...extra, codex_7d_observed_at: iso(at + 1) } }) })
+    expect(wrapper.get(windows).text()).toMatch(/5h.*4%.*7d.*14%/)
+    wrapper.unmount()
   })
 
   it.each([99, 100])('手查期间收到新推送，迟到的 %i 秒答复只保留账号恢复和写入警告', async fetchedAt => {

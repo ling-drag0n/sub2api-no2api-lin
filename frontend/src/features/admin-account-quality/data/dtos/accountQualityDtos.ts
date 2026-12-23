@@ -114,6 +114,7 @@ export interface AccountQualityRun {
   last_run_at?: string | null
   summary: AccountQualitySummary
   results?: AccountQualityResult[]
+  results_truncated?: boolean
   error?: string
   progress?: { total: number; completed: number; running?: number; queued?: number; pending_runs?: number; current_account_id?: number; current_account?: string; current_stage?: string }
 }

@@ -1,8 +1,7 @@
-import { ref, toRaw, type Ref } from 'vue'
+import { computed, ref, shallowRef, toRaw, type Ref } from 'vue'
 import { useIntervalFn } from '@vueuse/core'
 import * as accountQueries from '@/features/admin-accounts/data/datasources/adminAccountQueries'
 import { accountUsageRouteKey, buildAccountUsageRefreshKey, buildGrokUsageRefreshKey } from '@/core/utils/accountUsageRefresh'
-import type { AccountSortOrder } from '@/features/admin-accounts/presentation/accountSortState'
 import type { Account, CPACapacityStatus } from '@/types'
 
 export const AUTO_REFRESH_STORAGE_KEY = 'account-auto-refresh'
@@ -63,7 +62,7 @@ export function shouldReplaceAutoRefreshRow(current: Account, next: Account): bo
 export interface UseAccountsAutoRefreshOptions {
   accounts: Ref<Account[]>
   pagination: { page: number; page_size: number; total: number; pages: number }
-  params: Record<string, unknown>
+  params: accountQueries.AccountListFilters
   isLoading: () => boolean
   isAnyModalOpen: () => boolean
   isMenuOrPopoverOpen: () => boolean
@@ -83,7 +82,7 @@ export function useAccountsAutoRefresh(options: UseAccountsAutoRefreshOptions) {
   const autoRefreshIntervalSeconds = ref<AutoRefreshIntervalSeconds>(30)
   const autoRefreshCountdown = ref(0)
   const autoRefreshETag = ref<string | null>(null)
-  const autoRefreshFetching = ref(false)
+  const activeRefresh = shallowRef<AbortController>()
   const autoRefreshSilentUntil = ref(0)
   const hasPendingListSync = ref(false)
   const usageManualRefreshToken = ref(0)
@@ -117,12 +116,19 @@ export function useAccountsAutoRefresh(options: UseAccountsAutoRefreshOptions) {
     }
   }
 
+  const cancelRefresh = () => {
+    activeRefresh.value?.abort()
+    activeRefresh.value = undefined
+  }
+
   const resetAutoRefreshCache = () => {
+    cancelRefresh()
     autoRefreshETag.value = null
     options.onResetUpstreamBillingRateETag()
   }
 
   const enterAutoRefreshSilentWindow = () => {
+    cancelRefresh()
     autoRefreshSilentUntil.value = Date.now() + AUTO_REFRESH_SILENT_WINDOW_MS
     autoRefreshCountdown.value = autoRefreshIntervalSeconds.value
   }
@@ -160,30 +166,20 @@ export function useAccountsAutoRefresh(options: UseAccountsAutoRefreshOptions) {
   }
 
   const refreshAccountsIncrementally = async () => {
-    if (autoRefreshFetching.value) return
+    if (activeRefresh.value || options.isLoading()) return
     options.syncAccountListDerivedParams()
-    autoRefreshFetching.value = true
+    const request = new AbortController()
+    activeRefresh.value = request
     try {
       const result = await accountQueries.listWithEtag(
         options.pagination.page,
         options.pagination.page_size,
-        toRaw(options.params) as {
-          platform?: string
-          type?: string
-          status?: string
-          oauth_quota?: string
-          plan_type?: string
-          excel_bps?: 'enabled' | 'disabled' | ''
-          privacy_mode?: string
-          group?: string
-          search?: string
-          sort_by?: string
-          sort_order?: AccountSortOrder
-          include_hourly_usage?: string
-        },
-        { etag: autoRefreshETag.value }
+        toRaw(options.params),
+        { etag: autoRefreshETag.value, signal: request.signal }
       )
 
+      // 切页、筛选或操作账号后，已失效的响应不能回写旧行或旧 ETag。
+      if (request.signal.aborted || options.isLoading()) return
       if (result.etag) {
         autoRefreshETag.value = result.etag
       }
@@ -199,17 +195,17 @@ export function useAccountsAutoRefresh(options: UseAccountsAutoRefreshOptions) {
 
       await options.refreshTodayStatsBatch()
     } catch (error) {
-      console.error('Auto refresh failed:', error)
+      if (!request.signal.aborted) console.error('Auto refresh failed:', error)
     } finally {
-      autoRefreshFetching.value = false
+      if (activeRefresh.value === request) activeRefresh.value = undefined
     }
   }
 
-  const { pause: pauseAutoRefresh, resume: resumeAutoRefresh } = useIntervalFn(
+  const { pause, resume: resumeAutoRefresh } = useIntervalFn(
     async () => {
       if (!autoRefreshEnabled.value) return
       if (document.hidden) return
-      if (options.isLoading() || autoRefreshFetching.value) return
+      if (options.isLoading() || activeRefresh.value) return
       if (options.isAnyModalOpen()) return
       if (options.isMenuOrPopoverOpen()) return
       if (inAutoRefreshSilentWindow()) {
@@ -231,6 +227,11 @@ export function useAccountsAutoRefresh(options: UseAccountsAutoRefreshOptions) {
     1000,
     { immediate: false }
   )
+
+  const pauseAutoRefresh = () => {
+    pause()
+    cancelRefresh()
+  }
 
   const setAutoRefreshEnabled = (enabled: boolean) => {
     autoRefreshEnabled.value = enabled
@@ -279,7 +280,7 @@ export function useAccountsAutoRefresh(options: UseAccountsAutoRefreshOptions) {
     autoRefreshIntervalSeconds,
     autoRefreshCountdown,
     autoRefreshETag,
-    autoRefreshFetching,
+    autoRefreshFetching: computed(() => !!activeRefresh.value),
     hasPendingListSync,
     usageManualRefreshToken,
     setAutoRefreshEnabled,

@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -109,14 +108,9 @@ func candidate(login Login, expected *domain.Account, result ExternalResult) (*d
 	if claims.Auth.POID != "" {
 		credentials["organization_id"] = claims.Auth.POID
 	}
-	version := time.Now().UnixMilli()
-	if prior, err := strconv.ParseInt(account.GetCredential("_token_version"), 10, 64); err == nil && prior >= version {
-		if prior == math.MaxInt64 {
-			return nil, fmt.Errorf("result_invalid")
-		}
-		version = prior + 1
+	if _, err := expected.StampOAuthGrant(credentials, time.Now()); err != nil {
+		return nil, fmt.Errorf("result_invalid")
 	}
-	credentials["_token_version"] = version
 	account.Extra = maps.Clone(account.Extra)
 	return account, nil
 }

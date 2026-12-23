@@ -43,6 +43,10 @@ A generic data table component with sorting, loading states, and custom cell ren
 
 ---
 
+### ResultTable.vue
+
+Shares debounced search, filters, sortable headers, a narrow-screen sort control and compact pagination across the quality and authorization tables. Each feature supplies its own rows and reloads the server page on query changes. Polling reuses the current query.
+
 ### Pagination.vue
 
 Pagination component with page numbers, navigation, and page size selector.

@@ -1022,15 +1022,24 @@ func (s *SettingService) refreshOpenAIQuotaAutoPauseSettings(ctx context.Context
 
 	settings := OpsOpenAIAccountQuotaAutoPauseSettings{}
 	ttl := openAIQuotaAutoPauseSettingsCacheTTL
-	raw, err := s.settingRepo.GetValue(dbCtx, domain.SettingKeyOpsAdvancedSettings)
+	values, err := s.settingRepo.GetMultiple(dbCtx, []string{domain.SettingKeyOpsAdvancedSettings, domain.SettingKeyAccountInspectionSettings})
 	if err == nil {
 		cfg := DefaultOpsAdvancedSettings()
-		if strings.TrimSpace(raw) != "" {
+		if raw := values[domain.SettingKeyOpsAdvancedSettings]; strings.TrimSpace(raw) != "" {
 			if jsonErr := json.Unmarshal([]byte(raw), cfg); jsonErr == nil {
 				NormalizeOpsAdvancedSettings(cfg)
 			}
 		}
 		settings = cfg.OpenAIAccountQuotaAutoPause
+		// 复用调度器按窗判断，既不持久关闭开关，也不写入真实的 429 冷却。
+		inspection := struct {
+			Enabled     bool `json:"enabled"`
+			AutoDisable bool `json:"auto_disable"`
+			CheckQuota  bool `json:"oauth_quota_check_enabled"`
+		}{AutoDisable: true, CheckQuota: true}
+		if raw := values[domain.SettingKeyAccountInspectionSettings]; raw != "" && json.Unmarshal([]byte(raw), &inspection) == nil {
+			settings.PauseExhaustedOAuth = inspection.Enabled && inspection.AutoDisable && inspection.CheckQuota
+		}
 	} else if !errors.Is(err, domain.ErrSettingNotFound) {
 		// Real error: keep serving prior value but refresh sooner.
 		if prior, _ := s.openAIQuotaAutoPauseSettingsCache.Load().(*cachedOpenAIQuotaAutoPauseSettings); prior != nil {

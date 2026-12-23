@@ -15,6 +15,40 @@ func cloneOpenAIAutoResetExtra(source map[string]any) map[string]any {
 	}
 	return out
 }
+func TestInspectionPauseExpiresPerWindowWithoutChangingAccount(t *testing.T) {
+	ctx := context.WithValue(context.Background(), OpenAIQuotaAutoPauseCtxKey{}, domain.OpsOpenAIAccountQuotaAutoPauseSettings{PauseExhaustedOAuth: true})
+	now := time.Now().UTC()
+	account := &domain.Account{
+		Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Schedulable: true,
+		Extra: map[string]any{
+			"codex_5h_used_percent": 100, "codex_5h_reset_at": now.Add(time.Hour).Format(time.RFC3339),
+			"codex_7d_used_percent": 100, "codex_7d_reset_at": now.Add(24 * time.Hour).Format(time.RFC3339),
+		},
+	}
+	paused, _ := ShouldAutoPauseOpenAIAccountByQuota(context.Background(), account)
+	require.False(t, paused)
+	paused, decision := ShouldAutoPauseOpenAIAccountByQuota(ctx, account)
+	require.True(t, paused)
+	require.Equal(t, "5h", decision.Window)
+	account.Extra["codex_5h_reset_at"] = now.Add(-time.Minute).Format(time.RFC3339)
+	paused, decision = ShouldAutoPauseOpenAIAccountByQuota(ctx, account)
+	require.True(t, paused)
+	require.Equal(t, "7d", decision.Window)
+	account.Extra["codex_7d_used_percent"] = 10
+	paused, _ = ShouldAutoPauseOpenAIAccountByQuota(ctx, account)
+	require.False(t, paused)
+	account.Extra["codex_7d_used_percent"] = 100
+	account.Extra["auto_pause_7d_disabled"] = true
+	paused, _ = ShouldAutoPauseOpenAIAccountByQuota(ctx, account)
+	require.False(t, paused)
+	delete(account.Extra, "auto_pause_7d_disabled")
+	delete(account.Extra, "codex_7d_reset_at")
+	paused, _ = ShouldAutoPauseOpenAIAccountByQuota(ctx, account)
+	require.False(t, paused)
+	require.True(t, account.Schedulable)
+	require.Nil(t, account.RateLimitResetAt)
+}
+
 func TestShouldAutoPauseOpenAIAccountByQuota_AutoResetCreditStates(t *testing.T) {
 	now := time.Now().UTC()
 	baseExtra := map[string]any{

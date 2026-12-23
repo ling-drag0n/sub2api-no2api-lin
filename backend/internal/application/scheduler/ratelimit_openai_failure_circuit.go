@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -178,6 +179,9 @@ func (s *RateLimitService) MaybeAutoDisableOpenAIAccountOnFailure(
 		gatewayprotocol.AccountAutoEnableSourceOpenAIOAuthFailure,
 		quotaResetAt,
 	); err != nil {
+		if errors.Is(err, domain.ErrAccountPauseSuperseded) {
+			return false
+		}
 		slog.Warn("openai_failure_auto_disable_failed", "account_id", account.ID, "status_code", statusCode, "count", count, "error", err)
 		return false
 	}

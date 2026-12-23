@@ -211,11 +211,7 @@ import { ref, computed, onBeforeUnmount, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/core/stores/appStore'
 import { useAuthStore } from '@/features/auth'
-import {
-  applyOAuthCredentials,
-  clearAccountError,
-  updateAccount
-} from '@/features/admin-accounts/data/datasources/adminAccountActions'
+import { applyOAuthCredentials } from '@/features/admin-accounts/data/datasources/adminAccountActions'
 import {
   authenticateAccountWithCookie,
   exchangeAccountAuthCode
@@ -509,11 +505,10 @@ const handleExchangeCode = async () => {
     const credentials = geminiOAuth.buildCredentials(tokenInfo)
 
     try {
-      await updateAccount(props.account.id, {
+      const updatedAccount = await applyOAuthCredentials(props.account.id, {
         type: 'oauth',
         credentials
       })
-      const updatedAccount = await clearAccountError(props.account.id)
       appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
       emit('reauthorized', updatedAccount)
       handleClose()
@@ -541,11 +536,10 @@ const handleExchangeCode = async () => {
     const credentials = antigravityOAuth.buildCredentials(tokenInfo)
 
     try {
-      await updateAccount(props.account.id, {
+      const updatedAccount = await applyOAuthCredentials(props.account.id, {
         type: 'oauth',
         credentials
       })
-      const updatedAccount = await clearAccountError(props.account.id)
       appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
       emit('reauthorized', updatedAccount)
       handleClose()

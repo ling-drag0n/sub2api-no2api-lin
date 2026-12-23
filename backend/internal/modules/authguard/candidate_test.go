@@ -92,6 +92,7 @@ func TestCandidateCopiesClientIDAndPreservesExistingOrganizationWhenClaimMissing
 	account, err := candidate(login, expected, result)
 	require.NoError(t, err)
 	require.Equal(t, "client-1", account.GetCredential("client_id"))
+	require.Positive(t, account.GetCredentialAsInt64("_token_version"))
 	require.Equal(t, "legacy-org", account.GetCredential("organization_id"))
 }
 

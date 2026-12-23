@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Component } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import AccountsPage from '@/features/admin-accounts/presentation/pages/AccountsPage.vue'
+import Pagination from '@/common/widgets/data/Pagination.vue'
+import AccountTableFilters from '@/features/admin-accounts/presentation/widgets/AccountTableFilters.vue'
+import { AUTO_REFRESH_STORAGE_KEY } from '@/features/admin-accounts/presentation/composables/useAccountsAutoRefresh'
 import ConfirmDialog from '@/common/widgets/feedback/ConfirmDialog.vue'
 import AccountActionMenu from '@/features/admin-accounts/presentation/widgets/AccountActionMenu.vue'
 
@@ -70,6 +74,7 @@ vi.mock('@/features/admin-groups/data/datasources/adminGroupQueries', async (imp
 vi.mock('@/core/stores/appStore', () => ({
   useAppStore: () => ({ showError, showSuccess, showWarning, showToast: vi.fn(), hideToast: vi.fn() })
 }))
+vi.mock('@/core/i18n', () => ({ i18n: { global: { t: (key: string) => key } } }))
 vi.mock('@/features/auth/presentation/stores/authStore', () => ({
   useAuthStore: () => ({ token: 'test-token', isSimpleMode: false })
 }))
@@ -79,8 +84,11 @@ vi.mock('vue-i18n', async () => {
 })
 
 const DataTableStub = {
-  props: ['columns', 'data', 'activeRowKey'],
-  emits: ['rowClick'],
+  props: ['columns', 'data', 'activeRowKey', 'windowScrollMargin'],
+  emits: ['rowClick', 'sort'],
+  computed: {
+    tableWrapperEl(this: { $el: HTMLElement }) { return this.$el }
+  },
   template: `
     <div data-test="data-table">
       <slot name="header-select" />
@@ -92,6 +100,7 @@ const DataTableStub = {
         @click="$emit('rowClick', row)"
       >
         <slot name="cell-select" :row="row" />
+        <slot name="cell-name" :row="row" :value="row.name" />
         <slot name="cell-actions" :row="row" />
       </div>
     </div>
@@ -111,7 +120,7 @@ const sampleAccount = {
   updated_at: '2026-12-03T00:00:00Z'
 }
 
-const mountPage = () =>
+const mountPage = (dataTable: Component = DataTableStub) =>
   mount(AccountsPage, {
     attachTo: document.body,
     global: {
@@ -120,7 +129,7 @@ const mountPage = () =>
         TablePageLayout: {
           template: '<div><slot name="actions" /><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
         },
-        DataTable: DataTableStub,
+        DataTable: dataTable,
         Pagination: true,
         ConfirmDialog: true,
         AccountTableFilters: { template: '<div data-test="account-filters"><slot name="pagination" /></div>' },
@@ -172,6 +181,176 @@ describe('AccountsPage P0-P3 optimizations', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     document.body.innerHTML = ''
+  })
+
+  it('keeps one bottom pager and resets only the desktop table when paging or sorting', async () => {
+    vi.stubGlobal('__APP_CONFIG__', { table_default_page_size: 25, table_page_size_options: [25, 50] })
+    const wrapper = mountPage()
+    await flushPromises()
+    const grid = wrapper.get<HTMLElement>('.accounts-grid')
+    const scroll = vi.fn()
+    grid.element.scrollIntoView = scroll
+    const pager = wrapper.getComponent(Pagination)
+    expect(wrapper.findAllComponents(Pagination)).toHaveLength(1)
+    expect(wrapper.get('[data-test="account-filters"]').find('pagination-stub').exists()).toBe(false)
+    expect(grid.element.compareDocumentPosition(pager.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(pager.props('compact')).toBe(false)
+    expect(pager.props('showMobilePageSize')).toBe(true)
+    expect(pager.props('pageSizeOptions')).toEqual(expect.arrayContaining([25, 50, 100, 200]))
+    expect(pager.props('pageSize')).toBe(25)
+    const dataTable = wrapper.getComponent(DataTableStub)
+    const scroller = wrapper.get<HTMLElement>('[data-test="data-table"]').element
+    expect(dataTable.props('windowScrollMargin')).toBeUndefined()
+    scroller.scrollLeft = 80
+    for (const size of [100, 200]) {
+      scroller.scrollTop = 300
+      pager.vm.$emit('update:pageSize', size)
+      await flushPromises()
+      expect(listAccounts).toHaveBeenLastCalledWith(1, size, expect.anything(), expect.anything())
+      expect(pager.props('pageSize')).toBe(size)
+      expect(scroller.scrollTop).toBe(0)
+    }
+    scroller.scrollTop = 700
+    pager.vm.$emit('update:page', 2)
+    await flushPromises()
+    expect(scroller.scrollTop).toBe(0)
+    scroller.scrollTop = 500
+    let finishSort!: () => void
+    listAccounts.mockImplementationOnce(() => new Promise(resolve => {
+      finishSort = () => resolve({ items: [sampleAccount], total: 1, pages: 1 })
+    }))
+    dataTable.vm.$emit('sort', 'name', 'desc')
+    await flushPromises()
+    // 虚拟器会在新排序生效时按旧行 ID 锚定，因此要等新数据渲染后再回顶。
+    expect(scroller.scrollTop).toBe(500)
+    finishSort()
+    await flushPromises()
+    expect(scroller.scrollTop).toBe(0)
+    expect(scroller.scrollLeft).toBe(80)
+    expect(scroll).not.toHaveBeenCalled()
+
+    scroller.scrollTop = 500
+    await wrapper.get('[aria-label="common.refresh"]').trigger('click')
+    await flushPromises()
+    expect(scroller.scrollTop).toBe(500)
+    wrapper.unmount()
+  })
+
+  it('returns focus to the mobile cards only on page changes, not filtering or refreshing', async () => {
+    const wrapper = mountPage({ template: '<div data-test="mobile-cards" />' })
+    await flushPromises()
+    const grid = wrapper.get<HTMLElement>('.accounts-grid').element
+    const focus = vi.spyOn(grid, 'focus')
+    grid.scrollIntoView = vi.fn()
+
+    await wrapper.get('[data-test="status-kpi-error"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[aria-label="common.refresh"]').trigger('click')
+    await flushPromises()
+    expect(focus).not.toHaveBeenCalled()
+    expect(grid.scrollIntoView).not.toHaveBeenCalled()
+
+    wrapper.getComponent(Pagination).vm.$emit('update:page', 2)
+    await flushPromises()
+    expect(focus).toHaveBeenCalledWith({ preventScroll: true })
+    expect(grid.scrollIntoView).toHaveBeenCalledWith({ block: 'start', inline: 'nearest', behavior: 'instant' })
+    wrapper.unmount()
+  })
+
+  it('debounces the list and summary together without deferring selection clearing or replaying a later sort', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    vi.useFakeTimers()
+    try {
+      const filters = wrapper.getComponent(AccountTableFilters)
+      const search = (value: string) => {
+        filters.vm.$emit('update:searchQuery', value)
+        filters.vm.$emit('change')
+      }
+      const selected = wrapper.get<HTMLInputElement>('[data-test="row-11"] input')
+      await selected.setValue(true)
+      const table = wrapper.get<HTMLElement>('[data-test="data-table"]').element
+      table.scrollTop = 420
+      vi.clearAllMocks()
+      for (const value of ['0', '00', '001']) {
+        search(value)
+        await vi.advanceTimersByTimeAsync(40)
+      }
+      expect(selected.element.checked).toBe(false)
+      expect(listAccounts).not.toHaveBeenCalled()
+      expect(getStatusSummary).not.toHaveBeenCalled()
+      expect(table.scrollTop).toBe(420)
+      await vi.advanceTimersByTimeAsync(300)
+      expect(listAccounts).toHaveBeenCalledOnce()
+      expect(getStatusSummary).toHaveBeenCalledExactlyOnceWith({ search: '001' })
+      expect(table.scrollTop).toBe(0)
+
+      vi.clearAllMocks()
+      search('002')
+      wrapper.getComponent(DataTableStub).vm.$emit('sort', 'name', 'desc')
+      await vi.advanceTimersByTimeAsync(600)
+      expect(listAccounts).toHaveBeenCalledOnce()
+      expect(listAccounts.mock.calls[0][2]).toMatchObject({ search: '002', sort_order: 'desc' })
+      expect(getStatusSummary).toHaveBeenCalledExactlyOnceWith({ search: '002' })
+
+      vi.clearAllMocks()
+      search('003')
+      await wrapper.get('[aria-label="common.refresh"]').trigger('click')
+      await vi.advanceTimersByTimeAsync(600)
+      expect(listAccounts).toHaveBeenCalledOnce()
+      expect(getStatusSummary).toHaveBeenCalledExactlyOnceWith({ search: '003' })
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('discards an in-flight page 1 auto refresh after navigating to page 2', async () => {
+    const pageOne = { items: [sampleAccount], total: 21, page: 1, page_size: 20, pages: 2 }
+    const pageTwo = { ...pageOne, page: 2, items: [{ ...sampleAccount, id: 21 }] }
+    listAccounts.mockResolvedValueOnce(pageOne).mockResolvedValueOnce(pageTwo)
+    let finishOldPage!: () => void
+    listWithEtag.mockImplementationOnce(() => new Promise(resolve => {
+      finishOldPage = () => resolve({ notModified: false, etag: 'old-page', data: pageOne })
+    }))
+    localStorage.setItem(AUTO_REFRESH_STORAGE_KEY, JSON.stringify({ enabled: true, interval_seconds: 5 }))
+    vi.useFakeTimers()
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(listWithEtag).toHaveBeenCalledOnce()
+      wrapper.getComponent(Pagination).vm.$emit('update:page', 2)
+      await flushPromises()
+      expect(wrapper.find('[data-test="row-21"]').exists()).toBe(true)
+      // 即使底层没有及时响应取消，旧结果也不能覆盖当前行、计数和 ETag。
+      finishOldPage()
+      await flushPromises()
+      expect(wrapper.find('[data-test="row-21"]').exists()).toBe(true)
+      expect(wrapper.find('[data-test="row-11"]').exists()).toBe(false)
+      expect(listWithEtag.mock.calls[0][3].signal.aborted).toBe(true)
+      expect(getStatusSummary).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(listWithEtag).toHaveBeenLastCalledWith(2, 20, expect.anything(), expect.objectContaining({ etag: null }))
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('copies the account name without opening the inspector or selecting the row', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('isSecureContext', true)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    const wrapper = mountPage()
+    await flushPromises()
+    const row = wrapper.get('[data-test="row-11"]')
+    await row.get('[data-testid="copy-account-name"]').trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith(sampleAccount.name)
+    expect(row.get<HTMLInputElement>('input').element.checked).toBe(false)
+    expect(wrapper.find('[data-test="inspector-stub"]').exists()).toBe(false)
+    wrapper.unmount()
   })
 
   it('presents mixed selection, lets keyboard users reach batch actions and returns to the original row', async () => {
@@ -300,8 +479,8 @@ describe('AccountsPage P0-P3 optimizations', () => {
     expect(showError).toHaveBeenCalledWith('quota boom')
 
     // Click row delete button then confirm
-    const actionButtons = wrapper.findAll('[data-test="row-11"] button')
-    await actionButtons[1].trigger('click')
+    const deleteButton = wrapper.findAll('[data-test="row-11"] button').find(button => button.text() === 'common.delete')
+    await deleteButton!.trigger('click')
     await flushPromises()
     const deleteConfirm = wrapper.findAllComponents(ConfirmDialog).find(c => c.props('show'))
     deleteConfirm?.vm.$emit('confirm')
@@ -316,11 +495,14 @@ describe('AccountsPage P0-P3 optimizations', () => {
     const wrapper = mountPage()
     await flushPromises()
 
-    // Click KPI error card -> reloads list with status='error'
+    const scroller = wrapper.get<HTMLElement>('[data-test="data-table"]').element
+    scroller.scrollTop = 420
     expect(listAccounts.mock.calls[0]?.[2]?.lite).toBeUndefined()
     await wrapper.get('[data-test="status-kpi-error"]').trigger('click')
     await flushPromises()
     expect(listAccounts.mock.calls.at(-1)?.[2]).toMatchObject({ status: 'error' })
+    expect(getStatusSummary).toHaveBeenCalledOnce()
+    expect(scroller.scrollTop).toBe(0)
 
     // Click row 11 -> opens inspector drawer and marks row active
     await wrapper.get('[data-test="row-11"]').trigger('click')

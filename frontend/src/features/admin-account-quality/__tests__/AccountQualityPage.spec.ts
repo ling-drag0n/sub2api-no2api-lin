@@ -60,7 +60,7 @@ describe('AccountQualityPage', () => {
     showSuccess.mockReset()
   })
 
-  it('shows captured and injected turn states and exposes the test toggle', async () => {
+  it('keeps raw turn states out of the summary and opens them on demand', async () => {
     getOverview.mockResolvedValueOnce({
       settings: { inject_turn_state: true },
       run: { status: 'succeeded', summary: { inspected: 1, passed: 1, degraded: 0, uncertain: 0, errors: 0, switched: 0 } },
@@ -68,9 +68,45 @@ describe('AccountQualityPage', () => {
     })
     const wrapper = mount(AccountQualityPage, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: { template: '<span />' }, Toggle: { props: ['modelValue'], template: '<input type="checkbox" :checked="modelValue" />' } } } })
     await flushPromises()
+    const toggle = wrapper.get('tbody button[aria-expanded]')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(wrapper.get('tbody').text()).not.toContain('captured-state')
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
     expect(wrapper.get('[data-testid="quality-captured-turn-states"]').text()).toContain('captured-state')
     expect(wrapper.get('[data-testid="quality-injected-turn-states"]').text()).toContain('injected-state')
+    await toggle.trigger('click')
+    expect(wrapper.get('tbody').text()).not.toContain('injected-state')
     expect((wrapper.get('[data-testid="quality-inject-turn-state"]').element as HTMLInputElement).checked).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('keeps expanded rows while polling and resets them for the next run', async () => {
+    vi.useFakeTimers()
+    const overview = probeOverview()
+    const result = {
+      ...overview,
+      run: { ...overview.run, run_id: 'first', status: 'running' },
+      results: { ...overview.results, page: 1, page_size: 50, pages: 1 },
+    }
+    getOverview.mockResolvedValue(result)
+    const wrapper = mount(AccountQualityPage, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true } },
+    })
+    try {
+      await flushPromises()
+      const details = () => wrapper.get('tbody button[aria-expanded]')
+      await details().trigger('click')
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(getOverview).toHaveBeenCalledTimes(2)
+      expect(details().attributes('aria-expanded')).toBe('true')
+      getOverview.mockResolvedValueOnce({ ...result, run: { ...result.run, run_id: 'second' } })
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(details().attributes('aria-expanded')).toBe('false')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
   })
 
   it('renders an independent quality overview', async () => {
@@ -149,14 +185,19 @@ describe('AccountQualityPage', () => {
     getOverview.mockResolvedValueOnce({
       settings: {},
       run: { status: 'succeeded', summary: { inspected: 1, passed: 0, degraded: 0, uncertain: 0, errors: 1, switched: 0 } },
-      results: { items: [{ account_id: 478, name: 'timeout-account', platform: 'openai', quality_status: 'error', quality_error: 'Stream read error: context deadline exceeded', quality_latency_ms: 120000 }], total: 1 },
+      results: { items: [{ account_id: 478, name: 'timeout-account', platform: 'openai', quality_status: 'error', quality_error: 'Stream read error: context deadline exceeded', quality_latency_ms: 120000, quality_reasoning_tokens: 0 }], total: 1 },
     })
     const wrapper = mount(AccountQualityPage, { global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: { template: '<span />' }, Toggle: { template: '<button />' } } } })
     await flushPromises()
     const row = wrapper.find('tbody tr')
     expect(row.text()).toContain('admin.accountQuality.errors')
     expect(row.text()).not.toContain('healthy')
-    expect(row.find('span.text-red-600').exists()).toBe(true)
+    expect(row.find('.badge-danger').exists()).toBe(true)
+    expect(row.text()).not.toContain('common.unknown')
+    expect(row.text()).toContain('Stream read error')
+    await row.get('button[aria-expanded]').trigger('click')
+    expect(wrapper.get('tbody tr:nth-child(2)').text()).toContain('Stream read error: context deadline exceeded')
+    wrapper.unmount()
   })
 
   it('prefills server presets, keeps them editable, and does not overwrite drafts while polling', async () => {
@@ -290,8 +331,8 @@ describe('AccountQualityPage', () => {
     })
     await flushPromises()
     const row = wrapper.get('tbody tr').text()
-    expect(row).toContain('S1 admin.accountQuality.skipped')
-    expect(row).toContain('S2 admin.accountQuality.stageDisabled')
+    expect(row).toContain('admin.accountQuality.textStage admin.accountQuality.skipped')
+    expect(row).toContain('admin.accountQuality.drawingStage admin.accountQuality.stageDisabled')
     expect(row).not.toContain('admin.accountQuality.errors')
     wrapper.unmount()
   })
@@ -343,5 +384,180 @@ describe('AccountQualityPage', () => {
       account_scope: 'all', source_group_id: null, account_ids: [], action_mode: 'record', degraded_group_id: null,
     }))
     wrapper.unmount()
+  })
+
+  it('sends debounced result-table search and applies combined filters and sorting', async () => {
+    vi.useFakeTimers()
+    const first = probeOverview()
+    const second = {
+      ...first,
+      results: {
+        items: [{ account_id: 9, name: 'filtered-account', platform: 'gemini', quality_status: 'degraded' }],
+        total: 1, page: 1, page_size: 20, pages: 1,
+      },
+    }
+    getOverview.mockReset()
+    getOverview.mockResolvedValueOnce(first).mockResolvedValue(second)
+    const wrapper = mount(AccountQualityPage, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true } },
+    })
+    try {
+      await flushPromises()
+      const search = wrapper.get<HTMLInputElement>('.result-table input[type="search"]')
+      await search.setValue('filtered')
+      expect(getOverview).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(299)
+      expect(getOverview).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(1)
+      await flushPromises()
+      expect(getOverview).toHaveBeenCalledWith(
+        expect.objectContaining({ page: 1, search: 'filtered' }),
+        expect.any(AbortSignal),
+      )
+
+      await wrapper.get('.result-table select[name="status"]').setValue('degraded')
+      await wrapper.get('.result-table select[name="answer"]').setValue('wrong')
+      await wrapper.get('.result-table select[name="action"]').setValue('auto_paused')
+      await wrapper.get('.result-table thead button[data-sort="quality_latency_ms"]').trigger('click')
+      await flushPromises()
+      expect(getOverview).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          page: 1, search: 'filtered', status: 'degraded', answer: 'wrong',
+          action: 'auto_paused', sort_by: 'quality_latency_ms', sort_order: 'asc',
+        }),
+        expect.any(AbortSignal),
+      )
+      await wrapper.get('.result-table thead button[data-sort="quality_latency_ms"]').trigger('click')
+      await flushPromises()
+      expect(getOverview).toHaveBeenLastCalledWith(
+        expect.objectContaining({ sort_by: 'quality_latency_ms', sort_order: 'desc' }),
+        expect.any(AbortSignal),
+      )
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the current query across pages, size changes and a new manual run', async () => {
+    const data = probeOverview()
+    getOverview.mockImplementation(async ({ page, page_size }) => ({
+      ...data, results: { ...data.results, total: 126, page, page_size, pages: Math.ceil(126 / page_size) },
+    }))
+    const wrapper = mount(AccountQualityPage, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true } },
+    })
+    try {
+      await flushPromises()
+      await wrapper.get('select[name="answer"]').setValue('wrong')
+      const sort = wrapper.get('thead button[data-sort="quality_reasoning_tokens"]')
+      await sort.trigger('click')
+      await flushPromises()
+      expect(wrapper.get('th[aria-sort="ascending"] button').attributes('data-sort')).toBe('quality_reasoning_tokens')
+      await wrapper.get('[data-test="pagination-compact-picker"]').setValue('3')
+      await flushPromises()
+      const filters = { answer: 'wrong', sort_by: 'quality_reasoning_tokens', sort_order: 'asc' }
+      expect(getOverview).toHaveBeenLastCalledWith({ ...filters, page: 3, page_size: 50 }, expect.any(AbortSignal))
+      await wrapper.get('.mobile-page-sizes select').setValue('20')
+      await flushPromises()
+      expect(getOverview).toHaveBeenLastCalledWith({ ...filters, page: 1, page_size: 20 }, expect.any(AbortSignal))
+      runQualityMonitoring.mockResolvedValueOnce(data)
+      await wrapper.get('header button.btn-primary').trigger('click')
+      await flushPromises()
+      expect(runQualityMonitoring).toHaveBeenCalledWith({ ...filters, page: 1, page_size: 20 })
+      expect(runQualityMonitoring).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('submits search on Enter, resets query and restores the first page', async () => {
+    vi.useFakeTimers()
+    getOverview.mockReset().mockResolvedValue({
+      ...probeOverview(),
+      results: { items: [], total: 0, page: 1, page_size: 20, pages: 0 },
+    })
+    const wrapper = mount(AccountQualityPage, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true } },
+    })
+    try {
+      await flushPromises()
+      const search = wrapper.get<HTMLInputElement>('.result-table input[type="search"]')
+      await search.setValue('typed')
+      await search.trigger('keydown.enter')
+      await flushPromises()
+      expect(getOverview).toHaveBeenLastCalledWith(
+        expect.objectContaining({ page: 1, search: 'typed' }),
+        expect.any(AbortSignal),
+      )
+      expect(wrapper.get('tbody').text()).toContain('common.noMatchingResults')
+      await wrapper.get('.result-table button[data-test="reset-query"]').trigger('click')
+      await flushPromises()
+      expect(getOverview).toHaveBeenLastCalledWith({ page: 1, page_size: 50 }, expect.any(AbortSignal))
+      expect(wrapper.get('tbody').text()).toContain('admin.accountInspection.results.noResults')
+      await vi.advanceTimersByTimeAsync(300)
+      expect(getOverview).toHaveBeenCalledTimes(3)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('distinguishes a truncated snapshot and retries a failed filter without showing stale matches', async () => {
+    const snapshot = probeOverview()
+    getOverview.mockResolvedValueOnce({ ...snapshot, run: { ...snapshot.run, results_truncated: true } })
+      .mockRejectedValueOnce(new Error('unavailable'))
+      .mockResolvedValueOnce(snapshot)
+    const wrapper = mount(AccountQualityPage, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true } },
+    })
+    try {
+      await flushPromises()
+      expect(wrapper.text()).toContain('admin.accountQuality.storedResultsOnly')
+      await wrapper.get('select[name="status"]').setValue('error')
+      await flushPromises()
+      expect(wrapper.get('tbody').text()).toContain('admin.accountQuality.loadFailed')
+      expect(wrapper.find('tbody .result-row').exists()).toBe(false)
+      await wrapper.get('tbody [role="alert"] button').trigger('click')
+      await flushPromises()
+      expect(getOverview).toHaveBeenLastCalledWith({ status: 'error', page: 1, page_size: 50 }, expect.any(AbortSignal))
+      expect(wrapper.text()).not.toContain('admin.accountQuality.storedResultsOnly')
+      expect(wrapper.find('tbody .result-row').exists()).toBe(true)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('keeps settings drafts while result queries reload and ignores stale responses', async () => {
+    vi.useFakeTimers()
+    let resolveOld!: (value: unknown) => void
+    const oldResponse = new Promise(resolve => { resolveOld = resolve })
+    getOverview.mockReset().mockResolvedValueOnce(probeOverview()).mockReturnValueOnce(oldResponse).mockResolvedValueOnce({
+      ...probeOverview(),
+      results: { items: [{ account_id: 99, name: 'new-result' }], total: 1, page: 1, page_size: 20, pages: 1 },
+    })
+    const wrapper = mount(AccountQualityPage, {
+      global: { stubs: { AppLayout: { template: '<div><slot /></div>' }, Icon: true } },
+    })
+    try {
+      await flushPromises()
+      const prompt = wrapper.get<HTMLTextAreaElement>('[data-testid="quality-question-prompt"]')
+      await prompt.setValue('draft that survives query')
+      const search = wrapper.get<HTMLInputElement>('.result-table input[type="search"]')
+      await search.setValue('old')
+      await search.trigger('keydown.enter')
+      await flushPromises()
+      await search.setValue('new')
+      await search.trigger('keydown.enter')
+      await flushPromises()
+      resolveOld({ ...probeOverview(), results: { items: [{ account_id: 1, name: 'stale-result' }], total: 1, page: 1, page_size: 20, pages: 1 } })
+      await flushPromises()
+      expect(wrapper.text()).toContain('new-result')
+      expect(wrapper.text()).not.toContain('stale-result')
+      expect(prompt.element.value).toBe('draft that survives query')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
   })
 })

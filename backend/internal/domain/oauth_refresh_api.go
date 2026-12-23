@@ -2,6 +2,8 @@ package domain
 
 import (
 	"errors"
+	"math"
+	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/maputil"
 )
@@ -11,6 +13,30 @@ var (
 	ErrOAuthRefreshAccountStateChanged = errors.New("oauth refresh account state changed")
 	ErrOAuthRefreshCredentialPersist   = errors.New("oauth refresh credential persistence failed")
 )
+
+// StampOAuthGrant 由服务端为完整授权标记版本；重交相同凭据不产生新版本。
+// a 是提交前的账号，首次授权时为 nil。返回值表示本次是否换了授权。
+func (a *Account) StampOAuthGrant(credentials map[string]any, now time.Time) (bool, error) {
+	previous := int64(0)
+	if a != nil {
+		previous = a.GetCredentialAsInt64("_token_version")
+	}
+	access, _ := credentials["access_token"].(string)
+	refresh, _ := credentials["refresh_token"].(string)
+	if a != nil && (access == "" || access == a.GetCredential("access_token")) &&
+		(refresh == "" || refresh == a.GetCredential("refresh_token")) {
+		delete(credentials, "_token_version")
+		if previous > 0 {
+			credentials["_token_version"] = previous
+		}
+		return false, nil
+	}
+	if previous == math.MaxInt64 {
+		return false, errors.New("invalid OAuth token version")
+	}
+	credentials["_token_version"] = max(now.UnixMilli(), previous+1)
+	return true, nil
+}
 
 // OAuthRefreshResult 统一刷新结果
 type OAuthRefreshResult struct {

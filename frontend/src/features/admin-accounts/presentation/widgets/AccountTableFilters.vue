@@ -5,8 +5,7 @@
         :model-value="searchQuery"
         :placeholder="t('admin.accounts.searchAccounts')"
         class="col-span-2 min-w-0 w-full sm:w-56 md:min-w-24"
-        @update:model-value="$emit('update:searchQuery', $event)"
-        @search="$emit('change')"
+        @update:model-value="updateSearch"
       />
       <Select
         :model-value="filters.platform"
@@ -41,7 +40,6 @@
           {{ activeSecondaryCount }}
         </span>
       </button>
-      <slot name="pagination" />
     </div>
 
     <div v-show="moreFiltersOpen" :id="moreFiltersId" class="grid min-w-0 grid-cols-1 gap-2 sm:grid-cols-3">
@@ -105,6 +103,12 @@ const { t } = useI18n()
 
 const moreFiltersOpen = ref(false)
 const moreFiltersId = useId()
+
+// 页面统一防抖，不再同时监听 SearchInput 的延迟 search 事件。
+function updateSearch(value: string) {
+  emit('update:searchQuery', value)
+  emit('change')
+}
 
 const activeSecondaryCount = computed(() =>
   ['type', 'oauth_quota', 'plan_type', 'excel_bps', 'privacy_mode', 'group'].filter(key => {
@@ -327,8 +331,7 @@ const activeFilterChips = computed<ActiveFilterChip[]>(() => {
 
 const removeChip = (key: string) => {
   if (key === 'search') {
-    emit('update:searchQuery', '')
-    emit('change')
+    updateSearch('')
     return
   }
   if (key === 'platform') {

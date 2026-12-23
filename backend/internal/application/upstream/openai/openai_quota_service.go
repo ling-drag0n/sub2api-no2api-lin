@@ -139,19 +139,18 @@ func (s *OpenAIQuotaService) QueryQuotaStatus(ctx context.Context, accountID int
 	if s == nil {
 		return false, nil, fmt.Errorf("openai quota service is unavailable")
 	}
-	var (
-		usage *gatewayprotocol.OpenAIQuotaUsage
-		err   error
-	)
-	if s != nil && appsettings.CLevelTransportSimulationEnabledForPresence(s.settingsAvailable) && s.httpUpstream != nil {
-		usage, err = s.queryUsageWithAccountTransport(ctx, accountID, false)
-	} else {
-		usage, err = s.queryUsage(ctx, accountID, false, false, false)
-	}
+	usage, err := s.queryQuotaWindows(ctx, accountID)
 	if err != nil {
 		return false, nil, err
 	}
 	return gatewayprotocol.IsOpenAIQuotaUsageLimitReached(usage), openAIQuotaUsageMainResetAt(usage, time.Now()), nil
+}
+
+func (s *OpenAIQuotaService) queryQuotaWindows(ctx context.Context, accountID int64) (*gatewayprotocol.OpenAIQuotaUsage, error) {
+	if appsettings.CLevelTransportSimulationEnabledForPresence(s.settingsAvailable) && s.httpUpstream != nil {
+		return s.queryUsageWithAccountTransport(ctx, accountID, false)
+	}
+	return s.queryUsage(ctx, accountID, false, false, false)
 }
 
 // QueryUsageWithServerUsage performs the same quota query and additionally

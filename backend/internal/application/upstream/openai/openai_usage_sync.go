@@ -13,6 +13,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/leaderlock"
 	"github.com/google/uuid"
+	"golang.org/x/sync/errgroup"
 )
 
 const openAIUsageSyncLeaseKey = "openai:usage-push:background"
@@ -145,6 +146,9 @@ func (s *OpenAIUsageSyncService) runLeader(parent context.Context, owner string)
 		}
 	}()
 	workers := make(map[int64]*openAIUsageSyncWorker)
+	var rechecks errgroup.Group
+	rechecks.SetLimit(1)
+	retryAt := make(map[int64]time.Time)
 	defer func() {
 		cancel()
 		for _, worker := range workers {
@@ -153,6 +157,7 @@ func (s *OpenAIUsageSyncService) runLeader(parent context.Context, owner string)
 		for _, worker := range workers {
 			<-worker.done
 		}
+		_ = rechecks.Wait()
 		<-leaseDone
 	}()
 	permits := make(chan struct{}, s.opts.handshakes)
@@ -160,13 +165,20 @@ func (s *OpenAIUsageSyncService) runLeader(parent context.Context, owner string)
 	defer ticker.Stop()
 	idle := time.NewTicker(s.opts.idleInterval)
 	defer idle.Stop()
-	s.reconcile(ctx, workers, permits)
+	scan := func() {
+		due := make(usageRecheckBatch)
+		s.reconcile(ctx, workers, permits, due)
+		if len(due) > 0 {
+			rechecks.TryGo(func() error { return s.recheckUsage(ctx, due, retryAt) })
+		}
+	}
+	scan()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			s.reconcile(ctx, workers, permits)
+			scan()
 		case <-s.wake:
 			// Coalesce simultaneous first calls across a large pool. No request
 			// waits for this scan or an upstream handshake.
@@ -177,7 +189,7 @@ func (s *OpenAIUsageSyncService) runLeader(parent context.Context, owner string)
 			case <-s.wake:
 			default:
 			}
-			s.reconcile(ctx, workers, permits)
+			s.reconcile(ctx, workers, permits, nil)
 		case <-idle.C:
 			for id, worker := range workers {
 				if used := s.LastActivity(id, worker.lastUsed); used.After(worker.lastUsed) {
@@ -211,7 +223,7 @@ func usageSyncIdentity(account *domain.Account) string {
 	return fmt.Sprintf("%x", sha256.Sum256(encoded))
 }
 
-func (s *OpenAIUsageSyncService) reconcile(ctx context.Context, workers map[int64]*openAIUsageSyncWorker, permits chan struct{}) {
+func (s *OpenAIUsageSyncService) reconcile(ctx context.Context, workers map[int64]*openAIUsageSyncWorker, permits chan struct{}, due usageRecheckBatch) {
 	callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	// This repository query reads all active accounts on the platform, with no
@@ -229,20 +241,12 @@ func (s *OpenAIUsageSyncService) reconcile(ctx context.Context, workers map[int6
 	}
 	desired := make(map[int64]string, len(accounts))
 	lastUsed := make(map[int64]time.Time, len(accounts))
+	now := time.Now()
 	for i := range accounts {
 		account := &accounts[i]
 		if account.ID <= 0 || !account.IsOpenAIOAuth() || account.Status != domain.StatusActive {
 			continue
 		}
-		used := time.Time{}
-		if account.LastUsedAt != nil {
-			used = *account.LastUsedAt
-		}
-		used = s.LastActivity(account.ID, used)
-		if used.IsZero() || time.Since(used) >= s.opts.idleWindow {
-			continue
-		}
-		lastUsed[account.ID] = used
 		credential := account
 		if account.IsShadow() {
 			credential = byID[*account.ParentAccountID]
@@ -250,6 +254,19 @@ func (s *OpenAIUsageSyncService) reconcile(ctx context.Context, workers map[int6
 				continue
 			}
 		}
+		used := time.Time{}
+		if account.LastUsedAt != nil {
+			used = *account.LastUsedAt
+		}
+		used = s.LastActivity(account.ID, used)
+		// 热账号由 WS 的重置计时器刷新；断流重连也会先读取 HTTP 基线。
+		if used.IsZero() || now.Sub(used) >= s.opts.idleWindow {
+			if due != nil && usageRecheckDue(account, now) && credential.IsCredentialUsableForShadow() {
+				due[credential] = append(due[credential], account.ID)
+			}
+			continue
+		}
+		lastUsed[account.ID] = used
 		if identity := usageSyncIdentity(credential); identity != "" {
 			desired[account.ID] = identity
 		}

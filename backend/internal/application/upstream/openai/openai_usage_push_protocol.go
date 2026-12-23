@@ -240,10 +240,18 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewaypro
 	defer flush.Stop()
 	renew := time.NewTimer(24 * time.Hour)
 	defer renew.Stop()
-	reset := time.NewTimer(24 * time.Hour)
+	now := time.Now()
+	resetAt := now.Add(nextUsageResetDelay(baseline, now))
+	reset := time.NewTimer(time.Until(resetAt))
 	defer reset.Stop()
 	resetTimer := func(usage *gatewayprotocol.OpenAIQuotaUsage) {
-		reset.Reset(nextUsageResetDelay(usage, time.Now()))
+		now := time.Now()
+		next := now.Add(nextUsageResetDelay(usage, now))
+		// 推送可能只含一个窗口，不能把基线或另一窗口已安排的复查推迟。
+		if resetAt.IsZero() || next.Before(resetAt) {
+			resetAt = next
+			reset.Reset(time.Until(next))
+		}
 	}
 	for {
 		select {
@@ -285,6 +293,7 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewaypro
 			}
 			renew.Reset(delay)
 		case <-reset.C:
+			resetAt = time.Time{}
 			usage, err := s.QueryUsage(ctx, accountID)
 			if err != nil {
 				return fmt.Errorf("usage reset refresh failed")
@@ -296,7 +305,11 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewaypro
 			if err := persist(); err != nil {
 				return err
 			}
-			emit(OpenAIUsagePushEvent{Type: "quota", Transport: "websocket", Quota: usage})
+			transport := "polling"
+			if hasSnapshot {
+				transport = "websocket"
+			}
+			emit(OpenAIUsagePushEvent{Type: "quota", Transport: transport, Quota: usage})
 			resetTimer(usage)
 		case frame := <-frames:
 			if frame.err != nil {
@@ -391,7 +404,13 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewaypro
 func nextUsageResetDelay(usage *gatewayprotocol.OpenAIQuotaUsage, now time.Time) time.Duration {
 	next := 24 * time.Hour
 	consider := func(at int64) {
-		if delay := time.Unix(at, 0).Add(time.Second).Sub(now); delay > 0 && delay < next {
+		if at <= usage.FetchedAt {
+			return // 已确认空闲的窗口可能返回 reset_at == fetched_at。
+		}
+		delay := time.Unix(at, 0).Add(time.Second).Sub(now)
+		if delay <= 0 && usage.FetchedAt > 0 {
+			next = 0 // 建连期间已跨过基线的重置点。
+		} else if delay > 0 && delay < next {
 			next = delay
 		}
 	}
@@ -405,7 +424,11 @@ func nextUsageResetDelay(usage *gatewayprotocol.OpenAIQuotaUsage, now time.Time)
 		}
 		for _, window := range []*gatewayprotocol.OpenAIRateLimitWindow{limit.PrimaryWindow, limit.SecondaryWindow} {
 			if window != nil {
-				consider(window.ResetAt)
+				at := window.ResetAt
+				if at == 0 && window.ResetAfterSeconds > 0 {
+					at = usage.FetchedAt + window.ResetAfterSeconds
+				}
+				consider(at)
 			}
 		}
 	}

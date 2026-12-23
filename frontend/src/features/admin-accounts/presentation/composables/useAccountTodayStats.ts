@@ -20,7 +20,6 @@ export function useAccountTodayStats(options: AccountTodayStatsOptions) {
   const todayStatsLoading = ref(false)
   const todayStatsError = ref<string | null>(null)
   const todayStatsReqSeq = ref(0)
-  const pendingTodayStatsRefresh = ref(false)
 
   const refreshTodayStatsBatch = async () => {
     if (options.shouldSkip()) {
@@ -63,7 +62,6 @@ export function useAccountTodayStats(options: AccountTodayStatsOptions) {
     todayStatsByAccountId,
     todayStatsLoading,
     todayStatsError,
-    pendingTodayStatsRefresh,
     refreshTodayStatsBatch
   }
 }

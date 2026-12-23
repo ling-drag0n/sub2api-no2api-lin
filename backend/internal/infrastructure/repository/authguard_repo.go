@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -246,25 +247,60 @@ func (r *authorizationGuardStore) GetRegistrationByAccount(ctx context.Context, 
 	return r.GetRegistration(ctx, id)
 }
 
+// 筛选、排序和当前页的任务详情必须使用同一优先级。
+const authGuardJobOrder = `
+	CASE WHEN challenge_ciphertext <> '' THEN 0
+	     WHEN status IN ('queued','running','retry_wait') THEN 1 ELSE 2 END,
+	created_at DESC, id DESC`
+
+const authGuardJobStatus = `COALESCE((
+	SELECT status FROM external_authorization_jobs
+	 WHERE registration_id = r.id
+	 ORDER BY ` + authGuardJobOrder + ` LIMIT 1
+), 'none')`
+
 func (r *authorizationGuardStore) ListRegistrations(ctx context.Context, filter authguard.ListFilter) (authguard.RegistrationPage, error) {
-	search := strings.TrimSpace(filter.Search)
-	pattern := "%" + strings.ToLower(search) + "%"
+	search := strings.ToLower(strings.TrimSpace(filter.Search))
+	var accountID *int64
+	if id, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(search, "#")), 10, 64); err == nil {
+		accountID = &id
+	}
+	const from = ` FROM external_authorization_registrations r
+		WHERE ($1 = '' OR account_id = $2 OR (LEFT($1, 1) <> '#' AND
+		       (strpos(LOWER(email), $1) > 0 OR strpos(LOWER(name), $1) > 0)))
+		  AND (COALESCE(cardinality($3::bigint[]), 0) = 0 OR account_id = ANY($3::bigint[]))
+		  AND ($4 = '' OR ($4 = 'disabled' AND NOT enabled)
+		       OR ($4 = 'on' AND enabled AND auto_recover)
+		       OR ($4 = 'off' AND enabled AND NOT auto_recover))
+		  AND ($5 = '' OR ($5 = 'bound' AND account_id IS NOT NULL)
+		       OR ($5 = 'unbound' AND account_id IS NULL))
+		  AND ($6 = '' OR ` + authGuardJobStatus + ` = $6)`
+	args := []any{search, accountID, pgsql.Array(filter.AccountIDs), filter.Recovery, filter.Binding, filter.JobStatus}
 	var total int64
-	if err := scanSingleRow(ctx, r.sql, `
-		SELECT COUNT(*) FROM external_authorization_registrations
-		 WHERE ($1 = '' OR LOWER(email) LIKE $2 OR LOWER(name) LIKE $2)
-		   AND (COALESCE(cardinality($3::bigint[]), 0) = 0 OR account_id = ANY($3::bigint[]))
-	`, []any{search, pattern, pgsql.Array(filter.AccountIDs)}, &total); err != nil {
+	if err := scanSingleRow(ctx, r.sql, "SELECT COUNT(*)"+from, args, &total); err != nil {
 		return authguard.RegistrationPage{}, err
 	}
-	rows, err := r.sql.QueryContext(ctx, `
-		SELECT `+authGuardRegistrationColumns+`
-		  FROM external_authorization_registrations
-		 WHERE ($1 = '' OR LOWER(email) LIKE $2 OR LOWER(name) LIKE $2)
-		   AND (COALESCE(cardinality($3::bigint[]), 0) = 0 OR account_id = ANY($3::bigint[]))
-		 ORDER BY updated_at DESC, id
-		 LIMIT $4 OFFSET $5
-	`, search, pattern, pgsql.Array(filter.AccountIDs), filter.PageSize, (filter.Page-1)*filter.PageSize)
+	lastPage := max(1, (int(total)+filter.PageSize-1)/filter.PageSize)
+	filter.Page = min(filter.Page, lastPage)
+
+	sortExpr := map[string]string{
+		"email":           "email",
+		"account_id":      "account_id",
+		"recovery":        "CASE WHEN NOT enabled THEN 0 WHEN auto_recover THEN 2 ELSE 1 END",
+		"job_status":      authGuardJobStatus,
+		"last_checked_at": "last_checked_at",
+		"updated_at":      "updated_at",
+	}[filter.SortBy]
+	if sortExpr == "" {
+		sortExpr = "updated_at"
+	}
+	direction := " DESC"
+	if filter.SortOrder == "asc" {
+		direction = " ASC"
+	}
+	listQuery := "SELECT " + authGuardRegistrationColumns + from +
+		" ORDER BY " + sortExpr + direction + " NULLS LAST, id LIMIT $7 OFFSET $8"
+	rows, err := r.sql.QueryContext(ctx, listQuery, append(args, filter.PageSize, (filter.Page-1)*filter.PageSize)...)
 	if err != nil {
 		return authguard.RegistrationPage{}, err
 	}
@@ -292,11 +328,7 @@ func (r *authorizationGuardStore) ListRegistrations(ctx context.Context, filter 
 			SELECT DISTINCT ON (registration_id) `+authGuardJobColumns+`
 			  FROM external_authorization_jobs
 			 WHERE registration_id = ANY($1::text[])
-			 ORDER BY registration_id,
-			          CASE WHEN challenge_ciphertext <> '' THEN 0
-			               WHEN status IN ('queued','running','retry_wait') THEN 1 ELSE 2 END,
-			          created_at DESC, id DESC
-		`, pgsql.Array(ids))
+			 ORDER BY registration_id, `+authGuardJobOrder, pgsql.Array(ids))
 		if err != nil {
 			return authguard.RegistrationPage{}, err
 		}

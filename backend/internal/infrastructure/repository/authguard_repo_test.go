@@ -207,7 +207,7 @@ func TestAuthorizationGuardStoreListsRegistrationsAndLatestJobsInThreeQueries(t 
 	t.Cleanup(func() { _ = db.Close() })
 	now := time.Now().UTC()
 	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM external_authorization_registrations[\s\S]+account_id = ANY`).
-		WithArgs("", "%%", pgsql.Array([]int64{17, 23})).
+		WithArgs("", nil, pgsql.Array([]int64{17, 23}), "", "", "").
 		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
 	registrations := sqlmock.NewRows(strings.Split(authGuardRegistrationColumns, ",")).
 		AddRow("reg-1", int64(1), "item-1", nil, nil, "one@example.com", "one",
@@ -215,7 +215,7 @@ func TestAuthorizationGuardStoreListsRegistrationsAndLatestJobsInThreeQueries(t 
 		AddRow("reg-2", int64(1), "item-2", nil, nil, "two@example.com", "two",
 			true, true, int64(1), "encrypted-login-2", []byte(`{}`), "", int64(0), nil, nil, now, "", now, now)
 	mock.ExpectQuery(`SELECT[\s\S]+FROM external_authorization_registrations[\s\S]+account_id = ANY`).
-		WithArgs("", "%%", pgsql.Array([]int64{17, 23}), 20, 0).WillReturnRows(registrations)
+		WithArgs("", nil, pgsql.Array([]int64{17, 23}), "", "", "", 20, 0).WillReturnRows(registrations)
 	jobs := sqlmock.NewRows(strings.Split(authGuardJobColumns, ",")).
 		AddRow("job-1", "reg-1", nil, "import", "import", "queued", "authorize", "",
 			int64(1), int64(1), 1, "", "", "", nil, now, now.Add(time.Hour), false, now, now).

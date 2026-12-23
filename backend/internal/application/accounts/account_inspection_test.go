@@ -48,6 +48,12 @@ func (s *inspectionAccountRepoStub) BulkUpdate(_ context.Context, ids []int64, u
 		for _, id := range ids {
 			if s.accounts[i].ID == id {
 				s.accounts[i].Schedulable = *updates.Schedulable
+				if updates.InspectionPause {
+					if s.accounts[i].Extra == nil {
+						s.accounts[i].Extra = make(map[string]any)
+					}
+					s.accounts[i].Extra[domain.AccountAutoEnableSourceExtraKey] = domain.AccountAutoEnableSourceInspection
+				}
 			}
 		}
 	}
@@ -234,6 +240,48 @@ func TestAccountInspectionOAuthQuotaUsageUsesHighestActiveWindow(t *testing.T) {
 	require.NotNil(t, usedPercent)
 	require.InDelta(t, 80.0, *usedPercent, 1e-9)
 	require.Equal(t, "passive_7d", dimension)
+}
+
+func TestInspectionCodexDoesNotReviveExpiredRawSample(t *testing.T) {
+	now := time.Now().UTC()
+	account := &domain.Account{Extra: map[string]any{
+		"codex_primary_used_percent": 100, "codex_primary_window_minutes": 300,
+		"codex_5h_used_percent": 100, "codex_5h_reset_after_seconds": 60,
+		"codex_5h_observed_at":  now.Add(-time.Minute).Format(time.RFC3339),
+		"codex_7d_used_percent": 28, "codex_usage_updated_at": now.Format(time.RFC3339),
+	}}
+	used, window := accountInspectionOAuthQuotaUsage(account, now)
+	require.Equal(t, "7d", window)
+	require.Equal(t, 28.0, *used)
+	require.Empty(t, accountInspectionOAuthQuotaReason(account, now))
+	account.Extra["codex_5h_used_percent"] = 0
+	account.Extra["codex_5h_reset_at"] = now.Add(time.Hour).Format(time.RFC3339)
+	require.Empty(t, accountInspectionOAuthQuotaReason(account, now))
+}
+
+func TestInspectionCodexQuotaDoesNotDisableScheduling(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	account := domain.Account{
+		ID: 1, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: true,
+		Extra: map[string]any{
+			"codex_5h_used_percent": 100, "codex_5h_reset_at": now.Add(time.Hour).Format(time.RFC3339),
+			"codex_7d_used_percent": 100, "codex_7d_reset_at": now.Add(24 * time.Hour).Format(time.RFC3339),
+		},
+	}
+	repo := &inspectionAccountRepoStub{accounts: []domain.Account{account, {
+		ID: 2, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: true,
+	}}}
+	stats := &inspectionUsageRepoStub{stats: map[int64]*usagestats.AccountHourlyUsageStats{1: {}}}
+	usage := NewAccountUsageService(nil, stats, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	svc := NewAccountInspectionService(repo, usage, &inspectionSettingRepoStub{values: map[string]string{}})
+	settings := DefaultAccountInspectionSettings()
+	_, err := svc.UpdateSettings(context.Background(), &settings)
+	require.NoError(t, err)
+	state, err := svc.RunNow(context.Background(), "manual")
+	require.NoError(t, err)
+	require.Empty(t, repo.updated, "满额或缺失指标都不是永久关调度的依据")
+	require.Zero(t, state.Summary.Disabled)
+	require.Equal(t, appsettings.AccountInspectionActionReported, state.Results[0].Action)
 }
 
 func TestAccountInspectionQuotaDistributionBucketsAndAverage(t *testing.T) {

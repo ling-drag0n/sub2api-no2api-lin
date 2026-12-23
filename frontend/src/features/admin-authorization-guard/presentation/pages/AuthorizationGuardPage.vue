@@ -54,129 +54,113 @@
         </ul>
       </section>
 
-      <section class="space-y-3">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 class="text-base font-semibold text-gray-900 dark:text-white">{{ t('admin.authorizationGuard.registrationsTitle') }}</h2>
-            <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">{{ t('admin.authorizationGuard.registrationsDescription') }}</p>
-          </div>
-          <span class="text-xs tabular-nums text-gray-500 dark:text-gray-400">
-            {{ t('admin.authorizationGuard.total', { count: total }) }}
-          </span>
-        </div>
-
-        <div v-if="operationError && !editItem" role="alert" class="rounded-xl bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950/30 dark:text-red-300">
-          {{ t('admin.authorizationGuard.operationFailed') }}
-        </div>
-        <div v-if="error" role="alert" class="rounded-xl bg-red-50 p-4 text-sm text-red-700 dark:bg-red-950/30 dark:text-red-300">
-          {{ t('admin.authorizationGuard.loadRegistrationsFailed') }}
-          <button type="button" class="ml-2 font-medium underline" @click="loadRegistrations()">{{ t('common.retry') }}</button>
-        </div>
-        <div v-else-if="!registrations.length" role="status" class="rounded-xl border border-dashed border-gray-300 p-10 text-center text-sm text-gray-500 dark:border-dark-600 dark:text-gray-400">
-          {{ loading ? t('common.loading') : t('admin.authorizationGuard.registrationsEmpty') }}
-        </div>
-        <div v-else class="relative overflow-x-auto rounded-xl border border-gray-200 bg-white dark:border-dark-700 dark:bg-dark-800">
-          <table class="min-w-full whitespace-nowrap text-left text-sm">
-            <thead class="bg-gray-50 text-xs text-gray-500 dark:bg-dark-900/50 dark:text-gray-400">
-              <tr>
-                <th class="px-4 py-3 font-medium">{{ t('admin.authorizationGuard.email') }}</th>
-                <th class="px-4 py-3 font-medium">{{ t('admin.authorizationGuard.boundAccount') }}</th>
-                <th class="px-4 py-3 font-medium">{{ t('admin.authorizationGuard.recovery') }}</th>
-                <th class="px-4 py-3 font-medium">{{ t('admin.authorizationGuard.job') }}</th>
-                <th class="px-4 py-3 font-medium">{{ t('admin.authorizationGuard.updated') }}</th>
-                <th class="px-4 py-3"><span class="sr-only">{{ t('admin.authorizationGuard.actions') }}</span></th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-gray-100 dark:divide-dark-700">
-              <tr v-for="item in registrations" :key="item.id">
-                <td class="max-w-56 px-4 py-3">
-                  <div class="truncate font-medium text-gray-900 dark:text-white">{{ item.email }}</div>
-                  <div class="mt-0.5 text-xs text-gray-500 dark:text-gray-400">{{ item.name }}</div>
-                </td>
-                <td class="px-4 py-3 text-xs text-gray-600 dark:text-gray-300">
-                  {{ item.account_id ? `#${item.account_id}` : t('admin.authorizationGuard.newAccount') }}
-                </td>
-                <td class="px-4 py-3">
-                  <span
-                    class="inline-flex rounded-md px-2 py-1 text-xs font-medium"
-                    :class="item.enabled && item.auto_recover ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-300' : 'bg-gray-100 text-gray-700 dark:bg-dark-700 dark:text-gray-300'"
+      <div v-if="operationError && !editItem" role="alert" class="rounded-xl bg-red-50 p-3 text-sm text-red-700 dark:bg-red-950/30 dark:text-red-300">
+        {{ t('admin.authorizationGuard.operationFailed') }}
+      </div>
+      <ResultTable
+        :title="t('admin.authorizationGuard.registrationsTitle')"
+        :placeholder="t('admin.authorizationGuard.search')"
+        :empty-text="t('admin.authorizationGuard.registrationsEmpty')"
+        :error="error ? t('admin.authorizationGuard.loadRegistrationsFailed') : ''"
+        :loading="loading"
+        :page="page"
+        :page-size="pageSize"
+        :total="total"
+        :columns="columns"
+        :filters="filters"
+        :query="query"
+        :default-sort="{ key: 'updated_at', order: 'desc' }"
+        @retry="loadRegistrations()"
+        @query="query = $event; loadRegistrations(1)"
+        @page="loadRegistrations"
+        @page-size="pageSize = $event; loadRegistrations(1)"
+      >
+        <template #description>
+          <p class="muted -mt-1 px-4 pb-3 leading-5">{{ t('admin.authorizationGuard.registrationsDescription') }}</p>
+        </template>
+        <template #actions>
+          <th scope="col" class="pr-4 text-right">{{ t('admin.authorizationGuard.actions') }}</th>
+        </template>
+        <tbody>
+          <tr v-for="item in registrations" :key="item.id" class="registration hover:bg-gray-50 dark:hover:bg-dark-700/40">
+            <th scope="row" class="identity text-left font-normal">
+              <div class="truncate font-medium text-gray-900 dark:text-gray-100" :title="item.email">{{ item.email }}</div>
+              <div v-if="item.name && item.name !== item.email" class="muted mt-1 truncate" :title="item.name">{{ item.name }}</div>
+            </th>
+            <td class="account-id muted tabular-nums">
+              {{ item.account_id ? `#${item.account_id}` : t('admin.authorizationGuard.newAccount') }}
+            </td>
+            <td class="recovery">
+              <span class="mobile-label muted">{{ t('admin.authorizationGuard.recovery') }}</span>
+              <span class="badge" :class="item.enabled && item.auto_recover ? 'badge-success' : 'badge-gray'">
+                {{ item.enabled
+                  ? (item.auto_recover ? t('admin.authorizationGuard.autoRecoverOn') : t('admin.authorizationGuard.autoRecoverOff'))
+                  : t('admin.authorizationGuard.registrationDisabled') }}
+              </span>
+            </td>
+            <td class="job">
+              <span class="mobile-label muted">{{ t('admin.authorizationGuard.job') }}</span>
+              <template v-if="item.last_job">
+                <span class="badge" :class="jobClass(item.last_job.status)">
+                  <span class="h-1.5 w-1.5 shrink-0 rounded-full bg-current" aria-hidden="true"></span>
+                  {{ jobLabel(item.last_job.status) }}
+                </span>
+                <div v-if="item.last_job.reason && item.last_job.reason !== item.last_job.status" class="muted mt-1">{{ jobReasonLabel(item.last_job) }}</div>
+              </template>
+              <span v-else class="muted">{{ t('admin.authorizationGuard.noJob') }}</span>
+            </td>
+            <td class="last-check text-xs">
+              <span class="mobile-label muted">{{ t('admin.authorizationGuard.lastCheck') }}</span>
+              <div v-if="item.last_reason" :class="{ 'text-amber-700 dark:text-amber-400': item.last_reason !== 'no_issue' }">
+                {{ reasonLabel(item.last_reason) }}
+              </div>
+              <time v-if="item.last_checked_at" class="muted block tabular-nums" :datetime="item.last_checked_at">{{ formatDate(item.last_checked_at) }}</time>
+              <span v-else-if="!item.last_reason" class="muted">—</span>
+            </td>
+            <td class="updated muted tabular-nums">
+              <span class="mobile-label">{{ t('admin.authorizationGuard.updated') }}</span>
+              <time :datetime="item.updated_at">{{ formatDate(item.updated_at) }}</time>
+            </td>
+            <td class="operations">
+              <div class="flex flex-wrap items-center justify-end gap-1">
+                <template v-if="item.last_job && canCancelJob(item.last_job)">
+                  <button
+                    type="button"
+                    data-testid="cancel-job"
+                    class="btn btn-ghost btn-sm"
+                    :disabled="isCancelling(item.last_job.id)"
+                    @click="cancel(item.last_job)"
                   >
-                    {{ item.enabled
-                      ? (item.auto_recover ? t('admin.authorizationGuard.autoRecoverOn') : t('admin.authorizationGuard.autoRecoverOff'))
-                      : t('admin.authorizationGuard.registrationDisabled') }}
+                    {{ isCancelling(item.last_job.id)
+                      ? t('admin.authorizationGuard.cancelling')
+                      : cancelLabel(item.last_job) }}
+                  </button>
+                </template>
+                <template v-else-if="item.last_job && activeJob(item.last_job.status) && item.last_job.stage === 'sync'">
+                  <span role="status" class="inline-flex items-center px-2 text-xs text-gray-500 dark:text-gray-400">
+                    {{ t('admin.authorizationGuard.syncing') }}
                   </span>
-                </td>
-                <td class="px-4 py-3">
-                  <template v-if="item.last_job">
-                    <span class="font-medium text-gray-800 dark:text-gray-200">{{ jobLabel(item.last_job.status) }}</span>
-                    <span v-if="item.last_job.reason" class="ml-1 text-xs text-gray-500 dark:text-gray-400">{{ jobReasonLabel(item.last_job) }}</span>
-                  </template>
-                  <span v-if="!item.last_job && !item.last_reason" class="text-xs text-gray-400">{{ t('admin.authorizationGuard.noJob') }}</span>
-                  <span
-                    v-if="item.last_reason && (!item.last_job || !activeJob(item.last_job.status))"
-                    class="mt-1 block text-xs text-gray-600 dark:text-gray-300"
+                </template>
+                <template v-else-if="item.enabled">
+                  <button v-if="!item.last_job || !activeJob(item.last_job.status)" type="button" class="btn btn-ghost btn-sm" @click="retry(item)">
+                    {{ t('admin.authorizationGuard.retry') }}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-sm"
+                    @click="inspect(item)"
                   >
-                    {{ reasonLabel(item.last_reason) }}
-                    <span v-if="item.last_checked_at" class="ml-1 text-gray-400 dark:text-gray-500">
-                      · {{ t('admin.authorizationGuard.updated') }}: {{ formatDate(item.last_checked_at) }}
-                    </span>
-                  </span>
-                </td>
-                <td class="px-4 py-3 text-xs tabular-nums text-gray-500 dark:text-gray-400">{{ formatDate(item.updated_at) }}</td>
-                <td class="px-4 py-3">
-                  <div class="flex justify-end gap-2">
-                    <template v-if="item.last_job && canCancelJob(item.last_job)">
-                      <button
-                        type="button"
-                        data-testid="cancel-job"
-                        class="btn btn-secondary btn-sm"
-                        :disabled="isCancelling(item.last_job.id)"
-                        @click="cancel(item.last_job)"
-                      >
-                        {{ isCancelling(item.last_job.id)
-                          ? t('admin.authorizationGuard.cancelling')
-                          : cancelLabel(item.last_job) }}
-                      </button>
-                    </template>
-                    <template v-else-if="item.last_job && activeJob(item.last_job.status) && item.last_job.stage === 'sync'">
-                      <span role="status" class="inline-flex items-center px-2 text-xs text-gray-500 dark:text-gray-400">
-                        {{ t('admin.authorizationGuard.syncing') }}
-                      </span>
-                    </template>
-                    <template v-else-if="item.enabled">
-                      <button v-if="!item.last_job || !activeJob(item.last_job.status)" type="button" class="btn btn-secondary btn-sm" @click="retry(item)">
-                        {{ t('admin.authorizationGuard.retry') }}
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-secondary btn-sm"
-                        @click="inspect(item)"
-                      >
-                        {{ t('admin.authorizationGuard.inspect') }}
-                      </button>
-                    </template>
-                    <span v-else role="status" class="inline-flex items-center px-2 text-xs text-gray-500 dark:text-gray-400">
-                      {{ t('admin.authorizationGuard.registrationDisabled') }}
-                    </span>
-                    <button type="button" class="btn btn-secondary btn-sm" data-testid="edit-registration" @click="editItem = item">
-                      {{ t('common.edit') }}
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <Pagination
-          v-if="total > pageSize"
-          :page="page"
-          :total="total"
-          :page-size="pageSize"
-          :page-size-options="[20, 50, 100]"
-          @update:page="loadRegistrations"
-          @update:page-size="pageSize = $event; loadRegistrations(1)"
-        />
-      </section>
+                    {{ t('admin.authorizationGuard.inspect') }}
+                  </button>
+                </template>
+                <button type="button" class="btn btn-ghost btn-sm" data-testid="edit-registration" @click="editItem = item">
+                  {{ t('common.edit') }}
+                </button>
+              </div>
+            </td>
+          </tr>
+        </tbody>
+      </ResultTable>
     </div>
 
     <BaseDialog v-if="settingsOpen" :show="true" :title="t('admin.authorizationGuard.settings')" width="normal" @close="settingsOpen = false">
@@ -224,7 +208,7 @@ import { useI18n } from 'vue-i18n'
 import AppLayout from '@/common/widgets/layout/AppLayout.vue'
 import BaseDialog from '@/common/widgets/feedback/BaseDialog.vue'
 import Icon from '@/common/widgets/icons/Icon.vue'
-import Pagination from '@/common/widgets/data/Pagination.vue'
+import ResultTable from '@/common/widgets/data/ResultTable.vue'
 import { formatDateTimeToMinute } from '@/core/utils/format'
 import AuthorizationGuardImportPanel from '../widgets/AuthorizationGuardImportPanel.vue'
 import AuthorizationGuardSettingsPanel from '../widgets/AuthorizationGuardSettingsPanel.vue'
@@ -243,11 +227,44 @@ const editDraft = reactive({ enabled: true, auto_recover: true, password: '', to
 const dialogOpen = computed(() => settingsOpen.value || Boolean(editItem.value))
 const workspace = useAuthorizationGuardWorkspace(dialogOpen)
 const {
-  settings, registrations, total, page, pageSize, loading, saving, settingsError,
+  settings, registrations, total, page, pageSize, query, loading, saving, settingsError,
   error, operationError, importBusy, lastImport, loadSettings, loadRegistrations, refresh, saveSettings: saveWorkspaceSettings,
   importBatch, retry, inspect, cancel, updateRegistration, isCancelling,
 } = workspace
 const importReady = computed(() => Boolean(settings.value?.enabled && settings.value.has_key && settings.value.encryption_ready && settings.value.endpoint_url))
+
+const columns = computed(() => [
+  { key: 'email', label: t('admin.authorizationGuard.email'), class: 'w-[21%]' },
+  { key: 'account_id', label: t('admin.authorizationGuard.boundAccount'), class: 'w-[8%]' },
+  { key: 'recovery', label: t('admin.authorizationGuard.recovery'), class: 'w-[11%]' },
+  { key: 'job_status', label: t('admin.authorizationGuard.job'), class: 'w-[15%]' },
+  { key: 'last_checked_at', label: t('admin.authorizationGuard.lastCheck'), class: 'w-[14%]' },
+  { key: 'updated_at', label: t('admin.authorizationGuard.updated'), class: 'w-[12%]' },
+])
+const filters = computed(() => [
+  {
+    key: 'job_status', label: t('admin.authorizationGuard.allJobs'),
+    options: [
+      ...Object.entries(jobLabels.value).map(([value, label]) => ({ value, label })),
+      { value: 'none', label: t('admin.authorizationGuard.noJob') },
+    ],
+  },
+  {
+    key: 'recovery', label: t('admin.authorizationGuard.allRecovery'),
+    options: [
+      { value: 'on', label: t('admin.authorizationGuard.autoRecoverOn') },
+      { value: 'off', label: t('admin.authorizationGuard.autoRecoverOff') },
+      { value: 'disabled', label: t('admin.authorizationGuard.registrationDisabled') },
+    ],
+  },
+  {
+    key: 'binding', label: t('admin.authorizationGuard.allBindings'),
+    options: [
+      { value: 'bound', label: t('admin.authorizationGuard.bound') },
+      { value: 'unbound', label: t('admin.authorizationGuard.unbound') },
+    ],
+  },
+])
 
 onMounted(() => { void refresh() })
 
@@ -271,9 +288,25 @@ function activeJob(status: string) {
   return ['queued', 'running', 'retry_wait'].includes(status)
 }
 
+function jobClass(status: string) {
+  if (status === 'succeeded') return 'badge-success'
+  if (status === 'action_required' || status === 'retry_wait') return 'badge-warning'
+  if (activeJob(status)) return 'badge-primary'
+  return 'badge-gray'
+}
+
+const jobLabels = computed<Record<string, string>>(() => ({
+  queued: t('admin.authorizationGuard.jobStatus.queued'),
+  running: t('admin.authorizationGuard.jobStatus.running'),
+  retry_wait: t('admin.authorizationGuard.jobStatus.retry_wait'),
+  succeeded: t('admin.authorizationGuard.jobStatus.succeeded'),
+  action_required: t('admin.authorizationGuard.jobStatus.action_required'),
+  cancelled: t('admin.authorizationGuard.jobStatus.cancelled'),
+  superseded: t('admin.authorizationGuard.jobStatus.superseded'),
+}))
+
 function jobLabel(status: string) {
-  const key = `admin.authorizationGuard.jobStatus.${status}`
-  return t(key) === key ? t('admin.authorizationGuard.jobStatus.unknown') : t(key)
+  return jobLabels.value[status] ?? t('admin.authorizationGuard.jobStatus.unknown')
 }
 
 function reasonLabel(reason: string) {
@@ -355,3 +388,62 @@ watch(editItem, item => {
   editDraft.auto_recover = item.auto_recover
 })
 </script>
+
+<style scoped>
+.muted { @apply text-xs text-gray-500 dark:text-gray-400; }
+.registration > * { @apply px-2 py-3 [overflow-wrap:anywhere]; }
+.registration + .registration > * { @apply border-t border-gray-100 dark:border-dark-700; }
+.registration .identity { @apply pl-4; }
+.registration .operations { @apply pr-3; }
+.operations .btn { @apply px-1.5 text-primary-700 dark:text-primary-300; }
+.last-check div + time { @apply mt-1; }
+.mobile-label { display: none; }
+
+@container (min-width: 56rem) and (max-width: 68rem) {
+  .operations .btn { @apply px-1; }
+  .registration .operations { @apply pl-0; }
+  .operations > div { @apply gap-0; }
+}
+@container (max-width: 56rem) {
+  tbody { display: block; }
+  .registration {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+    grid-template-areas:
+      "identity identity id"
+      "job check recovery"
+      "updated operations operations";
+    @apply items-start gap-3 px-4 py-3;
+  }
+  .registration + .registration { @apply border-t; }
+  .registration > *, .registration .identity, .registration .operations, .registration + .registration > * {
+    @apply min-w-0 border-0 p-0;
+  }
+  .identity { grid-area: identity; }
+  .account-id { grid-area: id; justify-self: end; }
+  .recovery { grid-area: recovery; text-align: right; }
+  .job { grid-area: job; }
+  .last-check { grid-area: check; }
+  .updated { grid-area: updated; align-self: center; }
+  .operations { grid-area: operations; }
+  .mobile-label { @apply mb-1 block; }
+  .updated .mobile-label { @apply mb-0 mr-1 inline; }
+}
+@container (max-width: 36rem) {
+  .registration {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-areas:
+      "identity identity"
+      "id recovery"
+      "job check"
+      "updated updated"
+      "operations operations";
+    @apply gap-y-2;
+  }
+  .identity > div { @apply whitespace-normal; }
+  .account-id { align-self: center; justify-self: start; }
+  .recovery { @apply flex flex-wrap items-center justify-end gap-1; }
+  .recovery .mobile-label { @apply mb-0; }
+  .operations > div { @apply justify-between; }
+}
+</style>

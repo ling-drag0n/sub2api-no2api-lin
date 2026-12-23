@@ -866,12 +866,17 @@ func (s *adminServiceImpl) CreateAccount(ctx context.Context, input *CreateAccou
 			return nil, err
 		}
 	}
-	appaccounts.ScheduleNewAccountProbe(ctx, s.qualityQueue, account)
+	s.ScheduleAccountQualityProbe(ctx, account)
 
 	s.scheduleAccountPrivacy(account)
 	s.invalidatePlazaCache()
 	s.invalidateVideoOptIn()
 	return account, nil
+}
+
+// 只在新建或完整授权落库后排期，通用账号更新和日常令牌刷新不触发。
+func (s *adminServiceImpl) ScheduleAccountQualityProbe(ctx context.Context, account *domain.Account) {
+	appaccounts.ScheduleNewAccountProbe(ctx, s.qualityQueue, account)
 }
 
 // scheduleAccountPrivacy 供普通创建和外部授权提交共用；Ensure 会跳过已成功设置的账号。
