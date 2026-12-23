@@ -229,6 +229,21 @@ func (s *Service) List(ctx context.Context, filter ListFilter) (RegistrationPage
 	if len(filter.Search) > 100 {
 		return RegistrationPage{}, fmt.Errorf("invalid_search")
 	}
+	switch filter.Recovery {
+	case "", "on", "off", "disabled":
+	default:
+		return RegistrationPage{}, fmt.Errorf("invalid_recovery")
+	}
+	switch filter.Binding {
+	case "", "bound", "unbound":
+	default:
+		return RegistrationPage{}, fmt.Errorf("invalid_binding")
+	}
+	switch filter.JobStatus {
+	case "", "queued", "running", "retry_wait", "action_required", "cancelled", "superseded", "succeeded", "none":
+	default:
+		return RegistrationPage{}, fmt.Errorf("invalid_job_status")
+	}
 	if len(filter.AccountIDs) > 0 {
 		filter.Page = 1
 		filter.PageSize = 100

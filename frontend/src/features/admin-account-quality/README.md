@@ -4,7 +4,9 @@
 
 - `data/dtos/accountQualityDtos.ts`: 质量设置、运行摘要和结果协议。
 - `data/datasources/accountQualityDatasource.ts`: `/admin/account-quality` 请求 owner。
-- `presentation/pages/AccountQualityPage.vue`: 加载及保存、运行摘要和结果表。
+- `presentation/pages/AccountQualityPage.vue`: 加载及保存、运行摘要和结果分页。
+- `presentation/widgets/AccountQualityResults.vue`: 巡检结果、阶段判定与行详情。窄屏按账号分行，展开查看完整错误、代码匹配及采集与注入的 Turn State。
+- 结果表可按账号名或 ID 查询，用 `#123` 精确匹配。状态、文字题结果和处置可组合筛选。运行摘要和推理 Token 分布始终统计整轮。查询和轮询保留未保存的设置，列表筛选不影响手动巡检范围。
 - `presentation/widgets/AccountQualitySettingsForm.vue`: 配置草稿、题目选择、范围与处置校验。
 
 ### 答题与自动处置

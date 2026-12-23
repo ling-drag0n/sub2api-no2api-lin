@@ -3,9 +3,11 @@
 package repository
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"testing"
 	"time"
 
@@ -417,6 +419,119 @@ func TestAuthorizationGuardIntegration_ListFiltersAccountIDsAndKeepsPendingJob(t
 	require.Contains(t, byID, third.ID)
 	require.NotNil(t, byID[first.ID].LastJob)
 	require.Equal(t, pending.ID, byID[first.ID].LastJob.ID, "pending challenge must outrank historical jobs")
+
+	page, err = f.store.ListRegistrations(f.ctx, authguard.ListFilter{
+		Page: 1, PageSize: 20, Search: f.prefix, Binding: "bound", Recovery: "on", JobStatus: "action_required",
+	})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	require.Equal(t, pending.ID, page.Items[0].LastJob.ID)
+}
+
+func TestAuthorizationGuardIntegration_ListFiltersSortsAndClampsPages(t *testing.T) {
+	f := newAuthGuardIntegrationFixture(t, false)
+	newAccount := func(name string) *service.Account {
+		return mustCreateAccount(t, f.client, &service.Account{
+			Name:        f.prefix + name,
+			Platform:    domain.PlatformOpenAI,
+			Type:        domain.AccountTypeOAuth,
+			Status:      domain.StatusActive,
+			Schedulable: true,
+			EgressMode:  platformegress.ModeDirect,
+			Credentials: map[string]any{"access_token": "fixture-access", "refresh_token": "fixture-refresh"},
+			Extra:       map[string]any{"fixture": true},
+		})
+	}
+	firstAccount, secondAccount := newAccount("sort-first"), newAccount("sort-second")
+	firstID, secondID := firstAccount.ID, secondAccount.ID
+	first, _ := f.createRegistration(t, &firstID, "sort-first", "import", "succeeded", "done")
+	second, _ := f.createRegistration(t, &secondID, "sort-second", "import", "succeeded", "done")
+	third, _ := f.createRegistration(t, nil, "sort-third", "import", "succeeded", "done")
+	update := func(reg authguard.Registration, email, name string, enabled, autoRecover bool) authguard.Registration {
+		reg.Email, reg.Name, reg.Enabled, reg.AutoRecover = email, name, enabled, autoRecover
+		updated, err := f.store.UpdateRegistration(f.ctx, reg, reg.Revision)
+		require.NoError(t, err)
+		return updated
+	}
+	first = update(first, f.prefix+"a@example.com", f.prefix+"alpha", true, true)
+	second = update(second, f.prefix+"b@example.com", f.prefix+"beta", true, false)
+	third = update(third, f.prefix+"c@example.com", f.prefix+"gamma", false, true)
+	now := time.Now().UTC()
+	_, err := f.store.Queue(f.ctx, authguard.Job{
+		ID: uuid.NewString(), RegistrationID: first.ID, AccountID: &firstID,
+		Kind: "manual", Trigger: "manual", Status: "queued", Stage: "authorize",
+		ConfigVersion: 1, SecretVersion: 1, Attempt: 1,
+		NextRunAt: now, Deadline: now.Add(20 * time.Minute),
+	})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name, search, recovery, binding, jobStatus string
+		ids                                        []int64
+		want                                       int64
+	}{
+		{name: "account id search", search: "#" + strconv.FormatInt(firstID, 10), want: 1},
+		{name: "email search", search: second.Email, want: 1},
+		{name: "bound", binding: "bound", want: 2},
+		{name: "unbound", binding: "unbound", want: 1},
+		{name: "recovery on", recovery: "on", want: 1},
+		{name: "recovery off", recovery: "off", want: 1},
+		{name: "disabled", recovery: "disabled", want: 1},
+		{name: "queued job", jobStatus: "queued", want: 1},
+		{name: "combined", recovery: "off", binding: "bound", jobStatus: "succeeded", want: 1},
+		{name: "no match", recovery: "on", binding: "unbound", want: 0},
+		{name: "account ids", ids: []int64{secondID}, want: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			page, err := f.store.ListRegistrations(f.ctx, authguard.ListFilter{
+				Page: 1, PageSize: 20, Search: cmp.Or(tc.search, f.prefix), Recovery: tc.recovery,
+				Binding: tc.binding, JobStatus: tc.jobStatus, AccountIDs: tc.ids,
+			})
+			require.NoError(t, err)
+			require.Equal(t, tc.want, page.Total)
+			require.Len(t, page.Items, int(tc.want))
+		})
+	}
+
+	page, err := f.store.ListRegistrations(f.ctx, authguard.ListFilter{
+		Page: 1, PageSize: 20, Search: f.prefix, SortBy: "email", SortOrder: "asc",
+	})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 3)
+	require.Equal(t, []string{first.Email, second.Email, third.Email},
+		[]string{page.Items[0].Email, page.Items[1].Email, page.Items[2].Email})
+	require.NotNil(t, page.Items[0].LastJob)
+	require.Equal(t, "queued", page.Items[0].LastJob.Status)
+
+	page, err = f.store.ListRegistrations(f.ctx, authguard.ListFilter{
+		Page: 1, PageSize: 1, Search: f.prefix, SortBy: "job_status", SortOrder: "asc",
+	})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	require.Equal(t, first.ID, page.Items[0].ID)
+	require.Equal(t, "queued", page.Items[0].LastJob.Status)
+
+	page, err = f.store.ListRegistrations(f.ctx, authguard.ListFilter{
+		Page: 1, PageSize: 1, Search: f.prefix, SortBy: "account_id", SortOrder: "desc",
+	})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	require.Equal(t, second.ID, page.Items[0].ID)
+
+	page, err = f.store.ListRegistrations(f.ctx, authguard.ListFilter{
+		Page: 2, PageSize: 1, Search: f.prefix, SortBy: "email", SortOrder: "asc",
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, page.Page)
+	require.Len(t, page.Items, 1)
+	require.Equal(t, second.Email, page.Items[0].Email)
+
+	page, err = f.store.ListRegistrations(f.ctx, authguard.ListFilter{
+		Page: 99, PageSize: 1, Search: f.prefix, SortBy: "email", SortOrder: "asc",
+	})
+	require.NoError(t, err)
+	require.Equal(t, 3, page.Page, "out-of-range pages clamp to the final page")
+	require.Equal(t, third.Email, page.Items[0].Email)
 }
 
 func TestAuthorizationGuardIntegration_CompleteImportAndExistingState(t *testing.T) {

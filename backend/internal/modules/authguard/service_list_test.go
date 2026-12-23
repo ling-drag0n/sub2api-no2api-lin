@@ -19,6 +19,20 @@ func TestServiceListNormalizesAccountIDsAndUsesUnpagedLookup(t *testing.T) {
 	require.Equal(t, ListFilter{Page: 1, PageSize: 100, AccountIDs: []int64{17, 23}}, store.listFilters[0])
 }
 
+func TestServiceListRejectsInvalidFilters(t *testing.T) {
+	store := newFakeStore(StoredSettings{})
+	service := NewService(store, nil, nil, nil, false)
+	for reason, filter := range map[string]ListFilter{
+		"invalid_binding":    {Binding: "unknown"},
+		"invalid_job_status": {JobStatus: "unknown"},
+		"invalid_recovery":   {Recovery: "unknown"},
+	} {
+		_, err := service.List(t.Context(), filter)
+		require.EqualError(t, err, reason)
+	}
+	require.Empty(t, store.listFilters)
+}
+
 func TestServiceListRejectsInvalidAccountIDs(t *testing.T) {
 	for _, test := range []struct {
 		name string

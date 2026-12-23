@@ -165,8 +165,8 @@ describe('AuthorizationGuardPage', () => {
     })
     const wrapper = mountPage()
     await flushPromises()
-    expect(wrapper.text()).toContain('Inspection failed')
-    expect(wrapper.text()).toContain('admin.authorizationGuard.updated: 2026-12-21T12:00:00Z')
+    expect(wrapper.get('tbody .last-check').text()).toContain('2026-12-21T12:00:00Z')
+    expect(wrapper.get('tbody .last-check').text()).toContain('Inspection failed')
     wrapper.unmount()
   })
 
@@ -189,9 +189,9 @@ describe('AuthorizationGuardPage', () => {
     })
     const wrapper = mountPage()
     await flushPromises()
-    expect(wrapper.text()).toContain('Completed')
-    expect(wrapper.text()).toContain('Inspection failed')
-    expect(wrapper.text()).toContain('admin.authorizationGuard.updated: 2026-12-21T12:00:00Z')
+    expect(wrapper.get('tbody .job').text()).toContain('Completed')
+    expect(wrapper.get('tbody .last-check').text()).toContain('2026-12-21T12:00:00Z')
+    expect(wrapper.get('tbody .last-check').text()).toContain('Inspection failed')
     wrapper.unmount()
   })
 
@@ -237,7 +237,7 @@ describe('AuthorizationGuardPage', () => {
     const wrapper = mountPage()
     await flushPromises()
 
-    expect(wrapper.text()).toContain('admin.authorizationGuard.registrationDisabled')
+    expect(wrapper.get('tbody .recovery').text()).toContain('admin.authorizationGuard.registrationDisabled')
     expect(wrapper.text()).not.toContain('admin.authorizationGuard.retry')
     expect(wrapper.text()).not.toContain('admin.authorizationGuard.inspect')
     expect(wrapper.find('[data-testid="edit-registration"]').exists()).toBe(true)
@@ -380,5 +380,102 @@ describe('AuthorizationGuardPage', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('Credentials updated and scheduling resumed')
     wrapper.unmount()
+  })
+
+  it('debounces registration search, combines filters and toggles email sorting', async () => {
+    vi.useFakeTimers()
+    getRegistrations.mockReset()
+    getRegistrations.mockResolvedValue({ items: [], total: 0, page: 1, page_size: 20 })
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      const search = wrapper.get<HTMLInputElement>('.result-table input[type="search"]')
+      await search.setValue('alice')
+      expect(getRegistrations).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+      expect(getRegistrations).toHaveBeenLastCalledWith(
+        expect.objectContaining({ page: 1, search: 'alice' }),
+        expect.any(AbortSignal),
+      )
+      await wrapper.get('.result-table select[name="job_status"]').setValue('action_required')
+      await wrapper.get('.result-table select[name="binding"]').setValue('bound')
+      await wrapper.get('.result-table select[name="recovery"]').setValue('on')
+      await wrapper.get('.result-table thead button[data-sort="email"]').trigger('click')
+      await flushPromises()
+      expect(getRegistrations).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          page: 1, search: 'alice', job_status: 'action_required',
+          binding: 'bound', recovery: 'on', sort_by: 'email', sort_order: 'asc',
+        }),
+        expect.any(AbortSignal),
+      )
+      await wrapper.get('.result-table thead button[data-sort="email"]').trigger('click')
+      await flushPromises()
+      expect(getRegistrations).toHaveBeenLastCalledWith(
+        expect.objectContaining({ sort_by: 'email', sort_order: 'desc' }),
+        expect.any(AbortSignal),
+      )
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('supports Enter search, resets query and keeps polling on the active query', async () => {
+    vi.useFakeTimers()
+    getRegistrations.mockImplementation(async ({ page, page_size }) => ({
+      items: [{ id: '1', email: 'sample@example.com', name: 'Sample', enabled: true }],
+      total: 85, page, page_size,
+    }))
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      const search = wrapper.get<HTMLInputElement>('.result-table input[type="search"]')
+      await search.setValue('queued')
+      await search.trigger('keydown.enter')
+      await flushPromises()
+      expect(getRegistrations).toHaveBeenLastCalledWith(
+        expect.objectContaining({ page: 1, search: 'queued' }),
+        expect.any(AbortSignal),
+      )
+      wrapper.getComponent({ name: 'Pagination' }).vm.$emit('update:page', 3)
+      await flushPromises()
+      expect(getRegistrations).toHaveBeenLastCalledWith({ page: 3, page_size: 20, search: 'queued' }, expect.any(AbortSignal))
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(getRegistrations).toHaveBeenCalledTimes(4)
+      expect(getRegistrations).toHaveBeenLastCalledWith({ page: 3, page_size: 20, search: 'queued' }, expect.any(AbortSignal))
+      wrapper.getComponent({ name: 'Pagination' }).vm.$emit('update:pageSize', 50)
+      await flushPromises()
+      expect(getRegistrations).toHaveBeenLastCalledWith({ page: 1, page_size: 50, search: 'queued' }, expect.any(AbortSignal))
+      await wrapper.get('.result-table button[data-test="reset-query"]').trigger('click')
+      await flushPromises()
+      expect(getRegistrations).toHaveBeenLastCalledWith({ page: 1, page_size: 50 }, expect.any(AbortSignal))
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps sorting available on narrow screens and resets it to newest first', async () => {
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      const field = wrapper.get<HTMLSelectElement>('.mobile-sort select')
+      expect(field.element.value).toBe('updated_at')
+      await field.setValue('last_checked_at')
+      await wrapper.get('.mobile-sort button').trigger('click')
+      await flushPromises()
+      expect(getRegistrations).toHaveBeenLastCalledWith(
+        { page: 1, page_size: 20, sort_by: 'last_checked_at', sort_order: 'desc' },
+        expect.any(AbortSignal),
+      )
+      expect(wrapper.get('th[aria-sort="descending"] button').attributes('data-sort')).toBe('last_checked_at')
+      await wrapper.get('[data-test="reset-query"]').trigger('click')
+      expect(field.element.value).toBe('updated_at')
+      expect(wrapper.get('th[aria-sort="descending"] button').attributes('data-sort')).toBe('updated_at')
+    } finally {
+      wrapper.unmount()
+    }
   })
 })

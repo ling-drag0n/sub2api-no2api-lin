@@ -12,6 +12,7 @@
 - `presentation/widgets/AuthorizationGuardAccountBadge.vue`：账号列表的守护状态和授权入口，不自行请求接口。
 - `presentation/composables/useAuthorizationGuardWorkspace.ts`：设置、登记、任务轮询和操作状态。
 - `presentation/pages/AuthorizationGuardPage.vue`：设置、导入和登记任务页面。
+- 登记列表按邮箱、登记名称或账号 ID 搜索，用 `#123` 精确匹配。可组合筛选任务状态、自动恢复与绑定状态。任务和最近巡检分列，轮询保留查询和页码。
 - `presentation/widgets/AuthorizationGuardImportPanel.vue`：单条/批量账密 + TOTP 导入。
 - `presentation/widgets/AuthorizationGuardSettingsPanel.vue`：外部服务地址、密钥和巡检设置。
 

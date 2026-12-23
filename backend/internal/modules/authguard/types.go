@@ -162,6 +162,11 @@ type ListFilter struct {
 	Page, PageSize int
 	Search         string
 	AccountIDs     []int64
+	Recovery       string
+	Binding        string
+	JobStatus      string
+	SortBy         string
+	SortOrder      string
 }
 
 type RegistrationPage struct {

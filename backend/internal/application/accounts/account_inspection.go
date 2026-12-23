@@ -162,11 +162,15 @@ type AccountInspectionRunState struct {
 }
 
 type AccountInspectionListFilter struct {
-	Page     int
-	PageSize int
-	Status   string
-	Type     string
-	Search   string
+	Page      int
+	PageSize  int
+	Status    string
+	Type      string
+	Search    string
+	SortBy    string
+	SortOrder string
+	Answer    string
+	Action    string
 }
 
 type AccountInspectionPage struct {

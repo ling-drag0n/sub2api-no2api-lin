@@ -131,6 +131,30 @@ func TestAuthorizationGuardHandlerListParsesAccountIDs(t *testing.T) {
 	require.Equal(t, 10, got.PageSize)
 }
 
+func TestAuthorizationGuardHandlerListPassesAllFilters(t *testing.T) {
+	var got authguard.ListFilter
+	handler := &AuthorizationGuardHandler{service: guardHandlerFixture{listFn: func(_ context.Context, filter authguard.ListFilter) (authguard.RegistrationPage, error) {
+		got = filter
+		return authguard.RegistrationPage{}, nil
+	}}}
+	router := gin.New()
+	router.GET("/registrations", handler.List)
+	writer := httptest.NewRecorder()
+	router.ServeHTTP(writer, httptest.NewRequest(http.MethodGet,
+		"/registrations?search=%23%2042&account_ids=7%2C8&recovery=on&binding=bound&job_status=queued&sort_by=last_checked_at&sort_order=asc&page=2&page_size=25",
+		nil))
+	require.Equal(t, http.StatusOK, writer.Code)
+	require.Equal(t, "# 42", got.Search)
+	require.Equal(t, []int64{7, 8}, got.AccountIDs)
+	require.Equal(t, "on", got.Recovery)
+	require.Equal(t, "bound", got.Binding)
+	require.Equal(t, "queued", got.JobStatus)
+	require.Equal(t, "last_checked_at", got.SortBy)
+	require.Equal(t, "asc", got.SortOrder)
+	require.Equal(t, 2, got.Page)
+	require.Equal(t, 25, got.PageSize)
+}
+
 func TestAuthorizationGuardHandlerListWithoutAccountIDsKeepsDefaultQuery(t *testing.T) {
 	var got authguard.ListFilter
 	handler := &AuthorizationGuardHandler{service: guardHandlerFixture{listFn: func(_ context.Context, filter authguard.ListFilter) (authguard.RegistrationPage, error) {

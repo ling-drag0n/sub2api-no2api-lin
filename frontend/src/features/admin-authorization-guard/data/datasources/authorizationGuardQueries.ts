@@ -105,7 +105,17 @@ export interface AuthorizationGuardSettingsUpdate extends AuthorizationGuardSett
 }
 
 export async function listAuthorizationGuardRegistrations(
-  params: { page: number; page_size: number; account_ids?: string },
+  params: {
+    page: number
+    page_size: number
+    account_ids?: string
+    search?: string
+    job_status?: string
+    binding?: string
+    recovery?: string
+    sort_by?: string
+    sort_order?: string
+  },
   signal?: AbortSignal,
 ): Promise<PaginatedResponse<AuthorizationGuardRegistration>> {
   const { data } = await apiClient.get<PaginatedResponse<AuthorizationGuardRegistration>>(

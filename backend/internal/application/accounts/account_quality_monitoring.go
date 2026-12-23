@@ -719,27 +719,6 @@ func (s *AccountQualityMonitoringService) saveState(ctx context.Context, state *
 	return s.settingRepo.Set(ctx, accountQualityStateKey, string(data))
 }
 
-func filterQualityResults(results []appsettings.AccountInspectionAccountResult, filter AccountInspectionListFilter) []appsettings.AccountInspectionAccountResult {
-	search := strings.ToLower(strings.TrimSpace(filter.Search))
-	out := make([]appsettings.AccountInspectionAccountResult, 0, len(results))
-	for _, result := range results {
-		if filter.Type != "" && filter.Type != "all" && result.Type != filter.Type {
-			continue
-		}
-		if filter.Status == "degraded" && result.QualityStatus != "degraded" {
-			continue
-		}
-		if filter.Status == "healthy" && result.QualityStatus != "healthy" {
-			continue
-		}
-		if search != "" && !strings.Contains(strings.ToLower(result.Name), search) && !strings.Contains(fmt.Sprint(result.AccountID), search) {
-			continue
-		}
-		out = append(out, result)
-	}
-	return out
-}
-
 func paginateInspectionResults(results []appsettings.AccountInspectionAccountResult, filter AccountInspectionListFilter) (AccountInspectionPage, int) {
 	page, pageSize := filter.Page, filter.PageSize
 	if page < 1 {
@@ -754,6 +733,9 @@ func paginateInspectionResults(results []appsettings.AccountInspectionAccountRes
 	pages := (len(results) + pageSize - 1) / pageSize
 	if pages < 1 {
 		pages = 1
+	}
+	if page > pages {
+		page = pages
 	}
 	start := (page - 1) * pageSize
 	items := []appsettings.AccountInspectionAccountResult{}
