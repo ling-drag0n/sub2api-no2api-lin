@@ -75,10 +75,7 @@ type OpsService struct {
 	// 解耦避免 OpsService -> OpsCleanupService 的硬依赖（cleanup 也读 settings，会循环）。
 	cleanupReloader CleanupReloader
 
-	// quotaAutoPauseSink 由 wire 注入（通常是 SettingService.SetOpenAIQuotaAutoPauseSettings）。
-	// UpdateOpsAdvancedSettings 写入新配置后调用，把最新的 quota auto-pause 全局默认阈值
-	// 立即同步到调度热路径读取的内存缓存，避免下次请求才能感知新值。
-	quotaAutoPauseSink func(domain.OpsOpenAIAccountQuotaAutoPauseSettings)
+	quotaAutoPauseRefresh func(context.Context) domain.OpsOpenAIAccountQuotaAutoPauseSettings
 
 	imageConcurrencySnapshot func() (active int, waiting int)
 	// Published snapshots are immutable. Gateway reads are lock-free; the mutex
@@ -125,14 +122,13 @@ func (s *OpsService) SetCleanupReloader(r CleanupReloader) {
 	s.cleanupReloader = r
 }
 
-// SetOpenAIQuotaAutoPauseSettingsSink 由 wire 注入，把最新的 quota auto-pause 全局默认
-// 阈值 push 到调度热路径读取的内存缓存。同 SetCleanupReloader 的解耦目的：避免 OpsService
-// 持有 *SettingService 引入循环依赖。
-func (s *OpsService) SetOpenAIQuotaAutoPauseSettingsSink(sink func(domain.OpsOpenAIAccountQuotaAutoPauseSettings)) {
+// SetOpenAIQuotaAutoPauseSettingsRefresh wires the synchronous full-cache
+// refresh used after an Ops settings write.
+func (s *OpsService) SetOpenAIQuotaAutoPauseSettingsRefresh(refresh func(context.Context) domain.OpsOpenAIAccountQuotaAutoPauseSettings) {
 	if s == nil {
 		return
 	}
-	s.quotaAutoPauseSink = sink
+	s.quotaAutoPauseRefresh = refresh
 }
 
 func NewOpsServiceCore(

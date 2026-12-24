@@ -33,6 +33,7 @@
             :upstream-quota-result="upstream.upstreamQuotaResults.get(account.id)"
             :now="upstream.upstreamBillingNow.value"
             @account-updated="rowActions.handleAccountUpdated"
+            @quota-changed="upstream.onQuotaChanged"
           />
         </div>
         <div class="grid grid-cols-1 gap-3 border-t border-gray-100 pt-3 sm:grid-cols-2 dark:border-dark-700">

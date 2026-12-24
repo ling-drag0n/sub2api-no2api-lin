@@ -1036,7 +1036,7 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, acc
 	if len(updates) == 0 {
 		return
 	}
-	if !s.getCodexSnapshotThrottle().Allow(accountID, now) {
+	if !s.getCodexSnapshotThrottle().allow(accountID, now, updates) {
 		return
 	}
 	go func() {

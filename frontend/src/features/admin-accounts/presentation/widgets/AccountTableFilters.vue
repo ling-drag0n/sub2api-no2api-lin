@@ -206,6 +206,7 @@ const tOpts = computed(() => [
 const sOpts = computed(() => [
   { value: '', label: t('admin.accounts.allStatus') },
   { value: 'active', label: t('admin.accounts.status.active') },
+  { value: 'quota_paused', label: t('admin.accounts.statusSummary.quotaPaused') },
   { value: 'inactive', label: t('admin.accounts.status.inactive') },
   { value: 'error', label: t('admin.accounts.status.error') },
   { value: 'rate_limited', label: t('admin.accounts.status.rateLimited') },

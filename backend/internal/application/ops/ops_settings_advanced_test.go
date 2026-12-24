@@ -300,6 +300,24 @@ func TestQuotaPauseUsesInspectionOnlyWhenEnforced(t *testing.T) {
 	}
 }
 
+func TestUpdateOpsAdvancedSettingsRefreshesCompleteQuotaPauseSnapshot(t *testing.T) {
+	repo := testutil.NewRuntimeSettingRepoStub()
+	repo.Values[domain.SettingKeyAccountInspectionSettings] = `{"enabled":true,"auto_disable":true,"oauth_quota_check_enabled":true}`
+	settingService := appsettings.NewSettingService(repo, &config.Config{})
+	svc := &OpsService{settingRepo: repo}
+	svc.SetOpenAIQuotaAutoPauseSettingsRefresh(settingService.WarmOpenAIQuotaAutoPauseSettings)
+
+	cfg := appsettings.DefaultOpsAdvancedSettings()
+	cfg.OpenAIAccountQuotaAutoPause.DefaultThreshold5h = 0.88
+	if _, err := svc.UpdateOpsAdvancedSettings(context.Background(), cfg); err != nil {
+		t.Fatalf("UpdateOpsAdvancedSettings() error = %v", err)
+	}
+	got := settingService.GetOpenAIQuotaAutoPauseSettings(context.Background())
+	if got.DefaultThreshold5h != 0.88 || !got.PauseExhaustedOAuth {
+		t.Fatalf("refreshed quota pause settings = %+v, want threshold 0.88 and quota pause enabled", got)
+	}
+}
+
 func TestGetOpenAIQuotaAutoPauseSettings_ReadsDefaultsFromOpsAdvancedSettings(t *testing.T) {
 	repo := testutil.NewRuntimeSettingRepoStub()
 	repo.Values[domain.SettingKeyOpsAdvancedSettings] = `{"openai_account_quota_auto_pause":{"default_threshold_5h":0.95,"default_threshold_7d":0.9}}`
@@ -342,21 +360,5 @@ func TestGetOpenAIQuotaAutoPauseSettings_ColdCacheNonBlocking(t *testing.T) {
 	// Cold cache means we get zero defaults (the async refresh hasn't completed yet).
 	if settings.DefaultThreshold5h != 0 || settings.DefaultThreshold7d != 0 {
 		t.Fatalf("cold-cache Get = %+v, want zeroes", settings)
-	}
-}
-
-// Explicit cache write (e.g. from UpdateOpsAdvancedSettings) must be visible on the
-// very next read without any DB roundtrip.
-func TestSetOpenAIQuotaAutoPauseSettings_VisibleImmediately(t *testing.T) {
-	svc := appsettings.NewSettingService(testutil.NewRuntimeSettingRepoStub(), &config.Config{})
-
-	svc.SetOpenAIQuotaAutoPauseSettings(domain.OpsOpenAIAccountQuotaAutoPauseSettings{
-		DefaultThreshold5h: 0.88,
-		DefaultThreshold7d: 0.77,
-	})
-
-	got := svc.GetOpenAIQuotaAutoPauseSettings(context.Background())
-	if got.DefaultThreshold5h != 0.88 || got.DefaultThreshold7d != 0.77 {
-		t.Fatalf("after Set, Get = %+v, want {0.88, 0.77}", got)
 	}
 }

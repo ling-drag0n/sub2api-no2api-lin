@@ -515,6 +515,7 @@ export default {
       statusSummary: {
         all: '全部',
         active: '正常可用',
+        quotaPaused: '额度暂停',
         rateLimited: '限流中',
         tempUnschedulable: '临时不可调度',
         error: '异常错误',

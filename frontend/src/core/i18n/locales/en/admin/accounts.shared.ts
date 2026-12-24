@@ -26,6 +26,8 @@ export default {
     overloaded: 'Overloaded',
     tempUnschedulable: 'Temp Unschedulable',
     quotaExceeded: 'Quota Exceeded',
+    quotaPaused: 'Quota paused · {windows}',
+    quotaPausedAutoResume: 'Auto resumes in {time}',
     unschedulable: 'Unschedulable',
     rateLimitedUntil: 'Rate limited and removed from scheduling. Auto resumes at {time}',
     rateLimitedAutoResume: 'Auto resumes in {time}',

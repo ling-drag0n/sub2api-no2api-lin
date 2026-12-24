@@ -1,7 +1,7 @@
 import type { Account } from '@/types'
 import { ACCOUNT_OAUTH_QUOTA_FILTER } from '@/features/admin-accounts/data/dtos/accountQuotaFilters'
 import { ACCOUNT_OAUTH_PLAN_FILTER } from '@/features/admin-accounts/data/dtos/accountPlanFilters'
-import { accountCooldownWindows } from '../accountFailureDisplay'
+import { accountCooldownWindows, accountQuotaPauseIsActive } from '../accountFailureDisplay'
 import { quotaNumber as readQuotaNumber, resolveCodexWindows } from '../codexWindowObservation'
 
 interface AccountIDRow {
@@ -155,15 +155,18 @@ export function accountMatchesFilters(account: Account, filters: AccountSelectio
     const windows = accountCooldownWindows(account)
     const isRateLimited = active(windows.rateLimit)
     const isTempUnschedulable = active(windows.temporary) || (!isRateLimited && active(windows.overload))
+    const isQuotaPaused = accountQuotaPauseIsActive(account, now)
 
     if (filters.status === 'active') {
-      if (account.status !== 'active' || isRateLimited || isTempUnschedulable || !account.schedulable) return false
+      if (account.status !== 'active' || isRateLimited || isTempUnschedulable || isQuotaPaused || !account.schedulable) return false
     } else if (filters.status === 'rate_limited') {
       if (account.status !== 'active' || !isRateLimited || isTempUnschedulable) return false
     } else if (filters.status === 'temp_unschedulable') {
       if (account.status !== 'active' || !isTempUnschedulable) return false
     } else if (filters.status === 'unschedulable') {
       if (account.status !== 'active' || account.schedulable || isRateLimited || isTempUnschedulable) return false
+    } else if (filters.status === 'quota_paused') {
+      if (!isQuotaPaused) return false
     } else if (account.status !== filters.status) return false
   }
   if (filters.group) {

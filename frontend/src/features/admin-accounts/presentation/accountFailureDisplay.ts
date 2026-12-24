@@ -18,6 +18,20 @@ export function accountCooldownWindows(account: Account) {
   }
 }
 
+/** 额度暂停只表示动态调度策略命中的窗口，其它状态始终优先展示。 */
+export function accountQuotaPauseIsActive(account: Account, now = Date.now()): boolean {
+  const pause = account.quota_pause
+  if (account.status !== 'active' || !account.schedulable || !pause?.windows?.length) return false
+  const windows = accountCooldownWindows(account)
+  const active = (until: string | null) => !!until && Date.parse(until) > now
+  if (active(windows.rateLimit) || active(windows.temporary) || active(windows.overload)) return false
+  if (pause.until) {
+    const until = Date.parse(pause.until)
+    if (!Number.isNaN(until) && until <= now) return false
+  }
+  return true
+}
+
 // 账号状态只显示已知错误分类，不回显上游正文。
 export function accountFailureDisplay(t: LocaleTranslate, error: string | null) {
   const text = (error ?? '').trimStart()

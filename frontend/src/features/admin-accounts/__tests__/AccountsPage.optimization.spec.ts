@@ -305,6 +305,29 @@ describe('AccountsPage P0-P3 optimizations', () => {
     }
   })
 
+  it('refreshes once when an off-page quota pause expires, without losing selection', async () => {
+    vi.useFakeTimers()
+    getStatusSummary.mockResolvedValueOnce({
+      total: 2, active: 1, quota_paused: 1, quota_pause_until: new Date(Date.now() + 1000).toISOString()
+    })
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      const selected = wrapper.get<HTMLInputElement>('[data-test="row-11"] input')
+      await selected.setValue(true)
+      vi.clearAllMocks()
+      await vi.advanceTimersByTimeAsync(900)
+      expect(listWithEtag).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(8000)
+      expect(listWithEtag).toHaveBeenCalledOnce()
+      expect(getStatusSummary).toHaveBeenCalledOnce()
+      expect(selected.element.checked).toBe(true)
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
   it('discards an in-flight page 1 auto refresh after navigating to page 2', async () => {
     const pageOne = { items: [sampleAccount], total: 21, page: 1, page_size: 20, pages: 2 }
     const pageTwo = { ...pageOne, page: 2, items: [{ ...sampleAccount, id: 21 }] }

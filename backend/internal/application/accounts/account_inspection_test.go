@@ -180,6 +180,21 @@ func TestAccountInspectionLoadStateNormalizesMissingReasons(t *testing.T) {
 	require.Empty(t, state.Results[0].Reasons)
 }
 
+func TestAccountInspectionUpdateSettingsRefreshesQuotaPauseSettings(t *testing.T) {
+	settingsRepo := &inspectionSettingRepoStub{values: map[string]string{}}
+	svc := NewAccountInspectionService(nil, nil, settingsRepo)
+	refreshed := false
+	svc.SetOpenAIQuotaAutoPauseSettingsRefresh(func(context.Context) appsettings.OpsOpenAIAccountQuotaAutoPauseSettings {
+		refreshed = true
+		return appsettings.OpsOpenAIAccountQuotaAutoPauseSettings{}
+	})
+
+	settings := DefaultAccountInspectionSettings()
+	_, err := svc.UpdateSettings(context.Background(), &settings)
+	require.NoError(t, err)
+	require.True(t, refreshed, "inspection settings save must refresh the complete quota pause snapshot")
+}
+
 func TestAccountInspectionRemainingQuotaIgnoresExpiredWindows(t *testing.T) {
 	account := &domain.Account{
 		Extra: map[string]any{

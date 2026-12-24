@@ -108,7 +108,7 @@ function activeWindows(quota: OpenAIQuotaUsage | null, isShadow: boolean) {
     if (usedPercent == null || windowDurationMins <= 0) return
     const relative = quotaNumber(raw.reset_after_seconds)
     const reset = quotaNumber(raw.reset_at ?? raw.resets_at ?? raw.resetsAt) ||
-      (relative != null && quota.fetched_at ? quota.fetched_at + relative : 0)
+      (relative && quota.fetched_at ? quota.fetched_at + relative : 0)
     const resetsAt = resetTime(usedPercent, reset > 1e12 ? reset : reset * 1000, quota.fetched_at * 1000)
     const label = name ? `${name} ${formatWindowDuration(windowDurationMins)}` :
       standardLabel(windowDurationMins) ?? formatWindowDuration(windowDurationMins)
@@ -186,7 +186,7 @@ function codexWindowObservation(
   }
   if (!reset && observedAt) {
     const remaining = quotaNumber(extra[`codex_${key}_reset_after_seconds`])
-    if (remaining != null) reset = observedAt + remaining * 1000
+    if (remaining) reset = observedAt + remaining * 1000
   }
   const resetsAt = resetTime(usedPercent, reset, observedAt)
   const windowDurationMins = quotaNumber(extra[`codex_${key}_window_minutes`]) ?? (label === '5h' ? 300 : 10080)
@@ -215,4 +215,18 @@ export function resolveCodexWindows(account: Account, quota = readPersistedQuota
     observedAt = Math.max(observedAt, sample.observedAt)
   }
   return { windows, observedAt, passiveCount }
+}
+
+// 仅决定是否要重新读取账号状态；是否暂停仍由后端按账号策略判断。
+export function quotaBoundaryChanged(account: Account, previous: OpenAIQuotaUsage | undefined, next: OpenAIQuotaUsage) {
+  const shadow = account.parent_account_id != null
+  const before = resolveCodexWindows(account, previous && selectQuotaWindows(previous, shadow)).windows
+  const after = resolveCodexWindows(account, selectQuotaWindows(next, shadow)).windows
+  return after.some(window => {
+    if (window.label !== '5h' && window.label !== '7d') return false
+    const prior = before.find(item => item.label === window.label)
+    const full = window.usedPercent >= 100
+    return full !== ((prior?.usedPercent ?? 0) >= 100) ||
+      (full && window.resetsAt !== prior?.resetsAt)
+  })
 }

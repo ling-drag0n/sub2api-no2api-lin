@@ -104,6 +104,7 @@
           @account-updated="handleQuotaResetAccountUpdated"
           @account-error="emit('account-error', $event)"
           @quota-updated="handleQuotaUsageUpdated"
+          @quota-changed="emit('quota-changed')"
         >
           <template #pre-actions="state">
             <button
@@ -610,6 +611,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   'account-updated': [account: Account]
   'account-error': [failure: { id: number; message: string }]
+  'quota-changed': []
 }>()
 const { t } = useI18n()
 const desktopViewportQuery = '(min-width: 768px)'

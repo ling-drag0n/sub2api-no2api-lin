@@ -781,12 +781,21 @@ func (s *RateLimitService) SettingRepository() ports.SettingRepository {
 	return s.settingService.Repository()
 }
 
+// 管理端按请求读取一次与网关相同的策略快照。
+func (s *RateLimitService) GetOpenAIQuotaAutoPauseSettings(ctx context.Context) domain.OpsOpenAIAccountQuotaAutoPauseSettings {
+	if s == nil || s.settingService == nil {
+		return domain.OpsOpenAIAccountQuotaAutoPauseSettings{}
+	}
+	return s.settingService.GetOpenAIQuotaAutoPauseSettings(ctx)
+}
+
 type RateLimitGeminiQuotaReader interface {
 	CooldownForAccount(ctx context.Context, account *domain.Account) time.Duration
 	QuotaForAccount(ctx context.Context, account *domain.Account) (domain.GeminiQuota, bool)
 }
 
 type RateLimitSettingsReader interface {
+	GetOpenAIQuotaAutoPauseSettings(context.Context) domain.OpsOpenAIAccountQuotaAutoPauseSettings
 	GetOAuth401CleanupSettings(ctx context.Context) (*domain.OAuth401CleanupSettings, error)
 	GetOverloadCooldownSettings(ctx context.Context) (*domain.OverloadCooldownSettings, error)
 	GetRateLimit429CooldownSettings(ctx context.Context) (*domain.RateLimit429CooldownSettings, error)

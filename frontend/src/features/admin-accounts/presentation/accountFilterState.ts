@@ -4,7 +4,7 @@ const platforms = new Set<string>(modelProviderPlatforms)
 
 export const ACCOUNT_FILTER_STORAGE_KEY = 'account-filter-values'
 export type AccountFilterState = { platform: string; status: string }
-const statuses = new Set(['active', 'inactive', 'error', 'rate_limited', 'temp_unschedulable', 'unschedulable'])
+const statuses = new Set(['active', 'inactive', 'error', 'rate_limited', 'temp_unschedulable', 'unschedulable', 'quota_paused'])
 
 export const loadInitialAccountFilterState = (
   storage: Pick<Storage, 'getItem'> = localStorage,

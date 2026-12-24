@@ -229,6 +229,7 @@ describe('用量窗口与探针', () => {
     } })
     expect(wrapper.text()).toContain('77%')
     await wrapper.setProps({ liveQuotaResult: quota(3, 55, 1) })
+    expect(wrapper.emitted('quota-changed')).toBeUndefined()
     expect(wrapper.text()).toContain('77%')
     expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
     wrapper.unmount()
@@ -250,6 +251,7 @@ describe('用量窗口与探针', () => {
     await wrapper.get('[data-test="confirm"]').trigger('click')
     await flushPromises()
     expect(resetOpenAIQuota).toHaveBeenCalledExactlyOnceWith(account.id)
+    expect(wrapper.emitted('quota-changed')).toHaveLength(1)
     expect(wrapper.emitted('account-updated')).toBeUndefined()
     expect(bulkUpdate).not.toHaveBeenCalled()
     expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
@@ -283,6 +285,7 @@ describe('用量窗口与探针', () => {
     await flushPromises()
     expect(wrapper.get('[data-testid="openai-reset-credit-count"]').text()).toContain('0')
     expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.resetCacheRefreshFailed')
+    expect(wrapper.emitted('quota-changed')).toHaveLength(2)
     wrapper.unmount()
   })
 

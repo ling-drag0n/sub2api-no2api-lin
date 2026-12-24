@@ -99,6 +99,7 @@ type SettingService struct {
 	// instance owns its own cache, no shared package-level state.
 	openAIQuotaAutoPauseSettingsCache atomic.Value // *cachedOpenAIQuotaAutoPauseSettings
 	openAIQuotaAutoPauseSettingsSF    singleflight.Group
+	openAIQuotaAutoPauseSettingsMu    sync.Mutex
 
 	globalTempUnschedulableEnabled atomic.Bool
 	globalTempUnschedulableLoaded  atomic.Int64

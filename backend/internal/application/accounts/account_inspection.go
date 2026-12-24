@@ -211,12 +211,13 @@ func inspectionRunView(state AccountInspectionRunState) AccountInspectionRunView
 }
 
 type AccountInspectionService struct {
-	accountRepo  ports.AccountRepository
-	usageService *AccountUsageService
-	settingRepo  ports.SettingRepository
-	lockCache    leaderlock.LeaderLockCache
-	db           *sql.DB
-	instanceID   string
+	accountRepo           ports.AccountRepository
+	usageService          *AccountUsageService
+	settingRepo           ports.SettingRepository
+	quotaAutoPauseRefresh func(context.Context) appsettings.OpsOpenAIAccountQuotaAutoPauseSettings
+	lockCache             leaderlock.LeaderLockCache
+	db                    *sql.DB
+	instanceID            string
 
 	parentCtx    context.Context
 	parentCancel context.CancelFunc
@@ -251,6 +252,16 @@ func (s *AccountInspectionService) SetLeaderLock(lockCache leaderlock.LeaderLock
 	}
 	s.lockCache = lockCache
 	s.db = db
+}
+
+// SetOpenAIQuotaAutoPauseSettingsRefresh wires the settings cache refresh used
+// after inspection policy updates. The callback reloads both persisted setting
+// groups so the derived quota-pause switch remains consistent.
+func (s *AccountInspectionService) SetOpenAIQuotaAutoPauseSettingsRefresh(refresh func(context.Context) appsettings.OpsOpenAIAccountQuotaAutoPauseSettings) {
+	if s == nil {
+		return
+	}
+	s.quotaAutoPauseRefresh = refresh
 }
 
 func (s *AccountInspectionService) Start() {
@@ -354,6 +365,9 @@ func (s *AccountInspectionService) UpdateSettings(ctx context.Context, settings 
 	}
 	if err := s.settingRepo.Set(ctx, domain.SettingKeyAccountInspectionSettings, string(data)); err != nil {
 		return AccountInspectionSettings{}, fmt.Errorf("save account inspection settings: %w", err)
+	}
+	if s.quotaAutoPauseRefresh != nil {
+		_ = s.quotaAutoPauseRefresh(ctx)
 	}
 	return normalized, nil
 }

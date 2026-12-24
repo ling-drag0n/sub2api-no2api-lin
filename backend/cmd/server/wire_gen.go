@@ -294,7 +294,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	accountProxyBalanceRepository := repository.NewAccountProxyBalanceRepository(client, db)
 	accountProxyBalanceService := admin2.NewAccountProxyBalanceService(accountProxyBalanceRepository, configConfig)
 	accountProxyBalanceHandler := admin.NewAccountProxyBalanceHandler(accountProxyBalanceService)
-	accountInspectionService := accounts.ProvideAccountInspectionService(accountRepository, accountUsageService, v, leaderLockCache, db, configConfig)
+	accountInspectionService := accounts.ProvideAccountInspectionService(accountRepository, accountUsageService, v, leaderLockCache, db, configConfig, v5)
 	accountInspectionHandler := admin.NewAccountInspectionHandler(accountInspectionService)
 	accountQualityHandler := admin.NewAccountQualityHandler(accountQualityMonitoringService)
 	accountDuplicateRepository, err := provideAuthorizationGuardDuplicateWriter(accountRepository)

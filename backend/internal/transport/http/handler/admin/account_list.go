@@ -36,10 +36,17 @@ type AccountWithConcurrency struct {
 	SchedulerScore            *AccountSchedulerScore              `json:"scheduler_score,omitempty"`
 	SchedulerScores           []AccountSchedulerGroupScore        `json:"scheduler_scores,omitempty"`
 	HourlyUsage               *usagestats.AccountHourlyUsageStats `json:"hourly_usage,omitempty"`
+	QuotaPause                *AccountQuotaPause                  `json:"quota_pause,omitempty"`
 	// 以下字段仅对 Anthropic OAuth/SetupToken 账号有效，且仅在启用相应功能时返回
 	CurrentWindowCost *float64 `json:"current_window_cost,omitempty"` // 当前窗口费用
 	ActiveSessions    *int     `json:"active_sessions,omitempty"`     // 当前活跃会话数
 	CurrentRPM        *int     `json:"current_rpm,omitempty"`         // 当前分钟 RPM 计数
+}
+
+// 额度暂停和人工调度开关相互独立。
+type AccountQuotaPause struct {
+	Windows []string   `json:"windows"`
+	Until   *time.Time `json:"until,omitempty"`
 }
 
 const (
@@ -110,6 +117,27 @@ func (h *AccountHandler) accountResponseFromService(account *domain.Account) *dt
 	return out
 }
 
+func buildAccountQuotaPause(account *domain.Account, settings domain.OpsOpenAIAccountQuotaAutoPauseSettings, now time.Time) *AccountQuotaPause {
+	if account == nil || !account.IsOpenAIOAuth() || !account.IsActive() || !account.Schedulable || account.InSchedulingCooldown(now) {
+		return nil
+	}
+	decision := appscheduler.EvaluateOpenAIQuotaPause(account, settings, now)
+	if decision.Window == "" {
+		return nil
+	}
+
+	windows := []string{decision.Window}
+	if decision.Both {
+		windows = []string{"5h", "7d"}
+	}
+	view := &AccountQuotaPause{Windows: windows}
+	if !decision.Until.IsZero() {
+		until := decision.Until.UTC()
+		view.Until = &until
+	}
+	return view
+}
+
 func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, account *domain.Account) AccountWithConcurrency {
 	item := AccountWithConcurrency{
 		Account:            h.accountResponseFromService(account),
@@ -118,6 +146,7 @@ func (h *AccountHandler) buildAccountResponseWithRuntime(ctx context.Context, ac
 	if account == nil {
 		return item
 	}
+	item.QuotaPause = buildAccountQuotaPause(account, h.rateLimitService.GetOpenAIQuotaAutoPauseSettings(ctx), time.Now())
 
 	if h.concurrencyService != nil {
 		if counts, err := h.concurrencyService.GetAccountConcurrencyBatch(ctx, []int64{account.ID}); err == nil {
@@ -406,6 +435,8 @@ func (h *AccountHandler) List(c *gin.Context) {
 		<-hourlyUsageDone
 	}
 	cpaCapacities := h.getCPACapacityStatuses(c.Request.Context(), accounts)
+	quotaPauseSettings := h.rateLimitService.GetOpenAIQuotaAutoPauseSettings(c.Request.Context())
+	quotaPauseNow := time.Now()
 
 	// Build response with concurrency info
 	result := make([]AccountWithConcurrency, len(accounts))
@@ -419,6 +450,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 			SchedulerScore:           schedulerScores[acc.ID],
 			SchedulerScores:          schedulerGroupScores[acc.ID],
 			HourlyUsage:              hourlyUsage[acc.ID],
+			QuotaPause:               buildAccountQuotaPause(acc, quotaPauseSettings, quotaPauseNow),
 		}
 		h.enrichOpenAIStreamDegradation(&item, acc.ID)
 

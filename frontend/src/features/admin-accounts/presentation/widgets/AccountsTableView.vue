@@ -335,6 +335,7 @@
                   :now="upstream.upstreamBillingNow.value"
                   @account-updated="rowActions.handleAccountUpdated"
                   @account-error="rowActions.handleAccountError"
+                  @quota-changed="upstream.onQuotaChanged"
                 />
               </div>
             </template>

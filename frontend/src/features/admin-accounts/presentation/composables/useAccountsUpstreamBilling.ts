@@ -62,6 +62,7 @@ interface AccountsUpstreamBillingOptions {
   showSuccess: (message: string) => void
   showProgress: (message: string) => string
   hideProgress: (toastID: string) => void
+  onQuotaChanged: () => void
   clearSelection?: () => void
   confirmAction?: (options: {
     title: string
@@ -489,6 +490,7 @@ export function useAccountsUpstreamBilling(options: AccountsUpstreamBillingOptio
       } else {
         options.showSuccess(t('admin.accounts.bulkActions.openAIQuotaBatchCompleted', { count: succeeded }))
       }
+      if (succeeded > 0) options.onQuotaChanged()
     } finally {
       if (progressToastID) options.hideProgress(progressToastID)
       bulkQueryingOpenAIQuota.value = false
@@ -545,6 +547,7 @@ export function useAccountsUpstreamBilling(options: AccountsUpstreamBillingOptio
         options.showSuccess(t('admin.accounts.bulkActions.resetOpenAIQuotaCompleted', { count: succeeded }))
         options.clearSelection?.()
       }
+      if (succeeded > 0) options.onQuotaChanged()
     } finally {
       if (progressToastID) options.hideProgress(progressToastID)
       bulkResettingOpenAIQuota.value = false
@@ -708,6 +711,7 @@ export function useAccountsUpstreamBilling(options: AccountsUpstreamBillingOptio
     refreshUpstreamBillingSortedList,
     handleProbeUpstreamBilling,
     handleQueryUpstreamQuota,
+    onQuotaChanged: options.onQuotaChanged,
     handleBulkProbeUpstreamBilling,
     handleBulkQueryUpstreamQuota,
     handleBulkQueryOpenAIQuota,

@@ -124,7 +124,13 @@ type openAIWSRetryMetrics struct {
 type accountWriteThrottle struct {
 	minInterval time.Duration
 	mu          sync.Mutex
-	lastByID    map[int64]time.Time
+	lastByID    map[int64]accountWriteThrottleEntry
+}
+
+type accountWriteThrottleEntry struct {
+	at     time.Time
+	full5h bool
+	full7d bool
 }
 
 const maxAccountWriteThrottleEntries = 4096
@@ -132,11 +138,16 @@ const maxAccountWriteThrottleEntries = 4096
 func NewAccountWriteThrottle(minInterval time.Duration) *accountWriteThrottle {
 	return &accountWriteThrottle{
 		minInterval: minInterval,
-		lastByID:    make(map[int64]time.Time),
+		lastByID:    make(map[int64]accountWriteThrottleEntry),
 	}
 }
 
 func (t *accountWriteThrottle) Allow(id int64, now time.Time) bool {
+	return t.allow(id, now, nil)
+}
+
+// 普通快照限频；任一窗口首次满额或恢复时立即写入。单窗响应保留另一窗的状态。
+func (t *accountWriteThrottle) allow(id int64, now time.Time, updates map[string]any) bool {
 	if t == nil || id <= 0 || t.minInterval <= 0 {
 		return true
 	}
@@ -144,31 +155,38 @@ func (t *accountWriteThrottle) Allow(id int64, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if last, ok := t.lastByID[id]; ok && now.Sub(last) < t.minInterval {
+	last, seen := t.lastByID[id]
+	next := last
+	if used, ok := updates["codex_5h_used_percent"].(float64); ok {
+		next.full5h = gatewayprotocol.IsOpenAIQuotaPercentExhausted(used)
+	}
+	if used, ok := updates["codex_7d_used_percent"].(float64); ok {
+		next.full7d = gatewayprotocol.IsOpenAIQuotaPercentExhausted(used)
+	}
+	if seen && next == last && now.Sub(last.at) < t.minInterval {
 		return false
 	}
-	t.lastByID[id] = now
-
+	next.at = now
+	t.lastByID[id] = next
 	if len(t.lastByID) > maxAccountWriteThrottleEntries {
 		cutoff := now.Add(-4 * t.minInterval)
-		for accountID, writtenAt := range t.lastByID {
-			if writtenAt.Before(cutoff) {
+		for accountID, entry := range t.lastByID {
+			if entry.at.Before(cutoff) {
 				delete(t.lastByID, accountID)
 			}
 		}
 		for len(t.lastByID) > maxAccountWriteThrottleEntries {
 			var oldestID int64
 			var oldestAt time.Time
-			for accountID, writtenAt := range t.lastByID {
-				if oldestID == 0 || writtenAt.Before(oldestAt) {
+			for accountID, entry := range t.lastByID {
+				if oldestID == 0 || entry.at.Before(oldestAt) {
 					oldestID = accountID
-					oldestAt = writtenAt
+					oldestAt = entry.at
 				}
 			}
 			delete(t.lastByID, oldestID)
 		}
 	}
-
 	return true
 }
 

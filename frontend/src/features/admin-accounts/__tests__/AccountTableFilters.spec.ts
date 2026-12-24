@@ -29,6 +29,16 @@ const SearchInputStub = defineComponent({
 })
 
 describe('AccountTableFilters OAuth quota options', () => {
+  it('offers quota pause as its own status filter', async () => {
+    const wrapper = mount(AccountTableFilters, {
+      props: { searchQuery: '', filters: { platform: 'openai', status: '' }, groups: [] },
+      global: { stubs: { Select: SelectStub, SearchInput: SearchInputStub } }
+    })
+    await wrapper.get('[data-value="quota_paused"]').trigger('click')
+    expect(wrapper.emitted('update:filters')?.at(-1)?.[0]).toMatchObject({ status: 'quota_paused' })
+    wrapper.unmount()
+  })
+
   it('notifies the list only once for a query typed into the debounced search field', async () => {
     vi.useFakeTimers()
     const wrapper = mount(AccountTableFilters, {

@@ -189,6 +189,24 @@ func (s *AccountRepoSuite) TestCodexUsagePartialSamplesAreOrderedPerWindow() {
 	s.Equal(at.Format(time.RFC3339), got.Extra["codex_usage_updated_at"])
 }
 
+func (s *AccountRepoSuite) TestCodexUsageRejectsOlderHeaderInSameSecond() {
+	a := s.newProbeOAuthAccount("usage-same-second")
+	at := time.Now().UTC().Truncate(time.Second)
+	write := func(percent float64, offset time.Duration) {
+		minutes := 300
+		updates := gatewayprotocol.BuildCodexUsageExtraUpdates(&gatewayprotocol.OpenAICodexUsageSnapshot{
+			PrimaryUsedPercent: &percent, PrimaryWindowMinutes: &minutes,
+			UpdatedAt: at.Add(offset).Format(time.RFC3339Nano),
+		}, at)
+		s.Require().NoError(s.repo.UpdateExtra(s.ctx, a.ID, updates))
+	}
+	write(10, 700*time.Millisecond)
+	write(100, 200*time.Millisecond)
+	got, err := s.repo.GetByID(s.ctx, a.ID)
+	s.Require().NoError(err)
+	s.EqualValues(10, got.Extra["codex_5h_used_percent"])
+}
+
 func (s *AccountRepoSuite) TestCodexUsageOldRelativeWindowKeepsOriginalTime() {
 	a := s.newProbeOAuthAccount("legacy-relative")
 	old := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)

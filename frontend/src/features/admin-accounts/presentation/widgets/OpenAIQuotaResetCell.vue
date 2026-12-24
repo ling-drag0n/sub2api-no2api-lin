@@ -301,6 +301,7 @@ const emit = defineEmits<{
   'account-updated': [account: Account]
   'account-error': [failure: { id: number; message: string }]
   'quota-updated': [usage: OpenAIQuotaUsage]
+  'quota-changed': []
 }>()
 
 const { t } = useI18n()
@@ -571,6 +572,7 @@ const handleQuery = async () => {
     await localPromise
     if (request !== quotaQueryVersion || props.account.id !== accountID) return
     applyQuota(result, 'query', atStart)
+    if (result.cache_persisted) emit('quota-changed')
     if (result.account_auto_enabled && result.account) {
       emit('account-updated', result.account)
     }
@@ -642,6 +644,7 @@ const confirmReset = async () => {
         : null
       emit('quota-updated', data.value ?? { fetched_at: 0 })
     }
+    emit('quota-changed')
     if (result.account) emit('account-updated', result.account)
 
     if (result.warning_code === 'reset_credit_cache_refresh_failed') {

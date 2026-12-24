@@ -42,6 +42,14 @@
         {{ t('admin.accounts.status.cooldownEndsAt', { time: formatDateTime(cooldownUntil, shortDateTime) }) }}
       </time>
     </button>
+    <div v-else-if="quotaPause" class="flex flex-col items-center gap-1">
+      <span class="badge text-xs badge-warning">
+        {{ t('admin.accounts.status.quotaPaused', { windows: quotaPauseWindows }) }}
+      </span>
+      <span v-if="quotaPauseCountdown" class="text-[11px] text-gray-600 dark:text-gray-400">
+        {{ t('admin.accounts.status.quotaPausedAutoResume', { time: quotaPauseCountdown }) }}
+      </span>
+    </div>
     <span
       v-else
       :class="['badge text-xs', statusClass]"
@@ -143,7 +151,7 @@ import Icon from '@/common/widgets/icons/Icon.vue'
 import type { Account } from '@/types'
 import { formatCountdown, formatDateTime, formatDateTimeToMinute, formatTime } from '@/core/utils/format'
 import { accountStatusLabel } from '@/features/admin-accounts/presentation/accountLocale'
-import { accountCooldownWindows, accountFailureDisplay, cooldownStatusCode } from '../accountFailureDisplay'
+import { accountCooldownWindows, accountFailureDisplay, accountQuotaPauseIsActive, cooldownStatusCode } from '../accountFailureDisplay'
 import { useAccountStatusNow } from '../composables/useAccountStatusNow'
 
 const { t } = useI18n()
@@ -183,6 +191,10 @@ const cooldownUntil = computed(() => {
 const cooldownCode = computed(() => cooldownUntil.value ? cooldownStatusCode(props.account.temp_unschedulable_reason) : undefined)
 const rateLimitCountdown = computed(() => statusCountdown(windows.value.rateLimit))
 const overloadCountdown = computed(() => statusCountdown(windows.value.overload))
+const quotaPause = computed(() => props.account.quota_pause && accountQuotaPauseIsActive(props.account, now.value)
+  ? props.account.quota_pause : null)
+const quotaPauseWindows = computed(() => quotaPause.value?.windows.join(' / ') ?? '')
+const quotaPauseCountdown = computed(() => quotaPause.value?.until ? statusCountdown(quotaPause.value.until) : null)
 const rateLimitHint = computed(() => t('admin.accounts.status.rateLimitedUntil', { time: formatDateTime(props.account.rate_limit_reset_at) }))
 const overloadHint = computed(() => t('admin.accounts.status.overloadedUntil', { time: formatTime(props.account.overload_until) }))
 

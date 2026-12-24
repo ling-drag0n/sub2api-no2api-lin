@@ -65,6 +65,7 @@ import { provideAccountTableViewContext, type AccountTableViewContext } from '@/
 import { buildAccountQueryFiltersFromState } from '@/features/admin-accounts/presentation/accountListTransforms'
 import type { Account, AdminGroup, Proxy as AccountProxy } from '@/types'
 import type { OpenAIQuotaUsage } from '@/features/admin-accounts/data/dtos/openAIQuotaDtos'
+import { quotaBoundaryChanged } from '@/features/admin-accounts/presentation/codexWindowObservation'
 
 // Cross-feature settings modals kept on the page owner and split into async chunks.
 const ErrorPassthroughRulesModal = defineAsyncComponent(() => import('@/features/admin-settings/errorPassthroughRulesDialog'))
@@ -153,6 +154,7 @@ const upstreamBilling = useAccountsUpstreamBilling({
   loadAccounts: options => load(options),
   syncAccountRefs: account => dialogs.syncAccountRefs(account),
   patchAccountInList: account => rowActions.patchAccountInList(account),
+  onQuotaChanged: () => queueQuotaStateRefresh(),
   showError: message => appStore.showError(message),
   showSuccess: message => appStore.showSuccess(message),
   showProgress: message => appStore.showToast('info', message),
@@ -163,9 +165,15 @@ const upstreamBilling = useAccountsUpstreamBilling({
 
 const liveOpenAIQuotaResults = reactive(new Map<number, OpenAIQuotaUsage>())
 
+// WS 快照最多合并写库 5 秒。只在窗口进入或离开满额时回读服务端状态，不按帧刷新。
+const liveQuotaRefresh = useTimeoutFn(() => queueQuotaStateRefresh(), 5000, { immediate: false })
 const { transports: liveOpenAIQuotaTransports } = useAccountsOpenAIUsagePush({
   getAccounts: () => accounts.value,
   onQuota: (accountID, quota) => {
+    const account = accounts.value.find(row => row.id === accountID)
+    if (account && quotaBoundaryChanged(account, liveOpenAIQuotaResults.get(accountID), quota)) {
+      liveQuotaRefresh.start()
+    }
     liveOpenAIQuotaResults.set(accountID, quota)
     upstreamBilling.upstreamBillingNow.value = Date.now()
   },
@@ -337,6 +345,16 @@ function applyQuery() {
   prepareListLoad('query')
   return baseReload()
 }
+
+// 增量刷新已包含统计；摘要给出跨页下一个到期点，正常筛选下也能看到恢复的账号。
+const { start: queueQuotaStateRefresh } = useTimeoutFn(() => {
+  void autoRefresh.refreshAccountsIncrementally()
+}, 300, { immediate: false })
+watch(() => statusSummary.value?.quota_pause_until, (until, _, onCleanup) => {
+  if (!until) return
+  const timer = setTimeout(queueQuotaStateRefresh, Math.max(0, Date.parse(until) - Date.now()))
+  onCleanup(() => clearTimeout(timer))
+})
 
 const debouncedReload = () => {
   saveAccountFilterState({ platform: params.platform, status: params.status })

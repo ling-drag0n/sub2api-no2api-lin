@@ -440,6 +440,7 @@ export default {
       statusSummary: {
         all: 'All',
         active: 'Healthy',
+        quotaPaused: 'Quota Paused',
         rateLimited: 'Rate Limited',
         tempUnschedulable: 'Temp Unsched',
         error: 'Error',

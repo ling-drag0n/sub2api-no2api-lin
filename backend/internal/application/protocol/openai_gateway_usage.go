@@ -70,7 +70,7 @@ func ParseCodexRateLimitHeaders(headers http.Header) *OpenAICodexUsageSnapshot {
 		return nil
 	}
 
-	snapshot.UpdatedAt = time.Now().Format(time.RFC3339)
+	snapshot.UpdatedAt = time.Now().Format(time.RFC3339Nano)
 	return snapshot
 }
 
@@ -130,7 +130,8 @@ func BuildCodexUsageExtraUpdates(snapshot *OpenAICodexUsageSnapshot, fallbackNow
 	if snapshot.PrimaryOverSecondaryPercent != nil {
 		updates["codex_primary_over_secondary_percent"] = *snapshot.PrimaryOverSecondaryPercent
 	}
-	observedAt := baseTime.UTC().Format(time.RFC3339)
+	// 响应头异步写入，保留同秒内的先后顺序，避免较旧的满额样本覆盖已恢复的窗口。
+	observedAt := baseTime.UTC().Format(time.RFC3339Nano)
 	updates["codex_usage_updated_at"] = observedAt
 
 	// 归一化到 5h/7d 规范字段

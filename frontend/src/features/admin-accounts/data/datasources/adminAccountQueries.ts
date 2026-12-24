@@ -166,6 +166,8 @@ export async function getOllamaCloudUsage(id: number): Promise<OllamaCloudUsageS
 export interface AccountStatusSummary {
   total: number
   active: number
+  quota_paused?: number
+  quota_pause_until?: string
   rate_limited: number
   temp_unschedulable: number
   error: number

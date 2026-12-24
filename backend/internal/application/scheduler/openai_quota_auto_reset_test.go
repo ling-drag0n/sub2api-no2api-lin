@@ -2,10 +2,11 @@ package scheduler
 
 import (
 	"context"
-	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
-	"github.com/stretchr/testify/require"
 	"testing"
 	"time"
+
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/stretchr/testify/require"
 )
 
 func cloneOpenAIAutoResetExtra(source map[string]any) map[string]any {
@@ -47,6 +48,65 @@ func TestInspectionPauseExpiresPerWindowWithoutChangingAccount(t *testing.T) {
 	require.False(t, paused)
 	require.True(t, account.Schedulable)
 	require.Nil(t, account.RateLimitResetAt)
+}
+
+func TestQuotaPauseFollowsBothWindows(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	hour, day := now.Add(time.Hour), now.Add(24*time.Hour)
+	account := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Schedulable: true, Extra: map[string]any{
+		"codex_5h_used_percent": 100, "codex_5h_reset_at": hour.Format(time.RFC3339),
+		"codex_7d_used_percent": 95, "codex_7d_reset_at": day.Format(time.RFC3339),
+	}}
+	settings := domain.OpsOpenAIAccountQuotaAutoPauseSettings{PauseExhaustedOAuth: true, DefaultThreshold7d: 0.95}
+	both := EvaluateOpenAIQuotaPause(account, settings, now)
+	require.True(t, both.Both)
+	require.Equal(t, hour, both.NextChange)
+	require.Equal(t, day, both.Until)
+	week := EvaluateOpenAIQuotaPause(account, settings, hour)
+	require.False(t, week.Both)
+	require.Equal(t, "7d", week.Window)
+	require.Equal(t, day, week.Until)
+	require.Empty(t, EvaluateOpenAIQuotaPause(account, settings, day).Window)
+	account.Extra["codex_7d_used_percent"] = 20
+	require.Empty(t, EvaluateOpenAIQuotaPause(account, settings, hour).Window)
+	require.True(t, account.Schedulable)
+}
+
+func TestQuotaPauseRequiresFreshEvidenceWithoutReset(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	account := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Extra: map[string]any{
+		"codex_5h_used_percent": 100, "codex_5h_observed_at": now.Format(time.RFC3339),
+	}}
+	settings := domain.OpsOpenAIAccountQuotaAutoPauseSettings{PauseExhaustedOAuth: true}
+	pause := EvaluateOpenAIQuotaPause(account, settings, now)
+	require.Equal(t, "5h", pause.Window)
+	require.True(t, pause.Until.IsZero())
+	require.Equal(t, now.Add(2*time.Hour), pause.NextChange)
+	require.Empty(t, EvaluateOpenAIQuotaPause(account, settings, now.Add(2*time.Hour)).Window)
+	delete(account.Extra, "codex_5h_observed_at")
+	require.Empty(t, EvaluateOpenAIQuotaPause(account, settings, now).Window)
+}
+
+type quotaResetRecorder struct{ calls int }
+
+func (r *quotaResetRecorder) Notify(int64) { r.calls++ }
+
+func TestReadOnlyQuotaPauseDoesNotTriggerAutoReset(t *testing.T) {
+	notifier := new(quotaResetRecorder)
+	SetOpenAIAutoResetNotifier(notifier)
+	t.Cleanup(func() { ClearOpenAIAutoResetNotifier(notifier) })
+	account := &domain.Account{ID: 42, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Extra: map[string]any{
+		domain.OpenAIAutoResetCreditEnabledExtraKey: true,
+		"codex_5h_used_percent":                     100,
+		"codex_7d_used_percent":                     100,
+	}}
+	d := EvaluateOpenAIQuotaPause(account, domain.OpsOpenAIAccountQuotaAutoPauseSettings{}, time.Now())
+	require.True(t, d.Both)
+	require.Zero(t, notifier.calls)
+	paused, actual := ShouldAutoPauseOpenAIAccountByQuota(context.Background(), account)
+	require.True(t, paused)
+	require.Equal(t, d, actual)
+	require.Equal(t, 1, notifier.calls)
 }
 
 func TestShouldAutoPauseOpenAIAccountByQuota_AutoResetCreditStates(t *testing.T) {

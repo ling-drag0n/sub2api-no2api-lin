@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { accountMatchesFilters, fetchAllAccountIds } from '@/features/admin-accounts/presentation/composables/accountSelection'
 import { mergeRuntimeFields } from '@/features/admin-accounts/presentation/accountListTransforms'
+import { quotaBoundaryChanged, resolveCodexWindows } from '@/features/admin-accounts/presentation/codexWindowObservation'
 import type { Account } from '@/types'
 
 describe('fetchAllAccountIds', () => {
@@ -120,6 +121,33 @@ describe('accountMatchesFilters', () => {
     expect(matches(mergeRuntimeFields(temporary, limited))).toEqual(['rate_limited'])
     const restored = mergeRuntimeFields(temporary, { ...limited, temp_unschedulable_until: future })
     expect(matches(restored)).toEqual(['temp_unschedulable'])
+  })
+
+  it('only invalidates status for real window transitions, including a first push', () => {
+    const sample = (used_percent: number, fetched_at = 10) => ({
+      fetched_at,
+      rate_limits_by_limit_id: {
+        codex: { primary: { used_percent, window_duration_mins: 300, reset_after_seconds: 0 } },
+        codex_bengalfox: { primary: { used_percent: 100, window_duration_mins: 300 } }
+      }
+    })
+    const fresh = { ...account, extra: {} }
+    expect(quotaBoundaryChanged(fresh, undefined, sample(10))).toBe(false)
+    expect(quotaBoundaryChanged(fresh, undefined, sample(100))).toBe(true)
+    expect(quotaBoundaryChanged(fresh, sample(100), sample(100, 20))).toBe(false)
+    expect(quotaBoundaryChanged(fresh, sample(100), sample(3))).toBe(true)
+    expect(quotaBoundaryChanged({ ...fresh, parent_account_id: 3 }, undefined, sample(10))).toBe(true)
+    expect(resolveCodexWindows(fresh, sample(100)).windows[0].resetsAt).toBeNull()
+  })
+
+  it('matches quota-paused rows without masking higher-priority states', () => {
+    const future = new Date(now + 60_000).toISOString()
+    const paused = { ...account, quota_pause: { windows: ['5h'] as ('5h' | '7d')[], until: future } }
+    expect(accountMatchesFilters(paused, { status: 'quota_paused' }, now)).toBe(true)
+    expect(accountMatchesFilters(paused, { status: 'active' }, now)).toBe(false)
+    expect(accountMatchesFilters({ ...paused, schedulable: false }, { status: 'quota_paused' }, now)).toBe(false)
+    expect(accountMatchesFilters({ ...paused, rate_limit_reset_at: future }, { status: 'quota_paused' }, now)).toBe(false)
+    expect(accountMatchesFilters({ ...paused, quota_pause: { windows: ['5h'], until: new Date(now - 1).toISOString() } }, { status: 'quota_paused' }, now)).toBe(false)
   })
 
   it('stops treating an expired quota snapshot as exhausted', () => {

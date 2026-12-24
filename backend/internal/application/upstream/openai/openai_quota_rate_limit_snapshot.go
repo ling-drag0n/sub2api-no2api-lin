@@ -103,16 +103,28 @@ func codexLimitWindowUpdates(limit *gatewayprotocol.OpenAIRateLimit, at time.Tim
 			continue
 		}
 		percent, minutes, seconds := window.UsedPercent, int(window.LimitWindowSeconds/60), int(window.ResetAfterSeconds)
+		resetAfter := &seconds
 		if window.ResetAt > 0 {
 			seconds = max(0, int(window.ResetAt-at.Unix()))
+		} else if seconds == 0 && percent > 0 {
+			// App Server 缺失重置时间不代表刚刚重置；明确过期的绝对时间仍按到期处理。
+			resetAfter = nil
 		}
 		if i == 0 {
-			snapshot.PrimaryUsedPercent, snapshot.PrimaryWindowMinutes, snapshot.PrimaryResetAfterSeconds = &percent, &minutes, &seconds
+			snapshot.PrimaryUsedPercent, snapshot.PrimaryWindowMinutes, snapshot.PrimaryResetAfterSeconds = &percent, &minutes, resetAfter
 		} else {
-			snapshot.SecondaryUsedPercent, snapshot.SecondaryWindowMinutes, snapshot.SecondaryResetAfterSeconds = &percent, &minutes, &seconds
+			snapshot.SecondaryUsedPercent, snapshot.SecondaryWindowMinutes, snapshot.SecondaryResetAfterSeconds = &percent, &minutes, resetAfter
 		}
 	}
-	return gatewayprotocol.BuildCodexUsageExtraUpdates(snapshot, at)
+	updates := gatewayprotocol.BuildCodexUsageExtraUpdates(snapshot, at)
+	// 主动快照按窗口替换，未知截止时清掉上个周期的时间，不影响未返回的另一窗。
+	for _, prefix := range []string{"codex_5h_", "codex_7d_"} {
+		if updates[prefix+"used_percent"] != nil && updates[prefix+"reset_at"] == nil {
+			updates[prefix+"reset_at"] = nil
+			updates[prefix+"reset_after_seconds"] = nil
+		}
+	}
+	return updates
 }
 
 // CacheRateLimitSnapshot 同一次条件写入更新展示桶、调度窗口和积分，不触碰故障状态。

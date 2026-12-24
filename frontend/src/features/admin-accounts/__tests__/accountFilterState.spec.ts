@@ -11,6 +11,12 @@ describe('account filter preferences', () => {
   it.each(['{', 'null', '[]', '42', '{"platform":"unsupported","status":"future"}'])('rejects invalid preferences %s', raw => {
     expect(loadInitialAccountFilterState({ getItem: () => raw })).toEqual({ platform: '', status: '' })
   })
+  it('persists the quota-paused status filter', () => {
+    const data = new Map<string, string>()
+    const storage = { getItem: (key: string) => data.get(key) ?? null, setItem: (key: string, value: string) => { data.set(key, value) } }
+    saveAccountFilterState({ platform: '', status: 'quota_paused' }, storage)
+    expect(loadInitialAccountFilterState(storage)).toEqual({ platform: '', status: 'quota_paused' })
+  })
   it('keeps filtering usable when storage throws', () => {
     expect(loadInitialAccountFilterState({ getItem: () => { throw new Error('blocked') } })).toEqual({ platform: '', status: '' })
     expect(() => saveAccountFilterState({ platform: 'gemini', status: 'active' }, { setItem: () => { throw new Error('blocked') } })).not.toThrow()

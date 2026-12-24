@@ -774,6 +774,81 @@ func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_ThrottlesExtraWrites(t *t
 	}
 }
 
+func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_PersistsQuotaBoundaryTransitions(t *testing.T) {
+	repo := &openAICodexSnapshotAsyncRepo{
+		updateExtraCh: make(chan map[string]any, 8),
+	}
+	svc := &OpenAIGatewayService{
+		accountRepo:           repo,
+		codexSnapshotThrottle: NewAccountWriteThrottle(time.Hour),
+	}
+
+	snapshot := func(primary, secondary float64) *gatewayprotocol.OpenAICodexUsageSnapshot {
+		return &gatewayprotocol.OpenAICodexUsageSnapshot{
+			PrimaryUsedPercent:         ptrFloat64WS(primary),
+			PrimaryResetAfterSeconds:   ptrIntWS(3600),
+			PrimaryWindowMinutes:       ptrIntWS(300),
+			SecondaryUsedPercent:       ptrFloat64WS(secondary),
+			SecondaryResetAfterSeconds: ptrIntWS(86400),
+			SecondaryWindowMinutes:     ptrIntWS(10080),
+		}
+	}
+	snapshot5h := func(used float64) *gatewayprotocol.OpenAICodexUsageSnapshot {
+		return &gatewayprotocol.OpenAICodexUsageSnapshot{
+			PrimaryUsedPercent:       ptrFloat64WS(used),
+			PrimaryResetAfterSeconds: ptrIntWS(3600),
+			PrimaryWindowMinutes:     ptrIntWS(300),
+		}
+	}
+	snapshot7d := func(used float64) *gatewayprotocol.OpenAICodexUsageSnapshot {
+		return &gatewayprotocol.OpenAICodexUsageSnapshot{
+			SecondaryUsedPercent:       ptrFloat64WS(used),
+			SecondaryResetAfterSeconds: ptrIntWS(86400),
+			SecondaryWindowMinutes:     ptrIntWS(10080),
+		}
+	}
+	receive := func() map[string]any {
+		t.Helper()
+		select {
+		case updates := <-repo.updateExtraCh:
+			return updates
+		case <-time.After(2 * time.Second):
+			t.Fatal("等待 codex 快照落库超时")
+			return nil
+		}
+	}
+	assertNoWrite := func() {
+		t.Helper()
+		select {
+		case updates := <-repo.updateExtraCh:
+			t.Fatalf("节流窗口内不应重复写入 codex 快照: %v", updates)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+
+	// 初始样本建立两个窗口的非满额状态。
+	svc.updateCodexUsageSnapshot(context.Background(), 778, snapshot(90, 90))
+	receive()
+
+	// 任一窗口首次跨过 100% 都必须绕过普通写节流。
+	svc.updateCodexUsageSnapshot(context.Background(), 778, snapshot(100, 100))
+	require.Equal(t, 100.0, receive()["codex_5h_used_percent"])
+
+	// 相同状态仍保留普通节流和并发去重。
+	svc.updateCodexUsageSnapshot(context.Background(), 778, snapshot(100, 100))
+	assertNoWrite()
+
+	// 单窗输入只更新 5h；7d 的满额状态不能被清成未知/未满额。
+	svc.updateCodexUsageSnapshot(context.Background(), 778, snapshot5h(99))
+	require.Equal(t, 99.0, receive()["codex_5h_used_percent"])
+	svc.updateCodexUsageSnapshot(context.Background(), 778, snapshot7d(99))
+	require.Equal(t, 99.0, receive()["codex_7d_used_percent"])
+
+	// 7d 恢复后再次跨过 100% 也必须绕过普通写节流。
+	svc.updateCodexUsageSnapshot(context.Background(), 778, snapshot7d(100))
+	require.Equal(t, 100.0, receive()["codex_7d_used_percent"])
+}
+
 func ptrFloat64WS(v float64) *float64 { return &v }
 
 func ptrIntWS(v int) *int { return &v }

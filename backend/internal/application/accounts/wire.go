@@ -6,6 +6,7 @@ import (
 	time "time"
 
 	cluster "github.com/DR-lin-eng/sub2api-no2api/internal/application/cluster"
+	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
 	claudeupstream "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/claude"
 	config "github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	ports "github.com/DR-lin-eng/sub2api-no2api/internal/ports"
@@ -66,8 +67,12 @@ func ProvideAccountInspectionService(
 	lockCache leaderlock.LeaderLockCache,
 	db *sql.DB,
 	cfg *config.Config,
+	settingService *appsettings.SettingService,
 ) *AccountInspectionService {
 	svc := NewAccountInspectionService(accountRepo, usageService, settingRepo)
+	if settingService != nil {
+		svc.SetOpenAIQuotaAutoPauseSettingsRefresh(settingService.WarmOpenAIQuotaAutoPauseSettings)
+	}
 	svc.SetLeaderLock(lockCache, db)
 	if cfg != nil && cfg.Deployment.WorkerEnabledResolved() {
 		svc.Start()

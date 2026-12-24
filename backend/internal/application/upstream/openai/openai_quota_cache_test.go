@@ -34,6 +34,26 @@ func (r *openAIQuotaCacheRepo) SaveOpenAIUsageSnapshot(ctx context.Context, targ
 	return true, r.UpdateExtra(ctx, target.AccountID, updates)
 }
 
+func TestQuotaSnapshotDistinguishesMissingAndExpiredReset(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	usage := &gatewayprotocol.OpenAIQuotaUsage{
+		FetchedAt: now.Unix(),
+		RateLimitsByLimitID: map[string]gatewayprotocol.OpenAIAppServerRateLimitBucket{
+			"codex": {
+				Primary:   &gatewayprotocol.OpenAIAppServerRateLimitWindow{UsedPercent: 100, WindowDurationMins: 300},
+				Secondary: &gatewayprotocol.OpenAIAppServerRateLimitWindow{UsedPercent: 100, WindowDurationMins: 10080, ResetsAt: now.Unix() - 10},
+			},
+		},
+	}
+	updates := codexMainWindowUpdates(usage, now)
+	require.EqualValues(t, 100, updates["codex_5h_used_percent"])
+	require.Contains(t, updates, "codex_5h_reset_at")
+	require.Nil(t, updates["codex_5h_reset_at"])
+	require.Nil(t, updates["codex_5h_reset_after_seconds"])
+	require.False(t, gatewayprotocol.OpenAIQuotaWindowReset(updates, "5h", now))
+	require.True(t, gatewayprotocol.OpenAIQuotaWindowReset(updates, "7d", now))
+}
+
 func TestCacheRateLimitSnapshotProjectsOnlySelectedWindow(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
