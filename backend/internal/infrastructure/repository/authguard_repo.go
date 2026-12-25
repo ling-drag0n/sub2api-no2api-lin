@@ -289,10 +289,11 @@ func (r *authorizationGuardStore) ListRegistrations(ctx context.Context, filter 
 		"recovery":        "CASE WHEN NOT enabled THEN 0 WHEN auto_recover THEN 2 ELSE 1 END",
 		"job_status":      authGuardJobStatus,
 		"last_checked_at": "last_checked_at",
+		"created_at":      "created_at",
 		"updated_at":      "updated_at",
 	}[filter.SortBy]
 	if sortExpr == "" {
-		sortExpr = "updated_at"
+		sortExpr = "created_at"
 	}
 	direction := " DESC"
 	if filter.SortOrder == "asc" {

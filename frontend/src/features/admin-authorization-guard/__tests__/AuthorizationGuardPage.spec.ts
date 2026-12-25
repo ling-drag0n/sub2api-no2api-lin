@@ -457,12 +457,12 @@ describe('AuthorizationGuardPage', () => {
     }
   })
 
-  it('keeps sorting available on narrow screens and resets it to newest first', async () => {
+  it('defaults to fixed registration order and keeps manual sorting available on narrow screens', async () => {
     const wrapper = mountPage()
     try {
       await flushPromises()
       const field = wrapper.get<HTMLSelectElement>('.mobile-sort select')
-      expect(field.element.value).toBe('updated_at')
+      expect(field.element.value).toBe('created_at')
       await field.setValue('last_checked_at')
       await wrapper.get('.mobile-sort button').trigger('click')
       await flushPromises()
@@ -472,8 +472,8 @@ describe('AuthorizationGuardPage', () => {
       )
       expect(wrapper.get('th[aria-sort="descending"] button').attributes('data-sort')).toBe('last_checked_at')
       await wrapper.get('[data-test="reset-query"]').trigger('click')
-      expect(field.element.value).toBe('updated_at')
-      expect(wrapper.get('th[aria-sort="descending"] button').attributes('data-sort')).toBe('updated_at')
+      expect(field.element.value).toBe('created_at')
+      expect(wrapper.get('th[aria-sort="descending"] button').attributes('data-sort')).toBe('created_at')
     } finally {
       wrapper.unmount()
     }
