@@ -122,3 +122,33 @@ func TestSIWCCompactBodyAndLegacyAccountIsolation(t *testing.T) {
 	account.Credentials = map[string]any{"auth_mode": "siwc"}
 	require.False(t, account.IsOpenAISIWC(), "SIWC is only an OAuth credential protocol")
 }
+
+func TestSIWCRequestPlanSeparatesHTTPAndWSContracts(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","stream":false,"store":true,"max_output_tokens":128,"max_tool_calls":4,"metadata":{"x":1},"top_p":0.8,"truncation":"auto","background":false,"client_metadata":{"x":1},"input":"hello"}`)
+	httpPlan, err := prepareSIWCRequestPlan(body, siwcTransportHTTP, false, nil)
+	require.NoError(t, err)
+	httpBody := httpPlan.body
+	require.False(t, gjson.GetBytes(httpBody, "previous_response_id").Exists())
+	for _, field := range []string{"max_tool_calls", "metadata", "top_p", "truncation", "background", "client_metadata"} {
+		require.False(t, gjson.GetBytes(httpBody, field).Exists(), field)
+	}
+	require.Equal(t, int64(128), gjson.GetBytes(httpBody, "max_output_tokens").Int())
+	require.False(t, gjson.GetBytes(httpBody, "stream").Bool())
+	require.Equal(t, "message", gjson.GetBytes(httpBody, "input.0.type").String())
+	require.Equal(t, "user", gjson.GetBytes(httpBody, "input.0.role").String())
+
+	body = []byte(`{"model":"gpt-5.4","previous_response_id":"resp_old","input":"hello"}`)
+	_, err = prepareSIWCRequestPlan(body, siwcTransportHTTP, false, nil)
+	require.Error(t, err)
+	wsPlan, err := prepareSIWCRequestPlan(body, siwcTransportWebSocket, true, nil)
+	require.NoError(t, err)
+	require.Equal(t, "resp_old", gjson.GetBytes(wsPlan.body, "previous_response_id").String())
+}
+
+func TestSIWCRequestPlanRejectsUnsupportedHostedToolBeforeDispatch(t *testing.T) {
+	_, err := prepareSIWCRequestPlan([]byte(`{"model":"gpt-5.4","input":"hello","tools":[{"type":"image_generation"}]}`), siwcTransportHTTP, false, nil)
+	require.Error(t, err)
+	var problem *siwcInputError
+	require.ErrorAs(t, err, &problem)
+	require.Equal(t, "tools[0]", problem.param)
+}

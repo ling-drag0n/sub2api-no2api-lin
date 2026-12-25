@@ -69,7 +69,8 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	promptCacheKey string,
 	defaultMappedModel string,
 	compatPromptCacheTenantIsolated bool,
-) (*domain.OpenAIForwardResult, error) {
+) (forwardResult *domain.OpenAIForwardResult, returnErr error) {
+	defer func() { finishSIWCCapabilityAttempt(c, account, forwardResult, returnErr) }()
 	if err := ensureOllamaPricing(ctx, c, account, body, s.resolver, s.billingService); err != nil {
 		return nil, err
 	}
@@ -333,15 +334,15 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	logger.L().Debug("openai chat_completions: model mapping applied", logFields...)
 
 	if account.IsOpenAISIWC() {
-		prepared, problem := prepareSIWCInput(responsesBody, false)
-		if problem != nil {
+		prepared, planErr := prepareSIWCHTTPRequest(c, account, responsesBody, siwcTransportHTTP)
+		if planErr != nil {
 			ops.MarkClientRequestError(c)
-			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", problem.Error())
-			return nil, problem
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", planErr.Error())
+			return nil, planErr
 		}
 		responsesBody = prepared
 	}
-	if account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol() {
+	if !account.IsOpenAISIWC() && (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) {
 		var reqBody map[string]any
 		if err := jsonx.Unmarshal(responsesBody, &reqBody); err != nil {
 			return nil, fmt.Errorf("unmarshal for codex transform: %w", err)
@@ -350,7 +351,6 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		codexResult := applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{
 			SkipDefaultInstructions:             !isResponsesShape,
 			OmitPromotedSystemMessagesFromInput: !isResponsesShape && !isJSONObjectFormat,
-			PreserveToolCallIDs:                 account.IsOpenAISIWC(),
 		})
 		if !isResponsesShape {
 			ensureCodexOAuthInstructionsField(reqBody)
@@ -651,6 +651,11 @@ func (s *OpenAIGatewayService) HandleChatStreamingResponse(
 	var firstTokenMs *int
 	firstChunk := true
 	clientDisconnected := false
+	defer func() {
+		if clientDisconnected {
+			c.Set(siwcSuccessfulTerminalKey, false)
+		}
+	}()
 	clientOutputStarted := false
 	pendingSSE := make([]string, 0, 4)
 	pendingSSEBytes := 0
@@ -772,6 +777,7 @@ func (s *OpenAIGatewayService) HandleChatStreamingResponse(
 		}
 
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type) || event.Type == "error"
+		observeSIWCSuccessfulTerminal(c, []byte(payload), true)
 		if isTerminalEvent {
 			if event.Usage != nil {
 				usage = CopyOpenAIUsageFromResponsesUsage(event.Usage)

@@ -7,6 +7,7 @@ import (
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	openaiupstream "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/openai"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/nilcontract"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/tlsfingerprint"
 )
@@ -91,6 +92,12 @@ func (s *OpenAIGatewayService) doAccountHTTPUpstream(
 	resp, err := accounttransport.DoAccountHTTPUpstream(s.httpUpstream, req, proxyURL, account)
 	if req != nil && resp != nil {
 		s.captureIntegrityState(req.Context(), resp.Header)
+		if mapping, ok := req.Context().Value(siwcHTTPMappingContextKey{}).(apicompat.ResponsesClientToolMapping); ok {
+			if restoreErr := restoreSIWCHTTPResponse(resp, mapping, s.cfg); restoreErr != nil {
+				_ = resp.Body.Close()
+				return nil, restoreErr
+			}
+		}
 	}
 	return resp, err
 }

@@ -7,6 +7,7 @@ import (
 
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	coderws "github.com/coder/websocket"
+	"github.com/tidwall/gjson"
 )
 
 func (s *OpenAIGatewayService) openAIWSIngressInterTurnIdleTimeout() time.Duration {
@@ -19,7 +20,21 @@ func (s *OpenAIGatewayService) openAIWSIngressInterTurnIdleTimeout() time.Durati
 func (u *openAIWSIngressSession) writeClientMessage(message []byte) error {
 	writeCtx, cancel := openaiws.NewOpenAIWSDownstreamWriteContext(u.ctx, u.hooks, u.service.openAIWSWriteTimeout())
 	defer cancel()
-	return u.clientConn.Write(writeCtx, coderws.MessageText, StripOpenAISafetyReviewDetails(message, ""))
+	write := func(payload []byte) error {
+		return u.clientConn.Write(writeCtx, coderws.MessageText, StripOpenAISafetyReviewDetails(payload, ""))
+	}
+	if u.account.IsOpenAISIWC() {
+		err := u.siwcSearch.write(message, write)
+		if err == nil {
+			observeSIWCSuccessfulTerminal(u.c, message, true)
+			kind := gjson.GetBytes(message, "type").Str
+			if (kind == "response.completed" || kind == "response.done") && u.c.GetBool(siwcSuccessfulTerminalKey) {
+				ClearSIWCCapabilitySuccess(u.c, u.account)
+			}
+		}
+		return err
+	}
+	return write(message)
 }
 
 func (u *openAIWSIngressSession) readClientMessage() ([]byte, error) {

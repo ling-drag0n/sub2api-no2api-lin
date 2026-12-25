@@ -250,6 +250,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		c.Request = c.Request.WithContext(domain.WithOpenAIImageGenerationIntent(c.Request.Context()))
 	}
 	c.Request = c.Request.WithContext(h.gatewayService.WithImageScheduling(c.Request.Context(), reqModel))
+	c.Request = c.Request.WithContext(gatewaycore.WithSIWCCapabilityRequirements(c.Request.Context(), body))
 	llmStream := reqStream && !imageIntent
 	stopForcedImagePreKeepalive := func() {}
 	if forceImageTool && reqStream {

@@ -18,6 +18,8 @@ import (
 )
 
 type openAIWSClientFrameConn struct {
+	siwcSearch           *siwcWSSearchState
+	siwcContext          *gin.Context
 	conn                 *coderws.Conn
 	account              *domain.Account
 	controlCtx           context.Context
@@ -184,6 +186,7 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 			if isOpenAIWorkspaceIPEvent(c.account, payload) {
 				payload = openAIWorkspaceIPClientEvent(payload)
 			} else if rejection := classifySIWCRejection(c.account, http.StatusOK, payload); rejection != nil {
+				learnSIWCCapabilityEvidence(c.siwcContext, c.account, rejection.evidence)
 				payload = rejection.clientEvent(payload)
 			} else {
 				payload, _ = sanitizeOpenAICapacityShedErrorForClient(payload)
@@ -197,7 +200,19 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 			payload = c.restoreResponseModel(payload)
 		}
 	}
-	return c.conn.Write(ctx, msgType, payload)
+	write := func(message []byte) error { return c.conn.Write(ctx, msgType, message) }
+	if msgType == coderws.MessageText && c.siwcSearch != nil {
+		err := c.siwcSearch.write(payload, write)
+		kind := gjson.GetBytes(payload, "type").Str
+		if err == nil && (kind == "response.completed" || kind == "response.done") {
+			observeSIWCSuccessfulTerminal(c.siwcContext, payload, true)
+			if c.siwcContext != nil && c.siwcContext.GetBool(siwcSuccessfulTerminalKey) {
+				ClearSIWCCapabilitySuccess(c.siwcContext, c.account)
+			}
+		}
+		return err
+	}
+	return write(payload)
 }
 
 func (c *openAIWSClientFrameConn) Close() error {
@@ -224,8 +239,11 @@ func markOpenAIWSV2PassthroughCyberPolicy(c *gin.Context, payload []byte) bool {
 }
 
 // Normalize the first client frame before mapping, opening a socket or emitting output.
-func preparePassthroughFirstFrame(c *gin.Context, account *domain.Account, firstClientMessage []byte, hooks *openaiws.OpenAIWSIngressHooks) ([]byte, *string, error) {
-	firstClientMessage, inputErr := prepareSIWCWSInput(account, firstClientMessage, false)
+func preparePassthroughFirstFrame(c *gin.Context, account *domain.Account, firstClientMessage []byte, hooks *openaiws.OpenAIWSIngressHooks, history ...*siwcWSSearchState) ([]byte, *string, error) {
+	if account.IsOpenAISIWC() && c != nil {
+		c.Set(siwcAgentHistoryKey, siwcHasAgentMessage(firstClientMessage))
+	}
+	firstClientMessage, inputErr := prepareSIWCWSInput(account, firstClientMessage, false, history...)
 	if inputErr != nil {
 		return nil, nil, inputErr
 	}

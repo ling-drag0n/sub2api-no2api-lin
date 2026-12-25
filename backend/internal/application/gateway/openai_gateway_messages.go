@@ -61,7 +61,8 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	body []byte,
 	promptCacheKey string,
 	defaultMappedModel string,
-) (*domain.OpenAIForwardResult, error) {
+) (forwardResult *domain.OpenAIForwardResult, returnErr error) {
+	defer func() { finishSIWCCapabilityAttempt(c, account, forwardResult, returnErr) }()
 	if err := ensureOllamaPricing(ctx, c, account, body, s.resolver, s.billingService); err != nil {
 		return nil, err
 	}
@@ -296,7 +297,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		apicompat.IncludeWebSearchSources(responsesReq)
 	}
 
-	// 4. Marshal Responses request body, then apply OAuth codex transform
+	// 4. Marshal Responses request body, then apply the account's request contract.
 	responsesBody, err := jsonx.Marshal(responsesReq)
 	if err != nil {
 		return nil, fmt.Errorf("marshal responses request: %w", err)
@@ -305,7 +306,14 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// fields are read from here on, so drop the body-sized input.
 	responsesReq.Input = nil
 
-	if (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) && account.Platform != domain.PlatformGrok {
+	if account.IsOpenAISIWC() {
+		responsesBody, err = prepareSIWCHTTPRequest(c, account, responsesBody, siwcTransportHTTP)
+		if err != nil {
+			ops.MarkClientRequestError(c)
+			writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return nil, err
+		}
+	} else if (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) && account.Platform != domain.PlatformGrok {
 		var reqBody map[string]any
 		if err := jsonx.Unmarshal(responsesBody, &reqBody); err != nil {
 			return nil, fmt.Errorf("unmarshal for codex transform: %w", err)
@@ -449,7 +457,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	}
 
 	// 6. Build upstream request
-	if (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) && account.Platform != domain.PlatformGrok {
+	if !account.IsOpenAISIWC() && (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) && account.Platform != domain.PlatformGrok {
 		// Messages 兼容桥即使 body 未带 todo-guard/prompt_cache_key 标记（如映射到非
 		// gpt-5/codex 模型），也必须让 buildUpstreamRequest 走 bridge 分支，以保留
 		// 既有 body/session/conversation 行为。身份头在 post-build 阶段统一恢复。
@@ -487,7 +495,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 				upstreamReq.Header.Set("conversation_id", isolatedSessionID)
 			}
 		}
-		if (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) && account.Platform != domain.PlatformGrok {
+		if !account.IsOpenAISIWC() && (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) && account.Platform != domain.PlatformGrok {
 			// buildUpstreamRequest 保留 Messages bridge 的 body/session 兼容行为，并会先
 			// 清除身份头。真正发送前恢复完整 Codex 身份，避免 ChatGPT Codex 上游因缺失
 			// originator/OpenAI-Beta 返回 404（issue #3901）。
@@ -502,7 +510,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		if account.Type == domain.AccountTypeOAuth && promptCacheKey != "" && strings.TrimSpace(c.GetHeader("conversation_id")) == "" {
 			upstreamReq.Header.Del("conversation_id")
 		}
-		if compatTurnState != "" && upstreamReq.Header.Get("x-codex-turn-state") == "" &&
+		if !account.IsOpenAISIWC() && compatTurnState != "" && upstreamReq.Header.Get("x-codex-turn-state") == "" &&
 			!s.codexAutoTurnStateModelIsWatched(modelCtx, openAICodexTurnStateModel(c)) {
 			upstreamReq.Header.Set("x-codex-turn-state", compatTurnState)
 		}
@@ -637,7 +645,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		s.updateGrokUsageFromResponse(modelCtx, account, resp.Header, resp.StatusCode)
 	}
 
-	if account.Type == domain.AccountTypeOAuth && promptCacheKey != "" {
+	if !account.IsOpenAISIWC() && account.Type == domain.AccountTypeOAuth && promptCacheKey != "" {
 		if turnState := strings.TrimSpace(resp.Header.Get("x-codex-turn-state")); turnState != "" {
 			s.bindOpenAICompatSessionTurnState(ctx, c, account, promptCacheKey, turnState)
 		}
@@ -668,7 +676,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		}
 		return nil, handleErr
 	}
-	if handleErr == nil {
+	if handleErr == nil && !account.IsOpenAISIWC() {
 		s.observeOpenAICodexTurnState(modelCtx, c, account, upstreamModel, extractOpenAICodexTurnState(resp.Header))
 	}
 
@@ -1395,6 +1403,14 @@ func (s *OpenAIGatewayService) runOpenAIAnthropicCompactFallbackResponsesRequest
 		return nil, domain.OpenAIUsage{}, "", policyErr
 	}
 	body = updatedBody
+	if account.IsOpenAISIWC() {
+		body, err = prepareSIWCHTTPRequest(c, account, body, siwcTransportHTTP)
+		if err != nil {
+			ops.MarkClientRequestError(c)
+			writeAnthropicError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return nil, domain.OpenAIUsage{}, "", err
+		}
+	}
 	if account.Platform == domain.PlatformGrok {
 		patchedBody, patchErr := gatewayprotocol.PatchGrokResponsesBody(body, requestModel)
 		if patchErr != nil {
@@ -1505,7 +1521,7 @@ func (s *OpenAIGatewayService) buildOpenAIAnthropicCompactFallbackResponsesBody(
 	}
 
 	requestModel := upstreamModel
-	if (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) && account.Platform != domain.PlatformGrok {
+	if !account.IsOpenAISIWC() && (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) && account.Platform != domain.PlatformGrok {
 		var reqBody map[string]any
 		if err := jsonx.Unmarshal(body, &reqBody); err != nil {
 			return nil, requestModel, err
@@ -2169,6 +2185,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalForAccount(
 					captureOpenAICodexTurnStateMetadata(resp.Header, []byte(payload))
 					observeOpenAITiming(timingContext, []byte(payload), gjson.Get(payload, "type").String())
 					markOpenAITerminalSafety(timingContext, gjson.Get(payload, "type").Str, []byte(payload), requestID)
+					observeSIWCSuccessfulTerminal(timingContext, []byte(payload), true)
 					var event apicompat.ResponsesStreamEvent
 					if err := jsonx.Unmarshal([]byte(payload), &event); err == nil {
 						normalizeCompatTerminal(&event, payload)
@@ -2218,6 +2235,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminalForAccount(
 			captureOpenAICodexTurnStateMetadata(resp.Header, []byte(payload))
 			observeOpenAITiming(timingContext, []byte(payload), gjson.Get(payload, "type").String())
 			markOpenAITerminalSafety(timingContext, gjson.Get(payload, "type").Str, []byte(payload), requestID)
+			observeSIWCSuccessfulTerminal(timingContext, []byte(payload), true)
 
 			var event apicompat.ResponsesStreamEvent
 			if err := jsonx.Unmarshal([]byte(payload), &event); err != nil {
@@ -2320,6 +2338,11 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 	var firstTokenMs *int
 	firstChunk := true
 	clientDisconnected := false
+	defer func() {
+		if clientDisconnected {
+			c.Set(siwcSuccessfulTerminalKey, false)
+		}
+	}()
 	clientOutputStarted := false
 	var streamFailoverErr error
 	var streamNonFailoverErr error
@@ -2417,6 +2440,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		streamDiag.Record(event)
 
 		eventType := strings.TrimSpace(event.Type)
+		observeSIWCSuccessfulTerminal(c, []byte(payload), true)
 		isBareErrorEvent := eventType == "error"
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(eventType) || isBareErrorEvent
 		if isTerminalEvent {

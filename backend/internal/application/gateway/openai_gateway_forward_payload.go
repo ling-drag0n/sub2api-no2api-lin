@@ -111,7 +111,7 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesPayload(ctx context.Context
 	// Select the Codex base prompt only after the final upstream model is
 	// known. This matters for aliases such as gpt-5.6, which normalize to Sol.
 	preserveCodexPrefix := false
-	if account.IsOpenAIOAuth() && !compatMessagesBridge {
+	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && !compatMessagesBridge {
 		decoded, decodeErr := p.decode(c)
 		if decodeErr != nil {
 			return openAIResponsesForwardPayload{}, decodeErr
@@ -148,14 +148,12 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesPayload(ctx context.Context
 	if err != nil {
 		return openAIResponsesForwardPayload{}, err
 	}
-	if account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol() {
+	if !account.IsOpenAISIWC() && (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) {
 		decoded, decodeErr := p.decode(c)
 		if decodeErr != nil {
 			return openAIResponsesForwardPayload{}, decodeErr
 		}
 		opts := codexForwardOAuthOptions(isCodexCLI, isCompactRequest, responsesLite, compatMessagesBridge)
-		// SIWC 直接使用 Responses 的 call_id，避免 call_x 和 fc_x 被合并。
-		opts.PreserveToolCallIDs = opts.PreserveToolCallIDs || account.IsOpenAISIWC()
 		opts.PreserveCallerInstructions = preserveCodexPrefix
 		opts.KeepAdditionalToolsIDs = wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2
 		codexResult, preparedIDs, prepareErr := s.prepareOpenAIForwardOAuthRequest(c, account, decoded, opts)

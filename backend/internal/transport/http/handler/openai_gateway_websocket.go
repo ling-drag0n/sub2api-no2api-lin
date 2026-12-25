@@ -292,6 +292,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		zap.String("previous_response_id_kind", previousResponseIDKind),
 	)
 	ctx = h.gatewayService.WithImageScheduling(ctx, reqModel)
+	ctx = gatewaycore.WithSIWCCapabilityRequirements(ctx, firstMessage)
 	c.Request = c.Request.WithContext(ctx)
 	setOpsRequestContext(c, reqModel, true)
 	setOpsEndpointContext(c, "", int16(domain.RequestTypeWSV2))
@@ -784,6 +785,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					model = reqModel
 				}
 				c.Request = c.Request.WithContext(h.gatewayService.WithImageScheduling(c.Request.Context(), model))
+				c.Request = c.Request.WithContext(gatewaycore.WithSIWCCapabilityRequirements(c.Request.Context(), payload))
 				admissionModel := model
 				if model == reqModel {
 					admissionModel = publicModel
@@ -1063,6 +1065,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					return
 				}
 				wsAttemptMessage = nextAttemptMessage
+				ctx = gatewaycore.WithSIWCCapabilityRequirements(ctx, nextAttemptMessage)
 				if retryCurrentTurn {
 					previousResponseID = ""
 					// A tool result can switch models mid-connection. Schedule

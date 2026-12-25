@@ -105,6 +105,7 @@ func (r *openAIWSIngressRelay) sendRequest() error {
 		return err
 	}
 	r.service.notifyOpenAIUsageActivity(r.account)
+	WithSIWCCapabilityDispatch(r.c, r.account, upstreamPayload, "ws")
 	if err := r.lease.WriteJSONWithContextTimeout(r.ctx, json.RawMessage(upstreamPayload), r.service.openAIWSWriteTimeout()); err != nil {
 		return openaiws.WrapOpenAIWSIngressTurnError(
 			"write_upstream",
@@ -177,6 +178,9 @@ func (r *openAIWSIngressRelay) relayEvent(upstreamMessage []byte) (*domain.OpenA
 
 	eventType, eventResponseID, _ := openaiws.ParseOpenAIWSEventEnvelope(upstreamMessage)
 	rejection := siwcEventRejection(r.account, eventType, upstreamMessage)
+	if rejection != nil {
+		learnSIWCCapabilityEvidence(r.c, r.account, rejection.evidence)
+	}
 	if rejection == nil && !r.wroteDownstream && !r.clientDisconnected && r.hasFunctionCallOutput &&
 		(eventType == "error" || eventType == "response.failed" || eventType == "") &&
 		!isOpenAIWorkspaceIPEvent(r.account, upstreamMessage) && openAIToolResultRetryAllowed(r.c, r.account) && openAIToolResultTransientFailure(upstreamMessage) &&

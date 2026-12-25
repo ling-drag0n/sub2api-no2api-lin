@@ -46,6 +46,9 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		writeChatCompletionsError(c, http.StatusBadGateway, "api_error", "Upstream stream ended without a terminal response event")
 		return nil, fmt.Errorf("upstream stream ended without terminal event")
 	}
+	if finalResponse.Status == "completed" {
+		c.Set(siwcSuccessfulTerminalKey, true)
+	}
 	observer := gatewayprotocol.UpstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = gatewayprotocol.BeginUpstreamResponseModelObservation(c)

@@ -123,12 +123,19 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 	if account.IsOpenAISIWC() {
 		continuation := !compactPath && wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 &&
 			openAIResponseIDPattern.MatchString(gjson.GetBytes(body, "previous_response_id").Str)
-		prepared, problem := prepareSIWCInput(body, continuation)
-		if problem != nil {
-			problem.writeHTTP(c)
-			return ctx, openAIResponsesRoute{}, problem
+		transport := siwcTransportHTTP
+		if compactPath {
+			transport = siwcTransportCompact
+		} else if wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 {
+			transport = siwcTransportWebSocket
 		}
-		body = prepared
+		plan, planErr := prepareSIWCRequestPlan(body, transport, continuation, nil)
+		if planErr != nil {
+			writeSIWCPlanError(c, planErr)
+			return ctx, openAIResponsesRoute{}, planErr
+		}
+		body = plan.body
+		stageSIWCRequestPlan(c, account, plan)
 	}
 	if shouldFlattenOpenAIResponsesNamespaces(account, wsDecision.Transport, passthroughEnabled, compactPath) {
 		body, err = flattenOpenAIResponsesNamespaces(c, body)

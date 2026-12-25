@@ -20,6 +20,8 @@ const (
 type siwcRejection struct {
 	status        int
 	code, message string
+	account       *domain.Account
+	evidence      SIWCCapabilityMask
 }
 
 func (e *siwcRejection) Error() string { return "SIWC upstream rejection: " + e.code }
@@ -44,7 +46,7 @@ func classifySIWCRejection(account *domain.Account, status int, body []byte) *si
 	if status == 0 || status == http.StatusForbidden || status == http.StatusBadGateway {
 		for _, path := range []string{"error.code", "error.type", "error.upstream_error.code", "error.upstream_error.type", "response.error.code", "response.error.type", "code"} {
 			if gjson.GetBytes(body, path).Str == openAISIWCPermissionCode {
-				return &siwcRejection{http.StatusForbidden, openAISIWCPermissionCode, "Subscription sharing is unavailable for this account."}
+				return &siwcRejection{http.StatusForbidden, openAISIWCPermissionCode, "Subscription sharing is unavailable for this account.", account, 0}
 			}
 		}
 	}
@@ -52,11 +54,46 @@ func classifySIWCRejection(account *domain.Account, status int, body []byte) *si
 		for _, path := range []string{"error.code", "response.error.code", "detail.code", "code"} {
 			code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, path).Str))
 			if code == openAISIWCCapabilityCode || code == "codex_unsupported_capability" {
-				return &siwcRejection{http.StatusBadRequest, code, "This account does not support the requested capability."}
+				evidence := inferSIWCCapabilityEvidence(body)
+				return &siwcRejection{http.StatusBadRequest, code, "This account does not support the requested capability.", account, evidence}
 			}
 		}
 	}
 	return nil
+}
+
+func inferSIWCCapabilityEvidence(body []byte) SIWCCapabilityMask {
+	param := strings.ToLower(strings.TrimSpace(firstSIWCJSONField(body, "error.param", "response.error.param", "detail.param", "param")))
+	message := strings.ToLower(strings.TrimSpace(firstSIWCJSONField(body, "error.message", "response.error.message", "detail.message", "message")))
+	var evidence SIWCCapabilityMask
+	if param == "max_tool_calls" || strings.Contains(message, "max_tool_calls") {
+		evidence |= SIWCCapabilityMaxToolCalls
+	}
+	if param == "item_reference" || strings.Contains(message, "item_reference") {
+		evidence |= SIWCCapabilityItemReference
+	}
+	if param == "tools" || strings.Contains(message, "hosted tool") || strings.Contains(message, "unsupported tool") || strings.Contains(message, "tool_search") || strings.Contains(message, "image_generation") || strings.Contains(message, "code_interpreter") {
+		evidence |= SIWCCapabilityHostedTools
+	}
+	if param == "input" && (strings.Contains(message, "agent_message") || strings.Contains(message, "configuration_update") || strings.Contains(message, "unsupported input")) {
+		evidence |= SIWCCapabilityUnsupportedInput
+	}
+	if strings.Contains(message, "input_image") || strings.Contains(message, "input_file") || strings.Contains(message, "image input") || strings.Contains(message, "file input") || strings.Contains(message, "multimodal") {
+		evidence |= SIWCCapabilityMultimodal
+	}
+	if evidence&(evidence-1) != 0 {
+		return 0 // 多种归因同时出现，不猜其中一项。
+	}
+	return evidence
+}
+
+func firstSIWCJSONField(body []byte, paths ...string) string {
+	for _, path := range paths {
+		if value := gjson.GetBytes(body, path); value.Type == gjson.String && value.Str != "" {
+			return value.Str
+		}
+	}
+	return ""
 }
 
 func siwcEventRejection(account *domain.Account, eventType string, body []byte) *siwcRejection {
@@ -69,6 +106,9 @@ func siwcEventRejection(account *domain.Account, eventType string, body []byte) 
 }
 
 func (e *siwcRejection) writeHTTP(c *gin.Context, upstreamStatus int) error {
+	if e != nil && e.code == openAISIWCCapabilityCode && e.account != nil {
+		learnSIWCCapabilityEvidence(c, e.account, e.evidence)
+	}
 	if c != nil && c.Writer != nil {
 		ops.InternalSetOpsUpstreamError(c, upstreamStatus, e.code, "")
 		c.Set(ops.OpsUpstreamErrorDetailKey, "")

@@ -78,6 +78,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	visibleOutputObserved := false
 	responseID := ""
 	clientDisconnected := false
+	defer func() {
+		if clientDisconnected {
+			c.Set(siwcSuccessfulTerminalKey, false)
+		}
+	}()
 	sawDone := false
 	sawTerminalEvent := false
 	var failureRules openAIStreamRuleState

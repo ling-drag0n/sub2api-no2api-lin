@@ -11,6 +11,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openaitiming"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/responseheaders"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/upstreamerror"
@@ -19,6 +20,8 @@ import (
 // openAIWSResponseRelay owns the observations and delivery state of the single response
 // carried by the lease, including the buffered preamble and bounded disconnect drain.
 type openAIWSResponseRelay struct {
+	siwcRestorer   *apicompat.ResponsesClientToolStreamRestorer
+	siwcRestoreErr error
 	*openAIWSForwardAttempt
 	lease               *openaiws.OpenAIWSConnLease
 	cleanExit           bool
@@ -62,6 +65,9 @@ type openAIWSResponseRelay struct {
 }
 
 func (r *openAIWSResponseRelay) run(reqBody map[string]any) (*domain.OpenAIForwardResult, error) {
+	if mapping := siwcHTTPMapping(r.c, r.account); !mapping.Empty() {
+		r.siwcRestorer = apicompat.NewResponsesClientToolStreamRestorer(mapping)
+	}
 	r.firstOutputDeadline = r.startTime.Add(r.firstOutputTimeout)
 	r.usage = &domain.OpenAIUsage{}
 	r.imageCounter = gatewayprotocol.NewOpenAIImageOutputCounter()

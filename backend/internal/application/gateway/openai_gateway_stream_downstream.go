@@ -232,6 +232,7 @@ func (f *openAIResponsesStream) flushPending(disconnectMessage string) {
 func (f *openAIResponsesStream) resultWithUsage() *openaiStreamingResult {
 	if f.clientDisconnected {
 		discardHTTPToolResponse(f.c)
+		f.c.Set(siwcSuccessfulTerminalKey, false)
 	}
 	if f.localFirstEventTTFTMs != nil && f.successfulTerminalEvent {
 		f.firstTokenMs = f.localFirstEventTTFTMs

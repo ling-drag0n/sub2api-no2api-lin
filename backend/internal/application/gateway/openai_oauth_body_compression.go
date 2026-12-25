@@ -70,6 +70,14 @@ func newOpenAIHTTPUpstreamRequest(
 	if compressed {
 		request.Header.Set("Content-Encoding", "zstd")
 	}
+	request = request.WithContext(withSIWCHTTPMapping(request.Context(), c, account))
+	if account.IsOpenAISIWC() {
+		transport := "http"
+		if strings.HasSuffix(targetURL, "/compact") {
+			transport = "compact"
+		}
+		WithSIWCCapabilityDispatch(c, account, body, transport)
+	}
 	return request, nil
 }
 

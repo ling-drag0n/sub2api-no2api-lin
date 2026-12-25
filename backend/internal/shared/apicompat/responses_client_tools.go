@@ -387,15 +387,12 @@ func RestoreResponsesClientToolPayload(payload []byte, mapping ResponsesClientTo
 		return payload, false, nil
 	}
 	var value any
-	if err := jsonx.Unmarshal(payload, &value); err != nil {
+	if err := decodeResponsesClientToolJSON(payload, &value); err != nil {
 		return payload, false, err
 	}
-	changed := restoreClientToolValue(value, &mapping)
+	changed := restoreClientToolPayloadValue(value, &mapping)
 	if !changed {
-		if len(mapping.NamespaceTools) == 0 {
-			return payload, false, nil
-		}
-		return RestoreResponsesNamespaceCalls(payload, mapping.NamespaceTools)
+		return payload, false, nil
 	}
 	var rebuilt bytes.Buffer
 	encoder := json.NewEncoder(&rebuilt)
@@ -403,49 +400,95 @@ func RestoreResponsesClientToolPayload(payload []byte, mapping ResponsesClientTo
 	if err := encoder.Encode(value); err != nil {
 		return payload, false, err
 	}
-	rebuiltPayload := bytes.TrimSuffix(rebuilt.Bytes(), []byte("\n"))
-	if len(mapping.NamespaceTools) == 0 {
-		return rebuiltPayload, true, nil
-	}
-	restored, _, err := RestoreResponsesNamespaceCalls(rebuiltPayload, mapping.NamespaceTools)
-	if err != nil {
-		return payload, false, err
-	}
-	return restored, true, nil
+	return bytes.TrimSuffix(rebuilt.Bytes(), []byte("\n")), true, nil
 }
 
-func restoreClientToolValue(value any, adapter *ResponsesClientToolMapping) bool {
+// decodeResponsesClientToolJSON deliberately uses UseNumber. Responses
+// payloads can carry opaque counters and IDs larger than float64's exact
+// integer range; this adapter must not change bytes that it does not own.
+func decodeResponsesClientToolJSON(payload []byte, value any) error {
+	if !json.Valid(payload) {
+		return json.Unmarshal(payload, value)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.UseNumber()
+	return decoder.Decode(value)
+}
+
+// restoreClientToolPayloadValue only visits Responses output boundaries owned
+// by this adapter. Provider metadata, annotations, arguments and other opaque
+// nested objects may intentionally contain the same field names and must stay
+// byte-for-byte semantically untouched.
+func restoreClientToolPayloadValue(value any, adapter *ResponsesClientToolMapping) bool {
+	root, ok := value.(map[string]any)
+	if !ok {
+		return false
+	}
 	changed := false
-	switch typed := value.(type) {
-	case []any:
-		for _, item := range typed {
-			changed = restoreClientToolValue(item, adapter) || changed
-		}
-	case map[string]any:
-		if strings.TrimSpace(stringValue(typed["type"])) == "function_call" {
-			name := strings.TrimSpace(stringValue(typed["name"]))
-			if adapter.CustomTools[name] {
-				typed["type"] = "custom_tool_call"
-				retypeResponsesToolCallItemID(typed, "custom_tool_call")
-				typed["input"] = extractCustomToolCallInput(rawObjectString(typed["arguments"]))
-				delete(typed, "arguments")
-				delete(typed, "namespace")
-				changed = true
-			} else if adapter.ToolSearch && name == toolSearchProxyName {
-				typed["type"] = "tool_search_call"
-				retypeResponsesToolCallItemID(typed, "tool_search_call")
-				typed["execution"] = "client"
-				typed["arguments"] = json.RawMessage(toolSearchCallArgumentsJSON(rawObjectString(typed["arguments"])))
-				delete(typed, "name")
-				delete(typed, "namespace")
-				changed = true
-			}
-		}
-		for _, child := range typed {
-			changed = restoreClientToolValue(child, adapter) || changed
+	if output, ok := root["output"].([]any); ok {
+		changed = restoreClientToolItems(output, adapter) || changed
+	}
+	if response, ok := root["response"].(map[string]any); ok {
+		if output, ok := response["output"].([]any); ok {
+			changed = restoreClientToolItems(output, adapter) || changed
 		}
 	}
+	if item, ok := root["item"].(map[string]any); ok {
+		changed = restoreClientToolItem(item, adapter) || changed
+	}
+	// Keep the direct single-item form supported by this public helper. This is
+	// a root output item, not a recursive search through arbitrary metadata.
+	if strings.TrimSpace(stringValue(root["type"])) == "function_call" {
+		changed = restoreClientToolItem(root, adapter) || changed
+	}
 	return changed
+}
+
+func restoreClientToolItems(items []any, adapter *ResponsesClientToolMapping) bool {
+	changed := false
+	for _, raw := range items {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		changed = restoreClientToolItem(item, adapter) || changed
+	}
+	return changed
+}
+
+func restoreClientToolItem(item map[string]any, adapter *ResponsesClientToolMapping) bool {
+	if item == nil || strings.TrimSpace(stringValue(item["type"])) != "function_call" {
+		return false
+	}
+	name := strings.TrimSpace(stringValue(item["name"]))
+	if adapter.CustomTools[name] {
+		item["type"] = "custom_tool_call"
+		retypeResponsesToolCallItemID(item, "custom_tool_call")
+		item["input"] = extractCustomToolCallInput(rawObjectString(item["arguments"]))
+		delete(item, "arguments")
+		delete(item, "namespace")
+		return true
+	}
+	if adapter.ToolSearch && name == toolSearchProxyName && !hasJSONField(item, "namespace") {
+		item["type"] = "tool_search_call"
+		retypeResponsesToolCallItemID(item, "tool_search_call")
+		item["execution"] = "client"
+		item["arguments"] = json.RawMessage(toolSearchCallArgumentsJSON(rawObjectString(item["arguments"])))
+		delete(item, "name")
+		delete(item, "namespace")
+		return true
+	}
+	if entry, ok := adapter.NamespaceTools[name]; ok {
+		item["name"] = entry.Name
+		item["namespace"] = entry.Namespace
+		return true
+	}
+	return false
+}
+
+func hasJSONField(value map[string]any, field string) bool {
+	_, exists := value[field]
+	return exists
 }
 
 // ResponsesClientToolStreamRestorer restores client tool stream lifecycles.
@@ -592,10 +635,10 @@ func (r *ResponsesClientToolStreamRestorer) RestoreEvent(payload []byte) ([][]by
 		Type     string `json:"type"`
 		Sequence int    `json:"sequence_number"`
 	}
-	if err := jsonx.Unmarshal(payload, &wire); err != nil {
+	if err := decodeResponsesClientToolJSON(payload, &wire); err != nil {
 		return nil, false, err
 	}
-	if wire.Type == "response.completed" || wire.Type == "response.incomplete" || wire.Type == "response.failed" {
+	if isResponsesClientToolTerminalEvent(wire.Type) {
 		restored, changed, err := RestoreResponsesClientToolPayload(payload, r.adapter)
 		if err != nil {
 			return nil, false, err
@@ -625,9 +668,22 @@ func (r *ResponsesClientToolStreamRestorer) RestoreEvent(payload []byte) ([][]by
 		if err != nil {
 			return nil, false, err
 		}
+		encoded, err = mergeRestoredResponsesEvent(payload, encoded)
+		if err != nil {
+			return nil, false, err
+		}
 		result = append(result, encoded)
 	}
 	return result, true, nil
+}
+
+func isResponsesClientToolTerminalEvent(typ string) bool {
+	switch strings.TrimSpace(typ) {
+	case "response.completed", "response.done", "response.incomplete", "response.failed", "response.cancelled", "response.canceled":
+		return true
+	default:
+		return false
+	}
 }
 
 func (r *ResponsesClientToolStreamRestorer) clientToolEventPayload(payload []byte) bool {
@@ -637,21 +693,27 @@ func (r *ResponsesClientToolStreamRestorer) clientToolEventPayload(payload []byt
 		Name        string `json:"name"`
 		OutputIndex int    `json:"output_index"`
 		Item        *struct {
-			Type   string `json:"type"`
-			ID     string `json:"id"`
-			CallID string `json:"call_id"`
-			Name   string `json:"name"`
+			Type      string          `json:"type"`
+			ID        string          `json:"id"`
+			CallID    string          `json:"call_id"`
+			Name      string          `json:"name"`
+			Namespace json.RawMessage `json:"namespace"`
 		} `json:"item"`
 	}
-	if err := jsonx.Unmarshal(payload, &raw); err != nil {
+	if err := decodeResponsesClientToolJSON(payload, &raw); err != nil {
 		return false
 	}
 	if raw.Item != nil {
 		if raw.Item.Type != "function_call" {
 			return false
 		}
+		// namespace:null and namespace:"" are still native namespace-shaped
+		// items, not the lowered tool_search proxy.
+		if len(raw.Item.Namespace) != 0 {
+			return false
+		}
 		_, namespaceTool := r.adapter.NamespaceTools[raw.Item.Name]
-		return r.adapter.CustomTools[raw.Item.Name] || (r.adapter.ToolSearch && raw.Item.Name == toolSearchProxyName) || namespaceTool || r.calls[raw.Item.ID] != nil || r.calls[raw.Item.CallID] != nil
+		return r.adapter.CustomTools[raw.Item.Name] || (r.adapter.ToolSearch && raw.Item.Name == toolSearchProxyName && raw.Item.Type == "function_call") || namespaceTool || r.calls[raw.Item.ID] != nil || r.calls[raw.Item.CallID] != nil
 	}
 	if _, namespaceTool := r.adapter.NamespaceTools[raw.Name]; namespaceTool {
 		return true
@@ -685,7 +747,7 @@ func (r *ResponsesClientToolStreamRestorer) resequenceRaw(payload []byte, sequen
 		return [][]byte{payload}, false, nil
 	}
 	var raw map[string]any
-	if err := jsonx.Unmarshal(payload, &raw); err != nil {
+	if err := decodeResponsesClientToolJSON(payload, &raw); err != nil {
 		return nil, false, err
 	}
 	raw["sequence_number"] = r.nextSeq
@@ -697,6 +759,53 @@ func (r *ResponsesClientToolStreamRestorer) resequenceRaw(payload []byte, sequen
 	return [][]byte{encoded}, true, nil
 }
 
+// mergeRestoredResponsesEvent overlays fields owned by the typed transformer
+// onto the original raw event. Unknown upstream fields remain represented as
+// their original JSON values, including large numbers and provider metadata.
+func mergeRestoredResponsesEvent(original, transformed []byte) ([]byte, error) {
+	var source, update map[string]json.RawMessage
+	if err := json.Unmarshal(original, &source); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(transformed, &update); err != nil {
+		return nil, err
+	}
+	mergeRawJSONObjects(source, update)
+	if item, ok := source["item"]; ok {
+		var itemFields map[string]json.RawMessage
+		if json.Unmarshal(item, &itemFields) == nil {
+			var itemType string
+			_ = json.Unmarshal(itemFields["type"], &itemType)
+			switch itemType {
+			case "tool_search_call":
+				delete(itemFields, "name")
+				delete(itemFields, "namespace")
+			case "custom_tool_call":
+				delete(itemFields, "arguments")
+				delete(itemFields, "namespace")
+			}
+			if encoded, err := json.Marshal(itemFields); err == nil {
+				source["item"] = encoded
+			}
+		}
+	}
+	return json.Marshal(source)
+}
+
+func mergeRawJSONObjects(dst, src map[string]json.RawMessage) {
+	for key, value := range src {
+		var dstObject, srcObject map[string]json.RawMessage
+		if json.Unmarshal(dst[key], &dstObject) == nil && json.Unmarshal(value, &srcObject) == nil {
+			mergeRawJSONObjects(dstObject, srcObject)
+			if encoded, err := json.Marshal(dstObject); err == nil {
+				dst[key] = encoded
+				continue
+			}
+		}
+		dst[key] = value
+	}
+}
+
 func (r *ResponsesClientToolStreamRestorer) recordItem(event ResponsesStreamEvent) *responsesClientToolStreamCall {
 	if event.Item == nil || event.Item.Type != "function_call" {
 		return nil
@@ -706,6 +815,9 @@ func (r *ResponsesClientToolStreamRestorer) recordItem(event ResponsesStreamEven
 	if r.adapter.CustomTools[name] {
 		kind = "custom"
 	} else if r.adapter.ToolSearch && name == toolSearchProxyName {
+		if event.Item.Namespace != "" {
+			return nil
+		}
 		kind = "tool_search"
 	}
 	if kind == "" {
@@ -791,7 +903,7 @@ func restoreResponsesOutputClientTools(outputs []ResponsesOutput, adapter *Respo
 			output.Input = extractCustomToolCallInput(output.Arguments)
 			output.Arguments = ""
 			output.Namespace = ""
-		} else if adapter.ToolSearch && output.Name == toolSearchProxyName {
+		} else if adapter.ToolSearch && output.Name == toolSearchProxyName && output.Namespace == "" {
 			output.Type = "tool_search_call"
 			output.ID = retypedResponsesToolCallItemID(output.ID, output.Type)
 			output.Name = ""

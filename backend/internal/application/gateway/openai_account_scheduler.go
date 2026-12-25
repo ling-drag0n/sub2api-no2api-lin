@@ -268,6 +268,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerInGroupRaw(
 	if requiredImageCapability == "" {
 		ctx = s.withOpenAIProfitControlGate(ctx, groupID)
 	}
+	ctx = WithSIWCCapabilityTransport(ctx, siwcCapabilityTransportForSchedule(requiredTransport))
 	selection, decision, err := s.selectAccountWithSchedulerBySize(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
 	selection = appscheduler.AttachSelectionProfitGate(ctx, selection)
 	if err == nil || openAIProxyStreamQuarantineBypassed(ctx) {
@@ -275,6 +276,22 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerInGroupRaw(
 	}
 	if !errors.Is(err, domain.ErrNoAvailableAccounts) && !errors.Is(err, appscheduler.ErrNoAvailableCompactAccounts) {
 		return selection, decision, err
+	}
+	// 能力缓存只用于避免已确认的重复失败；当所有候选都被该缓存挡住时
+	// fail-open 再跑一次完整调度，保留分组、额度、owner、并发和排除集规则。
+	if siwcCapabilityRequestPresent(ctx) && !siwcCapabilityBypassed(ctx) {
+		ctx = withSIWCCapabilityBypass(ctx)
+		selection, decision, capabilityErr := s.selectAccountWithSchedulerBySize(
+			ctx, groupID, previousResponseID, sessionHash,
+			requestedModel, excludedIDs, requiredTransport, requiredCapability,
+			requiredImageCapability, requireCompact, platform, previousResponseCanMove,
+			useUpstreamTokenCost,
+		)
+		if capabilityErr == nil || (!errors.Is(capabilityErr, domain.ErrNoAvailableAccounts) && !errors.Is(capabilityErr, appscheduler.ErrNoAvailableCompactAccounts)) {
+			return appscheduler.AttachSelectionProfitGate(ctx, selection), decision, capabilityErr
+		}
+		// Continue through the existing proxy-quarantine fail-open below when the
+		// capability-bypass pass also found no account.
 	}
 	if appscheduler.NormalizeOpenAICompatiblePlatform(platform) != domain.PlatformOpenAI {
 		return selection, decision, err

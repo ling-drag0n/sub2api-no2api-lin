@@ -1,0 +1,81 @@
+package gateway
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+func TestSIWCForwardPreservesResponsesInstructionsAndBudget(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, instructions := range []string{``, `,"instructions":"caller instructions"`} {
+			t.Run(fmt.Sprintf("passthrough=%v/instructions=%v", passthrough, instructions != ""), func(t *testing.T) {
+				svc, account, upstream := siwcForwardFixture(passthrough)
+				c, _ := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+				body := []byte(`{"model":"gpt-5.4","max_output_tokens":128,"stream":false,"input":[{"role":"developer","content":"developer prefix"},{"role":"user","content":"hello"}],"opaque_counter":9007199254740993` + instructions + `}`)
+				_, err := svc.Forward(context.Background(), c, account, body)
+				require.NoError(t, err)
+				require.Equal(t, int64(128), gjson.GetBytes(upstream.LastBody, "max_output_tokens").Int())
+				require.Equal(t, "9007199254740993", gjson.GetBytes(upstream.LastBody, "opaque_counter").Raw)
+				require.Equal(t, "developer prefix", gjson.GetBytes(upstream.LastBody, "input.0.content").Str)
+				if instructions == "" {
+					require.False(t, gjson.GetBytes(upstream.LastBody, "instructions").Exists(), "SIWC must not synthesize the Codex base prompt")
+				} else {
+					require.Equal(t, "caller instructions", gjson.GetBytes(upstream.LastBody, "instructions").Str)
+				}
+				require.True(t, gjson.GetBytes(upstream.LastBody, "stream").Bool(), "upstream uses SSE even for collected JSON")
+				require.False(t, gjson.GetBytes(upstream.LastBody, "store").Bool())
+			})
+		}
+	}
+}
+
+func TestSIWCContractDoesNotDiscardUnresolvedRequestReferences(t *testing.T) {
+	for _, field := range []string{
+		`"previous_response_id":"resp_old"`,
+		`"conversation":"conv_old"`,
+		`"prompt":{"id":"prompt_old"}`,
+		`"background":true`,
+	} {
+		t.Run(field, func(t *testing.T) {
+			svc, account, upstream := siwcForwardFixture(false)
+			c, recorder := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+			_, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.4","input":"hello",`+field+`}`))
+			require.Error(t, err)
+			require.Empty(t, upstream.Requests)
+			require.Equal(t, 400, recorder.Code)
+		})
+	}
+}
+
+func TestSIWCPlanKeepsNativeToolsAndSchemaNumbers(t *testing.T) {
+	plan, err := prepareSIWCRequestPlan([]byte(`{
+		"model":"gpt-5.4","tools":[
+			{"type":"namespace","name":"team","tools":[{"type":"custom","name":"patch","format":{"type":"text"}}]},
+			{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"n":{"type":"integer","maximum":9007199254740993}}}}
+		],"input":{"role":"user","content":"hello"}
+	}`), siwcTransportHTTP, false, nil)
+	require.NoError(t, err)
+	require.False(t, plan.mapping.ToolSearch)
+	require.Equal(t, "namespace", gjson.GetBytes(plan.body, "tools.0.type").Str)
+	require.Equal(t, "custom", gjson.GetBytes(plan.body, "tools.0.tools.0.type").Str)
+	require.Equal(t, "9007199254740993", gjson.GetBytes(plan.body, `input.#(type=="additional_tools").tools.0.parameters.properties.n.maximum`).Raw)
+}
+
+func TestSIWCPlanRejectsNestedAmbiguousFieldsBeforeLowering(t *testing.T) {
+	for _, body := range []string{
+		`{"tools":[{"type":"tool_search","execution":"client","execution":"server"}],"input":"hello"}`,
+		`{"tools":[{"type":"namespace","name":"team","tools":[{"type":"function","type":"custom","name":"lookup"}]}],"input":"hello"}`,
+		`{"input":[{"role":"user","content":[{"type":"input_text","text":"a","text":"b"}]}]}`,
+	} {
+		_, err := prepareSIWCRequestPlan([]byte(body), siwcTransportHTTP, false, nil)
+		var problem *siwcInputError
+		require.ErrorAs(t, err, &problem)
+		require.Equal(t, "ambiguous_input", problem.code)
+	}
+	_, err := prepareSIWCRequestPlan([]byte(`{"input":[{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"x\":1,\"x\":2}"}]}`), siwcTransportHTTP, false, nil)
+	require.NoError(t, err, "opaque argument strings remain caller data")
+}

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"strings"
@@ -28,18 +29,24 @@ func (e *siwcInputError) writeHTTP(c *gin.Context) {
 	writeSIWCError(c, http.StatusBadRequest, e.code, e.Error(), e.param)
 }
 
-func prepareSIWCWSInput(account *domain.Account, body []byte, mayInferPrevious bool) ([]byte, error) {
+func prepareSIWCWSInput(account *domain.Account, body []byte, mayInferPrevious bool, history ...*siwcWSSearchState) ([]byte, error) {
 	if !account.IsOpenAISIWC() {
 		return body, nil
 	}
 	// 后续帧可以只包含上一轮的回执。绑定和补全由连接或 HTTP bridge 在发送前完成。
 	previous := jsonview.ParseRaw(body).Get("previous_response_id")
 	continuation := openAIResponseIDPattern.MatchString(previous.Str) || (mayInferPrevious && previous.String() == "")
-	prepared, problem := prepareSIWCInput(body, continuation)
-	if problem != nil {
-		return body, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, problem.Error(), problem)
+	var plan *siwcRequestPlan
+	var err error
+	if len(history) > 0 && history[0] != nil {
+		plan, err = history[0].prepare(body, mayInferPrevious)
+	} else {
+		plan, err = prepareSIWCRequestPlan(body, siwcTransportWebSocket, continuation, nil)
 	}
-	return prepared, nil
+	if err != nil {
+		return body, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, err.Error(), err)
+	}
+	return plan.body, nil
 }
 
 // 沿用 HTTP 的工具族和压缩 ID 冲突判定。按 DeanZFC 的原始 call_id 配对，
@@ -125,7 +132,8 @@ func prepareSIWCInput(body []byte, continuation bool) ([]byte, *siwcInputError) 
 	consumed := make(map[string]bool)
 	// 键存在表示已提供原件，值表示 ID 唯一且能通过后续 OAuth 清洗。
 	targets := make(map[string]bool)
-	referenced := make(map[string]bool)
+	referenced := make(map[string]int)
+	normalizedItems := make([]string, 0)
 	var problem *siwcInputError
 	needsRewrite := false
 	index := 0
@@ -142,12 +150,21 @@ func prepareSIWCInput(body []byte, continuation bool) ([]byte, *siwcInputError) 
 			return false
 		}
 		kind, id := typ.Str, itemID.Str
-		part := kind == "input_text" || kind == "input_image" || kind == "input_file" || kind == "output_text"
-		needsRewrite = needsRewrite || itemID.Exists() || part || (kind == "function_call" && item.Get("arguments").IsObject())
-		if part && (item.Get("role").Exists() || itemID.Exists() || item.Get("encrypted_content").Exists()) {
-			problem = &siwcInputError{fmt.Sprintf("input[%d]", i), "invalid_message", "supply a complete message for ambiguous content"}
+		if kind != "" && !siwcInputItemTypeAllowed(kind) {
+			code, hint := "unsupported_input", "this input item type is not supported by SIWC"
+			if kind == "encrypted_content" || item.Get("encrypted_content").Exists() || item.Get("encrypted_function_args").Exists() {
+				code, hint = "opaque_history", "resend the original text or start a new thread with a text summary"
+			}
+			problem = &siwcInputError{fmt.Sprintf("input[%d].type", i), code, hint}
 			return false
 		}
+		raw, issue := normalizeSIWCInputItem(item, kind, i)
+		if issue != nil {
+			problem = issue
+			return false
+		}
+		normalizedItems = append(normalizedItems, raw)
+		needsRewrite = needsRewrite || raw != item.Raw || itemID.Exists() || (kind == "function_call" && item.Get("arguments").IsObject())
 		if kind == "item_reference" || (kind == "" && id != "" && !item.Get("role").Exists()) {
 			valid, local := targets[id]
 			// Tool references may legitimately exceed the upstream item-ID
@@ -160,15 +177,21 @@ func prepareSIWCInput(body []byte, continuation bool) ([]byte, *siwcInputError) 
 				problem = &siwcInputError{fmt.Sprintf("input[%d].id", i), "unresolved_reference", "resend the original item or continue on its WebSocket"}
 				return false
 			}
-			referenced[id] = true
+			if _, seen := referenced[id]; !seen {
+				referenced[id] = i
+			}
 		} else if id != "" {
-			if referenced[id] {
+			if referenceIndex, seen := referenced[id]; seen {
+				if kind == "agent_message" {
+					problem = &siwcInputError{fmt.Sprintf("input[%d].id", referenceIndex), "unresolved_reference", "resend the original item or continue on its WebSocket"}
+					return false
+				}
 				problem = &siwcInputError{fmt.Sprintf("input[%d].id", i), "ambiguous_input", "duplicate target of an item reference"}
 				return false
 			}
 			_, duplicate := targets[id]
 			targetResolvable := !shouldStripOpenAIResponsesInputItemID(kind, id, true, true) || isLikelyOpenAIResponsesToolCallReferenceID(id)
-			targets[id] = !duplicate && kind != "configuration_update" && targetResolvable
+			targets[id] = !duplicate && kind != "configuration_update" && kind != "agent_message" && targetResolvable
 		}
 		problem = checkSIWCToolItem(owners, consumed, item, kind, i, continuation)
 		return problem == nil
@@ -181,7 +204,7 @@ func prepareSIWCInput(body []byte, continuation bool) ([]byte, *siwcInputError) 
 	changed := false
 	input.ForEach(func(_, item gjson.Result) bool {
 		kind := item.Get("type").Str
-		raw := item.Raw
+		raw := normalizedItems[len(items)]
 		var err error
 		switch kind {
 		case "":
@@ -189,18 +212,13 @@ func prepareSIWCInput(body []byte, continuation bool) ([]byte, *siwcInputError) 
 			if item.Get("id").Str != "" && !item.Get("role").Exists() {
 				raw, err = sjson.Set(raw, "type", "item_reference")
 			}
-		case "input_text", "input_image", "input_file", "output_text":
-			role := "user"
-			if kind == "output_text" {
-				role = "assistant"
-			}
-			raw = `{"type":"message","role":"` + role + `","content":[` + raw + `]}`
 		case "function_call":
 			if args := item.Get("arguments"); args.IsObject() {
 				raw, err = sjson.Set(raw, "arguments", args.Raw)
 			}
 		}
-		if id := item.Get("id"); err == nil && id.Exists() && !referenced[id.Str] &&
+		_, keepID := referenced[item.Get("id").Str]
+		if id := item.Get("id"); err == nil && id.Exists() && !keepID &&
 			(kind == "message" || (kind == "" && item.Get("role").Exists()) || kind == "reasoning" || isCodexToolCallItemType(kind)) {
 			raw, err = sjson.Delete(raw, "id")
 		}
@@ -216,4 +234,122 @@ func prepareSIWCInput(body []byte, continuation bool) ([]byte, *siwcInputError) 
 		return body, problem
 	}
 	return replaceOpenAIRawInput(body, input, items), nil
+}
+
+func siwcInputItemTypeAllowed(kind string) bool {
+	switch kind {
+	case "message", "input_text", "input_image", "input_file", "output_text",
+		"reasoning", "configuration_update", "compaction", "compaction_summary",
+		"function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output",
+		"tool_search_call", "tool_search_output", "item_reference", "agent_message",
+		"additional_tools", "web_search_call", "programmatic_tool_call", "programmatic_tool_call_output":
+		return true
+	default:
+		return false
+	}
+}
+
+// 对应 DeanZFC normalizeSIWCInput/normalizeSIWCContent；仅改写需要归一的字段，
+// 原生 reasoning、compaction 和服务端工具历史不按消息内容误判。
+func normalizeSIWCInputItem(item gjson.Result, kind string, index int) (string, *siwcInputError) {
+	param := fmt.Sprintf("input[%d]", index)
+	raw, field, assistant := item.Raw, "", false
+	switch kind {
+	case "", "message":
+		if kind == "" && item.Get("id").Str != "" && !item.Get("role").Exists() {
+			return raw, nil
+		}
+		role := item.Get("role").Str
+		switch role {
+		case "system":
+			raw, _ = sjson.Set(raw, "role", "developer")
+		case "developer", "user", "assistant":
+		default:
+			return raw, &siwcInputError{param + ".role", "invalid_message", "provide a user, assistant or developer role"}
+		}
+		field, assistant = "content", role == "assistant"
+	case "input_text", "input_image", "input_file", "output_text":
+		if item.Get("role").Exists() || item.Get("id").Exists() || item.Get("encrypted_content").Exists() {
+			return raw, &siwcInputError{param, "invalid_message", "supply a complete message for ambiguous content"}
+		}
+		part, issue := normalizeSIWCContentPart(item, kind == "output_text", param)
+		if issue != nil {
+			return raw, issue
+		}
+		role := "user"
+		if kind == "output_text" {
+			role = "assistant"
+		}
+		return `{"type":"message","role":"` + role + `","content":[` + part + `]}`, nil
+	case "function_call_output", "custom_tool_call_output":
+		// 保留本仓已支持的结构化工具结果；数组中的消息内容使用同一归一规则。
+		if !item.Get("output").IsArray() {
+			return raw, nil
+		}
+		field = "output"
+	case "agent_message":
+		text, ok := siwcAgentMessageText(item)
+		if !ok {
+			return raw, &siwcInputError{param, "opaque_history", "resend the original text or start a new thread with a text summary"}
+		}
+		encoded, _ := json.Marshal(text)
+		return `{"type":"message","role":"user","content":` + string(encoded) + `}`, nil
+	default:
+		return raw, nil
+	}
+	value := item.Get(field)
+	if value.Type == gjson.String {
+		return raw, nil
+	}
+	if !value.IsArray() {
+		return raw, &siwcInputError{param + "." + field, "invalid_content", "provide text or a content array"}
+	}
+	parts := make([]string, 0)
+	changed := false
+	var issue *siwcInputError
+	value.ForEach(func(_, part gjson.Result) bool {
+		partRaw, err := normalizeSIWCContentPart(part, assistant, fmt.Sprintf("%s.%s[%d]", param, field, len(parts)))
+		if err != nil {
+			issue = err
+			return false
+		}
+		changed = changed || partRaw != part.Raw
+		parts = append(parts, partRaw)
+		return true
+	})
+	if issue != nil {
+		return raw, issue
+	}
+	if changed {
+		raw, _ = sjson.SetRaw(raw, field, "["+strings.Join(parts, ",")+"]")
+	}
+	return raw, nil
+}
+
+func normalizeSIWCContentPart(part gjson.Result, assistant bool, param string) (string, *siwcInputError) {
+	if part.IsObject() {
+		switch part.Get("type").Str {
+		case "text", "input_text", "output_text":
+			if part.Get("text").Type == gjson.String {
+				raw := part.Raw
+				if part.Get("type").Str == "text" {
+					kind := "input_text"
+					if assistant {
+						kind = "output_text"
+					}
+					raw, _ = sjson.Set(raw, "type", kind)
+				}
+				return raw, nil
+			}
+		case "input_image", "input_file":
+			return part.Raw, nil
+		case "refusal":
+			if assistant {
+				return part.Raw, nil
+			}
+		case "encrypted_content":
+			return part.Raw, &siwcInputError{param, "opaque_history", "resend the original text or start a new thread with a text summary"}
+		}
+	}
+	return part.Raw, &siwcInputError{param, "invalid_content", "provide a supported text, image or file part"}
 }

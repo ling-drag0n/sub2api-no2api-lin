@@ -242,6 +242,7 @@ func discardHTTPToolResponse(c *gin.Context) {
 // 读取最终发给客户端的快照，不从 delta 猜参数、不保存上游错误或半截数据。
 // 仅在显式存储的请求中解析一次，普通 SSE token 不进入这里。
 func captureHTTPToolResponse(c *gin.Context, body []byte, stream, reconstructed bool) {
+	observeSIWCSuccessfulTerminal(c, body, stream)
 	turn := activeHTTPToolTurn(c)
 	if turn == nil || turn.slot == nil || !turn.input.Exists() || turn.frames.invalid {
 		return

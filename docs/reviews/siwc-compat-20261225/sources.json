@@ -1,30 +1,49 @@
 {
   "base": "c871220ad62cd651c578b595a5b1483a638744c6",
   "checked_at": "2026-12-25T16:37:39Z",
+  "remote_refs_reviewed_at": "2026-12-25T18:58:30Z",
+  "reference_note": "commit is the reviewed source pin; remote_head is the fetched remote default branch observed during this review. Newer remote commits did not change the inspected SIWC core paths.",
   "sources": [
     {
       "repo": "DeanZFC/sub2api-custom",
       "commit": "9db5762d198fc08956948568743850b7d0dbd939",
-      "decision": "reuse_history_adapt_inputs_and_images"
+      "remote_ref": "origin/sub2api-custom",
+      "remote_head": "9db5762d198fc08956948568743850b7d0dbd939",
+      "siwc_core_changed_since_pin": false,
+      "decision": "reuse_diagnostics_and_history_adapt_transport_inputs_tools_search_and_delivery_state",
+      "license_file": "LICENSE",
+      "license_title": "GNU LESSER GENERAL PUBLIC LICENSE, Version 3, 29 June 2007"
     },
     {
       "repo": "ranxi2001/sub2api",
       "commit": "63fc70155a52fb19174fde4d874a587946d33c9c",
-      "decision": "reuse_session_validation_adapt_eligibility"
+      "remote_ref": "origin/production",
+      "remote_head": "47e2e158c6bf62cab1e487945ad83e6a3364a1fc",
+      "siwc_core_changed_since_pin": false,
+      "decision": "reuse_session_validation_adapt_request_identity_fields_and_eligibility"
     },
     {
       "repo": "kiss-kedaya/sub2api",
       "commit": "d94094832a57127f226dc760231f2c6b35386fdf",
-      "decision": "adapt_capability_codes"
+      "remote_ref": "origin/main",
+      "remote_head": "a17eac8f5a803a58a17732ab9531a95b89d7f831",
+      "siwc_core_changed_since_pin": false,
+      "decision": "adapt_capability_classification_bounded_cache_scheduler_filter_and_fail_open_with_dispatch_identity_and_versioned_success"
     },
     {
       "repo": "DR-lin-eng/sub2api-no2api",
       "commit": "05ac300483c88e6bba7d8758a5c73f4236ec7ab1",
+      "remote_ref": "origin/main",
+      "remote_head": "5ee4710c4025dd3c3bdcbc5d347bbdd53220bfb7",
+      "siwc_core_changed_since_pin": false,
       "decision": "baseline"
     },
     {
       "repo": "Wei-Shaw/sub2api",
       "commit": "5669c0e67ce0f38dbc25af166f516fc5519e3e2c",
+      "remote_ref": "origin/main",
+      "remote_head": "5669c0e67ce0f38dbc25af166f516fc5519e3e2c",
+      "siwc_core_changed_since_pin": false,
       "decision": "no_siwc_adapter"
     }
   ]

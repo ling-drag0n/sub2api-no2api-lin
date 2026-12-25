@@ -125,7 +125,10 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 			nil,
 		)
 	}
-	normalized, inputErr := prepareSIWCWSInput(u.account, normalized, turn > 1)
+	if u.account.IsOpenAISIWC() && u.c != nil {
+		u.c.Set(siwcAgentHistoryKey, siwcHasAgentMessage(normalized))
+	}
+	normalized, inputErr := prepareSIWCWSInput(u.account, normalized, turn > 1, &u.siwcSearch)
 	if inputErr != nil {
 		return openAIWSClientPayload{}, inputErr
 	}

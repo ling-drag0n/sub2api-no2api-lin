@@ -14,6 +14,7 @@ import (
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -193,7 +194,8 @@ func TestSIWCWireHeaders(t *testing.T) {
 		h := c.Request.Header.Clone()
 		h.Set("Session-Id", session)
 		ApplyOpenAISIWCHeaders(h)
-		require.Empty(t, h.Get("X-Client-Request-Id"))
+		_, parseErr := uuid.Parse(h.Get("X-Client-Request-Id"))
+		require.NoError(t, parseErr)
 		require.Empty(t, h.Get("session_id"))
 		require.Empty(t, h.Get("Cookie"))
 		require.Empty(t, h.Get(siwcHistoryHeader))

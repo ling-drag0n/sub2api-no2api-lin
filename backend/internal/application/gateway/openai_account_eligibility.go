@@ -55,6 +55,9 @@ func IsOpenAICompatibleAccountEligibleForRequest(ctx context.Context, account *d
 			return false
 		}
 	}
+	if siwcCapabilityVetoed(ctx, account, requestedModel, requireCompact) {
+		return false
+	}
 	if !routing.CompositeSchedulingModelClaimAllowed(ctx, account, requestedModel) {
 		return false
 	}

@@ -22,7 +22,7 @@ const (
 // 沿用 DeanZFC 的历史边界和精确匹配规则。只在显式请求时替换重复输出，
 // 在最终出站 input 上生成下标，原件和其余字段逐字节保留。
 func reduceSIWCHistoryForRequest(c *gin.Context, body []byte) []byte {
-	if len(body) < siwcHistoryThreshold || c == nil || c.Request == nil || c.GetHeader(siwcHistoryHeader) != "dedup" {
+	if len(body) < siwcHistoryThreshold || c == nil || c.Request == nil || c.GetHeader(siwcHistoryHeader) != "dedup" || c.GetBool(siwcAgentHistoryKey) {
 		return body
 	}
 	root := jsonview.ParseRaw(body)

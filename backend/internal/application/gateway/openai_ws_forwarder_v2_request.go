@@ -475,6 +475,13 @@ func (a *openAIWSForwardAttempt) sendRequest(lease *openaiws.OpenAIWSConnLease, 
 		return err
 	}
 	a.service.scheduleOpenAILenovoAttribution(a.account)
+	if a.account.IsOpenAISIWC() {
+		wire, err := json.Marshal(a.payload)
+		if err != nil {
+			return err
+		}
+		WithSIWCCapabilityDispatch(a.c, a.account, wire, "ws")
+	}
 	if err := lease.WriteJSONWithContextTimeout(a.ctx, a.payload, a.service.openAIWSWriteTimeout()); err != nil {
 		lease.MarkBroken()
 		openaiws.LogOpenAIWSModeInfo(

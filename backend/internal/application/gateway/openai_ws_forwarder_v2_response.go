@@ -11,6 +11,7 @@ import (
 	appbilling "github.com/DR-lin-eng/sub2api-no2api/internal/application/billing"
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/logger"
 	"github.com/tidwall/gjson"
 )
@@ -33,12 +34,33 @@ func (r *openAIWSResponseRelay) emitStreamMessage(message []byte, forceFlush boo
 	if r.clientDisconnected {
 		return
 	}
+	if r.siwcRestorer != nil {
+		events, _, err := r.siwcRestorer.RestoreEvent(message)
+		if err != nil {
+			r.siwcRestoreErr = err
+			r.lease.MarkBroken()
+			r.markClientDisconnected("siwc_tool_restore_error")
+			return
+		}
+		for _, event := range events {
+			r.writeStreamMessage(event, forceFlush)
+		}
+		return
+	}
+	r.writeStreamMessage(message, forceFlush)
+}
+
+func (r *openAIWSResponseRelay) writeStreamMessage(message []byte, forceFlush bool) {
+	if r.clientDisconnected {
+		return
+	}
 	frame := make([]byte, 0, len(message)+8)
 	frame = append(frame, "data: "...)
 	frame = append(frame, message...)
 	frame = append(frame, '\n', '\n')
 	_, wErr := r.c.Writer.Write(frame)
 	if wErr == nil {
+		observeSIWCSuccessfulTerminal(r.c, message, true)
 		r.wroteDownstream = true
 		r.pendingFlushEvents++
 		r.flushStreamWriter(forceFlush)
@@ -156,6 +178,9 @@ func (r *openAIWSResponseRelay) buildResult(reqBody map[string]any) *domain.Open
 }
 
 func (r *openAIWSResponseRelay) finish(reqBody map[string]any) (*domain.OpenAIForwardResult, error) {
+	if r.siwcRestoreErr != nil {
+		return r.buildResult(reqBody), r.siwcRestoreErr
+	}
 	if r.clientDisconnected && r.terminalEventCount == 0 {
 		return r.buildResult(reqBody), fmt.Errorf("openai ws stream incomplete after client disconnect: %w", context.Canceled)
 	}
@@ -190,8 +215,16 @@ func (r *openAIWSResponseRelay) finish(reqBody map[string]any) (*domain.OpenAIFo
 		if r.responseID == "" {
 			r.responseID = strings.TrimSpace(gjson.GetBytes(finalResponse, "id").String())
 		}
+		if mapping := siwcHTTPMapping(r.c, r.account); !mapping.Empty() {
+			restored, _, err := apicompat.RestoreResponsesClientToolPayload(finalResponse, mapping)
+			if err != nil {
+				return r.buildResult(reqBody), err
+			}
+			finalResponse = restored
+		}
 
 		r.c.Data(http.StatusOK, "application/json", finalResponse)
+		observeSIWCSuccessfulTerminal(r.c, finalResponse, false)
 	} else {
 		r.flushStreamWriter(true)
 	}

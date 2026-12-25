@@ -12,7 +12,7 @@
 | 无可用账号诊断与恢复提示 | `gateway_model_availability.go`、`model_availability_diagnosis_cache.go`、`model_availability_recovery.go` |
 | 转发阶段 | `openai_gateway_forward*.go`、`gateway_forward*.go` |
 | OpenAI Responses 自动透传 | `openai_gateway_passthrough.go` 持有请求编排；`openai_gateway_passthrough_request.go` 构建上游请求；`openai_gateway_passthrough_stream.go`、`_stream_support.go`、`_stream_errors.go` 分别处理流转发、事件状态与失败映射；`_nonstream.go`、`_errors.go`、`_headers.go` 处理聚合响应、错误响应和头部策略 |
-| SIWC 直接授权 | `openai_siwc_gateway.go` 处理出站协议，`openai_siwc_input.go` 校验请求，`openai_siwc_history.go` 处理可选去重，`openai_siwc_rejection.go` 识别明确拒绝。见 [SIWC 请求适配](../../../../docs/OPENAI_SIWC.md)。 |
+| SIWC 直接授权 | `openai_siwc_contract.go` 编排请求，`openai_siwc_input.go`、`_agent.go` 与 `_tools.go` 处理输入和工具声明，`openai_siwc_search*.go` 与 `_response.go` 处理客户端搜索转换及回程，`_gateway.go`、`_history.go`、`_diagnostics.go` 和 `_rejection.go` 分别处理出站、可选去重、形状统计与明确拒绝。见 [SIWC 请求适配](../../../../docs/OPENAI_SIWC.md)及[重构记录](../../../../docs/reviews/siwc-compat-20261225/transport-refactor.md)。 |
 | HTTP/SSE 单次尝试 | `openai_gateway_forward_http.go`、`openai_gateway_stream*.go` |
 | 可选 HTTP 工具调用兼容 | `openai_http_tool_turn.go` 串联按 Key 选取的策略；`_input.go` 配对，`_wire.go` 复核出站，`_history.go` 和 `_sse.go` 仅在显式允许时留存一轮完整原件。默认关闭，见[请求生命周期](../../../../docs/REQUEST_LIFECYCLES.md)。 |
 | Chat Completions 回程 | `openai_gateway_chat_completions.go` 处理流式事件，`openai_gateway_chat_completions_buffered.go` 聚合非流式 JSON，`openai_stream_rule.go` 按本次尝试的原始错误帧执行停调策略 |

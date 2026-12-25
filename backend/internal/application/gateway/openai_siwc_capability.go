@@ -1,0 +1,561 @@
+package gateway
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/jsonview"
+	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+)
+
+// SIWCCapabilityMask records only capabilities that were explicitly present in
+// the request. It is deliberately separate from endpoint capabilities: a
+// rejected image input must not poison hosted-tool or text routing.
+type SIWCCapabilityMask uint32
+
+const (
+	SIWCCapabilityUnsupportedInput SIWCCapabilityMask = 1 << iota
+	SIWCCapabilityHostedTools
+	SIWCCapabilityItemReference
+	SIWCCapabilityMaxToolCalls
+	SIWCCapabilityMultimodal
+)
+
+const (
+	siwcCapabilityTTL        = time.Hour
+	siwcCapabilityMaxEntries = 4096
+)
+
+type siwcCapabilityContextKey struct{}
+type siwcCapabilityBypassContextKey struct{}
+
+const siwcCapabilityDispatchKey = "openai_siwc_capability_dispatch"
+
+type siwcCapabilityRequest struct {
+	mask      SIWCCapabilityMask
+	transport string
+}
+
+type siwcCapabilityDispatch struct {
+	accountID int64
+	model     string
+	transport string
+	mask      SIWCCapabilityMask
+	credHash  string
+	version   uint64
+}
+
+type siwcCapabilityKey struct {
+	accountID int64
+	model     string
+	transport string
+	credHash  string
+}
+
+type siwcCapabilityEntry struct {
+	mask      SIWCCapabilityMask
+	expiresAt time.Time
+	touchedAt time.Time
+	version   uint64
+}
+
+var siwcCapabilityStore = struct {
+	sync.Mutex
+	entries map[siwcCapabilityKey]siwcCapabilityEntry
+	version uint64
+}{entries: make(map[siwcCapabilityKey]siwcCapabilityEntry)}
+
+// WithSIWCCapabilityRequirements attaches the request's concrete capabilities
+// before account selection. It is safe for non-SIWC requests and is a no-op for
+// malformed JSON, allowing the existing request validation to report the error.
+func WithSIWCCapabilityRequirements(ctx context.Context, body []byte) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, siwcCapabilityContextKey{}, siwcCapabilityRequest{
+		mask: ExtractSIWCCapabilities(body), transport: "any",
+	})
+}
+
+// WithSIWCCapabilityTransport records the transport selected for scheduling.
+func WithSIWCCapabilityTransport(ctx context.Context, transport string) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, _ := ctx.Value(siwcCapabilityContextKey{}).(siwcCapabilityRequest)
+	if transport != "" {
+		req.transport = canonicalSIWCTransport(transport)
+	}
+	return context.WithValue(ctx, siwcCapabilityContextKey{}, req)
+}
+
+// WithSIWCCapabilityDispatch records the actual model/transport/credential
+// identity at the outbound boundary. The digest never contains a raw token.
+func WithSIWCCapabilityDispatch(c *gin.Context, account *domain.Account, body []byte, transport string) {
+	if c == nil || account == nil || !account.IsOpenAISIWC() {
+		return
+	}
+	c.Set(siwcSuccessfulTerminalKey, false)
+	ctx := context.Background()
+	if c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	req, _ := ctx.Value(siwcCapabilityContextKey{}).(siwcCapabilityRequest)
+	model := requestModelForSIWC(body)
+	if model == "" {
+		model = "unknown"
+	}
+	if transport == "" {
+		transport = req.transport
+	}
+	transport = canonicalSIWCTransport(transport)
+	dispatch := siwcCapabilityDispatch{
+		accountID: account.ID,
+		model:     model,
+		transport: transport,
+		mask:      ExtractSIWCCapabilities(body),
+		credHash:  siwcCredentialHash(account),
+	}
+	dispatch.version = siwcCapabilityVersion(siwcCapabilityKey{
+		accountID: account.ID,
+		model:     model,
+		transport: transport,
+		credHash:  dispatch.credHash,
+	})
+	c.Set(siwcCapabilityDispatchKey, dispatch)
+}
+
+// ClearSIWCCapabilitySuccess removes only the capabilities actually sent under
+// this request's immutable account/model/credential key. Call it after a full
+// successful terminal response and after any client-tool response restoration.
+func ClearSIWCCapabilitySuccess(c *gin.Context, account *domain.Account) {
+	if c == nil || account == nil {
+		return
+	}
+	dispatch, ok := c.Get(siwcCapabilityDispatchKey)
+	state, okState := dispatch.(siwcCapabilityDispatch)
+	if !ok || !okState || state.accountID != account.ID || state.mask == 0 {
+		return
+	}
+	key := siwcCapabilityKey{state.accountID, state.model, state.transport, state.credHash}
+	removeSIWCCapabilities(key, state.mask, state.version)
+}
+
+func withSIWCCapabilityBypass(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, siwcCapabilityBypassContextKey{}, true)
+}
+
+func siwcCapabilityBypassed(ctx context.Context) bool {
+	bypassed, _ := ctx.Value(siwcCapabilityBypassContextKey{}).(bool)
+	return bypassed
+}
+
+func siwcCapabilityRequestPresent(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	req, ok := ctx.Value(siwcCapabilityContextKey{}).(siwcCapabilityRequest)
+	return ok && req.mask != 0
+}
+
+func siwcCapabilityVetoed(ctx context.Context, account *domain.Account, requestedModel string, requireCompact bool) bool {
+	if account == nil || !account.IsOpenAISIWC() || ctx == nil || siwcCapabilityBypassed(ctx) {
+		return false
+	}
+	req, ok := ctx.Value(siwcCapabilityContextKey{}).(siwcCapabilityRequest)
+	if !ok || req.mask == 0 {
+		return false
+	}
+	model := domain.ResolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)
+	if model == "" {
+		model = requestedModel
+	}
+	key := siwcCapabilityKey{
+		accountID: account.ID,
+		model:     model,
+		transport: siwcCapabilityTransportForAccount(req.transport, account, requireCompact),
+		credHash:  siwcCredentialHash(account),
+	}
+	mask, ok := getSIWCCapabilities(key)
+	return ok && mask&req.mask != 0
+}
+
+func learnSIWCCapabilityEvidence(c *gin.Context, account *domain.Account, evidence SIWCCapabilityMask) {
+	if c == nil || account == nil || !account.IsOpenAISIWC() {
+		return
+	}
+	if evidence == 0 || evidence&(evidence-1) != 0 {
+		return
+	}
+	value, exists := c.Get(siwcCapabilityDispatchKey)
+	dispatch, valid := value.(siwcCapabilityDispatch)
+	if !exists || !valid || dispatch.accountID != account.ID || dispatch.mask == 0 || evidence&dispatch.mask == 0 {
+		return
+	}
+	putSIWCCapabilities(siwcCapabilityKey{account.ID, dispatch.model, canonicalSIWCTransport(dispatch.transport), dispatch.credHash}, evidence)
+}
+
+func getSIWCCapabilities(key siwcCapabilityKey) (SIWCCapabilityMask, bool) {
+	key.transport = canonicalSIWCTransport(key.transport)
+	now := time.Now()
+	siwcCapabilityStore.Lock()
+	defer siwcCapabilityStore.Unlock()
+	entry, ok := siwcCapabilityStore.entries[key]
+	if !ok {
+		return 0, false
+	}
+	if !now.Before(entry.expiresAt) {
+		delete(siwcCapabilityStore.entries, key)
+		return 0, false
+	}
+	entry.touchedAt = now
+	siwcCapabilityStore.entries[key] = entry
+	return entry.mask, true
+}
+
+func putSIWCCapabilities(key siwcCapabilityKey, mask SIWCCapabilityMask) {
+	if key.accountID <= 0 || mask == 0 {
+		return
+	}
+	key.transport = canonicalSIWCTransport(key.transport)
+	now := time.Now()
+	siwcCapabilityStore.Lock()
+	defer siwcCapabilityStore.Unlock()
+	for candidate, entry := range siwcCapabilityStore.entries {
+		if !now.Before(entry.expiresAt) {
+			delete(siwcCapabilityStore.entries, candidate)
+		}
+	}
+	existing, exists := siwcCapabilityStore.entries[key]
+	if exists {
+		mask |= existing.mask
+	}
+	if !exists && len(siwcCapabilityStore.entries) >= siwcCapabilityMaxEntries {
+		var oldest siwcCapabilityKey
+		var oldestAt time.Time
+		for len(siwcCapabilityStore.entries) >= siwcCapabilityMaxEntries {
+			oldest = siwcCapabilityKey{}
+			oldestAt = time.Time{}
+			for candidate, entry := range siwcCapabilityStore.entries {
+				if oldestAt.IsZero() || entry.touchedAt.Before(oldestAt) {
+					oldest, oldestAt = candidate, entry.touchedAt
+				}
+			}
+			if oldestAt.IsZero() {
+				break
+			}
+			delete(siwcCapabilityStore.entries, oldest)
+		}
+	}
+	siwcCapabilityStore.version++
+	siwcCapabilityStore.entries[key] = siwcCapabilityEntry{mask: mask, expiresAt: now.Add(siwcCapabilityTTL), touchedAt: now, version: siwcCapabilityStore.version}
+}
+
+func removeSIWCCapabilities(key siwcCapabilityKey, mask SIWCCapabilityMask, snapshotVersion uint64) {
+	key.transport = canonicalSIWCTransport(key.transport)
+	siwcCapabilityStore.Lock()
+	defer siwcCapabilityStore.Unlock()
+	entry, ok := siwcCapabilityStore.entries[key]
+	if !ok {
+		return
+	}
+	if entry.version > snapshotVersion {
+		return
+	}
+	entry.mask &^= mask
+	if entry.mask == 0 || !time.Now().Before(entry.expiresAt) {
+		delete(siwcCapabilityStore.entries, key)
+		return
+	}
+	entry.touchedAt = time.Now()
+	siwcCapabilityStore.entries[key] = entry
+}
+
+func siwcCredentialHash(account *domain.Account) string {
+	if account == nil {
+		return ""
+	}
+	selected := map[string]any{
+		"auth_mode":     account.GetCredential("auth_mode"),
+		"token_version": account.GetCredential("_token_version"),
+		"refresh_token": account.GetCredential("refresh_token"),
+		"access_token":  account.GetCredential("access_token"),
+		"client_id":     account.GetCredential("client_id"),
+		"base_url":      account.GetOpenAIBaseURL(),
+		"egress_mode":   string(account.EgressRoute().Mode),
+	}
+	if account.ProxyID != nil {
+		selected["proxy_id"] = strconv.FormatInt(*account.ProxyID, 10)
+	}
+	route := account.EgressRoute()
+	if route.PoolID > 0 {
+		selected["egress_pool_id"] = strconv.FormatInt(route.PoolID, 10)
+	}
+	if route.BindingVersion > 0 {
+		selected["egress_binding_version"] = strconv.FormatInt(route.BindingVersion, 10)
+	}
+	raw, _ := json.Marshal(selected)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+func requestModelForSIWC(body []byte) string {
+	return jsonview.ParseRaw(body).Get("model").String()
+}
+
+// ExtractSIWCCapabilities is intentionally bounded and conservative: it only
+// inspects the request envelope, input item/content parts and tool declarations;
+// it never walks schemas, arguments, tool outputs, encrypted content or tokens.
+func ExtractSIWCCapabilities(body []byte) SIWCCapabilityMask {
+	if len(body) == 0 || !gjson.ValidBytes(body) {
+		return 0
+	}
+	root := jsonview.ParseRaw(body)
+	if !root.IsObject() {
+		return 0
+	}
+	scanner := siwcCapabilityScanner{}
+	return scanner.scanRequest(root)
+}
+
+const (
+	siwcCapabilityNodeBudget = 4096
+	siwcCapabilityItemLimit  = 512
+	siwcCapabilityToolLimit  = 512
+	siwcCapabilityDepthLimit = 8
+)
+
+type siwcCapabilityScanner struct {
+	nodes        int
+	inputItems   int
+	toolDecls    int
+	contentParts int
+	exhausted    bool
+}
+
+func (s *siwcCapabilityScanner) visit() bool {
+	if s.exhausted {
+		return false
+	}
+	s.nodes++
+	if s.nodes > siwcCapabilityNodeBudget {
+		s.exhausted = true
+		return false
+	}
+	return true
+}
+
+func (s *siwcCapabilityScanner) scanRequest(root gjson.Result) SIWCCapabilityMask {
+	var mask SIWCCapabilityMask
+	root.ForEach(func(key, value gjson.Result) bool {
+		if !s.visit() {
+			return false
+		}
+		switch key.Str {
+		case "max_tool_calls":
+			mask |= SIWCCapabilityMaxToolCalls
+		case "tools":
+			mask |= s.scanToolDeclarations(value, 0)
+		case "input":
+			mask |= s.scanInput(value)
+		case "messages":
+			mask |= s.scanMessages(value)
+		case "additional_tools":
+			mask |= s.scanToolDeclarations(value.Get("tools"), 0)
+		}
+		return !s.exhausted
+	})
+	return mask
+}
+
+func (s *siwcCapabilityScanner) scanInput(input gjson.Result) (mask SIWCCapabilityMask) {
+	if input.IsArray() {
+		input.ForEach(func(_, item gjson.Result) bool {
+			if s.inputItems >= siwcCapabilityItemLimit || !s.visit() {
+				return false
+			}
+			s.inputItems++
+			mask |= s.scanInputItem(item)
+			return !s.exhausted
+		})
+		return mask
+	}
+	if input.IsObject() && s.inputItems < siwcCapabilityItemLimit && s.visit() {
+		s.inputItems++
+		mask |= s.scanInputItem(input)
+	}
+	return mask
+}
+
+func (s *siwcCapabilityScanner) scanMessages(messages gjson.Result) (mask SIWCCapabilityMask) {
+	if !messages.IsArray() {
+		return 0
+	}
+	messages.ForEach(func(_, message gjson.Result) bool {
+		if s.inputItems >= siwcCapabilityItemLimit || !s.visit() {
+			return false
+		}
+		s.inputItems++
+		if message.IsObject() {
+			mask |= s.scanSIWCContent(message.Get("content"))
+		}
+		return !s.exhausted
+	})
+	return mask
+}
+
+func (s *siwcCapabilityScanner) scanInputItem(item gjson.Result) (mask SIWCCapabilityMask) {
+	if !item.IsObject() {
+		return 0
+	}
+	typ := item.Get("type").String()
+	if typ == "" && item.Get("role").Exists() {
+		typ = "message"
+	}
+	switch typ {
+	case "item_reference":
+		mask |= SIWCCapabilityItemReference
+	case "input_image", "input_file", "input_audio", "input_video":
+		mask |= SIWCCapabilityMultimodal
+	case "message":
+		mask |= s.scanSIWCContent(item.Get("content"))
+	case "additional_tools":
+		mask |= s.scanToolDeclarations(item.Get("tools"), 0)
+	case "", "input_text", "output_text", "reasoning", "configuration_update", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "tool_search_call", "tool_search_output", "web_search_call", "programmatic_tool_call", "programmatic_tool_call_output", "compaction", "compaction_summary":
+	default:
+		mask |= SIWCCapabilityUnsupportedInput
+	}
+	return mask
+}
+
+func (s *siwcCapabilityScanner) scanSIWCContent(content gjson.Result) (mask SIWCCapabilityMask) {
+	if content.Type == gjson.String || content.Type == gjson.Null || !content.Exists() {
+		return 0
+	}
+	if content.IsObject() {
+		return s.scanSIWCContentPart(content)
+	}
+	if !content.IsArray() {
+		return 0
+	}
+	content.ForEach(func(_, part gjson.Result) bool {
+		if s.contentParts >= siwcCapabilityItemLimit || !s.visit() {
+			return false
+		}
+		s.contentParts++
+		mask |= s.scanSIWCContentPart(part)
+		return !s.exhausted
+	})
+	return mask
+}
+
+func (s *siwcCapabilityScanner) scanSIWCContentPart(part gjson.Result) SIWCCapabilityMask {
+	if !part.IsObject() {
+		return 0
+	}
+	var mask SIWCCapabilityMask
+	switch part.Get("type").String() {
+	case "input_image", "input_file", "image_url", "file_url", "input_audio", "input_video":
+		mask |= SIWCCapabilityMultimodal
+	case "", "input_text", "output_text", "text", "refusal":
+	default:
+		return SIWCCapabilityUnsupportedInput
+	}
+	return mask
+}
+
+func (s *siwcCapabilityScanner) scanToolDeclarations(tools gjson.Result, depth int) (mask SIWCCapabilityMask) {
+	if depth > siwcCapabilityDepthLimit || !tools.IsArray() {
+		return 0
+	}
+	tools.ForEach(func(_, tool gjson.Result) bool {
+		if s.toolDecls >= siwcCapabilityToolLimit || !s.visit() {
+			return false
+		}
+		s.toolDecls++
+		if !tool.IsObject() {
+			return true
+		}
+		typ := tool.Get("type").String()
+		switch typ {
+		case "function", "custom", "tool_search":
+		case "web_search", "web_search_preview":
+			mask |= SIWCCapabilityHostedTools
+		case "namespace":
+			mask |= s.scanToolDeclarations(tool.Get("tools"), depth+1)
+		default:
+			if typ != "" {
+				mask |= SIWCCapabilityHostedTools
+			}
+		}
+		return !s.exhausted
+	})
+	return mask
+}
+
+func siwcCapabilityVersion(key siwcCapabilityKey) uint64 {
+	key.transport = canonicalSIWCTransport(key.transport)
+	siwcCapabilityStore.Lock()
+	defer siwcCapabilityStore.Unlock()
+	entry, ok := siwcCapabilityStore.entries[key]
+	if !ok || !time.Now().Before(entry.expiresAt) {
+		if ok {
+			delete(siwcCapabilityStore.entries, key)
+		}
+		return 0
+	}
+	return entry.version
+}
+
+func canonicalSIWCTransport(transport string) string {
+	switch strings.ToLower(strings.TrimSpace(transport)) {
+	case "", "http", "httpsse", "http_bridge", "bridge":
+		return "http"
+	case "any":
+		return "any"
+	case "compact":
+		return "compact"
+	case "ws", "websocket", "native_ws", "responses_websocket_v2":
+		return "ws"
+	default:
+		return strings.ToLower(strings.TrimSpace(transport))
+	}
+}
+
+func siwcCapabilityTransportForAccount(transport string, account *domain.Account, requireCompact bool) string {
+	transport = canonicalSIWCTransport(transport)
+	if requireCompact {
+		return "compact"
+	}
+	if transport == "any" {
+		if account != nil && account.IsCodexPrewarmContinuationEnabled() {
+			return "ws"
+		}
+		return "http"
+	}
+	return transport
+}
+
+func siwcCapabilityTransportForSchedule(required domain.OpenAIUpstreamTransport) string {
+	switch required {
+	case domain.OpenAIUpstreamTransportHTTPSSE:
+		return "http"
+	case domain.OpenAIUpstreamTransportResponsesWebsocket, domain.OpenAIUpstreamTransportResponsesWebsocketV2, domain.OpenAIUpstreamTransportResponsesWebsocketV2Ingress:
+		return "ws"
+	case domain.OpenAIUpstreamTransportAny:
+		return "any"
+	default:
+		return string(required)
+	}
+}

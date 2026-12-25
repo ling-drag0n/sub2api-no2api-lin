@@ -363,10 +363,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 	// 此时上轮历史已经合并。HTTP 不带 previous_response_id，合并后仍缺原始
 	// 调用的结果须在发出请求前终止，不能交给下一账号重放。
 	if account.IsOpenAISIWC() {
-		prepared, problem := prepareSIWCInput(payload, false)
-		if problem != nil {
-			_ = writeClientMessage(openaiws.BuildOpenAIWSHTTPBridgeErrorEvent(http.StatusBadRequest, problem.Error()))
-			return nil, problem
+		prepared, planErr := prepareSIWCHTTPRequest(c, account, payload, siwcTransportHTTPBridge)
+		if planErr != nil {
+			_ = writeClientMessage(openaiws.BuildOpenAIWSHTTPBridgeErrorEvent(http.StatusBadRequest, planErr.Error()))
+			return nil, planErr
 		}
 		payload = prepared
 	}
@@ -463,6 +463,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 		}
 		if complete {
 			if rejection := classifySIWCRejection(account, resp.StatusCode, respBody); rejection != nil {
+				learnSIWCCapabilityEvidence(c, account, rejection.evidence)
 				_ = writeClientMessage(rejection.clientEvent(nil))
 				return nil, rejection
 			}
@@ -616,6 +617,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 		}
 		eventType, eventResponseID, response := openaiws.ParseOpenAIWSEventEnvelope(upstreamMessage)
 		rejection := siwcEventRejection(account, eventType, upstreamMessage)
+		if rejection != nil {
+			learnSIWCCapabilityEvidence(c, account, rejection.evidence)
+		}
 		if account.Platform == domain.PlatformOpenAI {
 			if rejection == nil && !wroteDownstream && !clientDisconnected && (eventType == "" || eventType == "error" || eventType == "response.failed") &&
 				!isOpenAIWorkspaceIPEvent(account, upstreamMessage) && openAIToolResultRetryAllowed(c, account) && openAIToolResultTransientFailure(upstreamMessage) &&

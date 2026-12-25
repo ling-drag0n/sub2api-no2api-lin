@@ -126,13 +126,13 @@ func TestSIWCInvalidHistoryStopsBeforeDispatch(t *testing.T) {
 		{"duplicate call", call + "," + call, "input[1].call_id"},
 		{"duplicate output", call + "," + result + "," + result, "input[2].call_id"},
 		{"missing ID", `{"type":"function_call","id":"fc_private_id","name":"a","arguments":"{}"}`, "input[0].call_id"},
-		{"legacy tool ID", `{"type":"tool_call","id":"fc_private_id","name":"a","arguments":"{}"}`, "input[0].call_id"},
-		{"local shell ID", `{"type":"local_shell_call","id":"fc_private_id","action":{"type":"exec","command":["pwd"]}}`, "input[0].call_id"},
-		{"MCP call ID", `{"type":"mcp_tool_call","id":"fc_private_id","name":"inspect"}`, "input[0].call_id"},
-		{"MCP result ID", `{"type":"mcp_tool_call_output","id":"fc_private_id","output":"private_result"}`, "input[0].call_id"},
+		{"legacy tool ID", `{"type":"tool_call","id":"fc_private_id","name":"a","arguments":"{}"}`, "input[0].type"},
+		{"local shell ID", `{"type":"local_shell_call","id":"fc_private_id","action":{"type":"exec","command":["pwd"]}}`, "input[0].type"},
+		{"MCP call ID", `{"type":"mcp_tool_call","id":"fc_private_id","name":"inspect"}`, "input[0].type"},
+		{"MCP result ID", `{"type":"mcp_tool_call_output","id":"fc_private_id","output":"private_result"}`, "input[0].type"},
 		{"duplicate key", `{"type":"function_call","call_id":"x","call_id":"private_id"}`, "input"},
 		{"invalid item type", `{"id":"msg_x","role":"user","content":"ok"},{"id":"msg_x","type":42}`, "input[1].type"},
-		{"missing MCP result", `{"type":"mcp_tool_call","call_id":"a","name":"lookup","arguments":"{}"},{"type":"mcp_tool_call_output","call_id":"a"}`, "input[1].output"},
+		{"missing MCP result", `{"type":"mcp_tool_call","call_id":"a","name":"lookup","arguments":"{}"},{"type":"mcp_tool_call_output","call_id":"a"}`, "input[0].type"},
 		{"missing search result", `{"type":"tool_search_call","execution":"client","call_id":"a"},{"type":"tool_search_output","call_id":"a"}`, "input[1].tools"},
 		{"missing function name", `{"type":"function_call","call_id":"private_id","arguments":"{}"}`, "input[0].name"},
 		{"missing arguments", `{"type":"function_call","call_id":"private_id","name":"lookup"}`, "input[0].arguments"},
@@ -143,6 +143,8 @@ func TestSIWCInvalidHistoryStopsBeforeDispatch(t *testing.T) {
 		{"alias without ID", `{"type":"function_call_output","name":"lookup","tool_call_id":"private_id","output":"ok"}`, "input[0].call_id"},
 		{"search mismatch", `{"type":"tool_search_call","execution":"client","call_id":"a"},{"type":"tool_search_output","execution":"client","call_id":"b","tools":[]}`, "input[1].call_id"},
 		{"unknown reference", `{"type":"item_reference","id":"msg_private_id"}`, "input[0].id"},
+		{"invalid content text", `{"role":"user","content":[{"type":"input_text","text":42}]}`, "input[0].content[0]"},
+		{"opaque agent content", `{"type":"agent_message","content":[{"type":"text","text":"private_text"},{"type":"encrypted_content","encrypted_content":"private_blob"}]}`, "input[0]"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			body := []byte(`{"model":"gpt-5.4","instructions":"fixture","input":[` + tt.input + `]}`)
@@ -305,5 +307,66 @@ func TestSIWCLocalReferenceAndToolSearch(t *testing.T) {
 				require.JSONEq(t, input, sent.Raw)
 			}
 		}
+	}
+}
+
+func TestSIWCNativeHistoryPreservesOriginalFields(t *testing.T) {
+	const body = `{"input":[
+		{"type":"additional_tools","tools":[{"type":"function","name":"lookup"}],"n":9007199254740993},
+		{"type":"web_search_call","id":"ws_native","action":{"type":"search","query":"fixture"}},
+		{"type":"programmatic_tool_call","id":"pc_native","content":[{"type":"native_only"}]},
+		{"type":"programmatic_tool_call_output","output":{"n":9007199254740993}},
+		{"type":"reasoning","encrypted_content":"opaque","content":[{"type":"native_only"}]},
+		{"type":"compaction","encrypted_content":"opaque"},
+		{"type":"compaction_summary","encrypted_content":"opaque"}
+	],"extension":{"n":9007199254740993}}`
+	input := []byte(body)
+	prepared, issue := prepareSIWCInput(input, false)
+	require.Nil(t, issue)
+	require.Equal(t, body, string(prepared))
+}
+
+func TestSIWCMessageContentNormalization(t *testing.T) {
+	const body = `{"input":[
+		{"role":"system","content":[{"type":"text","text":"rules","n":9007199254740993}]},
+		{"role":"user","content":[{"type":"text","text":"hello"},{"type":"input_image","image_url":"data:fixture","detail":"high"}]},
+		{"role":"assistant","content":[{"type":"text","text":"answer"},{"type":"refusal","refusal":"fixture"}]},
+		{"type":"function_call","call_id":"call_x","name":"lookup","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_x","output":[{"type":"text","text":"result"}]}
+	],"extension":{"n":9007199254740993}}`
+	input := []byte(body)
+	prepared, issue := prepareSIWCInput(input, false)
+	require.Nil(t, issue)
+	require.Equal(t, "developer", gjson.GetBytes(prepared, "input.0.role").Str)
+	require.Equal(t, "input_text", gjson.GetBytes(prepared, "input.0.content.0.type").Str)
+	require.Equal(t, "9007199254740993", gjson.GetBytes(prepared, "input.0.content.0.n").Raw)
+	require.Equal(t, "input_text", gjson.GetBytes(prepared, "input.1.content.0.type").Str)
+	require.Equal(t, "high", gjson.GetBytes(prepared, "input.1.content.1.detail").Str)
+	require.Equal(t, "output_text", gjson.GetBytes(prepared, "input.2.content.0.type").Str)
+	require.Equal(t, "refusal", gjson.GetBytes(prepared, "input.2.content.1.type").Str)
+	require.Equal(t, "input_text", gjson.GetBytes(prepared, "input.4.output.0.type").Str)
+	require.Equal(t, "9007199254740993", gjson.GetBytes(prepared, "extension.n").Raw)
+	require.Equal(t, body, string(input))
+}
+
+func TestSIWCMessageContentRejectsInvalidStructure(t *testing.T) {
+	for _, tt := range []struct{ name, item, param, code string }{
+		{"missing role", `{"type":"message","content":"fixture"}`, "input[0].role", "invalid_message"},
+		{"invalid role", `{"role":42,"content":"fixture"}`, "input[0].role", "invalid_message"},
+		{"missing content", `{"role":"user"}`, "input[0].content", "invalid_content"},
+		{"object content", `{"role":"user","content":{"type":"text","text":"fixture"}}`, "input[0].content", "invalid_content"},
+		{"scalar part", `{"role":"user","content":["private_text"]}`, "input[0].content[0]", "invalid_content"},
+		{"missing text", `{"role":"user","content":[{"type":"input_text"}]}`, "input[0].content[0]", "invalid_content"},
+		{"numeric text", `{"type":"output_text","text":42}`, "input[0]", "invalid_content"},
+		{"user refusal", `{"role":"user","content":[{"type":"refusal","refusal":"private_text"}]}`, "input[0].content[0]", "invalid_content"},
+		{"encrypted content", `{"role":"user","content":[{"type":"encrypted_content","encrypted_content":"private_blob"}]}`, "input[0].content[0]", "opaque_history"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, issue := prepareSIWCInput([]byte(`{"input":[`+tt.item+`]}`), false)
+			require.NotNil(t, issue)
+			require.Equal(t, tt.param, issue.param)
+			require.Equal(t, tt.code, issue.code)
+			require.NotContains(t, issue.Error(), "private_")
+		})
 	}
 }

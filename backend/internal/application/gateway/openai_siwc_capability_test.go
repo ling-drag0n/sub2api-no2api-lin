@@ -1,0 +1,185 @@
+package gateway
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
+)
+
+func resetSIWCCapabilityStoreForTest(t *testing.T) {
+	t.Helper()
+	siwcCapabilityStore.Lock()
+	siwcCapabilityStore.entries = make(map[siwcCapabilityKey]siwcCapabilityEntry)
+	siwcCapabilityStore.version = 0
+	siwcCapabilityStore.Unlock()
+}
+
+func TestExtractSIWCCapabilitiesScopesKnownRequestFields(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","max_tool_calls":3,"tools":[{"type":"image_generation"},{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"x":{"type":"string"}}}}],"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,opaque"}]},{"type":"function_call","arguments":"{\"type\":\"input_file\"}"}]}`)
+	mask := ExtractSIWCCapabilities(body)
+	require.NotZero(t, mask&SIWCCapabilityMaxToolCalls)
+	require.NotZero(t, mask&SIWCCapabilityHostedTools)
+	require.NotZero(t, mask&SIWCCapabilityMultimodal)
+	require.Zero(t, mask&SIWCCapabilityUnsupportedInput)
+}
+
+func TestSIWCCapabilityCacheUsesCredentialAndModelKey(t *testing.T) {
+	account := &domain.Account{ID: 42, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc", "refresh_token": "r1"}}
+	ctx := WithSIWCCapabilityRequirements(context.Background(), []byte(`{"model":"gpt-5.4","tools":[{"type":"image_generation"}]}`))
+	putSIWCCapabilities(siwcCapabilityKey{42, "gpt-5.4", "http", siwcCredentialHash(account)}, SIWCCapabilityHostedTools)
+	require.True(t, siwcCapabilityVetoed(ctx, account, "gpt-5.4", false))
+	account.Credentials["refresh_token"] = "r2"
+	require.False(t, siwcCapabilityVetoed(ctx, account, "gpt-5.4", false))
+}
+
+func TestSIWCCapabilityVetoUsesCompactTransportKey(t *testing.T) {
+	resetSIWCCapabilityStoreForTest(t)
+	account := &domain.Account{ID: 44, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc", "refresh_token": "compact"}}
+	ctx := WithSIWCCapabilityRequirements(context.Background(), []byte(`{"model":"gpt-5.4","max_tool_calls":2}`))
+	putSIWCCapabilities(siwcCapabilityKey{account.ID, "gpt-5.4", "compact", siwcCredentialHash(account)}, SIWCCapabilityMaxToolCalls)
+	require.True(t, siwcCapabilityVetoed(ctx, account, "gpt-5.4", true))
+	require.False(t, siwcCapabilityVetoed(ctx, account, "gpt-5.4", false))
+}
+
+func TestClassifySIWCRejectionKeepsSingleCapabilityEvidence(t *testing.T) {
+	account := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc"}}
+	rejection := classifySIWCRejection(account, http.StatusBadRequest, []byte(`{"error":{"code":"subscription_sharing_unsupported_capability","param":"max_tool_calls","message":"private"}}`))
+	require.NotNil(t, rejection)
+	require.Equal(t, SIWCCapabilityMaxToolCalls, rejection.evidence)
+	unknown := classifySIWCRejection(account, http.StatusBadRequest, []byte(`{"error":{"code":"subscription_sharing_unsupported_capability","message":"private"}}`))
+	require.NotNil(t, unknown)
+	require.Zero(t, unknown.evidence)
+}
+
+func TestClearSIWCCapabilitySuccessRemovesOnlySentMask(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	account := &domain.Account{ID: 43, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc"}}
+	c.Request, _ = http.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Request = c.Request.WithContext(WithSIWCCapabilityRequirements(c.Request.Context(), []byte(`{"model":"gpt-5.4","tools":[{"type":"image_generation"}]}`)))
+	key := siwcCapabilityKey{account.ID, "gpt-5.4", "http", siwcCredentialHash(account)}
+	putSIWCCapabilities(key, SIWCCapabilityHostedTools|SIWCCapabilityMultimodal)
+	WithSIWCCapabilityDispatch(c, account, []byte(`{"model":"gpt-5.4","tools":[{"type":"image_generation"}]}`), "http")
+	ClearSIWCCapabilitySuccess(c, account)
+	mask, ok := getSIWCCapabilities(key)
+	require.True(t, ok)
+	require.Equal(t, SIWCCapabilityMultimodal, mask)
+}
+
+func TestExtractSIWCCapabilitiesSupportsSingleInputAndChatText(t *testing.T) {
+	textOnly := []byte(`{"model":"gpt-5.4","input":{"role":"user","content":"plain text"},"messages":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`)
+	require.Zero(t, ExtractSIWCCapabilities(textOnly))
+
+	additionalTools := []byte(`{"model":"gpt-5.4","input":{"type":"additional_tools","tools":[{"type":"image_generation"}]}}`)
+	require.Equal(t, SIWCCapabilityHostedTools, ExtractSIWCCapabilities(additionalTools))
+}
+
+func TestExtractSIWCCapabilitiesDoesNotScanSchemasOrArguments(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{"x":{"type":"unknown_nested_type"}}}}],"input":[{"type":"function_call","arguments":"{\"type\":\"input_file\"}"}]}`)
+	require.Zero(t, ExtractSIWCCapabilities(body)&SIWCCapabilityUnsupportedInput)
+	require.Zero(t, ExtractSIWCCapabilities(body)&SIWCCapabilityMultimodal)
+}
+
+func TestSIWCMixedImageAndWebSearchLearnsOnlyHostedToolsEvidence(t *testing.T) {
+	account := &domain.Account{ID: 705, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc", "refresh_token": "mixed"}}
+	body := []byte(`{"model":"gpt-5.4","tools":[{"type":"web_search_preview"}],"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,opaque"}]}]}`)
+	mask := ExtractSIWCCapabilities(body)
+	require.NotZero(t, mask&SIWCCapabilityHostedTools)
+	require.NotZero(t, mask&SIWCCapabilityMultimodal)
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request, _ = http.NewRequest(http.MethodPost, "/v1/responses", nil)
+	WithSIWCCapabilityDispatch(c, account, body, "http")
+	learnSIWCCapabilityEvidence(c, account, SIWCCapabilityHostedTools)
+	key := siwcCapabilityKey{account.ID, "gpt-5.4", "http", siwcCredentialHash(account)}
+	learned, ok := getSIWCCapabilities(key)
+	require.True(t, ok)
+	require.Equal(t, SIWCCapabilityHostedTools, learned)
+}
+
+func TestSIWCCapabilityLearningRequiresDispatchAndSingleEvidence(t *testing.T) {
+	resetSIWCCapabilityStoreForTest(t)
+	account := &domain.Account{ID: 701, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc", "refresh_token": "learn"}}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request, _ = http.NewRequest(http.MethodPost, "/v1/responses", nil)
+	learnSIWCCapabilityEvidence(c, account, SIWCCapabilityHostedTools)
+	key := siwcCapabilityKey{account.ID, "gpt-5.4", "http", siwcCredentialHash(account)}
+	_, ok := getSIWCCapabilities(key)
+	require.False(t, ok)
+
+	c.Request = c.Request.WithContext(WithSIWCCapabilityRequirements(c.Request.Context(), []byte(`{"model":"gpt-5.4","tools":[{"type":"image_generation"}]}`)))
+	WithSIWCCapabilityDispatch(c, account, []byte(`{"model":"gpt-5.4","tools":[{"type":"image_generation"}]}`), "http")
+	learnSIWCCapabilityEvidence(c, account, SIWCCapabilityHostedTools|SIWCCapabilityMultimodal)
+	_, ok = getSIWCCapabilities(key)
+	require.False(t, ok)
+}
+
+func TestSIWCCapabilityLateSuccessDoesNotClearNewFailure(t *testing.T) {
+	resetSIWCCapabilityStoreForTest(t)
+	account := &domain.Account{ID: 702, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc", "refresh_token": "versioned"}}
+	body := []byte(`{"model":"gpt-5.4","tools":[{"type":"image_generation"}]}`)
+	c1, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c1.Request, _ = http.NewRequest(http.MethodPost, "/v1/responses", nil)
+	WithSIWCCapabilityDispatch(c1, account, body, "http")
+	first, _ := c1.Get(siwcCapabilityDispatchKey)
+	learnSIWCCapabilityEvidence(c1, account, SIWCCapabilityHostedTools)
+
+	c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c2.Request, _ = http.NewRequest(http.MethodPost, "/v1/responses", nil)
+	WithSIWCCapabilityDispatch(c2, account, body, "http")
+	learnSIWCCapabilityEvidence(c2, account, SIWCCapabilityHostedTools)
+	c1.Set(siwcCapabilityDispatchKey, first)
+	ClearSIWCCapabilitySuccess(c1, account)
+
+	key := siwcCapabilityKey{account.ID, "gpt-5.4", "http", siwcCredentialHash(account)}
+	mask, ok := getSIWCCapabilities(key)
+	require.True(t, ok)
+	require.Equal(t, SIWCCapabilityHostedTools, mask)
+}
+
+func TestSIWCCapabilityCacheEvictsExpiredBeforeCapacity(t *testing.T) {
+	resetSIWCCapabilityStoreForTest(t)
+	key := siwcCapabilityKey{703, "gpt-5.4", "http", "expired"}
+	siwcCapabilityStore.Lock()
+	siwcCapabilityStore.entries[key] = siwcCapabilityEntry{mask: SIWCCapabilityHostedTools, expiresAt: time.Now().Add(-time.Second), touchedAt: time.Now().Add(-time.Hour), version: 1}
+	siwcCapabilityStore.Unlock()
+	putSIWCCapabilities(siwcCapabilityKey{704, "gpt-5.4", "http", strconv.Itoa(704)}, SIWCCapabilityHostedTools)
+	_, ok := getSIWCCapabilities(key)
+	require.False(t, ok)
+}
+
+func TestSIWCCapabilityDispatchKeepsActualModelAndRejectsForeignSnapshot(t *testing.T) {
+	resetSIWCCapabilityStoreForTest(t)
+	account := &domain.Account{ID: 706, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{
+		"auth_mode": "siwc", "model_mapping": map[string]any{"public": "upstream-a", "upstream-a": "upstream-b"},
+	}}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	WithSIWCCapabilityDispatch(c, account, []byte(`{"model":"upstream-a","tools":[{"type":"web_search"}]}`), "http")
+	value, exists := c.Get(siwcCapabilityDispatchKey)
+	require.True(t, exists)
+	require.Equal(t, "upstream-a", value.(siwcCapabilityDispatch).model)
+	learnSIWCCapabilityEvidence(c, account, SIWCCapabilityHostedTools)
+	ctx := WithSIWCCapabilityRequirements(context.Background(), []byte(`{"model":"public","tools":[{"type":"web_search"}]}`))
+	require.True(t, siwcCapabilityVetoed(ctx, account, "public", false))
+	foreign := *account
+	foreign.ID++
+	learnSIWCCapabilityEvidence(c, &foreign, SIWCCapabilityHostedTools)
+	_, exists = getSIWCCapabilities(siwcCapabilityKey{foreign.ID, "upstream-a", "http", siwcCredentialHash(&foreign)})
+	require.False(t, exists)
+	c.Set(siwcCapabilityDispatchKey, "invalid snapshot")
+	learnSIWCCapabilityEvidence(c, &foreign, SIWCCapabilityHostedTools)
+	_, exists = getSIWCCapabilities(siwcCapabilityKey{foreign.ID, "upstream-a", "http", siwcCredentialHash(&foreign)})
+	require.False(t, exists)
+}
+
+func TestSIWCCapabilityConflictingEvidenceIsNotLearned(t *testing.T) {
+	require.Zero(t, inferSIWCCapabilityEvidence([]byte(`{"error":{"param":"tools","message":"input_image is unsupported"}}`)))
+	require.Zero(t, inferSIWCCapabilityEvidence([]byte(`{"error":{"message":"This computer request cannot be completed"}}`)))
+}

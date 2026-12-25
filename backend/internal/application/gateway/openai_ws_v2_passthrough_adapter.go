@@ -61,7 +61,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	firstClientMessage = normalizeCodexBootstrapForOpenAIWS(account.ID, 1, firstClientMessage)
 	firstClientMessage = s.normalizeOpenAIRequestTimezone(ctx, nil, account, firstClientMessage, "ws")
 	visibleOutputTTFT := s.useOpenAIVisibleOutputTTFT(ctx)
-	firstClientMessage, firstRequestedReasoningEffort, frameErr := preparePassthroughFirstFrame(c, account, firstClientMessage, hooks)
+	var siwcSearch *siwcWSSearchState
+	if account.IsOpenAISIWC() {
+		siwcSearch = &siwcWSSearchState{}
+	}
+	firstClientMessage, firstRequestedReasoningEffort, frameErr := preparePassthroughFirstFrame(c, account, firstClientMessage, hooks, siwcSearch)
 	if frameErr != nil {
 		return frameErr
 	}
@@ -411,6 +415,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	}
 	turnLifecycle := newOpenAIWSPassthroughTurnLifecycle(true)
 	clientFrameConn := &openAIWSClientFrameConn{
+		siwcSearch:           siwcSearch,
+		siwcContext:          c,
 		conn:                 clientConn,
 		account:              account,
 		controlCtx:           ctx,
@@ -453,10 +459,6 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				turnNo = 2
 			}
 			if isResponseCreate {
-				payload, filterErr = prepareSIWCWSInput(account, payload, false)
-				if filterErr != nil {
-					return payload, nil, filterErr
-				}
 				normalized, _, err := normalizeOpenAIWSInputHints(payload, account)
 				if err != nil {
 					return payload, nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", err)
@@ -475,6 +477,13 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 						turnLifecycle.cancelResponseCreate()
 					}
 				}()
+				if account.IsOpenAISIWC() {
+					c.Set(siwcAgentHistoryKey, siwcHasAgentMessage(payload))
+				}
+				payload, filterErr = prepareSIWCWSInput(account, payload, false, siwcSearch)
+				if filterErr != nil {
+					return payload, nil, filterErr
+				}
 				endHookProcessing, ok := turnHookGate.begin()
 				if !ok {
 					err := errors.New("websocket passthrough turn admission is closed")
@@ -650,6 +659,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					toolHistory.begin(clientPayload, requestModelForThisFrame)
 				}
 				acceptedTurn = true
+				WithSIWCCapabilityDispatch(c, account, out, "ws")
 				s.observeOpenAIRequestIntegrity(ctx, c, account, integrityOriginalPayload, out, "websocket_passthrough")
 			}
 			return out, blocked, policyErr
@@ -670,6 +680,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	}
 	upstreamFirstMessageSent := false
 	firstWriteCtx, cancelFirstWrite := context.WithTimeout(ctx, s.openAIWSWriteTimeout())
+	WithSIWCCapabilityDispatch(c, account, firstClientMessage, "ws")
 	firstWriteErr := relayUpstreamFrameConn.WriteFrame(firstWriteCtx, coderws.MessageText, firstClientMessage)
 	cancelFirstWrite()
 	if firstWriteErr != nil {

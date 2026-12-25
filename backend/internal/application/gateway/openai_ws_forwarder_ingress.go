@@ -60,6 +60,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		activeTurnMetadata: strings.TrimSpace(c.GetHeader(openaiws.OpenAIWSTurnMetadataHeader)),
 		activeWindowID:     strings.TrimSpace(c.GetHeader("x-codex-window-id")),
 	}
+	if account.IsOpenAISIWC() {
+		session.ctx = context.WithValue(ctx, siwcWSDeliveryContextKey{}, true)
+	}
 	if handled, err := session.selectRoute(firstClientMessage); handled {
 		return err
 	}
@@ -79,6 +82,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 
 // openAIWSIngressSession owns the client socket and the route selected for its lifetime.
 type openAIWSIngressSession struct {
+	siwcSearch         siwcWSSearchState
 	activeTurnMetadata string
 	activeWindowID     string
 	service            *OpenAIGatewayService
