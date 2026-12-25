@@ -36,10 +36,14 @@ func prepareSIWCRequestPlan(body []byte, transport siwcRequestTransport, continu
 	invalid := func(param, code, hint string) (*siwcRequestPlan, error) {
 		return nil, &siwcInputError{param, code, hint}
 	}
-	if !json.Valid(body) || !gjson.ParseBytes(body).IsObject() {
+	if !json.Valid(body) {
 		return invalid("input", "invalid_request", "provide a Responses request object")
 	}
-	if hasDuplicateSIWCJSONFields(gjson.ParseBytes(body)) {
+	root := gjson.ParseBytes(body)
+	if !root.IsObject() {
+		return invalid("input", "invalid_request", "provide a Responses request object")
+	}
+	if hasDuplicateSIWCJSONFields(root) {
 		return invalid("input", "ambiguous_input", "send unique JSON fields")
 	}
 	var request map[string]any
@@ -96,35 +100,79 @@ func prepareSIWCRequestPlan(body []byte, transport siwcRequestTransport, continu
 	return plan, nil
 }
 
-func hasDuplicateSIWCJSONFields(value gjson.Result) bool {
-	return hasDuplicateSIWCJSONFieldsBounded(value, 0, new(int))
-}
-
-const (
-	// Duplicate-key detection is a structural preflight, not a schema walker.
-	// Keep a hard budget so deeply nested caller-provided JSON cannot consume
-	// unbounded stack/CPU before the normal request-size limits run.
-	siwcDuplicateJSONMaxDepth = 128
-	siwcDuplicateJSONMaxNodes = 32768
-)
-
-func hasDuplicateSIWCJSONFieldsBounded(value gjson.Result, depth int, nodes *int) bool {
-	*nodes++
-	if *nodes > siwcDuplicateJSONMaxNodes {
+// 在 map 解码和搜索改写前，检查本地实际解释的协议外壳，避免不同 JSON
+// 解析器对重键取首值/末值不一致。不遍历 schema、参数和结果对象等调用方数据，
+// 也不以诊断节点数充当长对话限制；语法和嵌套上限交由前面的 json.Valid。
+func hasDuplicateSIWCJSONFields(root gjson.Result) bool {
+	if hasDuplicateJSONObjectKeys(root) || hasDuplicateJSONObjectKeys(root.Get("reasoning")) ||
+		hasDuplicateJSONObjectKeys(root.Get("tool_choice")) || hasDuplicateSIWCToolFields(root.Get("tools")) ||
+		hasDuplicateSIWCObjectFields(root.Get("tool_choice.tools")) {
 		return true
 	}
-	if !value.IsObject() && !value.IsArray() {
-		return false
-	}
-	if depth > siwcDuplicateJSONMaxDepth {
-		return true
-	}
-	if value.IsObject() && hasDuplicateJSONObjectKeys(value) {
-		return true
+	input := root.Get("input")
+	if input.IsObject() {
+		return hasDuplicateSIWCInputFields(input)
 	}
 	ambiguous := false
-	value.ForEach(func(_, child gjson.Result) bool {
-		ambiguous = hasDuplicateSIWCJSONFieldsBounded(child, depth+1, nodes)
+	input.ForEach(func(_, item gjson.Result) bool {
+		ambiguous = hasDuplicateSIWCInputFields(item)
+		return !ambiguous
+	})
+	return ambiguous
+}
+
+func hasDuplicateSIWCInputFields(item gjson.Result) bool {
+	if hasDuplicateJSONObjectKeys(item) {
+		return true
+	}
+	switch item.Get("type").Str {
+	case "", "message", "agent_message":
+		if hasDuplicateSIWCObjectFields(item.Get("content")) {
+			return true
+		}
+		ambiguous := false
+		item.Get("tool_calls").ForEach(func(_, call gjson.Result) bool {
+			ambiguous = hasDuplicateJSONObjectKeys(call) || hasDuplicateJSONObjectKeys(call.Get("function"))
+			return !ambiguous
+		})
+		return ambiguous
+	case "function_call":
+		return hasDuplicateJSONObjectKeys(item.Get("function"))
+	case "function_call_output", "custom_tool_call_output":
+		// 数组是待归一的内容块；对象型 output 是不透明的工具结果。
+		return hasDuplicateSIWCObjectFields(item.Get("output"))
+	case "configuration_update":
+		return hasDuplicateJSONObjectKeys(item.Get("reasoning"))
+	case "additional_tools", "tool_search_output":
+		return hasDuplicateSIWCToolFields(item.Get("tools"))
+	}
+	return false
+}
+
+func hasDuplicateSIWCToolFields(tools gjson.Result) bool {
+	ambiguous := false
+	tools.ForEach(func(_, tool gjson.Result) bool {
+		ambiguous = hasDuplicateJSONObjectKeys(tool)
+		switch tool.Get("type").Str {
+		case "namespace":
+			// normalizeSIWCTools 仅接受一层 namespace 的 function/custom 成员。
+			ambiguous = ambiguous || hasDuplicateSIWCObjectFields(tool.Get("tools"))
+		case "tool_search":
+			// 客户端搜索会解释 parameters.type，其他工具的 schema 保持 opaque。
+			ambiguous = ambiguous || hasDuplicateJSONObjectKeys(tool.Get("parameters"))
+		}
+		return !ambiguous
+	})
+	return ambiguous
+}
+
+func hasDuplicateSIWCObjectFields(list gjson.Result) bool {
+	if !list.IsArray() {
+		return false
+	}
+	ambiguous := false
+	list.ForEach(func(_, object gjson.Result) bool {
+		ambiguous = hasDuplicateJSONObjectKeys(object)
 		return !ambiguous
 	})
 	return ambiguous

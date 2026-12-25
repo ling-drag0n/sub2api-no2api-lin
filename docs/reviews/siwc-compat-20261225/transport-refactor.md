@@ -9,8 +9,8 @@
 | 来源 | 固定审阅提交 | 核查到的远程 HEAD | 核心检查路径 |
 | --- | --- | --- | --- |
 | DeanZFC/sub2api-custom | `9db5762d` | `9db5762d` | `backend/internal/service/openai_siwc_*.go` |
-| ranxi2001/sub2api | `63fc7015` | `47e2e158` | `openai_siwc_gateway.go`、`_headers.go`、`_errors.go` |
-| kiss-kedaya/sub2api | `d9409483` | `a17eac8f` | `openai_siwc_capability.go`、`openai_siwc_failover_test.go` |
+| ranxi2001/sub2api | `63fc7015` | `7a7f5227` | `openai_siwc_gateway.go`、`_headers.go`、`_errors.go` |
+| kiss-kedaya/sub2api | `d9409483` | `bbf41499` | `openai_siwc_capability.go`、`openai_siwc_failover_test.go` |
 | DR-lin-eng/sub2api-no2api | `05ac3004` | `5ee4710c` | 网关 `openai_siwc_gateway.go`、upstream/openai 的 `openai_siwc.go` |
 | Wei-Shaw/sub2api | `5669c0e6` | `5669c0e6` | 本次检查未发现原生 SIWC 适配模块 |
 
@@ -135,14 +135,68 @@ PostgreSQL 集成首次因默认 Ryuk reaper 启动失败而未运行用例。�
 | --- | --- | --- |
 | 错误声明 `application/json` 但实际返回 SSE 时，回程按 JSON 解析并失败 | JSON MIME 也做有界前缀识别；识别为 SSE 后回放前缀并走同一工具恢复器 | `TestRestoreSIWCHTTPResponseSniffsSSEWithJSONMIME`、真实 tool_search Forward 回归 |
 | legacy `previous_response_id` owner 直达路径没有经过 SIWC capability veto | 在 `selectLegacyAccountByPreviousResponse` 取得 owner 后先执行能力 veto，再回到普通选号 | `TestSIWCLegacyPreviousResponseVetoFallsBackToHealthyAccount` |
-| 规范化先删 `max_tool_calls`，出站 dispatch 再从已改写 body 提取能力，导致拒绝无法学习 | dispatch 优先采用 handler/WS 上下文保存的原始能力 mask，body 仅作无上下文 fallback | `TestSIWCCapabilityDispatchUsesOriginalContextMaskAfterNormalization` |
-| 能力扫描把 Anthropic `document` 当 UnsupportedInput；此前曾误把无依据的 `programmatic_tool_calling`、`apply_patch` 类型加入白名单 | 只在 Messages 语义把 `document` 归 Multimodal，Responses input 保持 UnsupportedInput；撤回伪造工具类型白名单，普通 `function` + `allowed_callers` 保持中性 | Extract 回归覆盖 document、伪造类型和 `allowed_callers` |
-| duplicate-key 预检无深度/节点预算，递归遍历任意 caller schema | 增加 128 层、32768 节点硬预算；超限按 `ambiguous_input` 结束，不继续无界扫描 | `TestSIWCPlanRejectsOverDeepJSONBeforeUnboundedDuplicateScan` |
+| 第三轮把已删除 `max_tool_calls` 无法学习误判为缺陷，改用原始请求 mask | **该处理已撤回**：未发送的字段不构成学习或成功证据；dispatch 只从最终出站 body 提取能力 | 见下节实际出站快照回归 |
+| 能力扫描把 Anthropic `document` 当 UnsupportedInput；参考实现对独立 `programmatic_tool_calling`、`apply_patch` 类型存在差异 | 只在 Messages 语义把 `document` 归 Multimodal，Responses input 保持 UnsupportedInput；没有真实 wire 证据时不扩大现有工具类型范围，普通 `function` + `allowed_callers` 保持中性 | Extract 回归覆盖 document、独立工具类型和 `allowed_callers` |
+| duplicate-key 预检递归遍历 caller schema；第三轮又加入 128 层、32768 节点限制 | **全树扫描及任意节点门槛已撤回**：只检查本地解释的协议对象，schema、参数和对象型工具结果内部保持 opaque | 见下节合法大结果与深 schema 回归 |
 
-这轮没有把旧审查中已证明无反例的 WS lease、window boundary、server-side tool_search 取舍重新改写；专项链路复核仍通过。新增代码只处理确定反例，没有引入全局 registry、默认有损摘录或多副本缓存。
+第三轮没有重写此前未构成确定缺陷的 WS lease、window boundary、server-side tool_search，也没有引入全局 registry、默认有损摘录或多副本缓存。其中 mask 和全树预算的判断已在第四轮纠正，以第四轮为最终取舍。
 
 上一轮冻结工作树曾以 `go test -tags=unit -p 2 ./internal/application/gateway -count=1 -timeout=240s` 通过；本轮改动后的完整网关命令曾因 Windows 链接阶段 `VirtualAlloc errno=1455` 内存不足失败，随后使用 `GOMAXPROCS=2 -p 1` 的 SIWC/Restore 定向测试通过。当前仍未验证真实模型成功率、未来 SIWC 上游变更和 race detector。
 
-后续复核补充：参考源码显示 `apply_patch` 是 `custom` 工具名、程序化调用通过普通工具的 `allowed_callers` 表达，不是独立 `tool.type`。因此不再把未知伪类型加入支持白名单；同时补充宽数组节点预算测试，并把前置 JSON 语法检查换为标准库 `json.Valid`，避免第三方解析器在业务预算之前承受无界嵌套递归。
+后续复核补充：曾以其他适配项目中的表达方式断言上述独立类型属于“伪类型”，该依据不足。Dean 工具规范化和 kiss 能力分类的白名单不同，不能据此反推统一的官方支持范围。本仓维持现有 `function`/`custom`/`namespace` 与网页搜索契约，不在本轮扩大工具范围。标准库 `json.Valid` 的前置语法和嵌套检查继续保留；节点预算则由下节的协议范围检查取代。
 
 本轮最终验证：`GOMAXPROCS=2 go test -tags=unit -p 1 ./internal/application/gateway -count=1 -timeout=240s` 通过，185.259 秒；handler 定向回归通过，45.172 秒；`go vet -tags=unit -assign=false -p 1`、`gofmt -l`、`git diff --check` 均通过。此前 `-p 2` 链接阶段的 `VirtualAlloc errno=1455` 仅为环境内存不足，已用低并发完整重跑确认逻辑通过。
+
+## 第四轮：纠正取舍依据与实际请求语义
+
+本节针对 `911ee8c48` 再复核；以上第三轮通过结果不作为本节新改动的验收证据。
+
+### 源码逐项对应
+
+以下来源均固定为 Dean `9db5762d198fc08956948568743850b7d0dbd939`，来源文件位于 `backend/internal/service/`，目标文件位于 `backend/internal/application/gateway/`。
+
+| 来源行为与位置 | 目标 | 取舍 |
+| --- | --- | --- |
+| `openai_siwc_input.go:25,168` 的输入、内容归一与工具配对 | `openai_siwc_input.go` | 采用规则；保留本仓原始 JSON、长 call ID、Chat 别名及结构化结果；duplicate 检查限于协议对象，不扫描调用方数据树 |
+| `openai_siwc_agent.go:11,67` 的 agent 明文提取 | `openai_siwc_agent.go` | 采用纯文本和文本片段拼接；不采用含 encrypted_content 的特殊明文重建，符合本仓 opaque 历史边界 |
+| `openai_siwc_tools.go:14` 的静态声明和搜索载体处理 | `openai_siwc_tools.go` | 采用函数迁移、additional_tools 合并、namespace 成员与冲突判定；保持错误脱敏、语义改写标记，不整体覆盖网关 |
+| `openai_siwc_history_reduction.go:43,94` 的重复输出与回合边界 | `openai_siwc_history.go` | 采用显式 dedup 和完整旧回合判定；不默认开启 excerpt、不丢独特结果、不另建全局历史缓存 |
+
+这四组未发现新的、能给出最小反例的来源规则缺失；不把“未发现”解释为完整生产兼容或成功率保证。
+
+### 最新远端核验
+
+`2026-12-25T22:30:33Z` 再次对五仓执行 `git ls-remote --symref origin HEAD`，全部成功；缺失的 ranxi/kiss 远端对象已 fetch 到参考仓，仅更新对象和引用，保留固定审阅工作树。`git diff PIN REMOTE -- ':(glob)**/*siwc*'` 均为空，不将旧 pin 冒充远端 HEAD。
+
+另外检查相关共享管线：no2api `5ee4710c` 的 `openai_encrypted_content_lineage.go:20-82`、`openai_gateway_forward_http.go:227-257` 新增失效密文摘要缓存、定点剥离和重试；它没有 SIWC 专属兼容证明。本仓 `openai_gateway_forward_http.go:242` 则显式将 SIWC 排除在旧密文删除重试之外。本轮不照搬该通用恢复路径，保留 opaque 历史和不自动重放边界；该决定与“SIWC 命名文件没有增量”分开记录。
+
+### 两处确定性纠正
+
+1. **选前需求不等于出站证据。** handler 的原始 mask 只用于选号；规范化后的最终 body 才用于记录本次发送、学习和成功清除。已移除的 `max_tool_calls`、已转换成普通 message 的 `agent_message` 不再污染缓存；原始上下文为纯文本也不能遮蔽实际 wire 中的图片或网页搜索。
+2. **协议检查不等于任意数据树检查。** 第三轮约 374 KB、11000 个文本内容块的合法工具结果，因为全树超过 32768 节点被报为 `ambiguous_input`。删除该任意门槛；仍在 map 解码前检查 root、输入项、内容块、工具声明、namespace 成员及被本地解释的选择器/配置对象重键，避免首值/末值解析差异。普通 schema、arguments 和对象型 output 内部不递归。
+
+新增回归先在旧实现上执行：大工具结果在普通/透传、流式/非流式八组合全部复现失败；大 schema 同样失败。改动后重新执行通过，且新增四组合真实 Forward 成功回程，证明只清除最终 wire 实际包含的能力，不以 helper 自调用代替真实链路。
+
+### 撤回没有来源支持的判断
+
+- ranxi `openai_siwc_errors.go:17-42` 只包含 `403/502` 资格拒绝，不含 `424` 能力拒绝。
+- kiss `openai_gateway_upstream_errors.go:719-725` 的能力拒绝限定 `400`；其 `openai_siwc_failover_test.go:33-35` 明确排除 `424 + unsupported_capability`。
+- 因此本轮不改本仓 `424` 分类，不把旧代理报告当源码证据，也不新增自动换号或重放。
+
+### 本轮冻结后验收
+
+环境仍为 Windows、Go 1.26.12，测试子进程临时设置 `GOMAXPROCS=2`，使用 `-tags=unit -p 1`。只改两个生产文件、两个测试文件和本审查文档/来源台账，没有改 schema、repository、配置或依赖。
+
+| 命令/检查 | 实际结果 |
+| --- | --- |
+| `go test -tags=unit -p 1 ./internal/application/gateway -run '^TestSIWC\|^TestRestoreSIWC\|^TestClearSIWC\|^TestExtractSIWC' -count=1 -timeout=120s` | 通过，2.692 秒 |
+| `go test -tags=unit -p 1 ./internal/application/gateway -count=1 -timeout=240s` | 整包通过，186.416 秒 |
+| `go test -tags=unit -p 1 ./internal/shared/apicompat ./internal/application/openaiws/... ./internal/domain ./internal/application/scheduler -count=1 -timeout=180s` | 五个包全部通过，分别 0.314、3.143、6.385、0.137、0.278 秒 |
+| `go test -tags=unit -p 1 ./internal/transport/http/handler -run 'SIWC\|OpenAIResponses\|OpenAIChatCompletions\|OpenAIGatewayMessages\|OpenAIMessages\|WebSocket' -count=1 -timeout=180s` | 通过，44.779 秒 |
+| `go vet -tags=unit -assign=false -p 1 ./internal/application/gateway ./internal/shared/apicompat ./internal/transport/http/handler` | 通过；沿用前轮对未改动自赋值测试的排除，不声称默认全检查通过 |
+| `go run ./scripts/servicearch` | 通过：64/64 root files，无反向依赖 |
+| docs、source-layout、`gofmt -l`、`git diff --check`、来源 JSON 解析 | 通过 |
+
+独立 Standards/Spec 复核未发现本轮新的确定缺陷。Standards 提醒未来扩展协议类型时同步维护重键检查范围；当前没有相应可达反例，不为此再加表驱动框架。
+
+未重跑 PostgreSQL 集成或 race detector；未调用真实账号或付费模型，未做成功率 A/B，未部署、未推送。本地测试证明上述确定性误伤和缓存语义回归已修正，不证明上游资格、额度或完整生产兼容。

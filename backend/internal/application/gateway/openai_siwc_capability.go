@@ -118,9 +118,6 @@ func WithSIWCCapabilityDispatch(c *gin.Context, account *domain.Account, body []
 	}
 	transport = canonicalSIWCTransport(transport)
 	mask := ExtractSIWCCapabilities(body)
-	if request, ok := ctx.Value(siwcCapabilityContextKey{}).(siwcCapabilityRequest); ok {
-		mask = request.mask
-	}
 	dispatch := siwcCapabilityDispatch{
 		accountID: account.ID,
 		model:     model,

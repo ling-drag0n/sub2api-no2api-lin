@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
@@ -91,9 +92,16 @@ func TestSIWCPlanKeepsNativeToolsAndSchemaNumbers(t *testing.T) {
 
 func TestSIWCPlanRejectsNestedAmbiguousFieldsBeforeLowering(t *testing.T) {
 	for _, body := range []string{
+		`{"input":"a","input":"b"}`,
 		`{"tools":[{"type":"tool_search","execution":"client","execution":"server"}],"input":"hello"}`,
 		`{"tools":[{"type":"namespace","name":"team","tools":[{"type":"function","type":"custom","name":"lookup"}]}],"input":"hello"}`,
 		`{"input":[{"role":"user","content":[{"type":"input_text","text":"a","text":"b"}]}]}`,
+		`{"input":[{"type":"configuration_update","reasoning":{"effort":"low","effort":"high"}}]}`,
+		`{"input":"hello","tool_choice":{"type":"function","type":"tool_search"}}`,
+		`{"input":[{"type":"additional_tools","tools":[{"type":"function","name":"a","name":"b"}]}]}`,
+		`{"input":[{"type":"tool_search_output","call_id":"c","tools":[{"type":"function","name":"a","name":"b"}]}]}`,
+		`{"tools":[{"type":"tool_search","execution":"client","parameters":{"type":"string","type":"object"}}],"input":"hello"}`,
+		`{"input":[{"type":"function_call_output","call_id":"c","output":[{"type":"output_text","text":"a","text":"b"}]}]}`,
 	} {
 		_, err := prepareSIWCRequestPlan([]byte(body), siwcTransportHTTP, false, nil)
 		var problem *siwcInputError
@@ -104,33 +112,59 @@ func TestSIWCPlanRejectsNestedAmbiguousFieldsBeforeLowering(t *testing.T) {
 	require.NoError(t, err, "opaque argument strings remain caller data")
 }
 
-func TestSIWCPlanRejectsOverDeepJSONBeforeUnboundedDuplicateScan(t *testing.T) {
+func TestSIWCPlanRejectsJSONBeyondStandardParserDepth(t *testing.T) {
 	body := bytes.NewBufferString(`{"input":`)
-	for i := 0; i <= siwcDuplicateJSONMaxDepth+1; i++ {
+	for i := 0; i < 10001; i++ {
 		body.WriteString(`{"x":`)
 	}
 	body.WriteString(`"hello"`)
-	for i := 0; i <= siwcDuplicateJSONMaxDepth+1; i++ {
+	for i := 0; i < 10001; i++ {
 		body.WriteByte('}')
 	}
 	body.WriteString(`}`)
 	_, err := prepareSIWCRequestPlan(body.Bytes(), siwcTransportHTTP, false, nil)
 	var problem *siwcInputError
 	require.ErrorAs(t, err, &problem)
-	require.Equal(t, "ambiguous_input", problem.code)
+	require.Equal(t, "invalid_request", problem.code)
 }
 
-func TestSIWCPlanRejectsOverWideJSONBeforeUnboundedDuplicateScan(t *testing.T) {
-	body := bytes.NewBufferString(`{"input":[`)
-	for i := 0; i <= siwcDuplicateJSONMaxNodes; i++ {
-		if i > 0 {
-			body.WriteByte(',')
+func TestSIWCForwardPreservesLargeToolResultsWithoutNodeBudget(t *testing.T) {
+	parts := `[` + strings.TrimSuffix(strings.Repeat(`{"type":"output_text","text":"x"},`, 11000), ",") + `]`
+	object := `{"items":[` + strings.TrimSuffix(strings.Repeat(`1,`, 33000), ",") + `]}`
+	for _, output := range []struct{ name, raw string }{{"content_parts", parts}, {"opaque_object", object}} {
+		for _, passthrough := range []bool{false, true} {
+			for _, stream := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/passthrough=%v/stream=%v", output.name, passthrough, stream), func(t *testing.T) {
+					svc, account, upstream := siwcForwardFixture(passthrough)
+					c, _ := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+					body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","stream":%v,"input":[{"type":"function_call","call_id":"c","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"c","output":%s}]}`, stream, output.raw))
+					_, err := svc.Forward(t.Context(), c, account, body)
+					require.NoError(t, err)
+					require.Len(t, upstream.Requests, 1)
+					require.JSONEq(t, output.raw, gjson.GetBytes(upstream.LastBody, `input.#(type=="function_call_output").output`).Raw)
+				})
+			}
 		}
-		body.WriteString(`1`)
 	}
-	body.WriteString(`]}`)
-	_, err := prepareSIWCRequestPlan(body.Bytes(), siwcTransportHTTP, false, nil)
-	var problem *siwcInputError
-	require.ErrorAs(t, err, &problem)
-	require.Equal(t, "ambiguous_input", problem.code)
+}
+
+func TestSIWCPlanPreservesLargeAndDeepOpaquePayloads(t *testing.T) {
+	properties := bytes.NewBufferString(`{`)
+	for i := 0; i < 11000; i++ {
+		if i > 0 {
+			properties.WriteByte(',')
+		}
+		fmt.Fprintf(properties, `"p%d":{"type":"integer"}`, i)
+	}
+	properties.WriteByte('}')
+	deep := strings.Repeat(`{"type":"object","properties":{"x":`, 140) + `{"type":"string"}` + strings.Repeat(`}}`, 140)
+	for _, schema := range []string{`{"type":"object","properties":` + properties.String() + `}`, deep} {
+		body := []byte(`{"model":"gpt-5.4","input":"hello","tools":[{"type":"function","name":"lookup","parameters":` + schema + `}]}`)
+		plan, err := prepareSIWCRequestPlan(body, siwcTransportHTTP, false, nil)
+		require.NoError(t, err)
+		require.JSONEq(t, schema, gjson.GetBytes(plan.body, `input.#(type=="additional_tools").tools.0.parameters`).Raw)
+	}
+	// 同名字段只是调用方数据；预检不解释 arguments/output/扩展对象内部。
+	_, err := prepareSIWCRequestPlan([]byte(`{"input":[{"type":"function_call","call_id":"c","name":"f","arguments":{"x":1,"x":2}},{"type":"function_call_output","call_id":"c","output":{"x":1,"x":2}}],"extension":{"x":1,"x":2}}`), siwcTransportHTTP, false, nil)
+	require.NoError(t, err)
 }

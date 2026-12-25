@@ -1,8 +1,8 @@
 {
   "base": "c871220ad62cd651c578b595a5b1483a638744c6",
   "checked_at": "2026-12-25T16:37:39Z",
-  "remote_refs_reviewed_at": "2026-12-25T18:58:30Z",
-  "reference_note": "commit is the reviewed source pin; remote_head is the fetched remote default branch observed during this review. Newer remote commits did not change the inspected SIWC core paths.",
+  "remote_refs_reviewed_at": "2026-12-25T22:30:33Z",
+  "reference_note": "commit is the reviewed source pin; remote_head is the observed remote default-branch HEAD. All five remote checks succeeded. Named SIWC files are unchanged since the pins; related OpenAI pipeline changes are recorded separately and are not assumed to be SIWC-compatible.",
   "sources": [
     {
       "repo": "DeanZFC/sub2api-custom",
@@ -18,7 +18,7 @@
       "repo": "ranxi2001/sub2api",
       "commit": "63fc70155a52fb19174fde4d874a587946d33c9c",
       "remote_ref": "origin/production",
-      "remote_head": "47e2e158c6bf62cab1e487945ad83e6a3364a1fc",
+      "remote_head": "7a7f5227413ca4802d6cf4843235ec1bfe5251ab",
       "siwc_core_changed_since_pin": false,
       "decision": "reuse_session_validation_adapt_request_identity_fields_and_eligibility"
     },
@@ -26,7 +26,7 @@
       "repo": "kiss-kedaya/sub2api",
       "commit": "d94094832a57127f226dc760231f2c6b35386fdf",
       "remote_ref": "origin/main",
-      "remote_head": "a17eac8f5a803a58a17732ab9531a95b89d7f831",
+      "remote_head": "bbf414992b6d35946dbc5791b95c1961a81af92e",
       "siwc_core_changed_since_pin": false,
       "decision": "adapt_capability_classification_bounded_cache_scheduler_filter_and_fail_open_with_dispatch_identity_and_versioned_success"
     },
@@ -36,7 +36,17 @@
       "remote_ref": "origin/main",
       "remote_head": "5ee4710c4025dd3c3bdcbc5d347bbdd53220bfb7",
       "siwc_core_changed_since_pin": false,
-      "decision": "baseline"
+      "decision": "baseline",
+      "related_pipeline_delta": {
+        "paths": [
+          "backend/internal/application/gateway/openai_encrypted_content_lineage.go",
+          "backend/internal/application/openaiws/invalid_encrypted_lineage.go",
+          "backend/internal/application/gateway/openai_gateway_forward_http.go"
+        ],
+        "behavior": "targeted invalid encrypted-content removal, scoped lineage cache and retry recovery",
+        "siwc_compatibility": "unverified",
+        "decision": "not_adopted_in_siwc_review_preserve_opaque_history_and_no_automatic_replay"
+      }
     },
     {
       "repo": "Wei-Shaw/sub2api",

@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func resetSIWCCapabilityStoreForTest(t *testing.T) {
@@ -101,7 +103,7 @@ func TestExtractSIWCCapabilitiesAnthropicDocumentAndResponsesDocumentSemantics(t
 	require.Equal(t, SIWCCapabilityUnsupportedInput, ExtractSIWCCapabilities(responses))
 }
 
-func TestExtractSIWCCapabilitiesDoesNotInventPseudoToolTypes(t *testing.T) {
+func TestExtractSIWCCapabilitiesDoesNotAssumeStandaloneToolTypes(t *testing.T) {
 	for _, typ := range []string{"programmatic_tool_calling", "apply_patch"} {
 		body := []byte(`{"model":"gpt-5.4","tools":[{"type":"` + typ + `"}]}`)
 		require.Equal(t, SIWCCapabilityHostedTools, ExtractSIWCCapabilities(body), typ)
@@ -110,20 +112,91 @@ func TestExtractSIWCCapabilitiesDoesNotInventPseudoToolTypes(t *testing.T) {
 	require.Zero(t, ExtractSIWCCapabilities(allowedCallers))
 }
 
-func TestSIWCCapabilityDispatchUsesOriginalContextMaskAfterNormalization(t *testing.T) {
+func TestSIWCCapabilityDispatchUsesFinalWireMaskAfterNormalization(t *testing.T) {
 	resetSIWCCapabilityStoreForTest(t)
 	account := &domain.Account{ID: 707, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc", "refresh_token": "dispatch"}}
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request, _ = http.NewRequest(http.MethodPost, "/v1/responses", nil)
 	original := []byte(`{"model":"gpt-5.4","max_tool_calls":2}`)
 	c.Request = c.Request.WithContext(WithSIWCCapabilityRequirements(c.Request.Context(), original))
-	WithSIWCCapabilityDispatch(c, account, []byte(`{"model":"gpt-5.4","input":"hello"}`), "http")
+	wire, err := normalizeOpenAISIWCFields(original, false, false)
+	require.NoError(t, err)
+	require.False(t, gjson.GetBytes(wire, "max_tool_calls").Exists())
+	WithSIWCCapabilityDispatch(c, account, wire, "http")
 	learnSIWCCapabilityEvidence(c, account, SIWCCapabilityMaxToolCalls)
 
 	key := siwcCapabilityKey{account.ID, "gpt-5.4", "http", siwcCredentialHash(account)}
+	_, ok := getSIWCCapabilities(key)
+	require.False(t, ok)
+
+	putSIWCCapabilities(key, SIWCCapabilityMaxToolCalls)
+	WithSIWCCapabilityDispatch(c, account, wire, "http")
+	ClearSIWCCapabilitySuccess(c, account)
 	mask, ok := getSIWCCapabilities(key)
 	require.True(t, ok)
 	require.Equal(t, SIWCCapabilityMaxToolCalls, mask)
+}
+
+func TestSIWCCapabilityDispatchDoesNotClearNormalizedAgentMessage(t *testing.T) {
+	resetSIWCCapabilityStoreForTest(t)
+	account := &domain.Account{ID: 708, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc", "refresh_token": "agent"}}
+	original := []byte(`{"model":"gpt-5.4","input":[{"type":"agent_message","id":"msg_agent","author":"/root/a","recipient":"/root/b","role":"user","content":"hello"}]}`)
+	plan, err := prepareSIWCRequestPlan(original, siwcTransportHTTP, false, nil)
+	require.NoError(t, err)
+	require.Equal(t, "message", gjson.GetBytes(plan.body, "input.0.type").String())
+	require.Zero(t, ExtractSIWCCapabilities(plan.body)&SIWCCapabilityUnsupportedInput)
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request, _ = http.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Request = c.Request.WithContext(WithSIWCCapabilityRequirements(c.Request.Context(), original))
+	key := siwcCapabilityKey{account.ID, "gpt-5.4", "http", siwcCredentialHash(account)}
+	putSIWCCapabilities(key, SIWCCapabilityUnsupportedInput)
+	WithSIWCCapabilityDispatch(c, account, plan.body, "http")
+	ClearSIWCCapabilitySuccess(c, account)
+	mask, ok := getSIWCCapabilities(key)
+	require.True(t, ok)
+	require.Equal(t, SIWCCapabilityUnsupportedInput, mask)
+}
+
+func TestSIWCCapabilityDispatchLearnsCapabilitiesPresentOnlyOnWire(t *testing.T) {
+	resetSIWCCapabilityStoreForTest(t)
+	account := &domain.Account{ID: 709, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc", "refresh_token": "wire"}}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request, _ = http.NewRequest(http.MethodPost, "/v1/responses", nil)
+	plain := []byte(`{"model":"gpt-5.4","input":"hello"}`)
+	c.Request = c.Request.WithContext(WithSIWCCapabilityRequirements(c.Request.Context(), plain))
+	wire := []byte(`{"model":"gpt-5.4","tools":[{"type":"web_search"}],"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,opaque"}]}]}`)
+	WithSIWCCapabilityDispatch(c, account, wire, "http")
+	learnSIWCCapabilityEvidence(c, account, SIWCCapabilityHostedTools)
+	learnSIWCCapabilityEvidence(c, account, SIWCCapabilityMultimodal)
+	key := siwcCapabilityKey{account.ID, "gpt-5.4", "http", siwcCredentialHash(account)}
+	mask, ok := getSIWCCapabilities(key)
+	require.True(t, ok)
+	require.Equal(t, SIWCCapabilityHostedTools|SIWCCapabilityMultimodal, mask)
+}
+
+func TestSIWCCapabilityForwardSuccessClearsOnlyFinalWireMask(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("passthrough=%v/stream=%v", passthrough, stream), func(t *testing.T) {
+				resetSIWCCapabilityStoreForTest(t)
+				svc, account, upstream := siwcForwardFixture(passthrough)
+				body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","stream":%v,"max_tool_calls":2,"input":[{"type":"agent_message","content":"hello"},{"type":"input_image","image_url":"data:image/png;base64,fixture"}]}`, stream))
+				key := siwcCapabilityKey{account.ID, "gpt-5.4", "http", siwcCredentialHash(account)}
+				putSIWCCapabilities(key, SIWCCapabilityMaxToolCalls|SIWCCapabilityUnsupportedInput|SIWCCapabilityMultimodal)
+				c, _ := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+				c.Request = c.Request.WithContext(WithSIWCCapabilityRequirements(c.Request.Context(), body))
+				_, err := svc.Forward(t.Context(), c, account, body)
+				require.NoError(t, err)
+				require.Len(t, upstream.Requests, 1)
+				require.False(t, gjson.GetBytes(upstream.LastBody, "max_tool_calls").Exists())
+				require.False(t, gjson.GetBytes(upstream.LastBody, `input.#(type=="agent_message")`).Exists())
+				mask, ok := getSIWCCapabilities(key)
+				require.True(t, ok)
+				require.Equal(t, SIWCCapabilityMaxToolCalls|SIWCCapabilityUnsupportedInput, mask)
+			})
+		}
+	}
 }
 
 func TestExtractSIWCCapabilitiesKeepsResponsesInputSemantics(t *testing.T) {
