@@ -117,11 +117,15 @@ func WithSIWCCapabilityDispatch(c *gin.Context, account *domain.Account, body []
 		transport = req.transport
 	}
 	transport = canonicalSIWCTransport(transport)
+	mask := ExtractSIWCCapabilities(body)
+	if request, ok := ctx.Value(siwcCapabilityContextKey{}).(siwcCapabilityRequest); ok {
+		mask = request.mask
+	}
 	dispatch := siwcCapabilityDispatch{
 		accountID: account.ID,
 		model:     model,
 		transport: transport,
-		mask:      ExtractSIWCCapabilities(body),
+		mask:      mask,
 		credHash:  siwcCredentialHash(account),
 	}
 	dispatch.version = siwcCapabilityVersion(siwcCapabilityKey{
@@ -469,6 +473,12 @@ func (s *siwcCapabilityScanner) scanSIWCContentPart(part gjson.Result, anthropic
 	case "input_image", "input_file", "image_url", "file_url", "input_audio", "input_video":
 		mask |= SIWCCapabilityMultimodal
 	case "image":
+		if anthropicMessages {
+			mask |= SIWCCapabilityMultimodal
+		} else {
+			return SIWCCapabilityUnsupportedInput
+		}
+	case "document":
 		if anthropicMessages {
 			mask |= SIWCCapabilityMultimodal
 		} else {

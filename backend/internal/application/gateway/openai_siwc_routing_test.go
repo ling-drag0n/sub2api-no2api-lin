@@ -6,12 +6,44 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/nilcontract"
 	"github.com/stretchr/testify/require"
 )
+
+func TestSIWCLegacyPreviousResponseVetoFallsBackToHealthyAccount(t *testing.T) {
+	resetSIWCCapabilityStoreForTest(t)
+	scheduler.ResetOpenAIAdvancedSchedulerSettingCacheForTest()
+	groupID := int64(70701)
+	accounts := []domain.Account{
+		{ID: 7071, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{groupID}, Credentials: map[string]any{"auth_mode": "siwc", "refresh_token": "legacy"}},
+		{ID: 7072, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey, Status: domain.StatusActive, Schedulable: true, Concurrency: 1, Priority: 1, GroupIDs: []int64{groupID}, Credentials: map[string]any{"api_key": "backup"}},
+	}
+	cache := &schedulerTestGatewayCache{}
+	svc := &OpenAIGatewayService{
+		accountRepo:        schedulerTestOpenAIAccountRepo{accounts: accounts},
+		cache:              cache,
+		cfg:                &config.Config{},
+		concurrencyService: nilcontract.Normalize[GatewayConcurrency](scheduler.NewConcurrencyService(schedulerTestConcurrencyCache{})),
+	}
+	store := svc.getOpenAIWSStateStore()
+	ctx := WithSIWCCapabilityRequirements(context.Background(), []byte(`{"model":"gpt-5.4","tools":[{"type":"web_search"}]}`))
+	require.NoError(t, store.BindResponseAccount(ctx, groupID, "resp_legacy_siwc", accounts[0].ID, time.Hour))
+	putSIWCCapabilities(siwcCapabilityKey{accounts[0].ID, "gpt-5.4", "http", siwcCredentialHash(&accounts[0])}, SIWCCapabilityHostedTools)
+
+	selection, decision, err := svc.SelectAccountWithScheduler(ctx, &groupID, "resp_legacy_siwc", "", "gpt-5.4", nil, domain.OpenAIUpstreamTransportAny, false)
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.Equal(t, accounts[1].ID, selection.Account.ID)
+	require.Equal(t, "load_balance", decision.Layer)
+	if selection.ReleaseFunc != nil {
+		selection.ReleaseFunc()
+	}
+}
 
 func TestSIWCCapabilityForwardLearningChangesNextSelection(t *testing.T) {
 	resetSIWCCapabilityStoreForTest(t)

@@ -93,6 +93,39 @@ func TestExtractSIWCCapabilitiesAnthropicToolBlocksDoNotInspectNestedTypes(t *te
 	require.Zero(t, ExtractSIWCCapabilities(body))
 }
 
+func TestExtractSIWCCapabilitiesAnthropicDocumentAndResponsesDocumentSemantics(t *testing.T) {
+	anthropic := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"opaque"}}]}]}`)
+	require.Equal(t, SIWCCapabilityMultimodal, ExtractSIWCCapabilities(anthropic))
+
+	responses := []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"document","source":{"type":"base64","data":"opaque"}}]}]}`)
+	require.Equal(t, SIWCCapabilityUnsupportedInput, ExtractSIWCCapabilities(responses))
+}
+
+func TestExtractSIWCCapabilitiesDoesNotInventPseudoToolTypes(t *testing.T) {
+	for _, typ := range []string{"programmatic_tool_calling", "apply_patch"} {
+		body := []byte(`{"model":"gpt-5.4","tools":[{"type":"` + typ + `"}]}`)
+		require.Equal(t, SIWCCapabilityHostedTools, ExtractSIWCCapabilities(body), typ)
+	}
+	allowedCallers := []byte(`{"model":"gpt-5.4","tools":[{"type":"function","name":"apply_patch","allowed_callers":["model"]}]}`)
+	require.Zero(t, ExtractSIWCCapabilities(allowedCallers))
+}
+
+func TestSIWCCapabilityDispatchUsesOriginalContextMaskAfterNormalization(t *testing.T) {
+	resetSIWCCapabilityStoreForTest(t)
+	account := &domain.Account{ID: 707, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc", "refresh_token": "dispatch"}}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request, _ = http.NewRequest(http.MethodPost, "/v1/responses", nil)
+	original := []byte(`{"model":"gpt-5.4","max_tool_calls":2}`)
+	c.Request = c.Request.WithContext(WithSIWCCapabilityRequirements(c.Request.Context(), original))
+	WithSIWCCapabilityDispatch(c, account, []byte(`{"model":"gpt-5.4","input":"hello"}`), "http")
+	learnSIWCCapabilityEvidence(c, account, SIWCCapabilityMaxToolCalls)
+
+	key := siwcCapabilityKey{account.ID, "gpt-5.4", "http", siwcCredentialHash(account)}
+	mask, ok := getSIWCCapabilities(key)
+	require.True(t, ok)
+	require.Equal(t, SIWCCapabilityMaxToolCalls, mask)
+}
+
 func TestExtractSIWCCapabilitiesKeepsResponsesInputSemantics(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"image","source":{"type":"base64","data":"opaque"}}]}]}`)
 	require.Equal(t, SIWCCapabilityUnsupportedInput, ExtractSIWCCapabilities(body))

@@ -46,6 +46,21 @@ func restoreSIWCHTTPResponse(resp *http.Response, mapping apicompat.ResponsesCli
 		resp.Body = sniffedBody
 		resp.Header.Set("Content-Type", mediaType)
 	}
+	if mediaType == "application/json" || mediaType == "text/json" || strings.HasSuffix(mediaType, "+json") {
+		// SIWC always requests SSE on the HTTP Responses wire, but a compatible
+		// proxy may incorrectly label that body as JSON. Sniff only a bounded
+		// prefix and replay it so ordinary JSON still uses the bounded reader
+		// below and retains its exact Content-Length handling.
+		sniffedMediaType, sniffedBody, sniffErr := sniffSIWCResponseBody(resp.Body)
+		if sniffErr != nil {
+			return sniffErr
+		}
+		resp.Body = sniffedBody
+		if sniffedMediaType == "text/event-stream" {
+			mediaType = sniffedMediaType
+			resp.Header.Set("Content-Type", mediaType)
+		}
+	}
 	switch {
 	case mediaType == "text/event-stream":
 		resp.Body = newSIWCResponsesClientToolStreamBody(resp.Body, mapping, siwcResponseLineSize(cfg))

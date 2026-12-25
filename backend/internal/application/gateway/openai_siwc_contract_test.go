@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"testing"
@@ -101,4 +102,35 @@ func TestSIWCPlanRejectsNestedAmbiguousFieldsBeforeLowering(t *testing.T) {
 	}
 	_, err := prepareSIWCRequestPlan([]byte(`{"input":[{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{\"x\":1,\"x\":2}"}]}`), siwcTransportHTTP, false, nil)
 	require.NoError(t, err, "opaque argument strings remain caller data")
+}
+
+func TestSIWCPlanRejectsOverDeepJSONBeforeUnboundedDuplicateScan(t *testing.T) {
+	body := bytes.NewBufferString(`{"input":`)
+	for i := 0; i <= siwcDuplicateJSONMaxDepth+1; i++ {
+		body.WriteString(`{"x":`)
+	}
+	body.WriteString(`"hello"`)
+	for i := 0; i <= siwcDuplicateJSONMaxDepth+1; i++ {
+		body.WriteByte('}')
+	}
+	body.WriteString(`}`)
+	_, err := prepareSIWCRequestPlan(body.Bytes(), siwcTransportHTTP, false, nil)
+	var problem *siwcInputError
+	require.ErrorAs(t, err, &problem)
+	require.Equal(t, "ambiguous_input", problem.code)
+}
+
+func TestSIWCPlanRejectsOverWideJSONBeforeUnboundedDuplicateScan(t *testing.T) {
+	body := bytes.NewBufferString(`{"input":[`)
+	for i := 0; i <= siwcDuplicateJSONMaxNodes; i++ {
+		if i > 0 {
+			body.WriteByte(',')
+		}
+		body.WriteString(`1`)
+	}
+	body.WriteString(`]}`)
+	_, err := prepareSIWCRequestPlan(body.Bytes(), siwcTransportHTTP, false, nil)
+	var problem *siwcInputError
+	require.ErrorAs(t, err, &problem)
+	require.Equal(t, "ambiguous_input", problem.code)
 }

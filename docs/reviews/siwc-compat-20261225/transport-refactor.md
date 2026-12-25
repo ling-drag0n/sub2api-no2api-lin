@@ -126,3 +126,23 @@ PostgreSQL 集成首次因默认 Ryuk reaper 启动失败而未运行用例。�
 数据库 auth_mode 使用 `LOWER(BTRIM(...))`，覆盖规范值及已测试的 ASCII 空格、大小写变体；不将它宣称为 Go `strings.TrimSpace` 对任意 Unicode 空白的完整等价实现。
 
 仍未运行真实 SIWC 模型成功率 A/B、真实独立 Images API 或 Go race detector；未部署、未推送。以上本地模拟上游与 socket 验证不代表真实账号资格或额度。
+
+## 第三轮根因复核
+
+本轮没有把“没有绝对完美”包装成结论，而是继续对比 Dean/ranxi/kiss 固定源码并沿真实调用链复核。新增确定问题与处理如下：
+
+| 根因 | 修复 | 复现/验证 |
+| --- | --- | --- |
+| 错误声明 `application/json` 但实际返回 SSE 时，回程按 JSON 解析并失败 | JSON MIME 也做有界前缀识别；识别为 SSE 后回放前缀并走同一工具恢复器 | `TestRestoreSIWCHTTPResponseSniffsSSEWithJSONMIME`、真实 tool_search Forward 回归 |
+| legacy `previous_response_id` owner 直达路径没有经过 SIWC capability veto | 在 `selectLegacyAccountByPreviousResponse` 取得 owner 后先执行能力 veto，再回到普通选号 | `TestSIWCLegacyPreviousResponseVetoFallsBackToHealthyAccount` |
+| 规范化先删 `max_tool_calls`，出站 dispatch 再从已改写 body 提取能力，导致拒绝无法学习 | dispatch 优先采用 handler/WS 上下文保存的原始能力 mask，body 仅作无上下文 fallback | `TestSIWCCapabilityDispatchUsesOriginalContextMaskAfterNormalization` |
+| 能力扫描把 Anthropic `document` 当 UnsupportedInput；此前曾误把无依据的 `programmatic_tool_calling`、`apply_patch` 类型加入白名单 | 只在 Messages 语义把 `document` 归 Multimodal，Responses input 保持 UnsupportedInput；撤回伪造工具类型白名单，普通 `function` + `allowed_callers` 保持中性 | Extract 回归覆盖 document、伪造类型和 `allowed_callers` |
+| duplicate-key 预检无深度/节点预算，递归遍历任意 caller schema | 增加 128 层、32768 节点硬预算；超限按 `ambiguous_input` 结束，不继续无界扫描 | `TestSIWCPlanRejectsOverDeepJSONBeforeUnboundedDuplicateScan` |
+
+这轮没有把旧审查中已证明无反例的 WS lease、window boundary、server-side tool_search 取舍重新改写；专项链路复核仍通过。新增代码只处理确定反例，没有引入全局 registry、默认有损摘录或多副本缓存。
+
+上一轮冻结工作树曾以 `go test -tags=unit -p 2 ./internal/application/gateway -count=1 -timeout=240s` 通过；本轮改动后的完整网关命令曾因 Windows 链接阶段 `VirtualAlloc errno=1455` 内存不足失败，随后使用 `GOMAXPROCS=2 -p 1` 的 SIWC/Restore 定向测试通过。当前仍未验证真实模型成功率、未来 SIWC 上游变更和 race detector。
+
+后续复核补充：参考源码显示 `apply_patch` 是 `custom` 工具名、程序化调用通过普通工具的 `allowed_callers` 表达，不是独立 `tool.type`。因此不再把未知伪类型加入支持白名单；同时补充宽数组节点预算测试，并把前置 JSON 语法检查换为标准库 `json.Valid`，避免第三方解析器在业务预算之前承受无界嵌套递归。
+
+本轮最终验证：`GOMAXPROCS=2 go test -tags=unit -p 1 ./internal/application/gateway -count=1 -timeout=240s` 通过，185.259 秒；handler 定向回归通过，45.172 秒；`go vet -tags=unit -assign=false -p 1`、`gofmt -l`、`git diff --check` 均通过。此前 `-p 2` 链接阶段的 `VirtualAlloc errno=1455` 仅为环境内存不足，已用低并发完整重跑确认逻辑通过。

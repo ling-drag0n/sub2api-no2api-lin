@@ -334,6 +334,9 @@ func (s *OpenAIGatewayService) selectLegacyAccountByPreviousResponse(
 	if accountID <= 0 || account == nil || store == nil {
 		return nil, false, nil
 	}
+	if siwcCapabilityVetoed(ctx, account, requestedModel, requireCompact) {
+		return nil, false, nil
+	}
 	if vetoed, _ := appscheduler.OpenAIImageSizeVetoReason(appscheduler.WithOpenAIImageSizeStickyAccount(ctx, accountID), account); vetoed {
 		return nil, false, nil
 	}

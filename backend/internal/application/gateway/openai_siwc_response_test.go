@@ -73,6 +73,22 @@ func TestRestoreSIWCHTTPResponseSniffsSSEWithoutMIME(t *testing.T) {
 	require.Contains(t, string(got), `"type":"tool_search_call"`)
 }
 
+func TestRestoreSIWCHTTPResponseSniffsSSEWithJSONMIME(t *testing.T) {
+	stream := "event: response.output_item.done\n" +
+		`data: {"type":"response.output_item.done","item":{"type":"function_call","name":"tool_search","arguments":"{}"}}` + "\n\n"
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json; charset=utf-8"}},
+		Body:       io.NopCloser(strings.NewReader(stream)),
+	}
+
+	require.NoError(t, restoreSIWCHTTPResponse(resp, apicompat.ResponsesClientToolMapping{ToolSearch: true}, nil))
+	require.Equal(t, "text/event-stream", resp.Header.Get("Content-Type"))
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Contains(t, string(got), `"type":"tool_search_call"`)
+}
+
 func TestSIWCToolSearchForwardRoundTripSniffsMissingMIME(t *testing.T) {
 	for _, passthrough := range []bool{false, true} {
 		for _, stream := range []bool{false, true} {
@@ -294,6 +310,28 @@ func TestSIWCToolSearchForwardRoundTrip(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestSIWCToolSearchForwardRoundTripWithJSONMIME(t *testing.T) {
+	svc, account, upstream := siwcForwardFixture(false)
+	c, recorder := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+	upstream.Resp = &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body: io.NopCloser(strings.NewReader(
+			"event: response.output_item.done\n" +
+				`data: {"type":"response.output_item.done","item":{"type":"function_call","name":"tool_search","arguments":"{\"query\":\"git\"}"}}` + "\n\n" +
+				"event: response.completed\n" +
+				`data: {"type":"response.completed","response":{"id":"resp_siwc_json_mime","status":"completed","output":[{"type":"function_call","name":"tool_search","arguments":"{\"query\":\"git\"}"}],"usage":{"input_tokens":7,"output_tokens":11}}}` + "\n\n",
+		)),
+	}
+
+	result, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.4","stream":true,"input":"find the git tools","tools":[{"type":"tool_search","execution":"client"}]}`))
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, 7, result.Usage.InputTokens)
+	require.Equal(t, 11, result.Usage.OutputTokens)
+	require.Contains(t, recorder.Body.String(), `"type":"tool_search_call"`)
 }
 
 func TestSIWCToolSearchForwardPreservesTerminalFailureCode(t *testing.T) {

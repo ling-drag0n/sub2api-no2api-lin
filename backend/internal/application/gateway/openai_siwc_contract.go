@@ -36,7 +36,7 @@ func prepareSIWCRequestPlan(body []byte, transport siwcRequestTransport, continu
 	invalid := func(param, code, hint string) (*siwcRequestPlan, error) {
 		return nil, &siwcInputError{param, code, hint}
 	}
-	if !gjson.ValidBytes(body) || !gjson.ParseBytes(body).IsObject() {
+	if !json.Valid(body) || !gjson.ParseBytes(body).IsObject() {
 		return invalid("input", "invalid_request", "provide a Responses request object")
 	}
 	if hasDuplicateSIWCJSONFields(gjson.ParseBytes(body)) {
@@ -97,15 +97,34 @@ func prepareSIWCRequestPlan(body []byte, transport siwcRequestTransport, continu
 }
 
 func hasDuplicateSIWCJSONFields(value gjson.Result) bool {
+	return hasDuplicateSIWCJSONFieldsBounded(value, 0, new(int))
+}
+
+const (
+	// Duplicate-key detection is a structural preflight, not a schema walker.
+	// Keep a hard budget so deeply nested caller-provided JSON cannot consume
+	// unbounded stack/CPU before the normal request-size limits run.
+	siwcDuplicateJSONMaxDepth = 128
+	siwcDuplicateJSONMaxNodes = 32768
+)
+
+func hasDuplicateSIWCJSONFieldsBounded(value gjson.Result, depth int, nodes *int) bool {
+	*nodes++
+	if *nodes > siwcDuplicateJSONMaxNodes {
+		return true
+	}
 	if !value.IsObject() && !value.IsArray() {
 		return false
+	}
+	if depth > siwcDuplicateJSONMaxDepth {
+		return true
 	}
 	if value.IsObject() && hasDuplicateJSONObjectKeys(value) {
 		return true
 	}
 	ambiguous := false
 	value.ForEach(func(_, child gjson.Result) bool {
-		ambiguous = hasDuplicateSIWCJSONFields(child)
+		ambiguous = hasDuplicateSIWCJSONFieldsBounded(child, depth+1, nodes)
 		return !ambiguous
 	})
 	return ambiguous
