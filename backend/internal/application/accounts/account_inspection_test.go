@@ -105,6 +105,7 @@ func TestEvaluateAccountInspectionOAuthThresholdsAndQuota(t *testing.T) {
 		SuccessfulRequests: 5,
 		SuccessRate:        0.5,
 		AvgFirstTokenMs:    &avg,
+		Health:             &usagestats.AccountHealthStats{SuccessfulRequests: 5, FailedRequests: 5, AvgFirstTokenMs: &avg},
 	}
 	account := &domain.Account{
 		ID: 7, Name: "oauth", Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
@@ -129,6 +130,7 @@ func TestEvaluateAccountInspectionAPIKeyMetrics(t *testing.T) {
 	hitRate := 0.1
 	stats := &usagestats.AccountHourlyUsageStats{
 		TotalRequests: 4, SuccessfulRequests: 4, SuccessRate: 1, CacheHitRate: &hitRate,
+		Health: &usagestats.AccountHealthStats{SuccessfulRequests: 4},
 	}
 	limit := 10.0
 	account := &domain.Account{
@@ -153,7 +155,8 @@ func TestEvaluateAccountInspectionAPIKeyMetrics(t *testing.T) {
 
 func TestAccountInspectionHealthyResultsSerializeEmptyReasonsArray(t *testing.T) {
 	now := time.Now().UTC()
-	stats := &usagestats.AccountHourlyUsageStats{TotalRequests: 2, SuccessfulRequests: 2, SuccessRate: 1}
+	stats := &usagestats.AccountHourlyUsageStats{TotalRequests: 2, SuccessfulRequests: 2, SuccessRate: 1,
+		Health: &usagestats.AccountHealthStats{SuccessfulRequests: 2}}
 	account := &domain.Account{ID: 9, Name: "healthy", Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: true}
 
 	result := evaluateAccountInspection(account, stats, DefaultAccountInspectionSettings(), now)
@@ -353,8 +356,10 @@ func TestAccountInspectionRunPersistsSnapshotAndDisablesFlaggedAccounts(t *testi
 	}}
 	avg := 30_001.0
 	usageRepo := &inspectionUsageRepoStub{stats: map[int64]*usagestats.AccountHourlyUsageStats{
-		1: {TotalRequests: 2, SuccessfulRequests: 2, SuccessRate: 1, AvgFirstTokenMs: &avg},
-		2: {TotalRequests: 2, SuccessfulRequests: 2, SuccessRate: 1},
+		1: {TotalRequests: 2, SuccessfulRequests: 2, SuccessRate: 1, AvgFirstTokenMs: &avg,
+			Health: &usagestats.AccountHealthStats{SuccessfulRequests: 2, AvgFirstTokenMs: &avg}},
+		2: {TotalRequests: 2, SuccessfulRequests: 2, SuccessRate: 1,
+			Health: &usagestats.AccountHealthStats{SuccessfulRequests: 2}},
 	}}
 	usageService := NewAccountUsageService(nil, usageRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	svc := NewAccountInspectionService(accountRepo, usageService, settingsRepo)

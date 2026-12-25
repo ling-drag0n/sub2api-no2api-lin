@@ -398,10 +398,28 @@ func (r *usageLogRepository) GetAccountHourlyUsageStatsBatch(ctx context.Context
 		WITH requested AS (
 			SELECT DISTINCT account_id
 			FROM unnest($1::bigint[]) AS requested_accounts(account_id)
+		), account_windows AS (
+			SELECT
+				requested.account_id,
+				GREATEST(
+					$2::timestamptz,
+					COALESCE(
+						CASE
+							WHEN jsonb_typeof(accounts.extra->'account_inspection_resumed_at') = 'number'
+								AND accounts.extra->>'account_inspection_resumed_at' ~ '^[0-9]{1,15}$'
+								THEN to_timestamp((accounts.extra->>'account_inspection_resumed_at')::bigint / 1000.0)
+							ELSE NULL
+						END,
+						'-infinity'::timestamptz
+					)
+				) AS health_start
+			FROM requested
+			LEFT JOIN accounts ON accounts.id = requested.account_id
 		), successful AS (
 			SELECT
 				ul.account_id,
 				COUNT(*) AS successful_requests,
+				COUNT(*) FILTER (WHERE ul.created_at >= aw.health_start) AS health_successful_requests,
 				COALESCE(SUM(ul.input_tokens), 0) AS input_tokens,
 				COALESCE(SUM(ul.cache_creation_tokens), 0) AS cache_creation_tokens,
 				COALESCE(SUM(ul.cache_read_tokens), 0) AS cache_read_tokens,
@@ -409,8 +427,15 @@ func (r *usageLogRepository) GetAccountHourlyUsageStatsBatch(ctx context.Context
 					WHERE ul.first_token_ms IS NOT NULL
 						AND COALESCE(ul.image_count, 0) = 0
 						AND COALESCE(ul.video_count, 0) = 0
-				) AS avg_first_token_ms
+				) AS avg_first_token_ms,
+				AVG(ul.first_token_ms) FILTER (
+					WHERE ul.created_at >= aw.health_start
+						AND ul.first_token_ms IS NOT NULL
+						AND COALESCE(ul.image_count, 0) = 0
+						AND COALESCE(ul.video_count, 0) = 0
+				) AS health_avg_first_token_ms
 			FROM usage_logs ul
+			JOIN account_windows aw ON aw.account_id = ul.account_id
 			WHERE ul.account_id = ANY($1)
 				AND ul.created_at >= $2
 				AND ul.created_at < $3
@@ -420,8 +445,20 @@ func (r *usageLogRepository) GetAccountHourlyUsageStatsBatch(ctx context.Context
 				oe.account_id,
 				COUNT(*) FILTER (WHERE COALESCE(oe.status_code, 0) >= 400) AS error_total,
 				COUNT(*) FILTER (WHERE oe.status_code >= 400 AND oe.status_code < 500) AS error_4xx,
-				COUNT(*) FILTER (WHERE oe.status_code >= 500 AND oe.status_code < 600) AS error_5xx
+				COUNT(*) FILTER (WHERE oe.status_code >= 500 AND oe.status_code < 600) AS error_5xx,
+				COUNT(*) FILTER (
+					WHERE oe.created_at >= aw.health_start
+						AND COALESCE(oe.status_code, 0) >= 400
+						AND COALESCE(oe.is_business_limited, FALSE) = FALSE
+						AND oe.error_owner = 'provider'
+						AND COALESCE(oe.upstream_status_code, oe.status_code, 0) NOT IN (429, 529)
+						AND NOT (
+							COALESCE(oe.error_type, '') IN ('invalid_request_error', 'not_found_error')
+							AND COALESCE(oe.upstream_status_code, oe.status_code, 0) IN (400, 404, 405, 422, 424)
+						)
+				) AS health_failed_requests
 			FROM ops_error_logs oe
+			JOIN account_windows aw ON aw.account_id = oe.account_id
 			WHERE oe.account_id = ANY($1)
 				AND oe.created_at >= $2
 				AND oe.created_at < $3
@@ -437,7 +474,10 @@ func (r *usageLogRepository) GetAccountHourlyUsageStatsBatch(ctx context.Context
 			successful.avg_first_token_ms,
 			COALESCE(errors.error_total, 0) AS error_total,
 			COALESCE(errors.error_4xx, 0) AS error_4xx,
-			COALESCE(errors.error_5xx, 0) AS error_5xx
+			COALESCE(errors.error_5xx, 0) AS error_5xx,
+			COALESCE(successful.health_successful_requests, 0) AS health_successful_requests,
+			COALESCE(errors.health_failed_requests, 0) AS health_failed_requests,
+			successful.health_avg_first_token_ms
 		FROM requested
 		LEFT JOIN successful ON successful.account_id = requested.account_id
 		LEFT JOIN errors ON errors.account_id = requested.account_id
@@ -451,14 +491,17 @@ func (r *usageLogRepository) GetAccountHourlyUsageStatsBatch(ctx context.Context
 
 	for rows.Next() {
 		var (
-			accountID       int64
-			successfulCount int64
-			inputTokens     int64
-			cacheCreation   int64
-			cacheRead       int64
-			avgFirstToken   sql.NullFloat64
-			errorTotal      int64
-			stats           usagestats.AccountHourlyUsageStats
+			accountID           int64
+			successfulCount     int64
+			inputTokens         int64
+			cacheCreation       int64
+			cacheRead           int64
+			avgFirstToken       sql.NullFloat64
+			errorTotal          int64
+			healthSuccessful    int64
+			healthFailed        int64
+			healthAvgFirstToken sql.NullFloat64
+			stats               usagestats.AccountHourlyUsageStats
 		)
 		if err := rows.Scan(
 			&accountID,
@@ -470,6 +513,9 @@ func (r *usageLogRepository) GetAccountHourlyUsageStatsBatch(ctx context.Context
 			&errorTotal,
 			&stats.Error4xx,
 			&stats.Error5xx,
+			&healthSuccessful,
+			&healthFailed,
+			&healthAvgFirstToken,
 		); err != nil {
 			return nil, err
 		}
@@ -489,6 +535,13 @@ func (r *usageLogRepository) GetAccountHourlyUsageStatsBatch(ctx context.Context
 		if avgFirstToken.Valid {
 			stats.AvgFirstTokenMs = &avgFirstToken.Float64
 		}
+		stats.Health = &usagestats.AccountHealthStats{
+			SuccessfulRequests: healthSuccessful,
+			FailedRequests:     healthFailed,
+		}
+		if healthAvgFirstToken.Valid {
+			stats.Health.AvgFirstTokenMs = &healthAvgFirstToken.Float64
+		}
 		result[accountID] = &stats
 	}
 	if err := rows.Err(); err != nil {
@@ -500,7 +553,7 @@ func (r *usageLogRepository) GetAccountHourlyUsageStatsBatch(ctx context.Context
 			continue
 		}
 		if _, ok := result[accountID]; !ok {
-			result[accountID] = &usagestats.AccountHourlyUsageStats{}
+			result[accountID] = &usagestats.AccountHourlyUsageStats{Health: &usagestats.AccountHealthStats{}}
 		}
 	}
 	return result, nil

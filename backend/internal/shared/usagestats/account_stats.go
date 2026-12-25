@@ -27,4 +27,27 @@ type AccountHourlyUsageStats struct {
 	CacheHitRate        *float64 `json:"cache_hit_rate,omitempty"`
 	Error4xx            int64    `json:"error_4xx"`
 	Error5xx            int64    `json:"error_5xx"`
+
+	Health *AccountHealthStats `json:"-"`
+}
+
+// AccountHealthStats is the independent failure metric used by account
+// inspection. It intentionally does not alter the dashboard's raw usage
+// counters above.
+type AccountHealthStats struct {
+	SuccessfulRequests int64    `json:"successful_requests"`
+	FailedRequests     int64    `json:"failed_requests"`
+	AvgFirstTokenMs    *float64 `json:"avg_first_token_ms,omitempty"`
+}
+
+func (s AccountHealthStats) TotalRequests() int64 {
+	return s.SuccessfulRequests + s.FailedRequests
+}
+
+func (s AccountHealthStats) SuccessRate() float64 {
+	total := s.TotalRequests()
+	if total == 0 {
+		return 0
+	}
+	return float64(s.SuccessfulRequests) / float64(total)
 }

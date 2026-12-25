@@ -113,4 +113,74 @@ describe('AccountInspectionPage', () => {
     expect(wrapper.text()).toContain('healthy-account')
     expect(wrapper.text()).toContain('admin.accountInspection.results.healthy')
   })
+
+  it('uses health metrics for display while preserving legacy reports', async () => {
+    getOverview.mockResolvedValue({
+      ...overviewWithHealthyResult,
+      run: {
+        ...overviewWithHealthyResult.run,
+        summary: { ...overviewWithHealthyResult.run.summary, enabled: 1 },
+      },
+      results: {
+        ...overviewWithHealthyResult.results,
+        total: 4,
+        items: [
+          {
+            ...overviewWithHealthyResult.results.items[0],
+            account_id: 10,
+            name: 'health-low',
+            total_requests: 10,
+            successful_requests: 9,
+            success_rate: 0.9,
+            avg_first_token_ms: 100,
+            health: { successful_requests: 1, failed_requests: 3, avg_first_token_ms: 900 },
+          },
+          {
+            ...overviewWithHealthyResult.results.items[0],
+            account_id: 11,
+            name: 'health-high',
+            total_requests: 10,
+            successful_requests: 2,
+            success_rate: 0.2,
+            avg_first_token_ms: 1200,
+            action: 'enabled',
+            reasons: ['recovery_probe_failed'],
+            health: { successful_requests: 2, failed_requests: 0, avg_first_token_ms: 200 },
+          },
+          {
+            ...overviewWithHealthyResult.results.items[0],
+            account_id: 12,
+            name: 'health-unknown',
+            total_requests: 0,
+            successful_requests: 0,
+            success_rate: 0.8,
+            health: { successful_requests: 0, failed_requests: 0, avg_first_token_ms: null },
+          },
+          {
+            ...overviewWithHealthyResult.results.items[0],
+            account_id: 13,
+            name: 'legacy-report',
+            total_requests: 4,
+            successful_requests: 3,
+            success_rate: 0.75,
+            avg_first_token_ms: 150,
+            health: undefined,
+          },
+        ],
+      },
+    })
+
+    const wrapper = mountPage([])
+    await flushPromises()
+
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows[0].text()).toContain('900ms')
+    expect(rows[0].text()).toContain('25.0%')
+    expect(rows[0].text()).not.toContain('100ms')
+    expect(wrapper.text()).toContain('75.0%')
+    expect(wrapper.text()).toContain('150ms')
+    expect(wrapper.text()).toContain('admin.accountInspection.results.actionEnabled')
+    expect(wrapper.text()).toContain('admin.accountInspection.reasons.recoveryProbeFailed')
+    expect(rows[2].text()).toContain('-')
+  })
 })

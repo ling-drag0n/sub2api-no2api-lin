@@ -759,9 +759,10 @@ func (r *accountRepository) SetSchedulable(ctx context.Context, id int64, schedu
 	return r.SetSchedulableWithReason(ctx, id, schedulable, "")
 }
 
-func qualityManagedPause(extra map[string]any) bool {
+func hasProtectedSchedulingState(extra map[string]any) bool {
 	source := extra[domain.AccountAutoEnableSourceExtraKey]
-	return source == domain.AccountAutoEnableSourceQualityProbe || source == domain.AccountAutoEnableSourceManual
+	return source == domain.AccountAutoEnableSourceQualityProbe || source == domain.AccountAutoEnableSourceManual ||
+		source == domain.AccountAutoEnableSourceInspection
 }
 
 // 其他策略接管时撤销探针恢复权，保留独立的额度熔断标记。

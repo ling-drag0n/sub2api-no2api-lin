@@ -17,8 +17,8 @@ func TestGetAccountHourlyUsageStatsBatchUsesOneQuery(t *testing.T) {
 	t.Cleanup(func() { _ = db.Close() })
 
 	rows := sqlmock.NewRows([]string{
-		"account_id", "successful_requests", "input_tokens", "cache_creation_tokens", "cache_read_tokens", "avg_first_token_ms", "error_total", "error_4xx", "error_5xx",
-	}).AddRow(int64(11), int64(8), int64(1000), int64(200), int64(800), 250.5, int64(2), int64(1), int64(1))
+		"account_id", "successful_requests", "input_tokens", "cache_creation_tokens", "cache_read_tokens", "avg_first_token_ms", "error_total", "error_4xx", "error_5xx", "health_successful_requests", "health_failed_requests", "health_avg_first_token_ms",
+	}).AddRow(int64(11), int64(8), int64(1000), int64(200), int64(800), 250.5, int64(2), int64(1), int64(1), int64(7), int64(3), 220.5)
 	mock.ExpectQuery(`WITH requested AS`).
 		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
 		WillReturnRows(rows)
@@ -44,7 +44,16 @@ func TestGetAccountHourlyUsageStatsBatchUsesOneQuery(t *testing.T) {
 	require.InDelta(t, 0.4, *stats[11].CacheHitRate, 1e-9)
 	require.Equal(t, int64(1), stats[11].Error4xx)
 	require.Equal(t, int64(1), stats[11].Error5xx)
+	require.NotNil(t, stats[11].Health)
+	require.Equal(t, int64(7), stats[11].Health.SuccessfulRequests)
+	require.Equal(t, int64(3), stats[11].Health.FailedRequests)
+	require.Equal(t, int64(10), stats[11].Health.TotalRequests())
+	require.InDelta(t, 0.7, stats[11].Health.SuccessRate(), 1e-9)
+	require.NotNil(t, stats[11].Health.AvgFirstTokenMs)
+	require.InDelta(t, 220.5, *stats[11].Health.AvgFirstTokenMs, 1e-9)
 	require.NotNil(t, stats[22])
+	require.NotNil(t, stats[22].Health)
 	require.Zero(t, stats[22].TotalRequests)
+	require.Zero(t, stats[22].Health.TotalRequests())
 	require.NoError(t, mock.ExpectationsWereMet())
 }

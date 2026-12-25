@@ -86,6 +86,7 @@ var ProviderSet = wire.NewSet(
 	NewAccountQualityProbeRepository,
 	NewQualityProbeQueue,
 	wire.Bind(new(appaccounts.AccountQualityProbeRepository), new(*accountRepository)),
+	wire.Bind(new(appaccounts.AccountInspectionRecoveryRepository), new(*accountRepository)),
 	wire.Bind(new(scheduler.QualityProbeHealthRepository), new(*accountRepository)),
 	NewEgressStore,
 	NewHETunnelControlStore,

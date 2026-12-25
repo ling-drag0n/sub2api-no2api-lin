@@ -68,8 +68,11 @@ func ProvideAccountInspectionService(
 	db *sql.DB,
 	cfg *config.Config,
 	settingService *appsettings.SettingService,
+	recoveryRepo AccountInspectionRecoveryRepository,
+	accountTestService *AccountTestService,
 ) *AccountInspectionService {
 	svc := NewAccountInspectionService(accountRepo, usageService, settingRepo)
+	svc.recoveryRepo, svc.recoveryProbe = recoveryRepo, accountTestService
 	if settingService != nil {
 		svc.SetOpenAIQuotaAutoPauseSettingsRefresh(settingService.WarmOpenAIQuotaAutoPauseSettings)
 	}

@@ -615,7 +615,7 @@ func lockAndMergeAccountProbeExtra(
 			),
 			(SELECT jsonb_object_agg(key, value)
 			 FROM jsonb_each(CASE WHEN jsonb_typeof(extra) = 'object' THEN extra ELSE '{}'::jsonb END)
-			 WHERE starts_with(key, 'account_quality_')
+			 WHERE starts_with(key, 'account_quality_') OR starts_with(key, 'account_inspection_')
 				OR (platform = 'openai' AND type = 'oauth' AND key = ANY($6::text[]))
 				OR key IN ('account_auto_enable_source', 'account_auto_enable_at', 'account_scheduling_disabled_reason'))
 		FROM accounts
@@ -694,11 +694,11 @@ func lockAndMergeAccountProbeExtra(
 			return nil, err
 		}
 	}
-	if qualityManagedPause(current) || qualityManagedPause(extra) {
+	if hasProtectedSchedulingState(current) || hasProtectedSchedulingState(extra) {
 		account.Schedulable = currentSchedulable
 	}
 	for key := range extra {
-		if strings.HasPrefix(key, "account_quality_") {
+		if strings.HasPrefix(key, "account_quality_") || strings.HasPrefix(key, "account_inspection_") {
 			delete(extra, key)
 		}
 	}
@@ -706,7 +706,7 @@ func lockAndMergeAccountProbeExtra(
 	delete(extra, domain.AccountAutoEnableAtExtraKey)
 	delete(extra, domain.AccountSchedulingDisabledReasonExtraKey)
 	maps.Copy(extra, current)
-	if account.Status != domain.StatusActive && qualityManagedPause(extra) {
+	if account.Status != domain.StatusActive && hasProtectedSchedulingState(extra) {
 		delete(extra, domain.AccountAutoEnableSourceExtraKey)
 		delete(extra, domain.AccountSchedulingDisabledReasonExtraKey)
 	}

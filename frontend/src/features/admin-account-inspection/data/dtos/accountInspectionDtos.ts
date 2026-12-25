@@ -18,6 +18,7 @@ export interface AccountInspectionSummary {
   healthy: number
   flagged: number
   disabled: number
+  enabled?: number
   already_disabled: number
   oauth_accounts: number
   api_key_accounts: number
@@ -50,7 +51,13 @@ export interface AccountInspectionRun {
   results_truncated?: boolean
 }
 
-export type AccountInspectionAction = 'none' | 'reported' | 'disabled' | 'already_disabled' | 'error' | string
+export type AccountInspectionAction = 'none' | 'reported' | 'disabled' | 'already_disabled' | 'enabled' | 'error' | string
+
+export interface AccountInspectionHealth {
+  successful_requests: number
+  failed_requests: number
+  avg_first_token_ms?: number | null
+}
 
 export interface AccountInspectionResult {
   account_id: number
@@ -65,6 +72,7 @@ export interface AccountInspectionResult {
   successful_requests: number
   success_rate?: number | null
   avg_first_token_ms?: number | null
+  health?: AccountInspectionHealth | null
   cache_hit_rate?: number | null
   cache_read_tokens?: number
   cache_creation_tokens?: number
