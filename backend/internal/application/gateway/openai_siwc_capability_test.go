@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -79,6 +80,22 @@ func TestExtractSIWCCapabilitiesSupportsSingleInputAndChatText(t *testing.T) {
 
 	additionalTools := []byte(`{"model":"gpt-5.4","input":{"type":"additional_tools","tools":[{"type":"image_generation"}]}}`)
 	require.Equal(t, SIWCCapabilityHostedTools, ExtractSIWCCapabilities(additionalTools))
+}
+
+func TestExtractSIWCCapabilitiesSupportsAnthropicMessagesBlocks(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"opaque"}},{"type":"tool_result","tool_use_id":"call-1","content":[{"type":"text","text":"` + strings.Repeat("tool output ", 600) + `"}]}]},{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"lookup","input":{"type":"input_file","data":"opaque"}}]}]}`)
+	mask := ExtractSIWCCapabilities(body)
+	require.Equal(t, SIWCCapabilityMultimodal, mask)
+}
+
+func TestExtractSIWCCapabilitiesAnthropicToolBlocksDoNotInspectNestedTypes(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","messages":[{"role":"assistant","content":[{"type":"tool_use","name":"lookup","input":{"type":"unknown_nested_type"}},{"type":"tool_result","content":[{"type":"unknown_nested_type"}]}]}]}`)
+	require.Zero(t, ExtractSIWCCapabilities(body))
+}
+
+func TestExtractSIWCCapabilitiesKeepsResponsesInputSemantics(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"image","source":{"type":"base64","data":"opaque"}}]}]}`)
+	require.Equal(t, SIWCCapabilityUnsupportedInput, ExtractSIWCCapabilities(body))
 }
 
 func TestExtractSIWCCapabilitiesDoesNotScanSchemasOrArguments(t *testing.T) {

@@ -108,6 +108,9 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	bindOpenAIReasoningEffortPolicyForMessagesRequest(c, apiKey, body)
 	preferredMappedModel := resolveOpenAIMessagesDispatchMappedModelForContext(c, apiKey, reqModel)
 	reqStream := gjson.GetBytes(body, "stream").Bool()
+	// 让 /v1/messages 在首次账号选择前携带具体 SIWC 能力要求；否则
+	// 已学习的账号能力失败缓存不会参与 Messages 路由。
+	c.Request = c.Request.WithContext(gatewaycore.WithSIWCCapabilityRequirements(c.Request.Context(), body))
 
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
 

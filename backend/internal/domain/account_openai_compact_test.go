@@ -98,6 +98,20 @@ func TestAccountOpenAICompactSupportKnown(t *testing.T) {
 			wantKnown:     true,
 		},
 		{
+			name: "siwc remains unsupported despite force on and positive probe",
+			account: &Account{
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeOAuth,
+				Credentials: map[string]any{"auth_mode": OpenAIAuthModeSIWC},
+				Extra: map[string]any{
+					"openai_compact_mode":      OpenAICompactModeForceOn,
+					"openai_compact_supported": true,
+				},
+			},
+			wantSupported: false,
+			wantKnown:     true,
+		},
+		{
 			name: "force off overrides probe state",
 			account: &Account{
 				Platform: PlatformOpenAI,

@@ -477,6 +477,10 @@ func (a *Account) OpenAICompactSupportKnown() (supported bool, known bool) {
 	if a == nil || !a.IsOpenAI() {
 		return false, false
 	}
+	// SIWC preview 不开放 /responses/compact，旧探测或 force_on 不改变授权范围。
+	if a.IsOpenAISIWC() {
+		return false, true
+	}
 
 	switch a.GetOpenAICompactMode() {
 	case OpenAICompactModeForceOn:

@@ -1,9 +1,11 @@
 package gateway
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -79,7 +81,32 @@ func TestSIWCSWSSearchState_NextTurnAcceptsOnlyMatchingPrior(t *testing.T) {
 	require.Empty(t, state.lastID)
 	_, err = state.prepare(siwcWSToolSearchRequest(t, "resp_other", true), false)
 	require.Error(t, err)
-	require.Contains(t, err.Error(), "input[1]")
+	require.Contains(t, err.Error(), "previous_response_id")
+}
+
+func TestSIWCWSContinuationRequiresDeliveredResponseOnSameConnection(t *testing.T) {
+	for _, mayInfer := range []bool{false, true} {
+		for _, delivered := range []bool{false, true} {
+			t.Run(fmt.Sprintf("infer=%v/delivered=%v", mayInfer, delivered), func(t *testing.T) {
+				var state siwcWSSearchState
+				if delivered {
+					require.NoError(t, state.write([]byte(`{"type":"response.completed","response":{"id":"resp_local","status":"completed","output":[]}}`), func([]byte) error { return nil }))
+				}
+				body := []byte(`{"model":"gpt-5","previous_response_id":"resp_foreign","input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`)
+				_, err := state.prepare(body, mayInfer)
+				var problem *siwcInputError
+				require.ErrorAs(t, err, &problem)
+				require.Equal(t, "unresolved_reference", problem.code)
+				require.Equal(t, "previous_response_id", problem.param)
+				require.NotContains(t, err.Error(), "resp_foreign")
+				if delivered {
+					body = bytes.ReplaceAll(body, []byte("resp_foreign"), []byte("resp_local"))
+					_, err = state.prepare(body, mayInfer)
+					require.NoError(t, err)
+				}
+			})
+		}
+	}
 }
 
 func TestSIWCSWSSearchState_DoesNotCommitOnWriterFailure(t *testing.T) {
@@ -188,12 +215,14 @@ func TestSIWCSWSPassthroughSearchTwoTurnsUseConnectionState(t *testing.T) {
 	var firstObject map[string]any
 	require.NoError(t, json.Unmarshal(first, &firstObject))
 	firstObject["type"] = "response.create"
+	firstObject["max_output_tokens"] = 128
 	first = siwcWSMustJSON(t, firstObject)
 	client := dialPassthroughLifecycleClientWithPayload(t, server, first)
 	defer func() { _ = client.CloseNow() }()
 
 	firstUpstream := requirePassthroughUpstreamWrite(t, upstream, 3*time.Second)
 	require.Equal(t, "response.create", gjson.GetBytes(firstUpstream, "type").String())
+	require.False(t, gjson.GetBytes(firstUpstream, "max_output_tokens").Exists())
 	require.Equal(t, "function_call", gjson.GetBytes(firstUpstream, "input.1.type").String())
 	require.Equal(t, "tool_search", gjson.GetBytes(firstUpstream, "input.1.name").String())
 	require.Equal(t, "function_call_output", gjson.GetBytes(firstUpstream, "input.2.type").String())

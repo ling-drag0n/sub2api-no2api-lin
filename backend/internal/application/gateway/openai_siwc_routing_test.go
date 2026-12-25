@@ -77,3 +77,39 @@ func TestSIWCCapabilityForwardLearningChangesNextSelection(t *testing.T) {
 	_, _, err = svc.SelectAccountWithScheduler(ctx, nil, "", "", "gpt-5.4", map[int64]struct{}{rejected.ID: {}, backup.ID: {}}, domain.OpenAIUpstreamTransportHTTPSSE, false)
 	require.Error(t, err, "fail-open must retain caller exclusions")
 }
+
+func TestSIWCCompactSelectionUsesSupportedAccounts(t *testing.T) {
+	for _, advanced := range []bool{false, true} {
+		t.Run(map[bool]string{false: "legacy", true: "advanced"}[advanced], func(t *testing.T) {
+			scheduler.ResetOpenAIAdvancedSchedulerSettingCacheForTest()
+			_, siwc, _ := siwcForwardFixture(false)
+			siwc.Priority = 0
+			siwc.Extra = map[string]any{"openai_compact_supported": true}
+			backup := *siwc
+			backup.ID++
+			backup.Type = domain.AccountTypeAPIKey
+			backup.Credentials = map[string]any{"api_key": "fixture"}
+			backup.Priority = 5
+			svc := newOpenAICompactionSchedulerTestService([]domain.Account{*siwc, backup}, advanced)
+			selection, err := selectOpenAICompactionSchedulerTestAccount(t, svc, 91008, true)
+			require.NoError(t, err)
+			require.NotNil(t, selection)
+			require.Equal(t, backup.ID, selection.Account.ID)
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+
+			svc = newOpenAICompactionSchedulerTestService([]domain.Account{*siwc}, advanced)
+			selection, err = selectOpenAICompactionSchedulerTestAccount(t, svc, 91008, true)
+			require.ErrorIs(t, err, scheduler.ErrNoAvailableCompactAccounts)
+			require.Nil(t, selection)
+			selection, err = selectOpenAICompactionSchedulerTestAccount(t, svc, 91008, false)
+			require.NoError(t, err, "ordinary Responses requests still use SIWC")
+			require.NotNil(t, selection)
+			require.Equal(t, siwc.ID, selection.Account.ID)
+			if selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+		})
+	}
+}

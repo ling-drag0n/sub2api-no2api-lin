@@ -110,10 +110,10 @@ func TestSIWCGatewayHTTPPassthroughAndWebSocket(t *testing.T) {
 func TestSIWCCompactBodyAndLegacyAccountIsolation(t *testing.T) {
 	body := []byte(`{"model":"gpt-6-sol","stream":true,"store":true,"input":"hi"}`)
 	account := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc"}}
-	normalized, _, err := normalizeOpenAIOAuthReplayHistoryForAccount(body, account, true, false)
-	require.NoError(t, err)
-	require.False(t, gjson.GetBytes(normalized, "stream").Exists())
-	require.False(t, gjson.GetBytes(normalized, "store").Exists())
+	_, _, err := normalizeOpenAIOAuthReplayHistoryForAccount(body, account, true, false)
+	var problem *siwcInputError
+	require.ErrorAs(t, err, &problem)
+	require.Equal(t, "unsupported_endpoint", problem.code)
 	account.Credentials = nil
 	legacy, _, err := normalizeOpenAIOAuthReplayHistoryForAccount(body, account, false, false)
 	require.NoError(t, err)
@@ -129,10 +129,9 @@ func TestSIWCRequestPlanSeparatesHTTPAndWSContracts(t *testing.T) {
 	require.NoError(t, err)
 	httpBody := httpPlan.body
 	require.False(t, gjson.GetBytes(httpBody, "previous_response_id").Exists())
-	for _, field := range []string{"max_tool_calls", "metadata", "top_p", "truncation", "background", "client_metadata"} {
+	for _, field := range []string{"max_output_tokens", "max_tool_calls", "metadata", "top_p", "truncation", "background", "client_metadata"} {
 		require.False(t, gjson.GetBytes(httpBody, field).Exists(), field)
 	}
-	require.Equal(t, int64(128), gjson.GetBytes(httpBody, "max_output_tokens").Int())
 	require.False(t, gjson.GetBytes(httpBody, "stream").Bool())
 	require.Equal(t, "message", gjson.GetBytes(httpBody, "input.0.type").String())
 	require.Equal(t, "user", gjson.GetBytes(httpBody, "input.0.role").String())

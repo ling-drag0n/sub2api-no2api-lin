@@ -56,7 +56,7 @@ func TestSIWCMessagesPreservesInputAndClientStream(t *testing.T) {
 				require.Empty(t, svc.getOpenAICompatSessionTurnState(context.Background(), c, account, "stable-siwc-key"))
 				require.True(t, gjson.GetBytes(upstream.LastBody, "stream").Bool())
 				require.False(t, gjson.GetBytes(upstream.LastBody, "store").Bool())
-				require.Equal(t, int64(256), gjson.GetBytes(upstream.LastBody, "max_output_tokens").Int())
+				require.False(t, gjson.GetBytes(upstream.LastBody, "max_output_tokens").Exists())
 				require.Equal(t, "project instructions", gjson.GetBytes(upstream.LastBody, `input.#(role=="developer").content.0.text`).Str)
 				require.Equal(t, "toolu_fixture", gjson.GetBytes(upstream.LastBody, `input.#(type=="function_call").call_id`).Str)
 				require.Equal(t, `{"n":9007199254740993}`, gjson.GetBytes(upstream.LastBody, `input.#(type=="function_call").arguments`).Str)

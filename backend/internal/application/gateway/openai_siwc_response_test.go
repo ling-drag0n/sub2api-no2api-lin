@@ -34,6 +34,98 @@ func TestRestoreSIWCHTTPResponseJSONPreservesNumberAndUnknownFields(t *testing.T
 	require.Contains(t, string(body), `"execution":"client"`)
 }
 
+func TestRestoreSIWCHTTPResponseSniffsJSONWithoutOrWithWrongMIME(t *testing.T) {
+	payload := `{"type":"response.completed","response":{"output":[{"type":"function_call","name":"tool_search","arguments":"{}"}]}}`
+	for name, contentType := range map[string]string{"missing": "", "wrong": "application/octet-stream"} {
+		t.Run(name, func(t *testing.T) {
+			resp := &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(payload)),
+			}
+			if contentType != "" {
+				resp.Header.Set("Content-Type", contentType)
+			}
+
+			err := restoreSIWCHTTPResponse(resp, apicompat.ResponsesClientToolMapping{ToolSearch: true}, nil)
+			require.NoError(t, err)
+			got, readErr := io.ReadAll(resp.Body)
+			require.NoError(t, readErr)
+			require.Contains(t, string(got), `"type":"tool_search_call"`)
+		})
+	}
+}
+
+func TestRestoreSIWCHTTPResponseSniffsSSEWithoutMIME(t *testing.T) {
+	stream := "id: response-1\nretry: 1000\n" +
+		"event: response.output_item.done\n" +
+		`data: {"type":"response.output_item.done","item":{"type":"function_call","name":"tool_search","arguments":"{}"}}` + "\n\n"
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     make(http.Header),
+		Body:       io.NopCloser(strings.NewReader(stream)),
+	}
+
+	require.NoError(t, restoreSIWCHTTPResponse(resp, apicompat.ResponsesClientToolMapping{ToolSearch: true}, nil))
+	require.Equal(t, "text/event-stream", resp.Header.Get("Content-Type"))
+	got, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Contains(t, string(got), `"type":"tool_search_call"`)
+}
+
+func TestSIWCToolSearchForwardRoundTripSniffsMissingMIME(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("passthrough=%v/stream=%v", passthrough, stream), func(t *testing.T) {
+				svc, account, upstream := siwcForwardFixture(passthrough)
+				c, recorder := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+				upstream.Resp = &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body: io.NopCloser(strings.NewReader(
+						"event: response.output_item.done\n" +
+							`data: {"type":"response.output_item.done","item":{"type":"function_call","name":"tool_search","arguments":"{\"query\":\"git\"}"}}` + "\n\n" +
+							"event: response.completed\n" +
+							`data: {"type":"response.completed","response":{"output":[{"type":"function_call","name":"tool_search","arguments":"{\"query\":\"git\"}"}]}}` + "\n\n",
+					)),
+				}
+
+				body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","stream":%v,"input":"find the git tools","tools":[{"type":"tool_search","execution":"client"}]}`, stream))
+				result, err := svc.Forward(context.Background(), c, account, body)
+				require.NoError(t, err)
+				require.NotNil(t, result)
+				require.Equal(t, stream, result.Stream)
+				require.Contains(t, recorder.Body.String(), `"type":"tool_search_call"`)
+			})
+		}
+	}
+}
+
+func TestRestoreSIWCHTTPResponseRejectsUnknownSniffedBody(t *testing.T) {
+	source := &siwcResponseTrackingReadCloser{Reader: strings.NewReader("<html>upstream error</html>")}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/octet-stream"}},
+		Body:       source,
+	}
+
+	err := restoreSIWCHTTPResponse(resp, apicompat.ResponsesClientToolMapping{ToolSearch: true}, nil)
+	require.ErrorContains(t, err, "neither JSON nor SSE")
+	require.NotNil(t, resp.Body)
+	require.NoError(t, resp.Body.Close())
+	require.True(t, source.closed)
+}
+
+func TestSIWCToolSearchForwardRejectsUnknownBodyAndClosesSource(t *testing.T) {
+	svc, account, upstream := siwcForwardFixture(false)
+	c, _ := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+	source := &siwcResponseTrackingReadCloser{Reader: strings.NewReader("<html>upstream error</html>")}
+	upstream.Resp = &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: source}
+	_, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.4","stream":true,"input":"find tools","tools":[{"type":"tool_search","execution":"client"}]}`))
+	require.Error(t, err)
+	require.True(t, source.closed)
+}
+
 func TestRestoreSIWCHTTPResponseErrorIsUntouched(t *testing.T) {
 	payload := []byte(`{"error":{"type":"invalid_request_error","code":"upstream_code"}}`)
 	resp := &http.Response{
@@ -227,6 +319,16 @@ type siwcResponseErrorReadCloser struct {
 	prefix *strings.Reader
 	err    error
 	closed bool
+}
+
+type siwcResponseTrackingReadCloser struct {
+	io.Reader
+	closed bool
+}
+
+func (r *siwcResponseTrackingReadCloser) Close() error {
+	r.closed = true
+	return nil
 }
 
 func (r *siwcResponseErrorReadCloser) Read(p []byte) (int, error) {

@@ -19,12 +19,15 @@ func ApplyOpenAISIWCHeaders(headers http.Header) {
 	if headers == nil {
 		return
 	}
-	sessionID := headers.Get("session_id")
-	if sessionID == "" {
-		sessionID = headers.Get("session-id")
-	}
-	for key := range headers {
+	sessionID, sessionValues := "", 0
+	for key, values := range headers {
 		lower := strings.ToLower(key)
+		if lower == "session_id" || lower == "session-id" {
+			sessionValues += len(values)
+			if len(values) > 0 {
+				sessionID = values[0]
+			}
+		}
 		if strings.HasPrefix(lower, "x-codex-") || strings.HasPrefix(lower, "x-oai-") || strings.HasPrefix(lower, "x-openai-attach-") {
 			delete(headers, key)
 		}
@@ -37,7 +40,7 @@ func ApplyOpenAISIWCHeaders(headers http.Header) {
 		deleteOpenAIHeaderEqualFold(headers, name)
 	}
 	headers.Set("User-Agent", fmt.Sprintf("%s (%s; %s)", openai.SIWCAgentNameHint, runtime.GOOS, runtime.GOARCH))
-	if validSIWCSessionHeader(sessionID) {
+	if sessionValues == 1 && validSIWCSessionHeader(sessionID) {
 		headers.Set("session_id", sessionID)
 	}
 	// 与 ranxi 的请求身份保持一致：每次发送独立生成，不复用会话 ID。
@@ -57,13 +60,13 @@ func validSIWCSessionHeader(raw string) bool {
 }
 
 // Both streaming and collected non-streaming SIWC requests use upstream SSE.
-// Native WebSockets and compact have separate envelope fields.
+// Native WebSockets have separate envelope fields.
 func normalizeOpenAISIWCBody(body []byte, compact, websocket bool) ([]byte, error) {
 	normalized, err := normalizeOpenAISIWCFields(body, compact, websocket)
 	if err != nil {
 		return nil, err
 	}
-	if compact || websocket {
+	if websocket {
 		normalized, err = sjson.DeleteBytes(normalized, "stream")
 	} else {
 		normalized, err = sjson.SetBytes(normalized, "stream", true)
@@ -71,22 +74,23 @@ func normalizeOpenAISIWCBody(body []byte, compact, websocket bool) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
-	if compact {
-		return sjson.DeleteBytes(normalized, "store")
-	}
 	return sjson.SetBytes(normalized, "store", false)
 }
 
 // 预处理不改客户端的 stream；只有实际出站编码器设置上游 envelope。
 func normalizeOpenAISIWCFields(body []byte, compact, websocket bool) ([]byte, error) {
+	if compact {
+		return nil, &siwcInputError{"endpoint", "unsupported_endpoint", "SIWC supports /v1/responses over HTTP or WebSocket; /v1/responses/compact is unavailable"}
+	}
 	if !gjson.ValidBytes(body) || !gjson.ParseBytes(body).IsObject() {
 		return nil, fmt.Errorf("invalid SIWC request body")
 	}
 	normalized := body
 	var err error
-	// Dean 保留 max_output_tokens；用户的输出预算不因采用另一分支的删除表而丢失。
+	// SIWC preview 要求省略输出预算和采样字段；对应 ranxi 的删除规则，
+	// 以官方 preview-limitations 契约为准，不沿用 Dean 保留输出预算的差异。
 	for _, key := range []string{
-		"background", "conversation", "max_completion_tokens", "max_tool_calls",
+		"background", "conversation", "max_tokens", "max_completion_tokens", "max_output_tokens", "max_tool_calls",
 		"metadata", "moderation", "multi_agent", "prompt", "prompt_cache_retention",
 		"prompt_cache_options", "safety_identifier", "temperature", "top_logprobs",
 		"top_p", "truncation", "user", "client_metadata",
@@ -96,7 +100,7 @@ func normalizeOpenAISIWCFields(body []byte, compact, websocket bool) ([]byte, er
 			return nil, err
 		}
 	}
-	if !websocket && !compact {
+	if !websocket {
 		normalized, err = sjson.DeleteBytes(normalized, "previous_response_id")
 		if err != nil {
 			return nil, err

@@ -15,15 +15,15 @@
 | token 兑换与刷新 | `https://auth.openai.com/api/accounts/oauth/token`，发送已签发 `client_id` 和 `resource=https://api.openai.com/v1` |
 | 账号凭据 | 继续保存为 OpenAI OAuth 账号，`credentials.auth_mode=siwc`，保留 `client_id`、scope、设备 UUID、access token、refresh token 与过期时间 |
 | 模型请求 | 默认通过 `https://api.openai.com/v1/responses`；WebSocket 使用相同源的 `wss` 地址；账号自定义上游继续使用已有地址校验策略 |
-| 请求适配 | HTTP/SSE、非流式收集、compact 和 WS 使用对应协议字段；不压缩 SIWC 请求，不发送 ChatGPT workspace、Codex 模拟与桌面证明头 |
+| 请求适配 | HTTP/SSE、非流式收集和 WS 使用对应协议字段；独立 compact 端点不对 SIWC 开放；不压缩请求，不发送 ChatGPT workspace、Codex 模拟与桌面证明头 |
 | 用量与重置 | 管理端 OpenAI 额度卡对 SIWC 账号查询 WHAM 5 小时/7 天等官方窗口、reset credit 数量/过期时间，并调用 reset-credit consume；请求使用 SIWC agent UA、Bearer token 和账号 principal |
 
 `POST /api/v1/admin/openai/generate-auth-url` 新增可选字段 `flow=siwc`，省略时沿用 Codex OAuth。`exchange-code` 和 `create-from-oauth` 支持完整回调 URL 作为 `code`，或显式的 `code`、`state`、`client_id` 字段。接口继续经过管理端鉴权与权限校验。
 
 服务端会话持有 flow、回调地址、nonce、设备与 PKCE；回调不能更换 token 端点或 redirect URI。兑换时校验 state、回调地址和重复参数，并检查 ID token 的 nonce、token 完整性与 direct scope。凭据刷新沿用现有账号出口、锁和持久化流程。SIWC token 不用于 ChatGPT 后台账号信息和训练隐私设置请求。
 
-SIWC 账号用于直接模型请求。图片生成/编辑使用标准 `/v1/images/generations`、`/v1/images/edits`，
-与 API Key 账号共用原生参数与响应路径；账号画图测试遵循同一规则。SIWC 不使用普通 OAuth 的
+SIWC 账号用于直接模型请求。现有图片生成/编辑代码会转发到标准 `/v1/images/generations`、`/v1/images/edits`，
+但官方 SIWC 文档仅列出 Responses 端点，本轮没有验证独立 Images API 的授权支持或真实成功率；该转发路径的存在不代表官方支持。SIWC 不使用普通 OAuth 的
 ChatGPT App conversation、Sentinel 或全局 Codex 中转覆盖。Live、Excel/BPS 与 Spark 影子账号功能不适用于此认证模式；额度查询和 reset credit 是独立的 WHAM 管理路径，不依赖这些功能。
 
 主要源码：
@@ -36,15 +36,17 @@ ChatGPT App conversation、Sentinel 或全局 Codex 中转覆盖。Live、Excel/
 
 ## 请求适配
 
-- Responses、Chat 转 Responses、compact 和 WS 使用同一份 SIWC 请求计划，分别生成实际传输需要的 envelope。预处理保留客户端 `stream` 偏好，HTTP 上游仍使用 SSE，非流式结果由网关聚合。保留 `max_output_tokens` 输出预算，不照搬其他分支的全量删除表。
+- Responses、Chat 转 Responses、Messages 转 Responses 和 WS 使用同一份 SIWC 请求计划，分别生成实际传输需要的 envelope。预处理保留客户端 `stream` 偏好，HTTP 上游仍使用 SSE，非流式结果由网关聚合。按[官方 preview 限制](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)省略 `max_output_tokens` 及其旧别名和采样字段；SIWC 不提供这些参数对应的控制。
+- 按[官方公开的 Responses 端点范围](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)和 ranxi 的端点策略，本项目将 SIWC 独立 `/responses/compact` 判为不支持。选号时不能被历史探测值或 `force_on` 放开；直接转发也在出站前返回本地 `unsupported_endpoint`。Messages 经 `/responses` 生成文本摘要的 fallback 保留，它不调用独立 compact 端点。
 - 看图保留 `input_image`、`input_file` 和图片选项，跳过自动添加的 `image_generation`。Responses 的工具声明按 SIWC 契约处理，独立 Images API 仍走上文所述的标准路径。
 - 输入按原始 `call_id` 核对调用与回执，允许并行调用乱序返回。重复回执、工具族冲突、无从解析的引用在出站前报错。已知纯文本 `agent_message` 转为普通文本消息，不解释 `encrypted_content` 或猜测缺失正文。
-- 普通 HTTP 请求携带完整所需历史，未解析的 `previous_response_id` 返回明确错误，避免删除锚点后丢失上下文。WS→HTTP bridge 先合并本地完整历史，再按独立请求复核；原生 WS 续接仍受现有连接租约约束。
+- 普通 HTTP 请求携带完整所需历史，未解析的 `previous_response_id` 返回明确错误，避免删除锚点后丢失上下文。WS→HTTP bridge 先合并本地完整历史，再按独立请求复核；原生 WS 的显式续接 ID 必须等于当前客户端连接成功交付的上一响应 ID，再由原有物理连接租约处理上游续接。仅格式正确的外部 ID 不构成证明。
+- Codex prewarm continuation 的账号开关和全局 force 不作用于 SIWC，包括 HTTP 转上游 WS 与本地 429 调度豁免；SIWC 仍保留自己的 HTTP、原生 WS 和额度边界。
 - 客户端 `tool_search` 在请求阶段转换为普通函数，校验搜索调用与结果、发现工具的当前轮次及声明冲突；回程恢复客户端搜索事件。`custom` 与 namespace 工具保持原生语义。连接内搜索续接只接受同一已鉴权连接中成功写给客户端的完整成功终态所证明的调用；失败终态、写出失败或无法确认的旧发现不提供该证明。服务端搜索不直接伪装成客户端搜索。
 - 默认发送完整工具输出。请求头 `X-Sub2API-Tool-History: dedup` 显式启用精确去重，此头只供网关使用。请求至少 8 MiB、输入至多 16,384 项、单份输出至少 64 KiB 时才检查。仅替换已明确结束的旧轮次中完全相同的纯文本，第一份保留全文，后续标记指向它在出站 `input` 中的位置。当前轮、压缩边界之前的历史、带引用或附加字段的输出保留。compact、Lite、带续接 ID 或网关已补齐的 HTTP 工具历史跳过该处理。
 - 请求形状诊断统计输入、工具、附件及密文字节分布，仅输出已知类型和计数，不输出正文、URL、工具参数或凭据。统计预算耗尽时标记不完整，不把诊断预算当作请求或 token 上限。
 - 结构化资格拒绝映射为 403，明确的能力拒绝保留 400 分类。流已开始时使用对应协议错误事件，消息采用固定文本并保留错误码。仅在错误明确指向实际发送的单项能力时记录账号能力限制；后续选号避开已知不兼容账号，不重放本次被拒绝的请求。
-- 能力缓存按账号、实际出站模型、HTTP/WS/compact、凭据与出口摘要隔离，最多 4096 项、有效期 1 小时。完整成功且回程处理成功后才清除本次能力，旧请求成功不会覆盖较新的失败记录。所有候选被缓存挡住时只绕过能力缓存重选，原有分组、额度和排除规则仍生效。缓存仅在当前进程有效，不共享到其他副本。
+- 能力缓存按账号、实际出站模型、传输、凭据与出口摘要隔离，最多 4096 项、有效期 1 小时。缓存键仍保留 compact 类别隔离，不能绕过独立端点限制。完整成功且回程处理成功后才清除本次能力，旧请求成功不会覆盖较新的失败记录。所有候选被缓存挡住时只绕过能力缓存重选，原有分组、额度和排除规则仍生效。缓存仅在当前进程有效，不共享到其他副本。
 
 ## 源码对应
 

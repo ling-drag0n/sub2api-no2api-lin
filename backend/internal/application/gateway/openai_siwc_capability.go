@@ -408,7 +408,7 @@ func (s *siwcCapabilityScanner) scanMessages(messages gjson.Result) (mask SIWCCa
 		}
 		s.inputItems++
 		if message.IsObject() {
-			mask |= s.scanSIWCContent(message.Get("content"))
+			mask |= s.scanSIWCContent(message.Get("content"), true)
 		}
 		return !s.exhausted
 	})
@@ -429,7 +429,7 @@ func (s *siwcCapabilityScanner) scanInputItem(item gjson.Result) (mask SIWCCapab
 	case "input_image", "input_file", "input_audio", "input_video":
 		mask |= SIWCCapabilityMultimodal
 	case "message":
-		mask |= s.scanSIWCContent(item.Get("content"))
+		mask |= s.scanSIWCContent(item.Get("content"), false)
 	case "additional_tools":
 		mask |= s.scanToolDeclarations(item.Get("tools"), 0)
 	case "", "input_text", "output_text", "reasoning", "configuration_update", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "tool_search_call", "tool_search_output", "web_search_call", "programmatic_tool_call", "programmatic_tool_call_output", "compaction", "compaction_summary":
@@ -439,12 +439,12 @@ func (s *siwcCapabilityScanner) scanInputItem(item gjson.Result) (mask SIWCCapab
 	return mask
 }
 
-func (s *siwcCapabilityScanner) scanSIWCContent(content gjson.Result) (mask SIWCCapabilityMask) {
+func (s *siwcCapabilityScanner) scanSIWCContent(content gjson.Result, anthropicMessages bool) (mask SIWCCapabilityMask) {
 	if content.Type == gjson.String || content.Type == gjson.Null || !content.Exists() {
 		return 0
 	}
 	if content.IsObject() {
-		return s.scanSIWCContentPart(content)
+		return s.scanSIWCContentPart(content, anthropicMessages)
 	}
 	if !content.IsArray() {
 		return 0
@@ -454,13 +454,13 @@ func (s *siwcCapabilityScanner) scanSIWCContent(content gjson.Result) (mask SIWC
 			return false
 		}
 		s.contentParts++
-		mask |= s.scanSIWCContentPart(part)
+		mask |= s.scanSIWCContentPart(part, anthropicMessages)
 		return !s.exhausted
 	})
 	return mask
 }
 
-func (s *siwcCapabilityScanner) scanSIWCContentPart(part gjson.Result) SIWCCapabilityMask {
+func (s *siwcCapabilityScanner) scanSIWCContentPart(part gjson.Result, anthropicMessages bool) SIWCCapabilityMask {
 	if !part.IsObject() {
 		return 0
 	}
@@ -468,7 +468,19 @@ func (s *siwcCapabilityScanner) scanSIWCContentPart(part gjson.Result) SIWCCapab
 	switch part.Get("type").String() {
 	case "input_image", "input_file", "image_url", "file_url", "input_audio", "input_video":
 		mask |= SIWCCapabilityMultimodal
+	case "image":
+		if anthropicMessages {
+			mask |= SIWCCapabilityMultimodal
+		} else {
+			return SIWCCapabilityUnsupportedInput
+		}
 	case "", "input_text", "output_text", "text", "refusal":
+	case "tool_use", "tool_result":
+		if !anthropicMessages {
+			return SIWCCapabilityUnsupportedInput
+		}
+		// Anthropic Messages tool-use blocks carry arguments/results that are
+		// deliberately opaque to this bounded scanner.
 	default:
 		return SIWCCapabilityUnsupportedInput
 	}

@@ -32,6 +32,20 @@ func restoreSIWCHTTPResponse(resp *http.Response, mapping apicompat.ResponsesCli
 		mediaType = strings.TrimSpace(strings.SplitN(resp.Header.Get("Content-Type"), ";", 2)[0])
 	}
 	mediaType = strings.ToLower(mediaType)
+	if mediaType != "text/event-stream" && mediaType != "application/json" && mediaType != "text/json" && !strings.HasSuffix(mediaType, "+json") {
+		// Some compatible HTTP proxies omit or rewrite Content-Type. SIWC still
+		// needs to restore lowered client tools, so inspect only a small prefix
+		// and replay it through the selected bounded reader. Do not use Peek or
+		// ReadFull here: the first SSE frame must not wait for an arbitrary
+		// prefix size to fill.
+		sniffedMediaType, sniffedBody, sniffErr := sniffSIWCResponseBody(resp.Body)
+		if sniffErr != nil {
+			return sniffErr
+		}
+		mediaType = sniffedMediaType
+		resp.Body = sniffedBody
+		resp.Header.Set("Content-Type", mediaType)
+	}
 	switch {
 	case mediaType == "text/event-stream":
 		resp.Body = newSIWCResponsesClientToolStreamBody(resp.Body, mapping, siwcResponseLineSize(cfg))
@@ -41,8 +55,64 @@ func restoreSIWCHTTPResponse(resp *http.Response, mapping apicompat.ResponsesCli
 	case mediaType == "application/json", mediaType == "text/json", strings.HasSuffix(mediaType, "+json"):
 		return restoreSIWCJSONResponseBody(resp, mapping, gatewayprotocol.ResolveUpstreamResponseReadLimit(cfg))
 	default:
-		return nil
+		return fmt.Errorf("SIWC Responses response body is neither JSON nor SSE")
 	}
+}
+
+const siwcResponseSniffLimit = 4 << 10
+
+func sniffSIWCResponseBody(source io.ReadCloser) (string, io.ReadCloser, error) {
+	prefix := make([]byte, 0, 256)
+	chunk := make([]byte, 256)
+	for len(prefix) < siwcResponseSniffLimit {
+		n, err := source.Read(chunk)
+		if err != nil && err != io.EOF {
+			return "", nil, fmt.Errorf("sniff SIWC Responses response body: %w", err)
+		}
+		if n > 0 {
+			prefix = append(prefix, chunk[:n]...)
+			if mediaType := classifySIWCResponsePrefix(prefix); mediaType != "" {
+				return mediaType, struct {
+					io.Reader
+					io.Closer
+				}{
+					Reader: io.MultiReader(bytes.NewReader(prefix), source),
+					Closer: source,
+				}, nil
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if n == 0 {
+			return "", nil, fmt.Errorf("sniff SIWC Responses response body: empty read")
+		}
+	}
+	return "", nil, fmt.Errorf("SIWC Responses response body is neither JSON nor SSE")
+}
+
+func classifySIWCResponsePrefix(prefix []byte) string {
+	trimmed := bytes.TrimLeft(prefix, " \t\r\n")
+	trimmed = bytes.TrimPrefix(trimmed, []byte{0xef, 0xbb, 0xbf})
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		return "application/json"
+	}
+	for _, marker := range []string{"data:", "event:", "id:", "retry:"} {
+		markerBytes := []byte(marker)
+		if len(trimmed) < len(markerBytes) && bytes.HasPrefix(markerBytes, trimmed) {
+			return ""
+		}
+		if bytes.HasPrefix(trimmed, markerBytes) {
+			return "text/event-stream"
+		}
+	}
+	if trimmed[0] == ':' {
+		return "text/event-stream"
+	}
+	return "unknown"
 }
 
 func siwcResponseLineSize(cfg *config.Config) int {

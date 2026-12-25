@@ -5,20 +5,24 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/codexsimulation"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
 
-func TestSIWCForwardPreservesResponsesInstructionsAndBudget(t *testing.T) {
+func TestSIWCForwardPreservesInstructionsAndOmitsUnsupportedOutputBudget(t *testing.T) {
 	for _, passthrough := range []bool{false, true} {
 		for _, instructions := range []string{``, `,"instructions":"caller instructions"`} {
 			t.Run(fmt.Sprintf("passthrough=%v/instructions=%v", passthrough, instructions != ""), func(t *testing.T) {
 				svc, account, upstream := siwcForwardFixture(passthrough)
 				c, _ := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
-				body := []byte(`{"model":"gpt-5.4","max_output_tokens":128,"stream":false,"input":[{"role":"developer","content":"developer prefix"},{"role":"user","content":"hello"}],"opaque_counter":9007199254740993` + instructions + `}`)
+				body := []byte(`{"model":"gpt-5.4","max_output_tokens":128,"max_tokens":128,"max_completion_tokens":128,"stream":false,"input":[{"role":"developer","content":"developer prefix"},{"role":"user","content":"hello"}],"opaque_counter":9007199254740993` + instructions + `}`)
 				_, err := svc.Forward(context.Background(), c, account, body)
 				require.NoError(t, err)
-				require.Equal(t, int64(128), gjson.GetBytes(upstream.LastBody, "max_output_tokens").Int())
+				for _, field := range []string{"max_output_tokens", "max_tokens", "max_completion_tokens"} {
+					require.False(t, gjson.GetBytes(upstream.LastBody, field).Exists(), field)
+				}
 				require.Equal(t, "9007199254740993", gjson.GetBytes(upstream.LastBody, "opaque_counter").Raw)
 				require.Equal(t, "developer prefix", gjson.GetBytes(upstream.LastBody, "input.0.content").Str)
 				if instructions == "" {
@@ -48,6 +52,25 @@ func TestSIWCContractDoesNotDiscardUnresolvedRequestReferences(t *testing.T) {
 			require.Empty(t, upstream.Requests)
 			require.Equal(t, 400, recorder.Code)
 		})
+	}
+}
+
+func TestSIWCHTTPIsolatedFromCodexPrewarmContinuation(t *testing.T) {
+	codexsimulation.SetPrewarmContinuationEnabled(true)
+	t.Cleanup(func() { codexsimulation.SetPrewarmContinuationEnabled(false) })
+	for _, passthrough := range []bool{false, true} {
+		svc, account, upstream := siwcForwardFixture(passthrough)
+		account.Extra[domain.CodexPrewarmContinuationExtraKey] = true
+		c, recorder := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+		_, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.4","previous_response_id":"resp_foreign","input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`))
+		require.Error(t, err)
+		require.Equal(t, 400, recorder.Code)
+		require.Empty(t, upstream.Requests, "unproven HTTP history must not be bridged to a Codex upstream WebSocket")
+		c, _ = newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+		result, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.4","input":"hello"}`))
+		require.NoError(t, err)
+		require.False(t, result.OpenAIWSMode)
+		require.Len(t, upstream.Requests, 1)
 	}
 }
 

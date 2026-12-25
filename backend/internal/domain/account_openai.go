@@ -137,7 +137,7 @@ func (a *Account) IsExcelBPSEnabled() bool {
 // The system force switch overrides account values. Otherwise missing or
 // non-boolean values remain opt-out.
 func (a *Account) IsCodexPrewarmContinuationEnabled() bool {
-	if a == nil || !a.IsOpenAIOAuth() {
+	if a == nil || !a.IsOpenAIOAuth() || a.IsOpenAISIWC() {
 		return false
 	}
 	if codexsimulation.PrewarmContinuationEnabled() {

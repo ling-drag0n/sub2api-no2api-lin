@@ -22,12 +22,15 @@ func (h *siwcWSSearchState) prepare(body []byte, mayInferPrevious bool) (*siwcRe
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	previous := gjson.GetBytes(body, "previous_response_id")
+	continuation := h.lastID != "" && ((previous.Type == gjson.String && previous.Str == h.lastID) ||
+		(!previous.Exists() && mayInferPrevious))
+	if previous.Exists() && previous.Type != gjson.Null && previous.Raw != `""` && !continuation {
+		return nil, &siwcInputError{"previous_response_id", "unresolved_reference", "continue from the last successful response on this WebSocket or resend full input without previous_response_id"}
+	}
 	var prior siwcSearchCalls
-	if (previous.Type == gjson.String && previous.Str == h.lastID && h.lastID != "") ||
-		(!previous.Exists() && mayInferPrevious && h.lastID != "") {
+	if continuation {
 		prior = h.calls
 	}
-	continuation := openAIResponseIDPattern.MatchString(previous.Str) || (mayInferPrevious && !previous.Exists())
 	plan, err := prepareSIWCRequestPlan(body, siwcTransportWebSocket, continuation, prior)
 	if err != nil {
 		return nil, err

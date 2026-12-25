@@ -3,7 +3,6 @@ package gateway
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"reflect"
 	"strings"
 )
@@ -230,6 +229,7 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 	// search. Merge those subsets without editing the original result or
 	// expanding an explicit namespace supplied outside search.
 	namespaces := make(map[string]map[string]any)
+	declarations := siwcToolDeclarations{}
 	var added []any
 	add := func(raw any, discovered bool) error {
 		tool, _ := raw.(map[string]any)
@@ -239,7 +239,7 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 		if discovered && (!siwcDiscoverableTool(tool) || siwcSearchNameConflict(tool)) {
 			return errors.New("invalid discovery")
 		}
-		normalized, err := siwcSearchExplicitTool(tool)
+		normalized, err := declarations.explicit(tool)
 		if err != nil {
 			return err
 		}
@@ -363,55 +363,4 @@ func siwcSearchToolsProblem(hint string) error {
 
 func siwcSearchInputProblem(index int, code, hint string) error {
 	return &siwcInputError{fmt.Sprintf("input[%d]", index), code, hint}
-}
-
-func siwcSearchExplicitTool(raw any) (map[string]any, error) {
-	tool, _ := raw.(map[string]any)
-	switch tool["type"] {
-	case "tool_search":
-		for key, value := range tool {
-			if key != "type" && !(key == "execution" && value == "server") {
-				return nil, errors.New("uses dynamic discovery. " + "Use client tool_search or declare tools explicitly.")
-			}
-		}
-		return nil, nil
-	case "web_search", "web_search_preview":
-		return tool, nil
-	case "namespace", "function", "custom":
-		name, _ := tool["name"].(string)
-		if strings.TrimSpace(name) == "" {
-			return nil, errors.New("requires a tool name")
-		}
-	default:
-		return nil, errors.New("is unsupported. Use functions, custom tools, namespaces or web search.")
-	}
-	if flag, ok := tool["defer_loading"]; ok {
-		if _, ok := flag.(bool); !ok {
-			return nil, errors.New("requires boolean defer_loading")
-		}
-		tool = maps.Clone(tool)
-		delete(tool, "defer_loading")
-	}
-	if tool["type"] != "namespace" {
-		return tool, nil
-	}
-	members, ok := tool["tools"].([]any)
-	if !ok || len(members) == 0 {
-		return nil, errors.New("requires explicit namespace tools")
-	}
-	explicit := make([]any, len(members))
-	for i, raw := range members {
-		member, _ := raw.(map[string]any)
-		if member["type"] != "function" && member["type"] != "custom" {
-			return nil, fmt.Errorf("namespace[%d] unsupported. Disable tool_search.", i)
-		}
-		var err error
-		explicit[i], err = siwcSearchExplicitTool(member)
-		if err != nil {
-			return nil, fmt.Errorf("namespace tools[%d] %w", i, err)
-		}
-	}
-	tool = maps.Clone(tool)
-	tool["tools"] = explicit
-	return tool, nil
 }

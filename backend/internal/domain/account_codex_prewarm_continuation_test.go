@@ -35,6 +35,15 @@ func TestAccount_IsCodexPrewarmContinuationEnabled(t *testing.T) {
 			},
 		},
 		{
+			name: "disabled for SIWC despite account override",
+			account: &Account{
+				Platform:    PlatformOpenAI,
+				Type:        AccountTypeOAuth,
+				Credentials: map[string]any{"auth_mode": OpenAIAuthModeSIWC},
+				Extra:       map[string]any{CodexPrewarmContinuationExtraKey: true},
+			},
+		},
+		{
 			name: "disabled for non OpenAI OAuth",
 			account: &Account{
 				Platform: PlatformAnthropic,
@@ -69,6 +78,8 @@ func TestAccount_IsCodexPrewarmContinuationEnabledHonorsGlobalForce(t *testing.T
 	require.True(t, account.IsCodexPrewarmContinuationEnabled())
 	apiKey := &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey}
 	require.False(t, apiKey.IsCodexPrewarmContinuationEnabled())
+	siwc := &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"auth_mode": OpenAIAuthModeSIWC}}
+	require.False(t, siwc.IsCodexPrewarmContinuationEnabled(), "global Codex force must not change SIWC transport or quota policy")
 }
 
 func BenchmarkAccount_IsCodexPrewarmContinuationEnabled(b *testing.B) {

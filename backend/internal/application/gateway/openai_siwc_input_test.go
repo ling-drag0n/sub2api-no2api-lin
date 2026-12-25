@@ -89,6 +89,7 @@ func TestSIWCReplayWS(t *testing.T) {
 	require.NoError(t, err)
 	requireSIWCReplay(t, first)
 
+	require.NoError(t, session.siwcSearch.write([]byte(`{"type":"response.completed","response":{"id":"resp_previous","status":"completed","output":[]}}`), func([]byte) error { return nil }))
 	delta := []byte(`{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_previous","input":[{"type":"function_call_output","call_id":"call_remote","output":"ok"},{"type":"item_reference","id":"msg_remote"}]}`)
 	parsed, err = session.parseClientPayload(2, delta)
 	require.NoError(t, err)
@@ -105,9 +106,12 @@ func TestSIWCWSContinuationNeedsAnchor(t *testing.T) {
 	_, _, err := preparePassthroughFirstFrame(c, account, frame, nil)
 	require.ErrorContains(t, err, "input[0].call_id")
 	_, err = session.parseClientPayload(2, append([]byte(`{"previous_response_id":123,`), frame[1:]...))
-	require.ErrorContains(t, err, "input[0].call_id")
+	require.ErrorContains(t, err, "previous_response_id")
+	_, err = session.parseClientPayload(2, frame)
+	require.ErrorContains(t, err, "input[0].call_id", "turn index alone is not proof of a completed response")
+	require.NoError(t, session.siwcSearch.write([]byte(`{"type":"response.completed","response":{"id":"resp_prev","status":"completed","output":[]}}`), func([]byte) error { return nil }))
 	parsed, err := session.parseClientPayload(2, frame)
-	require.NoError(t, err)
+	require.NoError(t, err, "a delivered terminal allows the pool to infer its own previous ID")
 	pooled := &openAIWSIngressPooledSession{openAIWSIngressSession: session, current: parsed, turn: 2}
 	_, err = pooled.prepareTurn()
 	require.ErrorContains(t, err, "input[0].call_id")
@@ -173,6 +177,7 @@ func TestSIWCReplayWSRejectsDuplicateResults(t *testing.T) {
 	svc, account, _ := siwcForwardFixture(false)
 	c, _ := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
 	session := &openAIWSIngressSession{ctx: context.Background(), c: c, account: account, service: svc, originalModel: "gpt-5.4"}
+	require.NoError(t, session.siwcSearch.write([]byte(`{"type":"response.completed","response":{"id":"resp_prev","status":"completed","output":[]}}`), func([]byte) error { return nil }))
 	frame := []byte(`{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_prev","input":[{"type":"custom_tool_call_output","call_id":"private_id","output":"a"},{"type":"custom_tool_call_output","call_id":"private_id","output":"b"}]}`)
 	_, err := session.parseClientPayload(2, frame)
 	var closeErr *openaiws.OpenAIWSClientCloseError
@@ -223,38 +228,20 @@ func TestSIWCLongToolReferenceSurvivesPreflightForSharedSanitizer(t *testing.T) 
 	require.Equal(t, sanitizeOpenAIResponsesCallID(longID), gjson.GetBytes(sanitized, `input.1.id`).String())
 }
 
-func TestSIWCCompactChecksCallsAndPreservesCompaction(t *testing.T) {
-	const history = `{"type":"compaction","encrypted_content":"opaque1"},
-		{"type":"compaction_summary","encrypted_content":"opaque2"},
-		{"type":"function_call","call_id":"call_x","name":"lookup","arguments":"{}"}`
-	const result = `,{"type":"function_call_output","call_id":"call_x","output":"ok"}`
+func TestSIWCCompactRejectedBeforeDispatch(t *testing.T) {
 	for _, passthrough := range []bool{false, true} {
-		for _, duplicate := range []bool{false, true} {
-			t.Run(fmt.Sprintf("passthrough=%v/duplicate=%v", passthrough, duplicate), func(t *testing.T) {
-				svc, account, upstream := siwcForwardFixture(passthrough)
-				c, recorder := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
-				c.Request.URL.Path = "/v1/responses/compact"
-				upstream.Resp.Header.Set("Content-Type", "application/json")
-				upstream.Resp.Body = io.NopCloser(strings.NewReader(`{"id":"resp_cmp","object":"response.compaction","output":[],"usage":{"input_tokens":5,"output_tokens":2}}`))
-				input := history + result
-				if duplicate {
-					input += result
-				}
-				body := []byte(`{"model":"gpt-5.4","stream":false,"store":true,"input":[` + input + `]}`)
-				_, err := svc.Forward(context.Background(), c, account, body)
-				if duplicate {
-					require.ErrorContains(t, err, "input[4].call_id")
-					require.Equal(t, http.StatusBadRequest, recorder.Code)
-					require.Empty(t, upstream.Requests)
-					return
-				}
-				require.NoError(t, err)
-				require.Equal(t, "/v1/responses/compact", upstream.LastReq.URL.Path)
-				require.False(t, gjson.GetBytes(upstream.LastBody, "stream").Exists())
-				require.False(t, gjson.GetBytes(upstream.LastBody, "store").Exists())
-				require.JSONEq(t, "["+input+"]", gjson.GetBytes(upstream.LastBody, "input").Raw)
-			})
-		}
+		t.Run(fmt.Sprintf("passthrough=%v", passthrough), func(t *testing.T) {
+			svc, account, upstream := siwcForwardFixture(passthrough)
+			c, recorder := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+			c.Request.URL.Path = "/v1/responses/compact"
+			body := []byte(`{"model":"gpt-5.4","input":"summarize"}`)
+			_, err := svc.Forward(context.Background(), c, account, body)
+			var problem *siwcInputError
+			require.ErrorAs(t, err, &problem)
+			require.Equal(t, "unsupported_endpoint", problem.code)
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			require.Empty(t, upstream.Requests)
+		})
 	}
 }
 

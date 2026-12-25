@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -202,6 +203,36 @@ func TestSIWCWireHeaders(t *testing.T) {
 	}
 }
 
+func TestSIWCWireDropsAmbiguousSessionAliases(t *testing.T) {
+	for _, headers := range []http.Header{
+		{"Session-Id": {"one"}, "Session_id": {"two"}},
+		{"Session-Id": {"one", "one"}},
+		{"Session_id": {"one", "two"}},
+		{"session_id": {"one"}, "Session_id": {"one"}},
+	} {
+		ApplyOpenAISIWCHeaders(headers)
+		require.Empty(t, headers.Get("session_id"))
+		require.Empty(t, headers.Get("session-id"))
+	}
+}
+
+func TestSIWCProbeOmitsUnsupportedOutputBudgetAndRejectsCompact(t *testing.T) {
+	_, account, _ := siwcForwardFixture(false)
+	request := httptest.NewRequest(http.MethodPost, "https://api.openai.com/v1/responses",
+		strings.NewReader(`{"model":"gpt-5.4","max_output_tokens":16,"input":"hello"}`))
+	require.NoError(t, PrepareOpenAISIWCProbe(request, account))
+	wire, err := io.ReadAll(request.Body)
+	require.NoError(t, err)
+	require.NoError(t, request.Body.Close())
+	require.False(t, gjson.GetBytes(wire, "max_output_tokens").Exists())
+	require.True(t, gjson.GetBytes(wire, "stream").Bool())
+	require.False(t, gjson.GetBytes(wire, "store").Bool())
+	request = httptest.NewRequest(http.MethodPost, "https://api.openai.com/v1/responses/compact", strings.NewReader(`{"model":"gpt-5.4","input":"hello"}`))
+	var problem *siwcInputError
+	require.ErrorAs(t, PrepareOpenAISIWCProbe(request, account), &problem)
+	require.Equal(t, "unsupported_endpoint", problem.code)
+}
+
 func TestSIWCRejectionUsesOnlyStructuredEvidence(t *testing.T) {
 	_, account, _ := siwcForwardFixture(false)
 	for _, tc := range []struct {
@@ -295,36 +326,6 @@ func TestSIWCPassthroughWebSocketRejectsWithoutLeakingDetails(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("missing terminal usage")
 	}
-}
-
-func TestSIWCPrewarmRejectionStopsBeforeBusinessRequest(t *testing.T) {
-	svc, account, c, rec, conn := newCodexPrewarmNonStreamFixture(t, siwcFailedEvent)
-	account.Credentials["auth_mode"] = "siwc"
-	_, err := svc.Forward(t.Context(), c, account, []byte(`{"model":"gpt-5.5","stream":false,"input":"hello"}`))
-	var rejection *siwcRejection
-	require.ErrorAs(t, err, &rejection)
-	require.Len(t, conn.writes, 1)
-	require.Equal(t, http.StatusBadRequest, rec.Code)
-	require.NotContains(t, rec.Body.String()+err.Error(), "private_value")
-}
-
-func TestSIWCHTTPToWSRejectionKeepsUsage(t *testing.T) {
-	svc, account, c, rec, conn := newCodexPrewarmNonStreamFixture(t,
-		`{"type":"response.completed","response":{"id":"resp_warm"}}`, siwcFailedEvent)
-	account.Credentials["auth_mode"] = "siwc"
-	body := []byte(`{"model":"gpt-5.5","stream":false,"prompt_cache_options":{},"input":"hello"}`)
-	result, err := svc.Forward(t.Context(), c, account, body)
-	var rejection *siwcRejection
-	require.ErrorAs(t, err, &rejection)
-	require.NotNil(t, result)
-	require.Equal(t, 11, result.Usage.InputTokens)
-	require.Equal(t, "response.failed", result.UpstreamTerminalEvent)
-	require.Empty(t, result.ResponseID)
-	require.Len(t, conn.writes, 2)
-	require.NotContains(t, conn.writes[1], "prompt_cache_options")
-	require.NotContains(t, conn.writes[1], "stream")
-	require.Equal(t, http.StatusBadRequest, rec.Code)
-	require.NotContains(t, rec.Body.String()+err.Error(), "private_value")
 }
 
 func TestSIWCWSHTTPBridgeRejectsStreamErrorOnce(t *testing.T) {
