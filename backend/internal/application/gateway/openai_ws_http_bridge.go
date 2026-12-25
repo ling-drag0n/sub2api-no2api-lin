@@ -546,8 +546,16 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			firstTokenMs = localFirstEventTTFTMs
 		}
 		imageCount := imageCounter.Count()
+		continuationResponseID := ""
+		if upstreamTerminalEvent == "response.completed" || upstreamTerminalEvent == "response.done" {
+			continuationResponseID = responseID
+		}
 		result := &domain.OpenAIForwardResult{
-			RequestID:                     responseID,
+			RequestID: responseID,
+			// The bridge uses the upstream Responses ID as the continuation
+			// anchor. Keep it in ResponseID as well; the ingress loop reads that
+			// field for OAuth/SIWC turns before accepting the next frame.
+			ResponseID:                    continuationResponseID,
 			Usage:                         usage,
 			Model:                         originalModel,
 			UpstreamModel:                 mappedModel,

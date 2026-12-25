@@ -74,6 +74,39 @@ func TestSIWCErrorBeforeOutputKeepsCodeWithoutRetry(t *testing.T) {
 	}
 }
 
+func TestSIWCSemanticOutputFailureStillUsesStructuredRejection(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		t.Run(fmt.Sprintf("passthrough=%v", passthrough), func(t *testing.T) {
+			svc, account, upstream := siwcForwardFixture(passthrough)
+			c, recorder := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+			upstream.Resp.Body = io.NopCloser(strings.NewReader(
+				"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"visible\"}\n\n" +
+					"event: response.failed\ndata: " + siwcFailedEvent + "\n\n"))
+			_, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.4","stream":false,"input":"hello"}`))
+			var rejection *siwcRejection
+			require.ErrorAs(t, err, &rejection)
+			require.Equal(t, http.StatusBadRequest, recorder.Code)
+			require.Contains(t, recorder.Body.String(), openAISIWCCapabilityCode)
+			require.NotContains(t, recorder.Body.String()+err.Error(), "private_value")
+			require.Len(t, upstream.Requests, 1)
+		})
+	}
+}
+
+func TestSIWCFailureWithoutEventTypeIsClassifiedBeforeToolRetry(t *testing.T) {
+	svc, account, upstream := siwcForwardFixture(false)
+	c, recorder := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+	upstream.Resp.Body = io.NopCloser(strings.NewReader(
+		"data: {\"status\":\"failed\",\"error\":{\"code\":\"subscription_sharing_unsupported_capability\",\"message\":\"private_value\"}}\n\n"))
+	_, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.4","stream":true,"input":"hello"}`))
+	var rejection *siwcRejection
+	require.ErrorAs(t, err, &rejection)
+	require.Equal(t, http.StatusBadRequest, recorder.Code)
+	require.Contains(t, recorder.Body.String(), openAISIWCCapabilityCode)
+	require.NotContains(t, recorder.Body.String()+err.Error(), "private_value")
+	require.Len(t, upstream.Requests, 1)
+}
+
 func TestSIWCWireDoesNotDropEncryptedHistoryAndRetry(t *testing.T) {
 	svc, account, upstream := siwcForwardFixture(false)
 	c, _ := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")

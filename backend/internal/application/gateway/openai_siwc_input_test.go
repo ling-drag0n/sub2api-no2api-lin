@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/testutil"
 	"github.com/stretchr/testify/require"
@@ -159,6 +160,7 @@ func TestSIWCInvalidHistoryStopsBeforeDispatch(t *testing.T) {
 				require.Equal(t, "invalid_request_error", gjson.GetBytes(recorder.Body.Bytes(), "error.type").Str)
 				require.Equal(t, tt.param, gjson.GetBytes(recorder.Body.Bytes(), "error.param").Str)
 				require.NotEmpty(t, gjson.GetBytes(recorder.Body.Bytes(), "error.code").Str)
+				require.True(t, ops.IsClientRequestError(c))
 				require.NotContains(t, recorder.Body.String()+err.Error(), "private_")
 			}
 		})
@@ -204,6 +206,19 @@ func TestSIWCIndependentNotificationAndIDCollision(t *testing.T) {
 	_, issue = prepareSIWCInput(body, false)
 	require.NotNil(t, issue)
 	require.Equal(t, "input[1].call_id", issue.param)
+}
+
+func TestSIWCLongToolReferenceSurvivesPreflightForSharedSanitizer(t *testing.T) {
+	longID := "srvtoolu_" + strings.Repeat("x", 69)
+	body := []byte(fmt.Sprintf(`{"input":[{"type":"function_call","id":%q,"call_id":%q,"name":"lookup","arguments":"{}"},{"type":"item_reference","id":%q}]}`, longID, longID, longID))
+	prepared, issue := prepareSIWCInput(body, false)
+	require.Nil(t, issue)
+	// The preflight must not reject this pair before the common deterministic
+	// ID sanitizer gets a chance to compact both sides.
+	sanitized, _, err := sanitizeOpenAIResponsesInputIDs(prepared, true)
+	require.NoError(t, err)
+	require.Equal(t, sanitizeOpenAIResponsesCallID(longID), gjson.GetBytes(sanitized, `input.0.call_id`).String())
+	require.Equal(t, sanitizeOpenAIResponsesCallID(longID), gjson.GetBytes(sanitized, `input.1.id`).String())
 }
 
 func TestSIWCCompactChecksCallsAndPreservesCompaction(t *testing.T) {
@@ -266,6 +281,7 @@ func TestSIWCChatResponsesShapePreflight(t *testing.T) {
 	require.ErrorContains(t, err, "input[0].call_id")
 	require.Equal(t, http.StatusBadRequest, recorder.Code)
 	require.Empty(t, upstream.Requests)
+	require.True(t, ops.IsClientRequestError(c))
 }
 
 func TestSIWCLocalReferenceAndToolSearch(t *testing.T) {

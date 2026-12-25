@@ -147,6 +147,9 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSONWithAccount(
 		if policyErr, handled := writeOpenAIUpstreamPolicyError(c, resp.StatusCode, failurePayload); handled {
 			return nil, policyErr
 		}
+		if rejection := classifySIWCRejection(account, http.StatusOK, failurePayload); rejection != nil {
+			return nil, rejection.writeHTTP(c, http.StatusOK)
+		}
 		failedMessage := extractOpenAISSEErrorMessage(failurePayload)
 		if failedMessage == "" {
 			failedMessage = "Upstream response failed"

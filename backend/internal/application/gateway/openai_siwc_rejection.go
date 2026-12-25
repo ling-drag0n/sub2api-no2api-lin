@@ -27,7 +27,7 @@ func (e *siwcRejection) Error() string { return "SIWC upstream rejection: " + e.
 // ranxi 的资格拒绝和 kiss 的能力拒绝只读取已知错误字段。流内错误
 // 可以没有 HTTP 状态，显式状态优先。普通 delta 和自由文本不参与判断。
 func classifySIWCRejection(account *domain.Account, status int, body []byte) *siwcRejection {
-	if !account.IsOpenAISIWC() {
+	if account == nil || !account.IsOpenAISIWC() {
 		return nil
 	}
 	if status == http.StatusOK {
@@ -60,7 +60,9 @@ func classifySIWCRejection(account *domain.Account, status int, body []byte) *si
 }
 
 func siwcEventRejection(account *domain.Account, eventType string, body []byte) *siwcRejection {
-	if eventType != "error" && eventType != "response.failed" {
+	// Some upstreams omit `type` on a failed SSE data frame. The structured
+	// failure-envelope check below keeps ordinary deltas out of this path.
+	if eventType != "" && eventType != "error" && eventType != "response.failed" {
 		return nil
 	}
 	return classifySIWCRejection(account, http.StatusOK, body)

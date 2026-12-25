@@ -353,7 +353,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			MarkOpenAIVerificationRecommendation(c, dataBytes, http.StatusOK)
 			rawEventType := strings.TrimSpace(gjson.GetBytes(dataBytes, "type").String())
 			markOpenAITerminalSafety(c, rawEventType, dataBytes, upstreamRequestID)
-			if !clientOutputStarted && (rawEventType == "error" || rawEventType == "") &&
+			var siwcRejection *siwcRejection
+			if rawEventType == "" || rawEventType == "error" || rawEventType == "response.failed" {
+				siwcRejection = siwcEventRejection(account, rawEventType, dataBytes)
+			}
+			if siwcRejection == nil && !clientOutputStarted && (rawEventType == "error" || rawEventType == "") &&
 				!openAIStreamClientOutputStarted(c, false) && openAIHTTPToolResultRetry(c, account, dataBytes) {
 				return resultWithUsage(), s.toolResultFailover(ctx, c, account, resp.Header, dataBytes, mappedModel)
 			}
@@ -406,7 +410,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				trimmedData = string(dataBytes)
 				line = "data: " + trimmedData
 				failureEnvelopeMessage, isFailureEnvelope = OpenAIWorkspaceIPDeniedMessage, true
-			} else if rejection := siwcEventRejection(account, eventType, dataBytes); rejection != nil {
+			} else if rejection := siwcRejection; rejection != nil {
 				s.ParseSSEUsageBytes(dataBytes, usage)
 				dataBytes = rejection.clientEvent(dataBytes)
 				trimmedData = string(dataBytes)

@@ -52,6 +52,9 @@ func (s *OpenAIGatewayService) handleOpenAINonStreamingFailureEnvelope(
 	if policyErr, handled := writeOpenAIUpstreamPolicyError(c, resp.StatusCode, failurePayload); handled {
 		return policyErr
 	}
+	if rejection := classifySIWCRejection(account, resp.StatusCode, failurePayload); rejection != nil {
+		return rejection.writeHTTP(c, resp.StatusCode)
+	}
 	message := extractOpenAISSEErrorMessage(failurePayload)
 	if message == "" {
 		message = "Upstream response failed"

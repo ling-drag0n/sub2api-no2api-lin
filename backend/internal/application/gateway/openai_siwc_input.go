@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/jsonview"
@@ -23,6 +24,7 @@ type siwcInputError struct {
 func (e *siwcInputError) Error() string { return e.param + ": " + e.hint }
 
 func (e *siwcInputError) writeHTTP(c *gin.Context) {
+	ops.MarkClientRequestError(c)
 	writeSIWCError(c, http.StatusBadRequest, e.code, e.Error(), e.param)
 }
 
@@ -148,7 +150,13 @@ func prepareSIWCInput(body []byte, continuation bool) ([]byte, *siwcInputError) 
 		}
 		if kind == "item_reference" || (kind == "" && id != "" && !item.Get("role").Exists()) {
 			valid, local := targets[id]
-			if !httpToolFieldsOnly(item, "type", "id") || id == "" || strings.TrimSpace(id) != id || len(id) > openAIResponsesIDMaxLength || (!valid && (local || !continuation)) {
+			// Tool references may legitimately exceed the upstream item-ID
+			// limit. The shared sanitizer compacts call_/toolu_/srvtoolu_/fc_
+			// references and their paired call IDs deterministically later in
+			// the request pipeline. Unknown or object IDs remain rejected.
+			if !httpToolFieldsOnly(item, "type", "id") || id == "" || strings.TrimSpace(id) != id ||
+				(len(id) > openAIResponsesIDMaxLength && !isLikelyOpenAIResponsesToolCallReferenceID(id)) ||
+				(!valid && (local || !continuation)) {
 				problem = &siwcInputError{fmt.Sprintf("input[%d].id", i), "unresolved_reference", "resend the original item or continue on its WebSocket"}
 				return false
 			}
@@ -159,7 +167,8 @@ func prepareSIWCInput(body []byte, continuation bool) ([]byte, *siwcInputError) 
 				return false
 			}
 			_, duplicate := targets[id]
-			targets[id] = !duplicate && kind != "configuration_update" && !shouldStripOpenAIResponsesInputItemID(kind, id, true, true)
+			targetResolvable := !shouldStripOpenAIResponsesInputItemID(kind, id, true, true) || isLikelyOpenAIResponsesToolCallReferenceID(id)
+			targets[id] = !duplicate && kind != "configuration_update" && targetResolvable
 		}
 		problem = checkSIWCToolItem(owners, consumed, item, kind, i, continuation)
 		return problem == nil

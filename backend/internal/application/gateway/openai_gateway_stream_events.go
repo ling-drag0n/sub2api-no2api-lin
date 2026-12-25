@@ -163,7 +163,11 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 	}
 	eventType := strings.TrimSpace(eventTypeRaw)
 	markOpenAITerminalSafety(f.c, eventType, dataBytes, f.upstreamHeaders.Get("x-request-id"))
-	if !f.clientOutputStarted && (eventType == "error" || eventType == "") &&
+	var siwcRejection *siwcRejection
+	if eventType == "" || eventType == "error" || eventType == "response.failed" {
+		siwcRejection = siwcEventRejection(f.account, eventType, dataBytes)
+	}
+	if siwcRejection == nil && !f.clientOutputStarted && (eventType == "error" || eventType == "") &&
 		!openAIStreamClientOutputStarted(f.c, false) && openAIHTTPToolResultRetry(f.c, f.account, dataBytes) {
 		f.earlyErr = f.service.toolResultFailover(f.ctx, f.c, f.account, f.upstreamHeaders, dataBytes, f.mappedModel)
 		return
@@ -196,7 +200,7 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 		data, trimmedData = string(dataBytes), string(dataBytes)
 		line = "data: " + data
 		failureEnvelopeMessage, isFailureEnvelope = OpenAIWorkspaceIPDeniedMessage, true
-	} else if rejection := siwcEventRejection(f.account, eventType, dataBytes); rejection != nil {
+	} else if rejection := siwcRejection; rejection != nil {
 		f.service.ParseSSEUsageBytes(dataBytes, f.usage)
 		dataBytes = rejection.clientEvent(dataBytes)
 		data, trimmedData = string(dataBytes), string(dataBytes)

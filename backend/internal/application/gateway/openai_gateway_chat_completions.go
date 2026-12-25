@@ -335,6 +335,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if account.IsOpenAISIWC() {
 		prepared, problem := prepareSIWCInput(responsesBody, false)
 		if problem != nil {
+			ops.MarkClientRequestError(c)
 			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", problem.Error())
 			return nil, problem
 		}
