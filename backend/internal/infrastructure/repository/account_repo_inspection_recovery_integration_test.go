@@ -161,8 +161,14 @@ func (s *AccountRepoSuite) TestResumeAccountAfterInspectionUsesDetachedSnapshotS
 		Credentials: map[string]any{"access_token": "observed"},
 	})
 	s.T().Cleanup(func() {
-		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM scheduler_outbox WHERE account_id = $1", account.ID)
-		_, _ = integrationDB.ExecContext(context.Background(), "DELETE FROM accounts WHERE id = $1", account.ID)
+		// 停调写批量事件，恢复写单账号事件；两者都只清理本次夹具。
+		_, err := integrationDB.ExecContext(context.Background(), `
+			DELETE FROM scheduler_outbox WHERE account_id = $2 OR
+			(event_type = $1 AND payload->'account_ids' = jsonb_build_array($2::bigint))`,
+			domain.SchedulerOutboxEventAccountBulkChanged, account.ID)
+		s.Require().NoError(err)
+		_, err = integrationDB.ExecContext(context.Background(), "DELETE FROM accounts WHERE id = $1", account.ID)
+		s.Require().NoError(err)
 	})
 	cache := &schedulerCacheRecorder{}
 	repo := newAccountRepositoryWithSQL(client, integrationDB, cache)
