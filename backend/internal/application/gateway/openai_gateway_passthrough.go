@@ -490,6 +490,11 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthroughOnce(
 		if denied := openAIWorkspaceIPFailure(account, resp.StatusCode, resp.Header, probeBody); denied != nil {
 			return nil, denied
 		}
+		if complete {
+			if rejection := classifySIWCRejection(account, resp.StatusCode, probeBody); rejection != nil {
+				return nil, rejection.writeHTTP(c, resp.StatusCode)
+			}
+		}
 		if resp.StatusCode >= 500 && openAIHTTPToolResultRetry(c, account, probeBody) {
 			return nil, s.toolResultFailover(ctx, c, account, resp.Header, probeBody, reqModel)
 		}

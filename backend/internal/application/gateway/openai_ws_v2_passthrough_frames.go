@@ -183,6 +183,8 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 		if eventType == "error" || eventType == "response.failed" {
 			if isOpenAIWorkspaceIPEvent(c.account, payload) {
 				payload = openAIWorkspaceIPClientEvent(payload)
+			} else if rejection := classifySIWCRejection(c.account, http.StatusOK, payload); rejection != nil {
+				payload = rejection.clientEvent(payload)
 			} else {
 				payload, _ = sanitizeOpenAICapacityShedErrorForClient(payload)
 			}
@@ -223,6 +225,10 @@ func markOpenAIWSV2PassthroughCyberPolicy(c *gin.Context, payload []byte) bool {
 
 // Normalize the first client frame before mapping, opening a socket or emitting output.
 func preparePassthroughFirstFrame(c *gin.Context, account *domain.Account, firstClientMessage []byte, hooks *openaiws.OpenAIWSIngressHooks) ([]byte, *string, error) {
+	firstClientMessage, inputErr := prepareSIWCWSInput(account, firstClientMessage, false)
+	if inputErr != nil {
+		return nil, nil, inputErr
+	}
 	if isOpenAIResponsesLiteWebSocketPayload(firstClientMessage) {
 		liteFirstMessage, _, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(firstClientMessage, account)
 		if liteErr != nil {
@@ -232,7 +238,7 @@ func preparePassthroughFirstFrame(c *gin.Context, account *domain.Account, first
 	}
 	if account.IsOpenAIOAuth() {
 		responsesLite := isOpenAIResponsesLiteHeader(c.GetHeader(gatewayprotocol.ResponsesLiteHeader)) || isOpenAIResponsesLiteWebSocketPayload(firstClientMessage)
-		replayMessage, _, replayErr := normalizeOAuthReplay(firstClientMessage, account, false, responsesLite, true)
+		replayMessage, _, replayErr := normalizeOAuthReplay(c, firstClientMessage, account, false, responsesLite, true)
 		if replayErr != nil {
 			return nil, nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", replayErr)
 		}

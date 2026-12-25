@@ -1,0 +1,31 @@
+{
+  "base": "c871220ad62cd651c578b595a5b1483a638744c6",
+  "checked_at": "2026-12-25T16:37:39Z",
+  "sources": [
+    {
+      "repo": "DeanZFC/sub2api-custom",
+      "commit": "9db5762d198fc08956948568743850b7d0dbd939",
+      "decision": "reuse_history_adapt_inputs_and_images"
+    },
+    {
+      "repo": "ranxi2001/sub2api",
+      "commit": "63fc70155a52fb19174fde4d874a587946d33c9c",
+      "decision": "reuse_session_validation_adapt_eligibility"
+    },
+    {
+      "repo": "kiss-kedaya/sub2api",
+      "commit": "d94094832a57127f226dc760231f2c6b35386fdf",
+      "decision": "adapt_capability_codes"
+    },
+    {
+      "repo": "DR-lin-eng/sub2api-no2api",
+      "commit": "05ac300483c88e6bba7d8758a5c73f4236ec7ab1",
+      "decision": "baseline"
+    },
+    {
+      "repo": "Wei-Shaw/sub2api",
+      "commit": "5669c0e67ce0f38dbc25af166f516fc5519e3e2c",
+      "decision": "no_siwc_adapter"
+    }
+  ]
+}

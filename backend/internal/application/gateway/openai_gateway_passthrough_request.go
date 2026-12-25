@@ -104,7 +104,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthroughWithFingerpr
 	if err != nil {
 		return nil, err
 	}
-	req, err := newOpenAIHTTPUpstreamRequest(ctx, http.MethodPost, targetURL, account, outboundBody)
+	req, err := newOpenAIHTTPUpstreamRequest(ctx, c, http.MethodPost, targetURL, account, outboundBody)
 	if err != nil {
 		return nil, err
 	}

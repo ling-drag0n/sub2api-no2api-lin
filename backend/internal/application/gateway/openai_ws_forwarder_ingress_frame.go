@@ -125,6 +125,10 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 			nil,
 		)
 	}
+	normalized, inputErr := prepareSIWCWSInput(u.account, normalized, turn > 1)
+	if inputErr != nil {
+		return openAIWSClientPayload{}, inputErr
+	}
 	if u.account.IsOpenAI() {
 		sanitized, _, sanitizeErr := sanitizeOpenAIResponsesInputIDs(normalized, u.account.IsOpenAIOAuth())
 		if sanitizeErr != nil {
@@ -217,7 +221,7 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 		normalized = litePayload
 	}
 	responsesLite := isOpenAIResponsesLiteHeader(u.c.GetHeader(gatewayprotocol.ResponsesLiteHeader)) || isOpenAIResponsesLiteWebSocketPayload(normalized)
-	replayPayload, _, replayErr := normalizeOAuthReplay(normalized, u.account, false, responsesLite, true)
+	replayPayload, _, replayErr := normalizeOAuthReplay(u.c, normalized, u.account, false, responsesLite, true)
 	if replayErr != nil {
 		return openAIWSClientPayload{}, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", replayErr)
 	}

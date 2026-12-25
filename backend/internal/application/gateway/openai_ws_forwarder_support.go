@@ -229,6 +229,10 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 				lease.MarkBroken()
 				return denied
 			}
+			if rejection := classifySIWCRejection(account, http.StatusOK, message); rejection != nil {
+				lease.MarkBroken()
+				return rejection
+			}
 		}
 		if eventType == "error" {
 			errCodeRaw, errTypeRaw, errMsgRaw := openaiws.ParseOpenAIWSErrorEventFields(message)

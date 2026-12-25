@@ -29,10 +29,26 @@ ChatGPT App conversation、Sentinel 或全局 Codex 中转覆盖。Live、Excel/
 主要源码：
 
 - 协议与 token 校验：`backend/internal/shared/openai/oauth.go`、`siwc.go`。
-- 认证编排与刷新：`backend/internal/application/service/openai_oauth_service.go`、`openai_siwc.go`。
+- 认证编排与刷新见 `backend/internal/application/upstream/openai/openai_oauth_service.go` 和同目录的 `openai_siwc.go`。
 - 上游 HTTP 客户端：`backend/internal/infrastructure/repository/openai_siwc.go`。
-- 模型请求适配：`backend/internal/application/service/openai_siwc_gateway.go` 与现有 OAuth 端点、HTTP/WS 出站边界。
+- 模型请求适配见 [网关实现索引](../backend/internal/application/gateway/README.md)。
 - 管理端入口：`frontend/src/features/admin-accounts/presentation/widgets/OAuthAuthorizationFlow.vue`、同域 OAuth composable 和 datasource。
+
+## 请求适配
+
+- 看图保留 `input_image` 和图片选项。SIWC 跳过自动添加的 `image_generation`，显式画图工具仍受现有策略控制。
+- Responses、compact、Chat 转 Responses 和 WS 都按原始 `call_id` 核对调用与回执。允许并行调用乱序返回。重复回执、工具族冲突、无从解析的本地引用在发往上游前报错。独立请求要带原调用，WS 增量请求可沿用续接上下文。网关不伪造工具结果。
+- 默认发送完整工具输出。请求头 `X-Sub2API-Tool-History: dedup` 显式启用精确去重，此头只供网关使用。请求至少 8 MiB、输入至多 16,384 项、单份输出至少 64 KiB 时才检查。仅替换已明确结束的旧轮次中完全相同的纯文本，第一份保留全文，后续标记指向它在出站 `input` 中的位置。当前轮、压缩边界之前的历史、带引用或附加字段的输出保留。compact、Lite、带续接 ID 或网关已补齐的 HTTP 工具历史跳过该处理。
+- 结构化资格拒绝映射为 403，明确的能力拒绝映射为 400。流已开始时使用对应协议的错误事件。错误消息采用固定文本，保留错误码。普通消息中的同名文本和 HTTP 424 不触发该映射。
+
+## 源码对应
+
+版本和取舍记录在[参考提交清单](reviews/siwc-compat-20261225/sources.json)。以下路径均位于 `backend/internal/application/gateway/`。
+
+- [DeanZFC 历史处理](https://github.com/DeanZFC/sub2api-custom/blob/9db5762d198fc08956948568743850b7d0dbd939/backend/internal/service/openai_siwc_history_reduction.go#L94-L203)的 `siwcHistoricalOutputs`、`siwcHistoryFinalReply`、`siwcHistoryPlainOutput` 原样移至 `openai_siwc_history.go`。本项目显式开启去重，只替换目标字段，未移植摘录功能。
+- [DeanZFC 输入检查](https://github.com/DeanZFC/sub2api-custom/blob/9db5762d198fc08956948568743850b7d0dbd939/backend/internal/service/openai_siwc_input.go#L25-L130)和[图片桥接条件](https://github.com/DeanZFC/sub2api-custom/blob/9db5762d198fc08956948568743850b7d0dbd939/backend/internal/service/openai_gateway_forward.go#L473)分别适配到 `openai_siwc_input.go` 和 `openai_gateway_service.go`。复用本仓 Chat 别名、工具族与长 ID 冲突处理。保留原生 `tool_search`，未引入需要连接级回程映射的函数转换。
+- [ranxi2001 会话头校验](https://github.com/ranxi2001/sub2api/blob/63fc70155a52fb19174fde4d874a587946d33c9c/backend/internal/service/openai_siwc_headers.go#L36-L46)的 `validSIWCSessionHeader` 原样移至 `openai_siwc_gateway.go`。保留本项目已有会话隔离。
+- `openai_siwc_rejection.go` 采用 [ranxi2001 资格错误字段](https://github.com/ranxi2001/sub2api/blob/63fc70155a52fb19174fde4d874a587946d33c9c/backend/internal/service/openai_siwc_errors.go#L17-L60)和 [kiss-kedaya 能力错误码](https://github.com/kiss-kedaya/sub2api/blob/d94094832a57127f226dc760231f2c6b35386fdf/backend/internal/service/openai_gateway_upstream_errors.go#L706-L743)。资格状态沿用 [DeanZFC 的 403](https://github.com/DeanZFC/sub2api-custom/blob/9db5762d198fc08956948568743850b7d0dbd939/backend/internal/service/openai_siwc_transport.go#L297-L309)。未引入消息文本匹配、账号能力缓存或自动换号重放。
 
 ## 验证边界
 

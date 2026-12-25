@@ -27,14 +27,30 @@ func ApplyOpenAISIWCHeaders(headers http.Header) {
 			delete(headers, key)
 		}
 	}
-	for _, name := range []string{"originator", "version", "chatgpt-account-id", "x-openai-fedramp", "conversation_id", "session-id", "thread-id", "x-openai-expected-account-id", "x-openai-subagent"} {
+	for _, name := range []string{
+		"originator", "version", "chatgpt-account-id", "x-openai-fedramp", "conversation_id",
+		"session-id", "session_id", "thread-id", "thread_id", "x-client-request-id",
+		"x-openai-expected-account-id", "x-openai-subagent", "cookie", siwcHistoryHeader,
+	} {
 		deleteOpenAIHeaderEqualFold(headers, name)
 	}
 	headers.Set("User-Agent", fmt.Sprintf("%s (%s; %s)", openai.SIWCAgentNameHint, runtime.GOOS, runtime.GOARCH))
-	if sessionID != "" {
+	if validSIWCSessionHeader(sessionID) {
 		headers.Set("session_id", sessionID)
 		headers.Set("X-Client-Request-Id", sessionID)
 	}
+}
+
+func validSIWCSessionHeader(raw string) bool {
+	if len(raw) == 0 || len(raw) > 256 {
+		return false
+	}
+	for _, r := range raw {
+		if r < 0x21 || r > 0x7e {
+			return false
+		}
+	}
+	return true
 }
 
 // Both streaming and collected non-streaming SIWC requests use upstream SSE.

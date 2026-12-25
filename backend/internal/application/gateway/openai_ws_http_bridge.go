@@ -360,6 +360,16 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 	responseModelObserver := &gatewayprotocol.UpstreamResponseModelObserver{}
 	timingCollector := &openaitiming.Collector{}
 
+	// 此时上轮历史已经合并。HTTP 不带 previous_response_id，合并后仍缺原始
+	// 调用的结果须在发出请求前终止，不能交给下一账号重放。
+	if account.IsOpenAISIWC() {
+		prepared, problem := prepareSIWCInput(payload, false)
+		if problem != nil {
+			_ = writeClientMessage(openaiws.BuildOpenAIWSHTTPBridgeErrorEvent(http.StatusBadRequest, problem.Error()))
+			return nil, problem
+		}
+		payload = prepared
+	}
 	body, err := openaiws.PrepareOpenAIWSHTTPBridgeBody(payload)
 	if err != nil {
 		return nil, fmt.Errorf("prepare http bridge body: %w", err)
@@ -444,9 +454,18 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 400 {
-		respBody, _ := io.ReadAll(io.LimitReader(resp.Body, openaiws.OpenAIWSHTTPBridgeErrorBodyLimitBytes))
+		const limit = openaiws.OpenAIWSHTTPBridgeErrorBodyLimitBytes
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		complete := readErr == nil && len(respBody) <= limit
+		respBody = respBody[:min(len(respBody), limit)]
 		if denied := openAIWorkspaceIPFailure(account, resp.StatusCode, resp.Header, respBody); denied != nil {
 			return nil, denied
+		}
+		if complete {
+			if rejection := classifySIWCRejection(account, resp.StatusCode, respBody); rejection != nil {
+				_ = writeClientMessage(rejection.clientEvent(nil))
+				return nil, rejection
+			}
 		}
 		markOpenAICyberPolicyEvent(c, respBody, resp.StatusCode, nil)
 		if resp.StatusCode >= 500 && openAIToolResultRetryAllowed(c, account) && openAIToolResultTransientFailure(respBody) &&
@@ -588,8 +607,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			upstreamMessage = normalized
 		}
 		eventType, eventResponseID, response := openaiws.ParseOpenAIWSEventEnvelope(upstreamMessage)
+		rejection := siwcEventRejection(account, eventType, upstreamMessage)
 		if account.Platform == domain.PlatformOpenAI {
-			if !wroteDownstream && !clientDisconnected && (eventType == "" || eventType == "error" || eventType == "response.failed") &&
+			if rejection == nil && !wroteDownstream && !clientDisconnected && (eventType == "" || eventType == "error" || eventType == "response.failed") &&
 				!isOpenAIWorkspaceIPEvent(account, upstreamMessage) && openAIToolResultRetryAllowed(c, account) && openAIToolResultTransientFailure(upstreamMessage) &&
 				openAICompleteToolResultRequest(body) {
 				return nil, s.toolResultFailover(ctx, c, account, resp.Header, upstreamMessage, originalModel)
@@ -644,6 +664,12 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 					return nil, newOpenAIWorkspaceIPFailure(resp.Header)
 				}
 				upstreamMessage = openAIWorkspaceIPClientEvent(upstreamMessage)
+			} else if rejection != nil {
+				if !clientDisconnected {
+					_ = writeClientMessage(rejection.clientEvent(upstreamMessage))
+				}
+				upstreamTerminalEvent = eventType
+				return resultWithUsage(), rejection
 			}
 			markOpenAICyberPolicyEvent(c, upstreamMessage, http.StatusOK, &usage)
 		}

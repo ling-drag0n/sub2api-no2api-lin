@@ -9,7 +9,9 @@ import (
 	"strings"
 	"sync"
 
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
 )
 
@@ -31,6 +33,7 @@ var openAIOAuthCodexBodyEncoder struct {
 
 func newOpenAIHTTPUpstreamRequest(
 	ctx context.Context,
+	c *gin.Context,
 	method string,
 	targetURL string,
 	account *domain.Account,
@@ -38,9 +41,13 @@ func newOpenAIHTTPUpstreamRequest(
 ) (*http.Request, error) {
 	if account.IsOpenAISIWC() {
 		var err error
-		body, err = normalizeOpenAISIWCBody(body, strings.HasSuffix(targetURL, "/compact"), false)
+		compact := strings.HasSuffix(targetURL, "/compact")
+		body, err = normalizeOpenAISIWCBody(body, compact, false)
 		if err != nil {
 			return nil, err
+		}
+		if !compact && c != nil && c.Request != nil && !isOpenAIResponsesLiteHeader(c.GetHeader(gatewayprotocol.ResponsesLiteHeader)) && !activeHTTPToolTurn(c).Restored() {
+			body = reduceSIWCHistoryForRequest(c, body)
 		}
 	} else {
 		var err error

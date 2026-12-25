@@ -453,6 +453,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				turnNo = 2
 			}
 			if isResponseCreate {
+				payload, filterErr = prepareSIWCWSInput(account, payload, false)
+				if filterErr != nil {
+					return payload, nil, filterErr
+				}
 				normalized, _, err := normalizeOpenAIWSInputHints(payload, account)
 				if err != nil {
 					return payload, nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", err)
@@ -500,7 +504,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 				if account.IsOpenAIOAuth() {
 					responsesLite := isOpenAIResponsesLiteHeader(c.GetHeader(gatewayprotocol.ResponsesLiteHeader)) || isOpenAIResponsesLiteWebSocketPayload(payload)
-					replayPayload, _, replayErr := normalizeOAuthReplay(payload, account, false, responsesLite, true)
+					replayPayload, _, replayErr := normalizeOAuthReplay(c, payload, account, false, responsesLite, true)
 					if replayErr != nil {
 						return payload, nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", replayErr)
 					}
@@ -808,6 +812,10 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					return nil
 				}
 				eventType, _, _ := openaiws.ParseOpenAIWSEventEnvelope(payload)
+				if siwcEventRejection(account, eventType, payload) != nil {
+					// 保留原始事件给用量统计，WriteFrame 仅回写脱敏副本。
+					return nil
+				}
 				if !wroteDownstream && (eventType == "" || eventType == "error" || eventType == "response.failed") &&
 					!isOpenAIWorkspaceIPEvent(account, payload) &&
 					toolHistory.isToolTurn() && openAIToolResultRetryAllowed(c, account) && openAIToolResultTransientFailure(payload) {

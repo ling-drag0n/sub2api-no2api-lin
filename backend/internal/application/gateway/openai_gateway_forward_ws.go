@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"time"
 
@@ -19,7 +20,16 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesWS(ctx context.Context, c *
 	isCodexCLI := protocol.codexCLI
 	canonicalTransportBody := p.canonicalTransportBody
 	// WS 分支需要结构化 payload 与重连恢复，命中后再触发 full-map decode。
-	wsReqBody, err := p.decode(c)
+	request := &p.openAIResponsesPayload
+	if account.IsOpenAISIWC() {
+		// 在已提交的 HTTP 请求上构造独立 WS 信封，保留原始字节供 HTTP 回退。
+		body, _, err := normalizeOAuthReplay(c, p.body, account, route.compact, route.responsesLite, true)
+		if err != nil {
+			return nil, err, false
+		}
+		request = &openAIResponsesPayload{body: body, view: NewOpenAIRequestView(body)}
+	}
+	wsReqBody, err := request.decode(c)
 	if err != nil {
 		return nil, err, false
 	}
@@ -43,7 +53,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesWS(ctx context.Context, c *
 	wsInvalidEncryptedContentRecoveryTried := false
 	wsAuthRecoveryTried := false
 	recoverPrevResponseNotFound := func(attempt int) bool {
-		if codexContinuationRecoveryForbidden(c) {
+		if account.IsOpenAISIWC() || codexContinuationRecoveryForbidden(c) {
 			return false
 		}
 		if wsPrevResponseRecoveryTried {
@@ -78,7 +88,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesWS(ctx context.Context, c *
 		return true
 	}
 	recoverInvalidEncryptedContent := func(attempt int) bool {
-		if codexContinuationRecoveryForbidden(c) {
+		if account.IsOpenAISIWC() || codexContinuationRecoveryForbidden(c) {
 			return false
 		}
 		if wsInvalidEncryptedContentRecoveryTried {
@@ -139,6 +149,10 @@ wsRetryLoop:
 		}
 		if IsOpenAIDispatchStopped(wsErr) {
 			return nil, wsErr, false
+		}
+		var rejection *siwcRejection
+		if errors.As(wsErr, &rejection) {
+			return wsResult, rejection.writeHTTP(c, http.StatusOK), false
 		}
 		if denied := openAIWSDialWorkspaceIPFailure(account, wsErr); denied != nil {
 			return nil, denied, false

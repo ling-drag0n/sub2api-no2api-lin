@@ -480,9 +480,9 @@ func (s *OpenAIGatewayService) ResolveChannelMappingAndRestrict(ctx context.Cont
 // isCodexImageGenerationBridgeEnabled 决定是否为 Codex 客户端自动注入 hosted
 // image_generation 工具。该工具是 OpenAI Responses 专属能力，Kimi / DeepSeek /
 // MiniMax 等经 OpenAI 网关转发的原生 Responses 上游不识别，注入后会被 400 拒绝，
-// 因此非 OpenAI 平台账号一律不桥接，后续再按账号 → 渠道 → 全局的优先级取开关。
+// SIWC 也不自动注入。此限制不影响看图、显式工具策略或独立 Images API。
 func (s *OpenAIGatewayService) isCodexImageGenerationBridgeEnabled(ctx context.Context, account *domain.Account, apiKey *domain.APIKey) bool {
-	if account == nil || account.Platform != domain.PlatformOpenAI {
+	if account == nil || account.Platform != domain.PlatformOpenAI || account.IsOpenAISIWC() {
 		return false
 	}
 	if override := account.CodexImageGenerationBridgeOverride(); override != nil {

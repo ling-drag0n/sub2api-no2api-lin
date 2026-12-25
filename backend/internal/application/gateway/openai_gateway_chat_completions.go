@@ -332,6 +332,14 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	}
 	logger.L().Debug("openai chat_completions: model mapping applied", logFields...)
 
+	if account.IsOpenAISIWC() {
+		prepared, problem := prepareSIWCInput(responsesBody, false)
+		if problem != nil {
+			writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", problem.Error())
+			return nil, problem
+		}
+		responsesBody = prepared
+	}
 	if account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol() {
 		var reqBody map[string]any
 		if err := jsonx.Unmarshal(responsesBody, &reqBody); err != nil {
@@ -341,6 +349,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		codexResult := applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{
 			SkipDefaultInstructions:             !isResponsesShape,
 			OmitPromotedSystemMessagesFromInput: !isResponsesShape && !isJSONObjectFormat,
+			PreserveToolCallIDs:                 account.IsOpenAISIWC(),
 		})
 		if !isResponsesShape {
 			ensureCodexOAuthInstructionsField(reqBody)
@@ -438,6 +447,12 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			break
 		}
 		respBody, upstreamMsg, completeErrorBody = s.readOpenAIUpstreamErrorWithCompleteness(resp)
+		if completeErrorBody {
+			if rejection := classifySIWCRejection(account, resp.StatusCode, respBody); rejection != nil {
+				_ = resp.Body.Close()
+				return nil, rejection.writeHTTP(c, resp.StatusCode)
+			}
+		}
 		if distillation || account.Platform != domain.PlatformOpenAI || resp.StatusCode != http.StatusBadRequest {
 			break
 		}
@@ -768,6 +783,13 @@ func (s *OpenAIGatewayService) HandleChatStreamingResponse(
 		markOpenAITerminalSafety(c, strings.TrimSpace(event.Type), []byte(payload), requestID)
 		if event.Type == "response.failed" || event.Type == "error" {
 			payloadBytes := []byte(payload)
+			if rejection := classifySIWCRejection(account, http.StatusOK, payloadBytes); rejection != nil {
+				streamNonFailoverErr = rejection
+				if !clientDisconnected {
+					_ = rejection.writeHTTP(c, http.StatusOK)
+				}
+				return true
+			}
 			message := extractOpenAISSEErrorMessage(payloadBytes)
 			if detail, policy := openAIUpstreamPolicyErrorDetails(payloadBytes); policy {
 				markOpenAICyberPolicyEvent(c, payloadBytes, http.StatusOK, &usage)

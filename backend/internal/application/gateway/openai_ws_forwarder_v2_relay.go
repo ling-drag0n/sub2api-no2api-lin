@@ -103,6 +103,10 @@ func (r *openAIWSResponseRelay) run(reqBody map[string]any) (*domain.OpenAIForwa
 	r.flushInterval = r.service.openAIWSEventFlushInterval()
 	r.lastFlushAt = time.Now()
 	if err := r.readEvents(upstreamReadCtx); err != nil {
+		var rejection *siwcRejection
+		if errors.As(err, &rejection) {
+			return r.buildResult(reqBody), err
+		}
 		return nil, err
 	}
 	return r.finish(reqBody)

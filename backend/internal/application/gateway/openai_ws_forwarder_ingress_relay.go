@@ -176,7 +176,8 @@ func (r *openAIWSIngressRelay) relayEvent(upstreamMessage []byte) (*domain.OpenA
 	}
 
 	eventType, eventResponseID, _ := openaiws.ParseOpenAIWSEventEnvelope(upstreamMessage)
-	if !r.wroteDownstream && !r.clientDisconnected && r.hasFunctionCallOutput &&
+	rejection := siwcEventRejection(r.account, eventType, upstreamMessage)
+	if rejection == nil && !r.wroteDownstream && !r.clientDisconnected && r.hasFunctionCallOutput &&
 		(eventType == "error" || eventType == "response.failed" || eventType == "") &&
 		!isOpenAIWorkspaceIPEvent(r.account, upstreamMessage) && openAIToolResultRetryAllowed(r.c, r.account) && openAIToolResultTransientFailure(upstreamMessage) &&
 		r.toolHistory != nil && r.toolHistory.isToolTurn() &&
@@ -261,12 +262,17 @@ func (r *openAIWSIngressRelay) relayEvent(upstreamMessage []byte) (*domain.OpenA
 			}
 			upstreamMessage = openAIWorkspaceIPClientEvent(upstreamMessage)
 			r.terminateOnRelayedError = eventType == "error"
+		} else if rejection != nil {
+			upstreamMessage = rejection.clientEvent(upstreamMessage)
+			r.terminateOnRelayedError = eventType == "error"
 		}
 		markOpenAICyberPolicyEvent(r.c, upstreamMessage, http.StatusOK, &r.usage)
 	}
 
-	if err := r.handleUpstreamErrorEvent(eventType, upstreamMessage); err != nil {
-		return nil, err
+	if rejection == nil {
+		if err := r.handleUpstreamErrorEvent(eventType, upstreamMessage); err != nil {
+			return nil, err
+		}
 	}
 	if err := r.flushRateLimitsPreamble(eventType); err != nil {
 		return nil, err

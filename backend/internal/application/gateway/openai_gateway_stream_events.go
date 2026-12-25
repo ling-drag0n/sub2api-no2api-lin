@@ -196,6 +196,12 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 		data, trimmedData = string(dataBytes), string(dataBytes)
 		line = "data: " + data
 		failureEnvelopeMessage, isFailureEnvelope = OpenAIWorkspaceIPDeniedMessage, true
+	} else if rejection := siwcEventRejection(f.account, eventType, dataBytes); rejection != nil {
+		f.service.ParseSSEUsageBytes(dataBytes, f.usage)
+		dataBytes = rejection.clientEvent(dataBytes)
+		data, trimmedData = string(dataBytes), string(dataBytes)
+		line = "data: " + data
+		failureEnvelopeMessage, isFailureEnvelope = rejection.message, true
 	} else if eventType == "error" {
 		failureEnvelopeMessage = extractOpenAISSEErrorMessage(dataBytes)
 		isFailureEnvelope = openAIStreamErrorEventShouldFailover(dataBytes, failureEnvelopeMessage) || isOpenAIStreamDeterministicClientError(dataBytes, failureEnvelopeMessage)

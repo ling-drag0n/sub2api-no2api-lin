@@ -5,6 +5,7 @@ import (
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/jsonview"
+	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -13,15 +14,18 @@ import (
 // for the ChatGPT Codex input schema. HTTP, compact and every native WS turn
 // share the same policy; public API-key and non-OpenAI accounts are untouched.
 func normalizeOpenAIOAuthReplayHistoryForAccount(body []byte, account *domain.Account, compact, lite bool) ([]byte, bool, error) {
-	return normalizeOAuthReplay(body, account, compact, lite, false)
+	return normalizeOAuthReplay(nil, body, account, compact, lite, false)
 }
 
-func normalizeOAuthReplay(body []byte, account *domain.Account, compact, lite, websocket bool) ([]byte, bool, error) {
+func normalizeOAuthReplay(c *gin.Context, body []byte, account *domain.Account, compact, lite, websocket bool) ([]byte, bool, error) {
 	if account == nil || !account.IsOpenAIOAuth() {
 		return body, false, nil
 	}
 	if account.IsOpenAISIWC() {
-		normalized, err := normalizeOpenAISIWCBody(body, compact, gjson.GetBytes(body, "type").String() == "response.create")
+		normalized, err := normalizeOpenAISIWCBody(body, compact, websocket || gjson.GetBytes(body, "type").String() == "response.create")
+		if err == nil && websocket && !compact && !lite && !activeHTTPToolTurn(c).Restored() {
+			normalized = reduceSIWCHistoryForRequest(c, normalized)
+		}
 		return normalized, string(normalized) != string(body), err
 	}
 	normalized, idsChanged := body, false

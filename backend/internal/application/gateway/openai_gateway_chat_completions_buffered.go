@@ -51,8 +51,27 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		observer = gatewayprotocol.BeginUpstreamResponseModelObservation(c)
 	}
 	observer.Observe(finalResponse.Model, true)
+	resultWithUsage := func() *domain.OpenAIForwardResult {
+		return &domain.OpenAIForwardResult{
+			ResponseHeaders:               resp.Header,
+			RequestID:                     requestID,
+			Usage:                         usage,
+			Model:                         originalModel,
+			BillingModel:                  billingModel,
+			UpstreamModel:                 upstreamModel,
+			UpstreamResponseModel:         gatewayprotocol.ObservedUpstreamResponseModel(c),
+			OpenAITiming:                  observedOpenAITiming(c),
+			UpstreamResponseModelConflict: gatewayprotocol.ObservedUpstreamResponseModelConflict(c),
+			Stream:                        false,
+			SearchCount:                   grokupstream.GrokSearchCountFromResponse(account, finalResponse),
+			Duration:                      time.Since(startTime),
+		}
+	}
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
 		payload := []byte(failedFrame)
+		if rejection := classifySIWCRejection(account, http.StatusOK, payload); rejection != nil {
+			return resultWithUsage(), rejection.writeHTTP(c, http.StatusOK)
+		}
 		markOpenAICyberPolicyEvent(c, payload, http.StatusOK, &usage)
 		if policyErr, handled := writeOpenAIUpstreamPolicyErrorForEndpoint(c, http.StatusOK, payload); handled {
 			return nil, policyErr
@@ -108,20 +127,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
 	c.JSON(http.StatusOK, chatResp)
 
-	return &domain.OpenAIForwardResult{
-		ResponseHeaders:               resp.Header,
-		RequestID:                     requestID,
-		Usage:                         usage,
-		Model:                         originalModel,
-		BillingModel:                  billingModel,
-		UpstreamModel:                 upstreamModel,
-		UpstreamResponseModel:         gatewayprotocol.ObservedUpstreamResponseModel(c),
-		OpenAITiming:                  observedOpenAITiming(c),
-		UpstreamResponseModelConflict: gatewayprotocol.ObservedUpstreamResponseModelConflict(c),
-		Stream:                        false,
-		SearchCount:                   grokupstream.GrokSearchCountFromResponse(account, finalResponse),
-		Duration:                      time.Since(startTime),
-	}, nil
+	return resultWithUsage(), nil
 }
 
 func (s *OpenAIGatewayService) newOpenAICompatBufferedReadFailoverError(

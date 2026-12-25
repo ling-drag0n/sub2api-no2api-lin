@@ -120,6 +120,14 @@ func (p *openAIWSIngressPooledSession) prepareTurn() (openAIWSIngressTurnContinu
 	hasFunctionCallOutput = hasFunctionCallOutput || replayHasFunctionCallOutput
 
 	currentPreviousResponseID = p.reconcilePreviousResponseID(currentPreviousResponseID, expectedPrev, hasFunctionCallOutput)
+	// 后续帧先等连接池补全续接 ID。窗口切换或补全失败时按完整历史复核。
+	if p.account.IsOpenAISIWC() && p.turn > 1 && currentPreviousResponseID == "" {
+		prepared, err := prepareSIWCWSInput(p.account, p.current.payloadRaw, false)
+		if err != nil {
+			return openAIWSIngressTurnContinuation{}, err
+		}
+		p.current.payloadRaw, p.current.payloadBytes = prepared, len(prepared)
+	}
 	forcePreferredConn := p.isStrictAffinityTurn(p.current.payloadRaw) || codexContinuationRequiresExactConnection(p.c)
 
 	return openAIWSIngressTurnContinuation{

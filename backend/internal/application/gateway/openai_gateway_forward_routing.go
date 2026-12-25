@@ -120,6 +120,16 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 	// stored passthrough setting intact so disabling the bundle restores it.
 	passthroughEnabled := account.IsOpenAIPassthroughEnabled() && !account.IsCodexPrewarmContinuationEnabled()
 	compactPath := gatewayprotocol.InternalIsOpenAIResponsesCompactPath(c)
+	if account.IsOpenAISIWC() {
+		continuation := !compactPath && wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 &&
+			openAIResponseIDPattern.MatchString(gjson.GetBytes(body, "previous_response_id").Str)
+		prepared, problem := prepareSIWCInput(body, continuation)
+		if problem != nil {
+			problem.writeHTTP(c)
+			return ctx, openAIResponsesRoute{}, problem
+		}
+		body = prepared
+	}
 	if shouldFlattenOpenAIResponsesNamespaces(account, wsDecision.Transport, passthroughEnabled, compactPath) {
 		body, err = flattenOpenAIResponsesNamespaces(c, body)
 		if err != nil {

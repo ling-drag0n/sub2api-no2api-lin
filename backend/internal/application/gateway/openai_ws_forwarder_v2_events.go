@@ -24,6 +24,14 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 	}
 
 	eventType, eventResponseID, response := openaiws.ParseOpenAIWSEventEnvelope(message)
+	if rejection := siwcEventRejection(r.account, eventType, message); rejection != nil {
+		openaiws.ParseOpenAIWSResponseUsageFromCompletedEvent(message, r.usage)
+		if r.responseID == "" {
+			r.responseID = eventResponseID
+		}
+		r.upstreamTerminalEvent = eventType
+		return false, rejection
+	}
 	if !r.wroteDownstream && !r.streamOutputStarted && !r.clientDisconnected &&
 		(eventType == "error" || eventType == "response.failed" || eventType == "") &&
 		openAIHTTPToolResultRetry(r.c, r.account, message) {

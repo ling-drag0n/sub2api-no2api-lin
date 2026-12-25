@@ -33,7 +33,7 @@ func TestOpenAIWSCompatibilityKeepsAdditionalToolsIDs(t *testing.T) {
 	for _, websocket := range []bool{true, false} {
 		for _, kind := range []string{domain.AccountTypeOAuth, domain.AccountTypeAPIKey} {
 			account.Type = kind
-			out, _, err := normalizeOAuthReplay(body, account, false, true, websocket)
+			out, _, err := normalizeOAuthReplay(nil, body, account, false, true, websocket)
 			require.NoError(t, err)
 			want := testCodexAdditionalToolsUUIDID
 			if !websocket && kind == domain.AccountTypeOAuth {

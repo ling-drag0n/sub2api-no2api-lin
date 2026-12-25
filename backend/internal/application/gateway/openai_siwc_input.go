@@ -1,0 +1,210 @@
+package gateway
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+
+	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/jsonview"
+	coderws "github.com/coder/websocket"
+	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
+)
+
+// 错误只携带固定分类和本地计算的下标，避免回显历史、工具参数和 ID。
+type siwcInputError struct {
+	param, code, hint string
+}
+
+func (e *siwcInputError) Error() string { return e.param + ": " + e.hint }
+
+func (e *siwcInputError) writeHTTP(c *gin.Context) {
+	writeSIWCError(c, http.StatusBadRequest, e.code, e.Error(), e.param)
+}
+
+func prepareSIWCWSInput(account *domain.Account, body []byte, mayInferPrevious bool) ([]byte, error) {
+	if !account.IsOpenAISIWC() {
+		return body, nil
+	}
+	// 后续帧可以只包含上一轮的回执。绑定和补全由连接或 HTTP bridge 在发送前完成。
+	previous := jsonview.ParseRaw(body).Get("previous_response_id")
+	continuation := openAIResponseIDPattern.MatchString(previous.Str) || (mayInferPrevious && previous.String() == "")
+	prepared, problem := prepareSIWCInput(body, continuation)
+	if problem != nil {
+		return body, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, problem.Error(), problem)
+	}
+	return prepared, nil
+}
+
+// 沿用 HTTP 的工具族和压缩 ID 冲突判定。按 DeanZFC 的原始 call_id 配对，
+// false 表示待回执，true 表示已消费。并行调用可以分批返回。
+func checkSIWCToolItem(owners httpToolIDOwners, consumed map[string]bool, item gjson.Result, kind string, index int, continuation bool) *siwcInputError {
+	output := gatewayprotocol.IsCodexToolCallOutputItemType(kind)
+	if !output && !gatewayprotocol.IsCodexToolCallContextItemType(kind) {
+		return nil
+	}
+	if (kind == "tool_search_call" || kind == "tool_search_output") && item.Get("execution").Str == "server" {
+		return nil
+	}
+	id := item.Get("call_id")
+	fail := func(field, hint string) *siwcInputError {
+		return &siwcInputError{fmt.Sprintf("input[%d].%s", index, field), "invalid_tool_pair", hint}
+	}
+	if output {
+		value := item.Get("output")
+		valid := value.Type == gjson.String || value.IsArray() || value.IsObject()
+		if kind == "tool_search_output" {
+			if tools := item.Get("tools"); !tools.IsArray() && (tools.Exists() || !valid) {
+				return fail("tools", "provide a tool search result")
+			}
+		} else if !valid {
+			return fail("output", "provide the tool result")
+		}
+		if (id.Type == gjson.String || id.Type == gjson.Null) && !item.Get("tool_call_id").Exists() &&
+			gatewayprotocol.IsStandaloneNamedFunctionCallOutput(kind, id.Str, item.Get("name").Str) {
+			return nil
+		}
+	}
+	if id.Str == "" || strings.TrimSpace(id.Str) != id.Str || item.Get("tool_call_id").Exists() {
+		return fail("call_id", "provide the original non-empty call_id")
+	}
+	if kind == "function_call" {
+		if strings.TrimSpace(item.Get("name").Str) == "" {
+			return fail("name", "provide the function name")
+		}
+		if args := item.Get("arguments"); args.Type != gjson.String && !args.IsObject() && item.Get("encrypted_function_args").Str == "" {
+			return fail("arguments", "provide the function arguments")
+		}
+	}
+	done, seen := consumed[id.Str]
+	switch {
+	case !owners.claimItem(item, kind):
+		return fail("call_id", "conflicting tool calls or mismatched result type")
+	case seen && (!output || done):
+		return fail("call_id", "send each tool call and its result only once")
+	case output && !seen && !continuation:
+		return fail("call_id", "include the matching earlier tool call")
+	}
+	consumed[id.Str] = output
+	return nil
+}
+
+// 在 Codex 的通用转换前处理直接授权的完整历史。保留引用目标及未知扩展，
+// 只移除无需回查的回放 ID。复用原始 JSON，避免工具参数经过 float64。
+func prepareSIWCInput(body []byte, continuation bool) ([]byte, *siwcInputError) {
+	root := jsonview.ParseRaw(body)
+	input := root.Get("input")
+	if hasDuplicateJSONObjectKeys(root) {
+		return body, &siwcInputError{"input", "ambiguous_input", "send unique JSON fields"}
+	}
+	if !input.IsArray() && !input.IsObject() {
+		if input.Exists() && input.Type != gjson.String && input.Type != gjson.Null {
+			return body, &siwcInputError{"input", "invalid_input", "provide text, an input item or an array of items"}
+		}
+		return body, nil
+	}
+	if input.IsObject() {
+		body = replaceOpenAIRawInput(body, input, []string{input.Raw})
+		input = jsonview.ParseRaw(body).Get("input")
+	}
+	// 复用 Chat 别名展开及逐项重键检查，在通用转换前检查实际的配对。
+	normalized, issue := normalizeHTTPToolItems(body, input)
+	if issue != "" {
+		return body, &siwcInputError{"input", string(issue), "send complete tool calls with unambiguous fields"}
+	}
+	body = normalized
+	input = jsonview.ParseRaw(body).Get("input")
+
+	owners := make(httpToolIDOwners)
+	consumed := make(map[string]bool)
+	// 键存在表示已提供原件，值表示 ID 唯一且能通过后续 OAuth 清洗。
+	targets := make(map[string]bool)
+	referenced := make(map[string]bool)
+	var problem *siwcInputError
+	needsRewrite := false
+	index := 0
+	input.ForEach(func(_, item gjson.Result) bool {
+		i := index
+		index++
+		if !item.IsObject() {
+			problem = &siwcInputError{fmt.Sprintf("input[%d]", i), "ambiguous_input", "provide an item with unique fields"}
+			return false
+		}
+		typ, itemID := item.Get("type"), item.Get("id")
+		if typ.Exists() && (typ.Type != gjson.String || typ.Str == "" || strings.TrimSpace(typ.Str) != typ.Str) {
+			problem = &siwcInputError{fmt.Sprintf("input[%d].type", i), "invalid_input", "provide a non-empty item type"}
+			return false
+		}
+		kind, id := typ.Str, itemID.Str
+		part := kind == "input_text" || kind == "input_image" || kind == "input_file" || kind == "output_text"
+		needsRewrite = needsRewrite || itemID.Exists() || part || (kind == "function_call" && item.Get("arguments").IsObject())
+		if part && (item.Get("role").Exists() || itemID.Exists() || item.Get("encrypted_content").Exists()) {
+			problem = &siwcInputError{fmt.Sprintf("input[%d]", i), "invalid_message", "supply a complete message for ambiguous content"}
+			return false
+		}
+		if kind == "item_reference" || (kind == "" && id != "" && !item.Get("role").Exists()) {
+			valid, local := targets[id]
+			if !httpToolFieldsOnly(item, "type", "id") || id == "" || strings.TrimSpace(id) != id || len(id) > openAIResponsesIDMaxLength || (!valid && (local || !continuation)) {
+				problem = &siwcInputError{fmt.Sprintf("input[%d].id", i), "unresolved_reference", "resend the original item or continue on its WebSocket"}
+				return false
+			}
+			referenced[id] = true
+		} else if id != "" {
+			if referenced[id] {
+				problem = &siwcInputError{fmt.Sprintf("input[%d].id", i), "ambiguous_input", "duplicate target of an item reference"}
+				return false
+			}
+			_, duplicate := targets[id]
+			targets[id] = !duplicate && kind != "configuration_update" && !shouldStripOpenAIResponsesInputItemID(kind, id, true, true)
+		}
+		problem = checkSIWCToolItem(owners, consumed, item, kind, i, continuation)
+		return problem == nil
+	})
+	if problem != nil || !needsRewrite {
+		return body, problem
+	}
+
+	items := make([]string, 0, index)
+	changed := false
+	input.ForEach(func(_, item gjson.Result) bool {
+		kind := item.Get("type").Str
+		raw := item.Raw
+		var err error
+		switch kind {
+		case "":
+			// 统一简写引用，确保通用转换能够识别续链并保留前序原件的 ID。
+			if item.Get("id").Str != "" && !item.Get("role").Exists() {
+				raw, err = sjson.Set(raw, "type", "item_reference")
+			}
+		case "input_text", "input_image", "input_file", "output_text":
+			role := "user"
+			if kind == "output_text" {
+				role = "assistant"
+			}
+			raw = `{"type":"message","role":"` + role + `","content":[` + raw + `]}`
+		case "function_call":
+			if args := item.Get("arguments"); args.IsObject() {
+				raw, err = sjson.Set(raw, "arguments", args.Raw)
+			}
+		}
+		if id := item.Get("id"); err == nil && id.Exists() && !referenced[id.Str] &&
+			(kind == "message" || (kind == "" && item.Get("role").Exists()) || kind == "reasoning" || isCodexToolCallItemType(kind)) {
+			raw, err = sjson.Delete(raw, "id")
+		}
+		if err != nil {
+			problem = &siwcInputError{fmt.Sprintf("input[%d]", len(items)), "invalid_input", "invalid replay item"}
+			return false
+		}
+		changed = changed || raw != item.Raw
+		items = append(items, raw)
+		return true
+	})
+	if problem != nil || !changed {
+		return body, problem
+	}
+	return replaceOpenAIRawInput(body, input, items), nil
+}

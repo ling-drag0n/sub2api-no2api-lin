@@ -191,6 +191,11 @@ func (f *openAIResponsesHTTPForward) handleRejectedResponse(resp *http.Response)
 	if denied := openAIWorkspaceIPFailure(f.account, resp.StatusCode, resp.Header, respBody); denied != nil {
 		return nil, false, denied
 	}
+	if complete {
+		if rejection := classifySIWCRejection(f.account, resp.StatusCode, respBody); rejection != nil {
+			return nil, false, rejection.writeHTTP(f.c, resp.StatusCode)
+		}
+	}
 	if resp.StatusCode >= 500 && openAIHTTPToolResultRetry(f.c, f.account, respBody) {
 		return nil, false, f.service.toolResultFailover(f.ctx, f.c, f.account, resp.Header, respBody, f.payload.upstreamModel)
 	}
@@ -234,7 +239,7 @@ func (f *openAIResponsesHTTPForward) handleRejectedResponse(resp *http.Response)
 	if resp.StatusCode == http.StatusBadRequest && invalidEncryptedContentError {
 		f.service.markCodexContinuationExternalOnInvalidEncryptedContent(f.ctx, f.c)
 	}
-	if allowRecovery && !codexContinuationRecoveryForbidden(f.c) && !f.encryptedContentRetryTried && resp.StatusCode == http.StatusBadRequest && invalidEncryptedContentError {
+	if allowRecovery && !f.account.IsOpenAISIWC() && !codexContinuationRecoveryForbidden(f.c) && !f.encryptedContentRetryTried && resp.StatusCode == http.StatusBadRequest && invalidEncryptedContentError {
 		decoded, decodeErr := f.payload.decode(f.c)
 		if decodeErr != nil {
 			return nil, false, decodeErr

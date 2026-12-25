@@ -154,6 +154,8 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesPayload(ctx context.Context
 			return openAIResponsesForwardPayload{}, decodeErr
 		}
 		opts := codexForwardOAuthOptions(isCodexCLI, isCompactRequest, responsesLite, compatMessagesBridge)
+		// SIWC 直接使用 Responses 的 call_id，避免 call_x 和 fc_x 被合并。
+		opts.PreserveToolCallIDs = opts.PreserveToolCallIDs || account.IsOpenAISIWC()
 		opts.PreserveCallerInstructions = preserveCodexPrefix
 		opts.KeepAdditionalToolsIDs = wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2
 		codexResult, preparedIDs, prepareErr := s.prepareOpenAIForwardOAuthRequest(c, account, decoded, opts)
