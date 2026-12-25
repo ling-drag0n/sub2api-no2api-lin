@@ -2,9 +2,9 @@ import { effectScope, nextTick, ref } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AuthorizationGuardSettings } from '../data/datasources/authorizationGuardQueries'
 
-const { getSettings, listRegistrations, saveSettings, retryRegistration, inspectRegistration, cancelJob } = vi.hoisted(() => ({
+const { getSettings, listRegistrations, saveSettings, retryRegistration, inspectRegistration, cancelJob, importGuard } = vi.hoisted(() => ({
   getSettings: vi.fn(), listRegistrations: vi.fn(), saveSettings: vi.fn(),
-  retryRegistration: vi.fn(), inspectRegistration: vi.fn(), cancelJob: vi.fn(),
+  retryRegistration: vi.fn(), inspectRegistration: vi.fn(), cancelJob: vi.fn(), importGuard: vi.fn(),
 }))
 vi.mock('../data/datasources/authorizationGuardQueries', () => ({
   getAuthorizationGuardSettings: getSettings,
@@ -15,7 +15,7 @@ vi.mock('../data/datasources/authorizationGuardQueries', () => ({
   cancelAuthorizationGuardJob: cancelJob,
   updateAuthorizationGuardRegistration: vi.fn(),
 }))
-vi.mock('../authorizationGuardImport', () => ({ importAuthorizationGuard: vi.fn() }))
+vi.mock('../authorizationGuardImport', () => ({ importAuthorizationGuard: importGuard }))
 
 import { useAuthorizationGuardWorkspace } from '../presentation/composables/useAuthorizationGuardWorkspace'
 
@@ -186,5 +186,77 @@ describe('useAuthorizationGuardWorkspace', () => {
     scope.stop()
     await vi.advanceTimersByTimeAsync(15_000)
     expect(listRegistrations).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves rows and page when a background refresh fails, then updates in place', async () => {
+    vi.useFakeTimers()
+    const items = [{ id: 'reg-1', last_job: { id: 'job-1', status: 'running' } }]
+    listRegistrations.mockResolvedValueOnce({ items, total: 45, page: 2, page_size: 20 })
+    const state = workspace()
+    state.query.value = { search: 'alice' }
+    await state.loadRegistrations(2)
+    listRegistrations.mockRejectedValueOnce(new Error('temporary disconnect'))
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(state.registrations.value).toEqual(items)
+    expect(state.total.value).toBe(45)
+    expect(state.page.value).toBe(2)
+    expect(state.error.value).toBe('')
+    expect(state.loading.value).toBe(false)
+    const next = [{ id: 'reg-1', last_job: { id: 'job-1', status: 'succeeded' } }]
+    listRegistrations.mockResolvedValueOnce({ items: next, total: 45, page: 2, page_size: 20 })
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(state.registrations.value).toEqual(next)
+    expect(listRegistrations).toHaveBeenLastCalledWith(
+      { search: 'alice', page: 2, page_size: 20 }, expect.any(AbortSignal),
+    )
+  })
+
+  it('does not overlap background reads or let a late poll undo a user query', async () => {
+    vi.useFakeTimers()
+    listRegistrations.mockResolvedValueOnce({
+      items: [{ id: 'reg-1', last_job: { id: 'job-1', status: 'running' } }],
+      total: 1, page: 1, page_size: 20,
+    })
+    const state = workspace()
+    await state.loadRegistrations()
+    let finishPoll!: (value: unknown) => void
+    listRegistrations.mockImplementationOnce(() => new Promise(resolve => { finishPoll = resolve }))
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(state.loading.value).toBe(false)
+    await vi.advanceTimersByTimeAsync(6_000)
+    expect(listRegistrations).toHaveBeenCalledTimes(2)
+    const signal = listRegistrations.mock.calls[1][1] as AbortSignal
+    state.query.value = { search: 'new query' }
+    listRegistrations.mockResolvedValueOnce({
+      items: [{ id: 'reg-2' }], total: 1, page: 1, page_size: 20,
+    })
+    await state.loadRegistrations(1)
+    expect(signal.aborted).toBe(true)
+    finishPoll({ items: [{ id: 'reg-1' }], total: 1, page: 1, page_size: 20 })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(state.registrations.value.map(item => item.id)).toEqual(['reg-2'])
+  })
+
+  it('shows accepted imports on the default first page instead of the previous filter', async () => {
+    const state = workspace()
+    state.query.value = { search: 'old', job_status: 'succeeded', sort_by: 'email', sort_order: 'asc' }
+    state.page.value = 4
+    importGuard.mockResolvedValueOnce({
+      items: [{ index: 0, registration: { id: 'reg-new' }, job: { id: 'job-new' } }],
+    })
+    await state.importBatch({ client_request_id: 'new-import', entries: [], options: {} })
+    expect(state.query.value).toEqual({})
+    expect(listRegistrations).toHaveBeenLastCalledWith(
+      { page: 1, page_size: 20 }, expect.any(AbortSignal),
+    )
+    expect(state.lastImport.value).toEqual({ success: 1, failed: 0 })
+  })
+
+  it('retains the query when every import entry is rejected', async () => {
+    const state = workspace()
+    state.query.value = { job_status: 'action_required' }
+    importGuard.mockResolvedValueOnce({ items: [{ index: 0, reason: 'invalid_login' }] })
+    await state.importBatch({ client_request_id: 'rejected-import', entries: [], options: {} })
+    expect(state.query.value).toEqual({ job_status: 'action_required' })
   })
 })
