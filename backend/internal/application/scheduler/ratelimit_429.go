@@ -266,7 +266,8 @@ func (s *RateLimitService) PersistOpenAICodexSnapshot(ctx context.Context, accou
 	if len(updates) == 0 {
 		return
 	}
-	if err := s.accountRepo.UpdateExtra(ctx, account.ID, updates); err != nil {
+	target := gatewayprotocol.NewOpenAIUsageSnapshotTarget(account.ID, account)
+	if err := gatewayprotocol.SaveCodexUsageObservation(ctx, s.accountRepo, target, updates); err != nil {
 		slog.Warn("openai_codex_snapshot_persist_failed", "account_id", account.ID, "error", err)
 	}
 }

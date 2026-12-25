@@ -281,7 +281,7 @@ import UsageProgressBar from './UsageProgressBar.vue'
 import OpenAICreditsBadge from './OpenAICreditsBadge.vue'
 import { useAutoResetCreditSwitch } from '../composables/useAutoResetCreditSwitch'
 import { selectMainRateLimitWindows } from './usageWindowDisplay'
-import { formatWindowDuration, readPersistedQuotaSnapshot, resolveCodexWindows, selectQuotaWindows } from '../codexWindowObservation'
+import { formatWindowDuration, quotaObservationTime, readPersistedQuotaSnapshot, resolveCodexWindows, selectQuotaWindows } from '../codexWindowObservation'
 
 const props = defineProps<{
   account: Account
@@ -349,7 +349,7 @@ const liveLabel = computed(() => {
   }
 })
 
-// 额度采样只有秒精度。同秒内按推送顺序更新；手查只能替换发起时看到的快照。
+// 精确时间相同时按推送顺序更新，手查只能替换发起时看到的快照。
 function applyQuota(
   quota: OpenAIQuotaUsage,
   origin: 'live' | 'batch' | 'query' | 'reset' | 'list',
@@ -359,8 +359,8 @@ function applyQuota(
   const preferEqual = origin === 'live' || current === atStart
   const selected = origin === 'list' ? quota : selectQuotaWindows(quota, isShadow.value)
   let next: OpenAIQuotaUsage = { ...selected, source: 'active' }
-  if (current?.source === 'active' && (quota.fetched_at < current.fetched_at ||
-    (quota.fetched_at === current.fetched_at && !preferEqual))) {
+  const delta = quotaObservationTime(quota) - quotaObservationTime(current)
+  if (current?.source === 'active' && (delta < 0 || (delta === 0 && !preferEqual))) {
     // 同秒列表可能只更新了独立的卡片快照；用卡成功也必须废弃消费前的卡数。
     const cardsChanged = origin === 'list' && quota.fetched_at === current.fetched_at && quota.rate_limit_reset_credits
     if (origin !== 'reset' && !cardsChanged) return

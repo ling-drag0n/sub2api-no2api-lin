@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -17,12 +18,9 @@ import (
 )
 
 const OpenAIUsagePushTopic = "codex-work-usage-push-v1"
+const openAIUsageSnapshotWatchdog = 5 * time.Minute
 
 var errUsageOwnerChanged = errors.New("usage account identity changed")
-
-type usageSnapshotRepository interface {
-	SaveOpenAIUsageSnapshot(ctx context.Context, target gatewayprotocol.OpenAIUsageSnapshotTarget, updates map[string]any) (bool, error)
-}
 
 type openAIUsageSnapshotState struct {
 	stream           string
@@ -32,7 +30,7 @@ type openAIUsageSnapshotState struct {
 	minimumGenerated int64
 }
 
-func (s *openAIUsageSnapshotState) parse(raw []byte, expected *gatewayprotocol.OpenAIQuotaUsage) (*gatewayprotocol.OpenAIQuotaUsage, error) {
+func (s *openAIUsageSnapshotState) parse(raw []byte, expected *gatewayprotocol.OpenAIQuotaUsage, received time.Time) (*gatewayprotocol.OpenAIQuotaUsage, error) {
 	var message struct {
 		Type    string `json:"type"`
 		Payload struct {
@@ -68,7 +66,8 @@ func (s *openAIUsageSnapshotState) parse(raw []byte, expected *gatewayprotocol.O
 		if p.Stream != s.stream {
 			return nil, fmt.Errorf("usage stream changed")
 		}
-		if p.Sequence <= s.sequence || *p.Generated <= s.generated || p.Published != nil && *p.Published < s.published {
+		// 同一毫秒可以有多次额度变化，连续性由流内序号决定。
+		if p.Sequence <= s.sequence || *p.Generated < s.generated || p.Published != nil && *p.Published < s.published {
 			return nil, nil
 		}
 		if p.Sequence != s.sequence+1 {
@@ -79,7 +78,8 @@ func (s *openAIUsageSnapshotState) parse(raw []byte, expected *gatewayprotocol.O
 	if p.Published != nil {
 		s.published = *p.Published
 	}
-	usage.FetchedAt = time.Now().Unix()
+	usage.ObservedAt = received.UTC()
+	usage.FetchedAt = usage.ObservedAt.Unix()
 	return &usage, nil
 }
 
@@ -112,7 +112,7 @@ func (s *OpenAIQuotaService) registerUsagePush(ctx context.Context, accountID in
 	if id := account.GetCredential("account_user_id"); id != "" && id != result.AccountUserID {
 		return 0, 0, fmt.Errorf("usage subscription identity mismatch")
 	}
-	if !strings.EqualFold(quotaWorkspaceID(account), expected.AccountID) {
+	if !strings.EqualFold(gatewayprotocol.OpenAIQuotaWorkspaceID(account), expected.AccountID) {
 		return 0, 0, errUsageOwnerChanged
 	}
 	watermark, _ := strconv.ParseInt(headers.Get("X-OpenAI-Codex-Initial-Snapshot-At-Ms"), 10, 64)
@@ -123,7 +123,7 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewaypro
 	accountID := target.AccountID
 	setupCtx, setupCancel := context.WithTimeout(ctx, 35*time.Second)
 	defer setupCancel()
-	repo, ok := s.accountRepo.(usageSnapshotRepository)
+	repo, ok := s.accountRepo.(gatewayprotocol.OpenAIUsageSnapshotRepository)
 	if !ok {
 		return errors.New("usage snapshot repository is not configured")
 	}
@@ -178,8 +178,9 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewaypro
 	readerDone := make(chan struct{})
 	defer func() { cancelRead(); _ = conn.Close(); <-readerDone }()
 	type frame struct {
-		data []byte
-		err  error
+		data     []byte
+		err      error
+		received time.Time
 	}
 	frames := make(chan frame, 1)
 	go func() {
@@ -190,7 +191,7 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewaypro
 				err = fmt.Errorf("usage push frame exceeds size limit")
 			}
 			select {
-			case frames <- frame{data, err}:
+			case frames <- frame{data: data, err: err, received: time.Now()}:
 			case <-readCtx.Done():
 				return
 			}
@@ -216,16 +217,17 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewaypro
 	lastPresence := time.Now()
 	requestID := 3
 	state := &openAIUsageSnapshotState{}
-	var pending *gatewayprotocol.OpenAIQuotaUsage
+	var pending map[string]any
 	persist := func() error {
-		if pending == nil {
+		if len(pending) == 0 {
 			return nil
 		}
-		err := persistUsagePushSnapshot(ctx, repo, target, pending)
-		if err != nil && err != errUsageOwnerChanged {
-			return nil // 临时写入失败留到下一轮合并，不断开正常流。
+		err := persistUsagePushUpdates(ctx, repo, target, pending)
+		if err == nil {
+			pending = nil
+		} else if err != errUsageOwnerChanged {
+			return nil // 暂时写入失败，下一轮合并重试。
 		}
-		pending = nil
 		return err
 	}
 	defer func() {
@@ -242,7 +244,7 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewaypro
 	defer renew.Stop()
 	now := time.Now()
 	resetAt := now.Add(nextUsageResetDelay(baseline, now))
-	reset := time.NewTimer(time.Until(resetAt))
+	reset := time.NewTimer(min(time.Until(resetAt), openAIUsageSnapshotWatchdog))
 	defer reset.Stop()
 	resetTimer := func(usage *gatewayprotocol.OpenAIQuotaUsage) {
 		now := time.Now()
@@ -250,8 +252,9 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewaypro
 		// 推送可能只含一个窗口，不能把基线或另一窗口已安排的复查推迟。
 		if resetAt.IsZero() || next.Before(resetAt) {
 			resetAt = next
-			reset.Reset(time.Until(next))
 		}
+		// 心跳不证明额度有更新。持续静默时也走现有的 HTTP 复查，不必断开健康的 WS。
+		reset.Reset(min(time.Until(resetAt), openAIUsageSnapshotWatchdog))
 	}
 	for {
 		select {
@@ -284,7 +287,7 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewaypro
 			if _, _, _, _, err := s.prepareUpstreamCall(ctx, accountID, &freshRoute); err != nil {
 				return err
 			}
-			if !strings.EqualFold(quotaWorkspaceID(fresh), quotaWorkspaceID(account)) || fresh.GetChatGPTUserID() != account.GetChatGPTUserID() || fmt.Sprint(freshRoute) != fmt.Sprint(route) {
+			if !strings.EqualFold(gatewayprotocol.OpenAIQuotaWorkspaceID(fresh), gatewayprotocol.OpenAIQuotaWorkspaceID(account)) || fresh.GetChatGPTUserID() != account.GetChatGPTUserID() || fmt.Sprint(freshRoute) != fmt.Sprint(route) {
 				return errUsageOwnerChanged
 			}
 			delay, _, err := s.registerUsagePush(ctx, accountID, baseline)
@@ -293,15 +296,16 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewaypro
 			}
 			renew.Reset(delay)
 		case <-reset.C:
-			resetAt = time.Time{}
-			usage, err := s.QueryUsage(ctx, accountID)
+			// 静默补查与窗口共用定时器，提前触发时仍保留已知的重置点。
+			resetAt = usageResetDeadlineAfterTimer(time.Now(), resetAt)
+			usage, err := s.queryQuotaWindows(ctx, accountID)
 			if err != nil {
 				return fmt.Errorf("usage reset refresh failed")
 			}
 			if usage.UserID != baseline.UserID || usage.AccountID != baseline.AccountID || usage.PlanType != baseline.PlanType {
 				return errUsageOwnerChanged
 			}
-			pending = usage
+			pending, _ = mergeUsagePushUpdates(pending, target, usage)
 			if err := persist(); err != nil {
 				return err
 			}
@@ -377,7 +381,7 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewaypro
 				if !registered {
 					continue
 				}
-				usage, err := state.parse(message.Payload, baseline)
+				usage, err := state.parse(message.Payload, baseline, frame.received)
 				if err != nil {
 					return err
 				}
@@ -385,7 +389,8 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewaypro
 					continue
 				}
 				// 窗口推送未带卡数时保持缺省，不能把握手前的余额标成最新采样。
-				pending = usage
+				var observedWindow bool
+				pending, observedWindow = mergeUsagePushUpdates(pending, target, usage)
 				if !hasSnapshot {
 					hasSnapshot = true
 					setupCancel()
@@ -395,10 +400,19 @@ func (s *OpenAIQuotaService) runUsagePush(ctx context.Context, target gatewaypro
 					}
 				}
 				emit(OpenAIUsagePushEvent{Type: "quota", Transport: "websocket", Quota: usage})
-				resetTimer(usage)
+				if observedWindow {
+					resetTimer(usage)
+				}
 			}
 		}
 	}
+}
+
+func usageResetDeadlineAfterTimer(now, resetAt time.Time) time.Time {
+	if now.Before(resetAt) {
+		return resetAt
+	}
+	return time.Time{}
 }
 
 func nextUsageResetDelay(usage *gatewayprotocol.OpenAIQuotaUsage, now time.Time) time.Duration {
@@ -451,17 +465,32 @@ func nextUsageResetDelay(usage *gatewayprotocol.OpenAIQuotaUsage, now time.Time)
 	return next
 }
 
-func persistUsagePushSnapshot(ctx context.Context, repo usageSnapshotRepository, target gatewayprotocol.OpenAIUsageSnapshotTarget, usage *gatewayprotocol.OpenAIQuotaUsage) error {
-	writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	snapshot, updates := projectCodexUsage(target, usage)
-	if snapshot == nil {
+func persistUsagePushSnapshot(ctx context.Context, repo gatewayprotocol.OpenAIUsageSnapshotRepository, target gatewayprotocol.OpenAIUsageSnapshotTarget, usage *gatewayprotocol.OpenAIQuotaUsage) error {
+	updates, _ := mergeUsagePushUpdates(nil, target, usage)
+	if len(updates) == 0 {
 		return nil
 	}
-	if updates == nil {
-		updates = make(map[string]any)
+	return persistUsagePushUpdates(ctx, repo, target, updates)
+}
+
+// 每次只覆盖本帧实际观测到的窗口，包括显式清空的重置时间。
+// 原始桶保留最近一次上游快照，避免把不同时间的桶伪装成同一次采样。
+func mergeUsagePushUpdates(pending map[string]any, target gatewayprotocol.OpenAIUsageSnapshotTarget, usage *gatewayprotocol.OpenAIQuotaUsage) (map[string]any, bool) {
+	snapshot, updates := projectCodexUsage(target, usage)
+	if snapshot == nil {
+		return pending, false
 	}
-	updates[openAIQuotaRateLimitSnapshotKey] = snapshot
+	if pending == nil {
+		pending = make(map[string]any, len(updates)+1)
+	}
+	maps.Copy(pending, updates)
+	pending[openAIQuotaRateLimitSnapshotKey] = snapshot
+	return pending, updates["codex_5h_observed_at"] != nil || updates["codex_7d_observed_at"] != nil
+}
+
+func persistUsagePushUpdates(ctx context.Context, repo gatewayprotocol.OpenAIUsageSnapshotRepository, target gatewayprotocol.OpenAIUsageSnapshotTarget, updates map[string]any) error {
+	writeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	applied, err := repo.SaveOpenAIUsageSnapshot(writeCtx, target, updates)
 	if err == nil && !applied {
 		return errUsageOwnerChanged

@@ -162,6 +162,13 @@ func BuildCodexUsageExtraUpdates(snapshot *OpenAICodexUsageSnapshot, fallbackNow
 		if reset7dAt := CodexResetAtRFC3339(baseTime, normalized.Reset7dSeconds); reset7dAt != nil {
 			updates["codex_7d_reset_at"] = *reset7dAt
 		}
+		// JSONB 按键合并。新观测缺少重置时间时清除同窗旧值，保留未返回的另一窗。
+		for _, prefix := range []string{"codex_5h_", "codex_7d_"} {
+			if updates[prefix+"used_percent"] != nil && updates[prefix+"reset_at"] == nil {
+				updates[prefix+"reset_at"] = nil
+				updates[prefix+"reset_after_seconds"] = nil
+			}
+		}
 	}
 
 	return updates

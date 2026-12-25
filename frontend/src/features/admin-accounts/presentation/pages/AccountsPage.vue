@@ -12,6 +12,7 @@
       :groups="groups"
       @accounts-created="handleAccountsCreated"
       @sync-completed="handleSyncCompleted"
+      @grant-applied="quotaSnapshotRefresh.afterGrant"
     />
     <ErrorPassthroughRulesModal
       v-if="dialogs.showErrorPassthrough.value"
@@ -60,12 +61,10 @@ import { useAccountTablePresentation } from '@/features/admin-accounts/presentat
 import { useAccountColumnPreferences } from '@/features/admin-accounts/presentation/composables/useAccountColumnPreferences'
 import { useAccountTodayStats } from '@/features/admin-accounts/presentation/composables/useAccountTodayStats'
 import { useAccountStatusSummary } from '@/features/admin-accounts/presentation/composables/useAccountStatusSummary'
-import { useAccountsOpenAIUsagePush } from '@/features/admin-accounts/presentation/composables/useAccountsOpenAIUsagePush'
 import { provideAccountTableViewContext, type AccountTableViewContext } from '@/features/admin-accounts/presentation/accountTableViewContext'
 import { buildAccountQueryFiltersFromState } from '@/features/admin-accounts/presentation/accountListTransforms'
 import type { Account, AdminGroup, Proxy as AccountProxy } from '@/types'
-import type { OpenAIQuotaUsage } from '@/features/admin-accounts/data/dtos/openAIQuotaDtos'
-import { quotaBoundaryChanged } from '@/features/admin-accounts/presentation/codexWindowObservation'
+import { useOpenAIQuotaSnapshotRefresh } from '../composables/useOpenAIQuotaSnapshotRefresh'
 
 // Cross-feature settings modals kept on the page owner and split into async chunks.
 const ErrorPassthroughRulesModal = defineAsyncComponent(() => import('@/features/admin-settings/errorPassthroughRulesDialog'))
@@ -163,25 +162,6 @@ const upstreamBilling = useAccountsUpstreamBilling({
   confirmAction: options => dialogs.openActionConfirm({ ...options, cancelText: t('common.cancel') })
 })
 
-const liveOpenAIQuotaResults = reactive(new Map<number, OpenAIQuotaUsage>())
-
-// WS 快照最多合并写库 5 秒。只在窗口进入或离开满额时回读服务端状态，不按帧刷新。
-const liveQuotaRefresh = useTimeoutFn(() => queueQuotaStateRefresh(), 5000, { immediate: false })
-const { transports: liveOpenAIQuotaTransports } = useAccountsOpenAIUsagePush({
-  getAccounts: () => accounts.value,
-  onQuota: (accountID, quota) => {
-    const account = accounts.value.find(row => row.id === accountID)
-    if (account && quotaBoundaryChanged(account, liveOpenAIQuotaResults.get(accountID), quota)) {
-      liveQuotaRefresh.start()
-    }
-    liveOpenAIQuotaResults.set(accountID, quota)
-    upstreamBilling.upstreamBillingNow.value = Date.now()
-  },
-  onStopped: accountID => {
-    liveOpenAIQuotaResults.delete(accountID)
-  }
-})
-
 // 先注册额度回填监听，再初始化列表勾选。
 upstreamBilling.registerQuotaHydrationWatch(accounts)
 
@@ -219,6 +199,15 @@ const autoRefresh = useAccountsAutoRefresh({
   loadAccounts: () => load()
 })
 
+const quotaSnapshotRefresh = useOpenAIQuotaSnapshotRefresh({
+  getAccounts: () => accounts.value,
+  getAdminID: () => authStore.user?.id,
+  isLoading: () => loading.value || filterReload.isPending.value,
+  isModalOpen: () => dialogs.isAnyModalOpen.value,
+  getQuotaFilter: () => params.oauth_quota,
+  onListChanged: () => queueQuotaStateRefresh()
+})
+
 type AccountLoadOptions = { refreshTodayStats?: boolean }
 let pendingListChange: AccountListChange | undefined
 
@@ -229,6 +218,7 @@ const prepareListLoad = (change?: AccountListChange) => {
     void refreshStatusSummary()
   }
   pendingListChange = change
+  quotaSnapshotRefresh.invalidate()
   columnPrefs.syncAccountListDerivedParams()
   autoRefresh.hasPendingListSync.value = false
   autoRefresh.resetAutoRefreshCache()
@@ -385,6 +375,7 @@ const handleSort = (key: string, order: AccountSortOrder) => {
 
 watch(loading, (isLoading) => {
   if (isLoading) return
+  void quotaSnapshotRefresh.refreshNow()
   upstreamBilling.upstreamBillingNow.value = Date.now()
   const change = pendingListChange
   if (!change) return
@@ -410,6 +401,7 @@ const handleManualRefresh = async () => {
 }
 
 const handleSyncCompleted = () => {
+  quotaSnapshotRefresh.afterGrant()
   upstreamBilling.invalidateUpstreamQuotaState()
   dialogs.showSync.value = false
   void reload()
@@ -479,8 +471,6 @@ const tableViewContext: AccountTableViewContext = {
     todayStatsLoading,
     todayStatsError,
     usageManualRefreshToken: autoRefresh.usageManualRefreshToken,
-    liveOpenAIQuotaResults,
-    liveOpenAIQuotaTransports,
     ...upstreamBilling
   },
   rowActions
@@ -507,7 +497,8 @@ watch([dialogs.showCreate, dialogs.showEdit, dialogs.showBulkEdit], (current, pr
   if (current.some((open, i) => open && !previous[i])) void loadProxies()
 })
 
-function handleAccountsCreated() {
+function handleAccountsCreated(account?: Account) {
+  quotaSnapshotRefresh.afterGrant(account)
   void reload()
   void refreshStatusSummary()
   if (dialogs.showCreate.value) void loadProxies()

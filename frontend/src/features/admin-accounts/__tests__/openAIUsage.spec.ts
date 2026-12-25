@@ -243,6 +243,10 @@ describe('OpenAI usage push lifecycle', () => {
     expect(quotas.size).toBe(2)
     sockets[0].send({ type: 'quota', transport: 'polling', quota: { fetched_at: quota.fetched_at - 1 } })
     expect(quotas.get(41)).toEqual(quota)
+    const fresh = { ...quota, observed_at: new Date(quota.fetched_at * 1000 + 800).toISOString() }
+    sockets[0].send({ type: 'quota', transport: 'websocket', quota: fresh })
+    sockets[0].send({ type: 'quota', transport: 'polling', quota: { ...quota, observed_at: new Date(quota.fetched_at * 1000 + 200).toISOString() } })
+    expect(quotas.get(41)).toEqual(fresh)
     accounts.value = accounts.value.map(item => item.id === 42 ? { ...item, status: 'error' } : item)
     await nextTick()
     expect(sockets[1].close).toHaveBeenCalledOnce()

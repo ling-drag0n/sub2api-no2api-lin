@@ -16,6 +16,12 @@ type accountUsageCodexProbeRepo struct {
 	stubOpenAIAccountRepo
 	updateExtraCh chan map[string]any
 	rateLimitCh   chan time.Time
+	target        gatewayprotocol.OpenAIUsageSnapshotTarget
+}
+
+func (r *accountUsageCodexProbeRepo) SaveOpenAIUsageSnapshot(ctx context.Context, target gatewayprotocol.OpenAIUsageSnapshotTarget, updates map[string]any) (bool, error) {
+	r.target = target
+	return true, r.UpdateExtra(ctx, target.AccountID, updates)
 }
 
 func (r *accountUsageCodexProbeRepo) UpdateExtra(_ context.Context, _ int64, updates map[string]any) error {
@@ -154,13 +160,17 @@ func TestAccountUsageService_PersistOpenAICodexProbeSnapshotOnlyUpdatesExtra(t *
 		rateLimitCh:   make(chan time.Time, 1),
 	}
 	svc := &AccountUsageService{accountRepo: repo}
-	svc.persistOpenAICodexProbeSnapshot(321, map[string]any{
+	target := gatewayprotocol.OpenAIUsageSnapshotTarget{AccountID: 321, OwnerID: 321, Workspace: "ws-321"}
+	svc.persistOpenAICodexProbeSnapshot(target, map[string]any{
 		"codex_7d_used_percent": 100.0,
 		"codex_7d_reset_at":     time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second).Format(time.RFC3339),
 	})
 
 	select {
 	case updates := <-repo.updateExtraCh:
+		if repo.target != target {
+			t.Fatalf("写入主体 = %+v, want %+v", repo.target, target)
+		}
 		if got := updates["codex_7d_used_percent"]; got != 100.0 {
 			t.Fatalf("codex_7d_used_percent = %v, want 100", got)
 		}

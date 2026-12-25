@@ -128,9 +128,16 @@ type accountWriteThrottle struct {
 }
 
 type accountWriteThrottleEntry struct {
-	at     time.Time
-	full5h bool
-	full7d bool
+	at       time.Time
+	target   gatewayprotocol.OpenAIUsageSnapshotTarget
+	fiveHour quotaWindowBoundary
+	week     quotaWindowBoundary
+}
+
+type quotaWindowBoundary struct {
+	full   bool
+	paused bool
+	until  int64
 }
 
 const maxAccountWriteThrottleEntries = 4096
@@ -143,11 +150,12 @@ func NewAccountWriteThrottle(minInterval time.Duration) *accountWriteThrottle {
 }
 
 func (t *accountWriteThrottle) Allow(id int64, now time.Time) bool {
-	return t.allow(id, now, nil)
+	return t.allow(gatewayprotocol.OpenAIUsageSnapshotTarget{AccountID: id}, now, nil, scheduler.OpenAIQuotaAutoPauseDecision{}, scheduler.OpenAIQuotaAutoPauseDecision{})
 }
 
-// 普通快照限频；任一窗口首次满额或恢复时立即写入。单窗响应保留另一窗的状态。
-func (t *accountWriteThrottle) allow(id int64, now time.Time, updates map[string]any) bool {
+// 只记录本次带回的窗口。满额、暂停或解除时间变化时立即写入，其余沿用普通节流。
+func (t *accountWriteThrottle) allow(target gatewayprotocol.OpenAIUsageSnapshotTarget, now time.Time, updates map[string]any, five, week scheduler.OpenAIQuotaAutoPauseDecision) bool {
+	id := target.AccountID
 	if t == nil || id <= 0 || t.minInterval <= 0 {
 		return true
 	}
@@ -157,11 +165,14 @@ func (t *accountWriteThrottle) allow(id int64, now time.Time, updates map[string
 
 	last, seen := t.lastByID[id]
 	next := last
+	if last.target != target {
+		next = accountWriteThrottleEntry{target: target}
+	}
 	if used, ok := updates["codex_5h_used_percent"].(float64); ok {
-		next.full5h = gatewayprotocol.IsOpenAIQuotaPercentExhausted(used)
+		next.fiveHour = quotaWindowBoundary{gatewayprotocol.IsOpenAIQuotaPercentExhausted(used), five.Window != "", five.Until.Unix()}
 	}
 	if used, ok := updates["codex_7d_used_percent"].(float64); ok {
-		next.full7d = gatewayprotocol.IsOpenAIQuotaPercentExhausted(used)
+		next.week = quotaWindowBoundary{gatewayprotocol.IsOpenAIQuotaPercentExhausted(used), week.Window != "", week.Until.Unix()}
 	}
 	if seen && next == last && now.Sub(last.at) < t.minInterval {
 		return false

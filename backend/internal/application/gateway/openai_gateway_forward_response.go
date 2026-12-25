@@ -17,7 +17,7 @@ func (s *OpenAIGatewayService) completeOpenAIHTTPResponse(ctx context.Context, c
 	// Shadow quota snapshots are owned by their explicit usage query.
 	if account.Type == domain.AccountTypeOAuth && !account.IsShadow() {
 		if snapshot := gatewayprotocol.ParseCodexRateLimitHeaders(headers); snapshot != nil {
-			s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
+			s.updateCodexUsageSnapshot(ctx, account, snapshot)
 		}
 	}
 }

@@ -10,8 +10,7 @@ import type {
   WindowStats
 } from '@/types'
 import type { AccountStatusSummary } from '@/features/admin-accounts/data/datasources/adminAccountQueries'
-import type { OpenAIQuotaRefreshResult, OpenAIQuotaUsage } from '@/features/admin-accounts/data/dtos/openAIQuotaDtos'
-import type { OpenAIUsageLiveTransport } from '@/features/admin-accounts/presentation/composables/useAccountsOpenAIUsagePush'
+import type { OpenAIQuotaRefreshResult } from '@/features/admin-accounts/data/dtos/openAIQuotaDtos'
 import type { AccountTableDensity, AccountViewPreset } from '@/features/admin-accounts/presentation/composables/useAccountColumnPreferences'
 import type { useAccountAuthorizationGuard } from './composables/useAccountAuthorizationGuard'
 
@@ -166,8 +165,6 @@ export interface AccountTableViewContext {
     todayStatsError: Ref<string | null>
     usageManualRefreshToken: Ref<number>
     bulkOpenAIQuotaResults: Map<number, OpenAIQuotaRefreshResult>
-    liveOpenAIQuotaResults: Map<number, OpenAIQuotaUsage>
-    liveOpenAIQuotaTransports: Map<number, OpenAIUsageLiveTransport>
     upstreamQuotaResults: Map<number, UpstreamQuotaQueryResult>
     upstreamBillingNow: Ref<number>
     upstreamBillingProbeGloballyEnabled: Ref<boolean | undefined>

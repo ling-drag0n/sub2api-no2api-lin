@@ -52,6 +52,10 @@ func (r *openAIWSRateLimitSignalRepo) SetModelRateLimit(_ context.Context, _ int
 	return nil
 }
 
+func (r *openAIWSRateLimitSignalRepo) SaveOpenAIUsageSnapshot(ctx context.Context, target gatewayprotocol.OpenAIUsageSnapshotTarget, updates map[string]any) (bool, error) {
+	return true, r.UpdateExtra(ctx, target.AccountID, updates)
+}
+
 func (r *openAIWSRateLimitSignalRepo) UpdateExtra(_ context.Context, _ int64, updates map[string]any) error {
 	copied := make(map[string]any, len(updates))
 	for k, v := range updates {
@@ -66,6 +70,10 @@ func (r *openAICodexSnapshotAsyncRepo) SetRateLimited(_ context.Context, _ int64
 		r.rateLimitCh <- resetAt
 	}
 	return nil
+}
+
+func (r *openAICodexSnapshotAsyncRepo) SaveOpenAIUsageSnapshot(ctx context.Context, target gatewayprotocol.OpenAIUsageSnapshotTarget, updates map[string]any) (bool, error) {
+	return true, r.UpdateExtra(ctx, target.AccountID, updates)
 }
 
 func (r *openAICodexSnapshotAsyncRepo) UpdateExtra(_ context.Context, _ int64, updates map[string]any) error {
@@ -687,7 +695,7 @@ func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_ExhaustedSnapshotDoesNotS
 		updateExtraCh: make(chan map[string]any, 1),
 		rateLimitCh:   make(chan time.Time, 1),
 	}
-	svc := &OpenAIGatewayService{accountRepo: repo}
+	svc := &OpenAIGatewayService{accountRepo: repo, codexSnapshotThrottle: NewAccountWriteThrottle(time.Minute)}
 	snapshot := &gatewayprotocol.OpenAICodexUsageSnapshot{
 		PrimaryUsedPercent:         ptrFloat64WS(100),
 		PrimaryResetAfterSeconds:   ptrIntWS(3600),
@@ -696,7 +704,7 @@ func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_ExhaustedSnapshotDoesNotS
 		SecondaryResetAfterSeconds: ptrIntWS(1200),
 		SecondaryWindowMinutes:     ptrIntWS(300),
 	}
-	svc.updateCodexUsageSnapshot(context.Background(), 601, snapshot)
+	svc.updateCodexUsageSnapshot(t.Context(), &domain.Account{ID: 601, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth}, snapshot)
 
 	select {
 	case updates := <-repo.updateExtraCh:
@@ -717,7 +725,7 @@ func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_NonExhaustedSnapshotDoesN
 		updateExtraCh: make(chan map[string]any, 1),
 		rateLimitCh:   make(chan time.Time, 1),
 	}
-	svc := &OpenAIGatewayService{accountRepo: repo}
+	svc := &OpenAIGatewayService{accountRepo: repo, codexSnapshotThrottle: NewAccountWriteThrottle(time.Minute)}
 	snapshot := &gatewayprotocol.OpenAICodexUsageSnapshot{
 		PrimaryUsedPercent:         ptrFloat64WS(94),
 		PrimaryResetAfterSeconds:   ptrIntWS(3600),
@@ -726,7 +734,7 @@ func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_NonExhaustedSnapshotDoesN
 		SecondaryResetAfterSeconds: ptrIntWS(1200),
 		SecondaryWindowMinutes:     ptrIntWS(300),
 	}
-	svc.updateCodexUsageSnapshot(context.Background(), 602, snapshot)
+	svc.updateCodexUsageSnapshot(t.Context(), &domain.Account{ID: 602, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth}, snapshot)
 
 	select {
 	case <-repo.updateExtraCh:
@@ -758,8 +766,8 @@ func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_ThrottlesExtraWrites(t *t
 		SecondaryWindowMinutes:     ptrIntWS(300),
 	}
 
-	svc.updateCodexUsageSnapshot(context.Background(), 777, snapshot)
-	svc.updateCodexUsageSnapshot(context.Background(), 777, snapshot)
+	svc.updateCodexUsageSnapshot(context.Background(), &domain.Account{ID: 777, Platform: domain.PlatformOpenAI}, snapshot)
+	svc.updateCodexUsageSnapshot(context.Background(), &domain.Account{ID: 777, Platform: domain.PlatformOpenAI}, snapshot)
 
 	select {
 	case <-repo.updateExtraCh:
@@ -827,26 +835,52 @@ func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_PersistsQuotaBoundaryTran
 	}
 
 	// 初始样本建立两个窗口的非满额状态。
-	svc.updateCodexUsageSnapshot(context.Background(), 778, snapshot(90, 90))
+	svc.updateCodexUsageSnapshot(context.Background(), &domain.Account{ID: 778, Platform: domain.PlatformOpenAI}, snapshot(90, 90))
 	receive()
 
 	// 任一窗口首次跨过 100% 都必须绕过普通写节流。
-	svc.updateCodexUsageSnapshot(context.Background(), 778, snapshot(100, 100))
+	svc.updateCodexUsageSnapshot(context.Background(), &domain.Account{ID: 778, Platform: domain.PlatformOpenAI}, snapshot(100, 100))
 	require.Equal(t, 100.0, receive()["codex_5h_used_percent"])
 
 	// 相同状态仍保留普通节流和并发去重。
-	svc.updateCodexUsageSnapshot(context.Background(), 778, snapshot(100, 100))
+	svc.updateCodexUsageSnapshot(context.Background(), &domain.Account{ID: 778, Platform: domain.PlatformOpenAI}, snapshot(100, 100))
 	assertNoWrite()
 
 	// 单窗输入只更新 5h；7d 的满额状态不能被清成未知/未满额。
-	svc.updateCodexUsageSnapshot(context.Background(), 778, snapshot5h(99))
+	svc.updateCodexUsageSnapshot(context.Background(), &domain.Account{ID: 778, Platform: domain.PlatformOpenAI}, snapshot5h(99))
 	require.Equal(t, 99.0, receive()["codex_5h_used_percent"])
-	svc.updateCodexUsageSnapshot(context.Background(), 778, snapshot7d(99))
+	svc.updateCodexUsageSnapshot(context.Background(), &domain.Account{ID: 778, Platform: domain.PlatformOpenAI}, snapshot7d(99))
 	require.Equal(t, 99.0, receive()["codex_7d_used_percent"])
 
 	// 7d 恢复后再次跨过 100% 也必须绕过普通写节流。
-	svc.updateCodexUsageSnapshot(context.Background(), 778, snapshot7d(100))
+	svc.updateCodexUsageSnapshot(context.Background(), &domain.Account{ID: 778, Platform: domain.PlatformOpenAI}, snapshot7d(100))
 	require.Equal(t, 100.0, receive()["codex_7d_used_percent"])
+}
+
+func TestOpenAIGatewayService_UpdateCodexUsageSnapshot_CustomThreshold(t *testing.T) {
+	repo := &openAICodexSnapshotAsyncRepo{updateExtraCh: make(chan map[string]any, 8)}
+	svc := &OpenAIGatewayService{accountRepo: repo, codexSnapshotThrottle: NewAccountWriteThrottle(time.Hour)}
+	account := &domain.Account{ID: 900, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+		Extra: map[string]any{"auto_pause_5h_threshold": 0.9, "auto_pause_7d_threshold": 0.8}}
+	send := func(minutes int, used float64, write bool) {
+		t.Helper()
+		svc.updateCodexUsageSnapshot(t.Context(), account, &gatewayprotocol.OpenAICodexUsageSnapshot{
+			PrimaryWindowMinutes: &minutes, PrimaryUsedPercent: &used,
+		})
+		select {
+		case <-repo.updateExtraCh:
+			require.True(t, write, "重复观测应被节流")
+		case <-time.After(150 * time.Millisecond):
+			require.False(t, write, "阈值变化应立即写入")
+		}
+	}
+	send(300, 89, true)
+	send(300, 90, true)
+	send(300, 90, false)
+	send(10080, 80, true)
+	send(300, 89, true)
+	send(10080, 79, true)
+	send(300, 88, false)
 }
 
 func ptrFloat64WS(v float64) *float64 { return &v }

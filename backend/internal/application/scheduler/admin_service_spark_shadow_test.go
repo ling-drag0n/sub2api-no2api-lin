@@ -7,15 +7,20 @@ import (
 	"net/http"
 	"testing"
 
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/testutil"
 	"github.com/stretchr/testify/require"
 )
 
-// updateExtraSpyRepo 记录 UpdateExtra 是否被调用,用于验证影子 codex_* 快照守卫。
+// 记录额度写入，验证影子账号会跳过母账号的全局响应头。
 type updateExtraSpyRepo struct {
 	*testutil.SparkShadowRepoStub
 	updateExtraCalled bool
+}
+
+func (r *updateExtraSpyRepo) SaveOpenAIUsageSnapshot(ctx context.Context, target gatewayprotocol.OpenAIUsageSnapshotTarget, updates map[string]any) (bool, error) {
+	return true, r.UpdateExtra(ctx, target.AccountID, updates)
 }
 
 func (r *updateExtraSpyRepo) UpdateExtra(_ context.Context, _ int64, _ map[string]any) error {

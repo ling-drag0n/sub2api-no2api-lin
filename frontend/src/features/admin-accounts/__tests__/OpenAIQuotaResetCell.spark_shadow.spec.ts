@@ -1207,6 +1207,23 @@ describe('OpenAI quota observation freshness', () => {
     wrapper.unmount()
   })
 
+  it('同秒内按采样时间更新，迟到的推送和列表旧窗口都不覆盖恢复结果', async () => {
+    const older = { ...quota(at, 100), observed_at: iso(at + 0.2) }
+    const newer = { ...quota(at, 10), observed_at: iso(at + 0.8) }
+    const row = (snapshot: typeof older) => makeAccount({ extra: {
+      codex_rate_limit_snapshot: snapshot, codex_5h_observed_at: older.observed_at, codex_5h_used_percent: 100,
+    } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: row(older) } })
+    expect(wrapper.get(windows).text()).toContain('100%')
+    await wrapper.setProps({ account: row(newer) })
+    expect(wrapper.get(windows).text()).toContain('10%')
+    await wrapper.setProps({ liveQuotaResult: older })
+    expect(wrapper.get(windows).text()).toContain('10%')
+    await wrapper.setProps({ account: row(older) })
+    expect(wrapper.get(windows).text()).toContain('10%')
+    wrapper.unmount()
+  })
+
   it('用卡回读迟到时更新卡数，但不回滚已收到的更新额度条', async () => {
     const account = makeAccount({})
     const wrapper = mount(OpenAIQuotaResetCell, {

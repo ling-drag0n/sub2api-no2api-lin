@@ -13,7 +13,6 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/leaderlock"
 	"github.com/google/uuid"
-	"golang.org/x/sync/errgroup"
 )
 
 const openAIUsageSyncLeaseKey = "openai:usage-push:background"
@@ -58,6 +57,14 @@ func NewOpenAIUsageSyncService(quota *OpenAIQuotaService, locks leaderlock.Leade
 		scanInterval: 30 * time.Second, leaseTTL: 45 * time.Second, leaseInterval: 10 * time.Second,
 		retryMin: 30 * time.Second, retryMax: 5 * time.Minute, handshakes: 1000, idleWindow: 10 * time.Minute, idleInterval: time.Second,
 	}}
+}
+
+// 授权时间随凭据落库。通知只唤醒本机扫描，跨节点或重启后由定时扫描接手。
+func (s *OpenAIUsageSyncService) ScheduleQuotaRefresh() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
 }
 
 func (s *OpenAIUsageSyncService) Start() {
@@ -146,9 +153,9 @@ func (s *OpenAIUsageSyncService) runLeader(parent context.Context, owner string)
 		}
 	}()
 	workers := make(map[int64]*openAIUsageSyncWorker)
-	var rechecks errgroup.Group
-	rechecks.SetLimit(1)
-	retryAt := make(map[int64]time.Time)
+	var recheckDone chan struct{}
+	var rescan bool
+	lastAttempt := make(map[int64]usageRecheckAttempt)
 	defer func() {
 		cancel()
 		for _, worker := range workers {
@@ -157,7 +164,9 @@ func (s *OpenAIUsageSyncService) runLeader(parent context.Context, owner string)
 		for _, worker := range workers {
 			<-worker.done
 		}
-		_ = rechecks.Wait()
+		if recheckDone != nil {
+			<-recheckDone
+		}
 		<-leaseDone
 	}()
 	permits := make(chan struct{}, s.opts.handshakes)
@@ -166,10 +175,21 @@ func (s *OpenAIUsageSyncService) runLeader(parent context.Context, owner string)
 	idle := time.NewTicker(s.opts.idleInterval)
 	defer idle.Stop()
 	scan := func() {
-		due := make(usageRecheckBatch)
+		// 补查串行分批，建流和空闲回收独立运行。忙时合并通知，结束后重读最新授权。
+		var due usageRecheckBatch
+		if recheckDone == nil {
+			due = make(usageRecheckBatch)
+		} else {
+			rescan = true
+		}
 		s.reconcile(ctx, workers, permits, due)
 		if len(due) > 0 {
-			rechecks.TryGo(func() error { return s.recheckUsage(ctx, due, retryAt) })
+			done := make(chan struct{})
+			recheckDone = done
+			go func() {
+				defer close(done)
+				_ = s.recheckUsage(ctx, due, lastAttempt)
+			}()
 		}
 	}
 	scan()
@@ -177,6 +197,12 @@ func (s *OpenAIUsageSyncService) runLeader(parent context.Context, owner string)
 		select {
 		case <-ctx.Done():
 			return
+		case <-recheckDone:
+			recheckDone = nil
+			if rescan {
+				rescan = false
+				scan()
+			}
 		case <-ticker.C:
 			scan()
 		case <-s.wake:
@@ -189,7 +215,7 @@ func (s *OpenAIUsageSyncService) runLeader(parent context.Context, owner string)
 			case <-s.wake:
 			default:
 			}
-			s.reconcile(ctx, workers, permits, nil)
+			scan()
 		case <-idle.C:
 			for id, worker := range workers {
 				if used := s.LastActivity(id, worker.lastUsed); used.After(worker.lastUsed) {
@@ -262,7 +288,7 @@ func (s *OpenAIUsageSyncService) reconcile(ctx context.Context, workers map[int6
 		// 热账号由 WS 的重置计时器刷新；断流重连也会先读取 HTTP 基线。
 		if used.IsZero() || now.Sub(used) >= s.opts.idleWindow {
 			if due != nil && usageRecheckDue(account, now) && credential.IsCredentialUsableForShadow() {
-				due[credential] = append(due[credential], account.ID)
+				due[credential] = append(due[credential], account)
 			}
 			continue
 		}

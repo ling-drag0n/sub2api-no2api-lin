@@ -14,7 +14,16 @@ import (
 )
 
 // 同一持证账号只查一次，母账号和 Spark 影子仍分别投影各自的额度桶。
-type usageRecheckBatch map[*domain.Account][]int64
+type usageRecheckBatch map[*domain.Account][]*domain.Account
+
+const usageIdleRefreshInterval = 30 * time.Minute
+
+func usageGrantTime(a *domain.Account) time.Time {
+	if ms := a.GetCredentialAsInt64("_oauth_granted_at"); ms > a.CreatedAt.UnixMilli() && ms > 0 {
+		return time.UnixMilli(ms)
+	}
+	return a.CreatedAt
+}
 
 func usageRecheckDue(a *domain.Account, now time.Time) bool {
 	if a.AutoPauseOnExpired && a.ExpiresAt != nil && !now.Before(*a.ExpiresAt) {
@@ -32,6 +41,11 @@ func usageRecheckDue(a *domain.Account, now time.Time) bool {
 			_, extra = projectCodexUsage(target, &usage)
 		}
 	}
+	stamp, _ := extra["codex_usage_updated_at"].(string)
+	observed, _ := gatewayprotocol.ParseTime(stamp)
+	if observed.Before(usageGrantTime(a)) || !observed.IsZero() && now.Sub(observed) >= usageIdleRefreshInterval {
+		return true
+	}
 	for _, window := range []string{"5h", "7d"} {
 		reset, ok := gatewayprotocol.OpenAICodexWindowResetAt(extra, window)
 		used, known := gatewayprotocol.ResolveAccountExtraNumber(extra, "codex_"+window+"_used_percent")
@@ -48,31 +62,56 @@ func usageRecheckDue(a *domain.Account, now time.Time) bool {
 		}
 	}
 	if reset := a.RateLimitResetAt; reset != nil && !now.Before(*reset) {
-		stamp, _ := a.Extra["codex_usage_updated_at"].(string)
-		observed, _ := gatewayprotocol.ParseTime(stamp)
 		return observed.Before(*reset)
 	}
 	return false
 }
 
-// 仅由定时扫描触发。前一批未结束时跳过本轮，不排队，不阻塞实时连接的建立和回收。
-func (s *OpenAIUsageSyncService) recheckUsage(ctx context.Context, due usageRecheckBatch, retryAt map[int64]time.Time) error {
-	repo, ok := s.quota.accountRepo.(usageSnapshotRepository)
+// 冷却不推迟这段时间内新到期的窗口。
+func usageRecheckBoundaryCrossed(targets []*domain.Account, last, now time.Time) bool {
+	crossed := func(at time.Time) bool { return at.After(last) && !at.After(now) }
+	for _, a := range targets {
+		if reset := a.RateLimitResetAt; reset != nil && crossed(*reset) {
+			return true
+		}
+		for _, window := range []string{"5h", "7d"} {
+			if reset, ok := gatewayprotocol.OpenAICodexWindowResetAt(a.Extra, window); ok && crossed(reset) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type usageRecheckAttempt struct {
+	at      time.Time
+	grantAt time.Time
+}
+
+func (s *OpenAIUsageSyncService) recheckUsage(ctx context.Context, due usageRecheckBatch, lastAttempt map[int64]usageRecheckAttempt) error {
+	repo, ok := s.quota.accountRepo.(gatewayprotocol.OpenAIUsageSnapshotRepository)
 	if !ok {
 		return nil
 	}
 	now := time.Now()
-	maps.DeleteFunc(retryAt, func(_ int64, t time.Time) bool { return !t.After(now) })
+	maps.DeleteFunc(lastAttempt, func(_ int64, attempt usageRecheckAttempt) bool {
+		return now.Sub(attempt.at) >= s.opts.retryMax
+	})
 	var group errgroup.Group
 	group.SetLimit(4)
-	for owner, ids := range due {
+	for owner, targets := range due {
 		if ctx.Err() != nil {
 			break
 		}
-		if _, cooling := retryAt[owner.ID]; cooling {
+		// 上一批可能在重授权之后才排到旧账号，冷却必须跟随那一批实际使用的授权。
+		now := time.Now()
+		currentGrant := usageGrantTime(owner)
+		if attempt, cooling := lastAttempt[owner.ID]; cooling &&
+			now.Sub(attempt.at) < s.opts.retryMax && currentGrant.Equal(attempt.grantAt) &&
+			!usageRecheckBoundaryCrossed(targets, attempt.at, now) {
 			continue
 		}
-		retryAt[owner.ID] = time.Now().Add(s.opts.retryMax)
+		lastAttempt[owner.ID] = usageRecheckAttempt{at: now, grantAt: currentGrant}
 		group.Go(func() error {
 			callCtx, cancel := context.WithTimeout(ctx, openaiQuotaUpstreamTimeout)
 			defer cancel()
@@ -89,10 +128,10 @@ func (s *OpenAIUsageSyncService) recheckUsage(ctx context.Context, due usageRech
 				usage.UserID != "" && target.User != "" && usage.UserID != target.User {
 				return errUsageOwnerChanged
 			}
-			for _, id := range ids {
-				target.AccountID = id
+			for _, a := range targets {
+				target.AccountID = a.ID
 				if err := persistUsagePushSnapshot(callCtx, repo, target, usage); err != nil && ctx.Err() == nil {
-					slog.Warn("openai_usage_sync.recheck_write_failed", "account_id", id)
+					slog.Warn("openai_usage_sync.recheck_write_failed", "account_id", a.ID)
 				}
 			}
 			return nil

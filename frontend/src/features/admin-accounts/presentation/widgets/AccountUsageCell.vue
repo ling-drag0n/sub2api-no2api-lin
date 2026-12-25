@@ -96,12 +96,12 @@
           ref="openAIQuotaResetRef"
           :account="account"
           :now="now"
-          :local-window-stats="openAILocalWindowStats"
+          :local-window-stats="openAIWindowStatsForAccount"
           :query-local-usage="loadActiveUsage"
           :external-quota-result="bulkOpenaiQuotaResult"
           :live-quota-result="liveQuotaResult"
           :live-transport="liveTransport"
-          @account-updated="handleQuotaResetAccountUpdated"
+          @account-updated="emit('account-updated', $event)"
           @account-error="emit('account-error', $event)"
           @quota-updated="handleQuotaUsageUpdated"
           @quota-changed="emit('quota-changed')"
@@ -566,7 +566,7 @@ import type {
   WindowStats
 } from '@/types'
 import { buildAccountUsageRefreshKey } from '@/core/utils/accountUsageRefresh'
-import { useAccountUsageCache } from '../composables/useAccountUsageCache'
+import { useAccountUsageCache, useOpenAIWindowStats } from '../composables/useAccountUsageCache'
 import { enqueueUsageRequest } from '@/core/utils/usageLoadQueue'
 import { formatCompactNumber, formatRelativeTime } from '@/core/utils/format'
 import { useOpenAIQuotaDisplayState } from '@/features/admin-accounts/presentation/composables/useOpenAIQuotaDisplayState'
@@ -585,7 +585,7 @@ import OllamaCloudUsageCell from './OllamaCloudUsageCell.vue'
 import AccountKeyUsageDetails from './AccountKeyUsageDetails.vue'
 
 const usageCache = useAccountUsageCache()
-const SUPPRESS_USAGE_REFRESH_WINDOW_MS = 5 * 1000
+const openAIWindowStats = useOpenAIWindowStats()
 const props = withDefaults(
   defineProps<{
     account: Account
@@ -621,7 +621,6 @@ const loading = ref(false)
 const activeQueryLoading = ref(false)
 const error = ref<string | null>(null)
 const usageInfo = ref<AccountUsageInfo | null>(null)
-const suppressOpenAIUsageRefreshUntil = ref(0)
 const rootRef = ref<HTMLElement | null>(null)
 type OpenAIQuotaResetCellHandle = {
   query: () => Promise<void>
@@ -693,18 +692,22 @@ const {
   clearQuotaUsage: clearOpenAIQuotaUsage
 } = useOpenAIQuotaDisplayState(usageInfo)
 
+const openAIWindowStatsForAccount = computed(() => {
+  return openAIWindowStats ? openAIWindowStats.get(props.account.id) : openAILocalWindowStats.value
+})
+
 const usageRefreshKey = computed(() => {
   const a = props.account
   return JSON.stringify([a.id, a.platform, a.type, buildAccountUsageRefreshKey(a) || a.updated_at])
 })
 const cacheKey = (source?: string) => JSON.stringify([usageRefreshKey.value, source, props.manualRefreshToken])
 
-const shouldAutoLoadUsageOnMount = computed(() => {
-  return shouldFetchUsage.value
+const shouldAutoLoadUsage = computed(() => {
+  return shouldFetchUsage.value && !isOpenAIOAuth.value
 })
 
 const shouldLazyLoadOnMobile = computed(() => {
-  return shouldFetchUsage.value && !isDesktopViewport.value
+  return shouldAutoLoadUsage.value && !isDesktopViewport.value
 })
 
 const antigravityQuotaGroupBars = computed(() =>
@@ -1180,8 +1183,6 @@ const isAnthropicOAuthOrSetupToken = computed(() => {
   return props.account.platform === 'anthropic' && (props.account.type === 'oauth' || props.account.type === 'setup-token')
 })
 
-const shouldLoadPassiveUsage = computed(() => isAnthropicOAuthOrSetupToken.value || isOpenAIOAuth.value)
-
 let usageRevision = 0
 const loadUsage = async (options?: { source?: 'passive' | 'active'; bypassCache?: boolean }) => {
   if (!shouldFetchUsage.value) return
@@ -1288,6 +1289,7 @@ watch(usageCache.session, () => {
 watch(usageRefreshKey, () => {
   activeUsageRequest++
   activeQueryLoading.value = false
+  if (shouldAutoLoadUsage.value) requestAutoLoad(isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined)
 })
 const loadActiveUsage = async () => {
   const request = ++activeUsageRequest
@@ -1299,6 +1301,7 @@ const loadActiveUsage = async () => {
       usageRevision++
       loading.value = false
       usageInfo.value = result
+      if (isOpenAIOAuth.value) openAIWindowStats?.set(accountID, openAILocalWindowStats.value)
       error.value = null
     }
   } catch (e: unknown) {
@@ -1394,11 +1397,6 @@ const formatKeyUserCost = computed(() => {
   return props.todayStats.user_cost.toFixed(2)
 })
 
-const handleQuotaResetAccountUpdated = (account: Account) => {
-  suppressOpenAIUsageRefreshUntil.value = Date.now() + SUPPRESS_USAGE_REFRESH_WINDOW_MS
-  emit('account-updated', account)
-}
-
 onMounted(() => {
   if (typeof window !== 'undefined') {
     desktopViewportMediaQuery = window.matchMedia(desktopViewportQuery)
@@ -1413,28 +1411,9 @@ onMounted(() => {
     }
   }
 
-  if (!shouldAutoLoadUsageOnMount.value) return
-  const source = shouldLoadPassiveUsage.value ? 'passive' : undefined
+  if (!shouldAutoLoadUsage.value) return
+  const source = isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined
   requestAutoLoad(source)
-})
-
-watch(usageRefreshKey, (nextKey, prevKey) => {
-  if (!prevKey || nextKey === prevKey) return
-  if (!shouldFetchUsage.value) return
-  if (props.account.platform !== 'openai') {
-    requestAutoLoad(shouldLoadPassiveUsage.value ? 'passive' : undefined)
-    return
-  }
-  if (Date.now() < suppressOpenAIUsageRefreshUntil.value) {
-    suppressOpenAIUsageRefreshUntil.value = 0
-    return
-  }
-
-  clearOpenAIQuotaUsage()
-  // Keep the explicit quota snapshot cache: this watcher also observes
-  // background account metadata updates, and clearing it would make the
-  // queried percentage disappear on the next auto-refresh tick.
-  requestAutoLoad('passive')
 })
 
 watch(
@@ -1443,11 +1422,12 @@ watch(
     if (nextToken === prevToken) return
     if (!shouldFetchUsage.value) return
 
-    const source = shouldLoadPassiveUsage.value ? 'passive' : undefined
     if (isOpenAIOAuth.value) {
-      clearOpenAIQuotaUsage()
       openAIQuotaResetRef.value?.clear?.()
+      return
     }
+
+    const source = isAnthropicOAuthOrSetupToken.value ? 'passive' : undefined
     loadUsage({ source, bypassCache: true }).catch((e) => {
       console.error('Failed to refresh usage after manual refresh:', e)
     })

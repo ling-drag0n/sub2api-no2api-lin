@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { accountMatchesFilters, fetchAllAccountIds } from '@/features/admin-accounts/presentation/composables/accountSelection'
 import { mergeRuntimeFields } from '@/features/admin-accounts/presentation/accountListTransforms'
-import { quotaBoundaryChanged, resolveCodexWindows } from '@/features/admin-accounts/presentation/codexWindowObservation'
+import { resolveCodexWindows } from '@/features/admin-accounts/presentation/codexWindowObservation'
 import type { Account } from '@/types'
 
 describe('fetchAllAccountIds', () => {
@@ -123,21 +123,39 @@ describe('accountMatchesFilters', () => {
     expect(matches(restored)).toEqual(['temp_unschedulable'])
   })
 
-  it('only invalidates status for real window transitions, including a first push', () => {
-    const sample = (used_percent: number, fetched_at = 10) => ({
-      fetched_at,
+  it('does not invent a reset for a full window without a deadline', () => {
+    const sample = {
+      fetched_at: 10,
       rate_limits_by_limit_id: {
-        codex: { primary: { used_percent, window_duration_mins: 300, reset_after_seconds: 0 } },
-        codex_bengalfox: { primary: { used_percent: 100, window_duration_mins: 300 } }
+        codex: { primary: { used_percent: 100, window_duration_mins: 300, reset_after_seconds: 0 } }
       }
-    })
-    const fresh = { ...account, extra: {} }
-    expect(quotaBoundaryChanged(fresh, undefined, sample(10))).toBe(false)
-    expect(quotaBoundaryChanged(fresh, undefined, sample(100))).toBe(true)
-    expect(quotaBoundaryChanged(fresh, sample(100), sample(100, 20))).toBe(false)
-    expect(quotaBoundaryChanged(fresh, sample(100), sample(3))).toBe(true)
-    expect(quotaBoundaryChanged({ ...fresh, parent_account_id: 3 }, undefined, sample(10))).toBe(true)
-    expect(resolveCodexWindows(fresh, sample(100)).windows[0].resetsAt).toBeNull()
+    }
+    expect(resolveCodexWindows({ ...account, extra: {} }, sample).windows[0].resetsAt).toBeNull()
+  })
+
+  it('uses precise quota observation timestamps when merging a window', () => {
+    const accountWithOldSample = {
+      ...account,
+      extra: {
+        codex_5h_used_percent: 100,
+        codex_5h_observed_at: '2026-12-10T12:00:00.200Z',
+        codex_5h_reset_at: '2026-12-10T15:00:00Z',
+      },
+    }
+    const quota = {
+      fetched_at: Date.parse('2026-12-10T12:00:00Z') / 1000,
+      observed_at: '2026-12-10T12:00:00.800Z',
+      rate_limit: {
+        primary_window: {
+          used_percent: 10,
+          window_duration_mins: 300,
+          reset_after_seconds: 3600,
+        },
+      },
+    }
+    expect(resolveCodexWindows(accountWithOldSample, quota).windows[0].usedPercent).toBe(10)
+    expect(resolveCodexWindows(accountWithOldSample, { ...quota, observed_at: undefined }).windows[0].usedPercent).toBe(10)
+    expect(resolveCodexWindows(accountWithOldSample, { ...quota, observed_at: '2026-12-10T12:00:00.100Z' }).windows[0].usedPercent).toBe(100)
   })
 
   it('matches quota-paused rows without masking higher-priority states', () => {

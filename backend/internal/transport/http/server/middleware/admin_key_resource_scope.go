@@ -91,6 +91,7 @@ var adminScopeCatalog = map[string]adminScopeRouteKind{
 	"POST /accounts/:id/models/sync-upstream":           adminScopeAccountByID,
 
 	"POST /accounts/summaries/batch":              adminScopeAccountBatch,
+	"POST /accounts/openai-quota-snapshots/batch": adminScopeAccountBatch,
 	"POST /accounts/today-stats/batch":            adminScopeAccountBatch,
 	"POST /accounts/upstream-billing-probe/batch": adminScopeAccountBatch,
 	"POST /accounts/models/sync-upstream-batch":   adminScopeAccountBatch,

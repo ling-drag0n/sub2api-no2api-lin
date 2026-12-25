@@ -53,6 +53,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 		wire.Bind(new(batchimage.ModelPricingReader), new(*service.ModelPricingResolver)),
 		wire.Bind(new(channelmonitor.ChannelLookup), new(service.ChannelRepository)),
 		wire.Bind(new(channelmonitor.ChannelMonitorGroupRepository), new(service.GroupRepository)),
+		wire.Bind(new(openaiupstream.QuotaRefreshScheduler), new(*openaiupstream.OpenAIUsageSyncService)),
 		// Infrastructure layer ProviderSets
 		config.ProviderSet,
 

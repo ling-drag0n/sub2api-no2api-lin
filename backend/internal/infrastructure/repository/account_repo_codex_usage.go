@@ -21,7 +21,7 @@ func codexTimestampSQL(value string) string {
 // 所有额度写入在 UPDATE 锁住的当前行上择新。迟到的整包仍可补齐另一窗，
 // 但不能让旧的 100% 覆盖已恢复的窗口，或把另一窗的相对重置时间后移。
 func codexUsagePatchSQL(extra, patch string) string {
-	const rawKeys = `ARRAY['codex_usage_updated_at', 'codex_primary_over_secondary_percent',
+	const rawKeys = `ARRAY['codex_usage_updated_at', 'codex_rate_limit_snapshot', 'codex_primary_over_secondary_percent',
 		'codex_primary_used_percent', 'codex_primary_window_minutes', 'codex_primary_reset_after_seconds',
 		'codex_secondary_used_percent', 'codex_secondary_window_minutes', 'codex_secondary_reset_after_seconds']`
 	var anchors, stale string
@@ -45,7 +45,7 @@ func codexUsagePatchSQL(extra, patch string) string {
 			FROM (SELECT ` + extra + ` AS prev, ` + patch + ` AS incoming) AS samples) AS timed)`
 }
 
-// 与 quotaWorkspaceID 一致：工作区优先使用 ChatGPT 账号，旧导入记录使用组织 ID。
+// 与 OpenAIQuotaWorkspaceID 一致：工作区优先使用 ChatGPT 账号，旧导入记录使用组织 ID。
 // 只比较持证主体，令牌轮换和代理切换都不应丢掉额度。
 func codexWorkspaceSQL(credentials string) string {
 	return "LOWER(COALESCE(NULLIF(BTRIM(" + credentials + "->>'chatgpt_account_id'), ''), BTRIM(" + credentials + "->>'organization_id'), ''))"

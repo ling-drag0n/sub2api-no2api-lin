@@ -3,6 +3,9 @@ import { mount } from '@vue/test-utils'
 import { ref } from 'vue'
 import AccountInspectorDrawer from '@/features/admin-accounts/presentation/widgets/AccountInspectorDrawer.vue'
 import type { Account } from '@/types'
+import { openOpenAIUsageSocket } from '../data/datasources/openAIUsageDatasource'
+
+vi.mock('../data/datasources/openAIUsageDatasource', () => ({ openOpenAIUsageSocket: vi.fn() }))
 
 vi.mock('vue-i18n', async (importOriginal) => ({
   ...(await importOriginal<typeof import('vue-i18n')>()),
@@ -57,8 +60,7 @@ const upstreamStub: any = {
   todayStatsError: ref(null),
   usageManualRefreshToken: ref(0),
   bulkOpenAIQuotaResults: new Map(),
-  liveOpenAIQuotaResults: new Map(),
-  liveOpenAIQuotaTransports: new Map(),
+  onQuotaChanged: vi.fn(),
   upstreamQuotaResults: new Map(),
   upstreamBillingNow: ref(Date.now()),
   upstreamBillingProbeGloballyEnabled: ref(false),
@@ -86,6 +88,38 @@ describe('AccountInspectorDrawer', () => {
   afterEach(() => {
     vi.useRealTimers()
     document.body.innerHTML = ''
+  })
+
+  it('only observes the current account while the drawer is open', async () => {
+    const first = { close: vi.fn() }
+    const second = { close: vi.fn() }
+    const open = vi.mocked(openOpenAIUsageSocket)
+      .mockReturnValueOnce(first as unknown as WebSocket)
+      .mockReturnValueOnce(second as unknown as WebSocket)
+    const account: Account = { ...sampleAccount, status: 'active', schedulable: false, error_message: null }
+    const wrapper = mount(AccountInspectorDrawer, {
+      props: { show: false, account, presentation: presentationStub, upstream: upstreamStub, rowActions: rowActionsStub },
+      global: {
+        stubs: {
+          Icon: true, PlatformTypeBadge: true, AccountStatusIndicator: true, AccountUsageCell: true,
+          AccountCapacityCell: true, AccountTodayStatsCell: true, AccountHourlyUsageCell: true,
+          AccountPriorityCell: true, AccountGroupsCell: true, UpstreamBillingRateCell: true
+        }
+      }
+    })
+    try {
+      expect(open).not.toHaveBeenCalled()
+      await wrapper.setProps({ show: true })
+      expect(open).toHaveBeenLastCalledWith(77)
+      await wrapper.setProps({ account: { ...account, id: 78 } })
+      expect(first.close).toHaveBeenCalledOnce()
+      expect(open).toHaveBeenLastCalledWith(78)
+      await wrapper.setProps({ show: false })
+      expect(second.close).toHaveBeenCalledOnce()
+      expect(open).toHaveBeenCalledTimes(2)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it('offers recovery for current model limits but not expired account cooldowns', async () => {

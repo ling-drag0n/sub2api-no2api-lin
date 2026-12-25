@@ -103,7 +103,7 @@ func runCRSAccountSync(t *testing.T, repo ports.AccountRepository, collection st
 	cfg := &config.Config{}
 	cfg.Security.URLAllowlist.AllowInsecureHTTP = true
 	cfg.Security.URLAllowlist.AllowPrivateHosts = true
-	service := ProvideCRSSyncService(repo, nil, nil, nil, nil, cfg, nil, queue)
+	service := ProvideCRSSyncService(repo, nil, nil, nil, nil, cfg, nil, queue, nil)
 	result, err := service.SyncFromCRS(context.Background(), SyncFromCRSInput{
 		BaseURL:  server.URL,
 		Username: "admin",

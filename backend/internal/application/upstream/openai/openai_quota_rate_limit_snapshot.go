@@ -37,6 +37,7 @@ func CodexUsageExtraKeys() []string {
 // Keeping the bucket map separate also prevents a refresh from persisting
 // credentials or unrelated upstream response fields.
 type OpenAIRateLimitSnapshot struct {
+	ObservedAt           time.Time                                                 `json:"observed_at,omitzero"`
 	FetchedAt            int64                                                     `json:"fetched_at"`
 	RateLimit            *gatewayprotocol.OpenAIRateLimit                          `json:"rate_limit,omitempty"`
 	RateLimitsByLimitID  map[string]gatewayprotocol.OpenAIAppServerRateLimitBucket `json:"rate_limits_by_limit_id,omitempty"`
@@ -45,7 +46,10 @@ type OpenAIRateLimitSnapshot struct {
 
 // 手查、用卡回读与实时推送按同一份数据同时生成展示桶和调度窗口。
 func projectCodexUsage(target gatewayprotocol.OpenAIUsageSnapshotTarget, usage *gatewayprotocol.OpenAIQuotaUsage) (*OpenAIRateLimitSnapshot, map[string]any) {
-	at := time.Unix(usage.FetchedAt, 0).UTC()
+	at := usage.ObservedAt
+	if at.IsZero() {
+		at = time.Unix(usage.FetchedAt, 0).UTC()
+	}
 	if target.AccountID != target.OwnerID {
 		return projectSparkUsage(usage, at)
 	}
@@ -53,6 +57,7 @@ func projectCodexUsage(target gatewayprotocol.OpenAIUsageSnapshotTarget, usage *
 		return nil, nil
 	}
 	return &OpenAIRateLimitSnapshot{
+		ObservedAt:          usage.ObservedAt,
 		FetchedAt:           usage.FetchedAt,
 		RateLimit:           usage.RateLimit,
 		RateLimitsByLimitID: usage.RateLimitsByLimitID,
@@ -65,6 +70,7 @@ func projectSparkUsage(usage *gatewayprotocol.OpenAIQuotaUsage, at time.Time) (*
 	for _, item := range usage.AdditionalRateLimits {
 		if item.MeteredFeature == id && item.RateLimit != nil {
 			return &OpenAIRateLimitSnapshot{
+				ObservedAt:           usage.ObservedAt,
 				FetchedAt:            usage.FetchedAt,
 				AdditionalRateLimits: []gatewayprotocol.OpenAIAdditionalRateLimit{item},
 			}, codexLimitWindowUpdates(item.RateLimit, at)
@@ -72,6 +78,7 @@ func projectSparkUsage(usage *gatewayprotocol.OpenAIQuotaUsage, at time.Time) (*
 	}
 	if bucket, ok := usage.RateLimitsByLimitID[id]; ok {
 		return &OpenAIRateLimitSnapshot{
+			ObservedAt:          usage.ObservedAt,
 			FetchedAt:           usage.FetchedAt,
 			RateLimitsByLimitID: map[string]gatewayprotocol.OpenAIAppServerRateLimitBucket{id: bucket},
 		}, codexLimitWindowUpdates(gatewayprotocol.AppServerRateLimitBucketToLegacy(&bucket), at)
@@ -97,7 +104,7 @@ func codexLimitWindowUpdates(limit *gatewayprotocol.OpenAIRateLimit, at time.Tim
 	if limit == nil || limit.PrimaryWindow == nil && limit.SecondaryWindow == nil {
 		return nil
 	}
-	snapshot := &gatewayprotocol.OpenAICodexUsageSnapshot{UpdatedAt: at.UTC().Format(time.RFC3339)}
+	snapshot := &gatewayprotocol.OpenAICodexUsageSnapshot{UpdatedAt: at.UTC().Format(time.RFC3339Nano)}
 	for i, window := range []*gatewayprotocol.OpenAIRateLimitWindow{limit.PrimaryWindow, limit.SecondaryWindow} {
 		if window == nil {
 			continue
@@ -116,15 +123,7 @@ func codexLimitWindowUpdates(limit *gatewayprotocol.OpenAIRateLimit, at time.Tim
 			snapshot.SecondaryUsedPercent, snapshot.SecondaryWindowMinutes, snapshot.SecondaryResetAfterSeconds = &percent, &minutes, resetAfter
 		}
 	}
-	updates := gatewayprotocol.BuildCodexUsageExtraUpdates(snapshot, at)
-	// 主动快照按窗口替换，未知截止时清掉上个周期的时间，不影响未返回的另一窗。
-	for _, prefix := range []string{"codex_5h_", "codex_7d_"} {
-		if updates[prefix+"used_percent"] != nil && updates[prefix+"reset_at"] == nil {
-			updates[prefix+"reset_at"] = nil
-			updates[prefix+"reset_after_seconds"] = nil
-		}
-	}
-	return updates
+	return gatewayprotocol.BuildCodexUsageExtraUpdates(snapshot, at)
 }
 
 // CacheRateLimitSnapshot 同一次条件写入更新展示桶、调度窗口和积分，不触碰故障状态。
@@ -137,7 +136,7 @@ func (s *OpenAIQuotaService) CacheRateLimitSnapshot(ctx context.Context, account
 		)
 	}
 
-	repo, ok := s.accountRepo.(usageSnapshotRepository)
+	repo, ok := s.accountRepo.(gatewayprotocol.OpenAIUsageSnapshotRepository)
 	if !ok {
 		return infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "usage snapshot repository is not configured")
 	}

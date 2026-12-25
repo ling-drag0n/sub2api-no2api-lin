@@ -20,11 +20,12 @@ import (
 
 // sparkShadowUsageTestRepo is a minimal AccountRepository stub for spark shadow
 // usage tests.  GetByID serves both shadow and parent accounts from a map;
-// UpdateExtra records the persisted updates for assertion.
+// SaveOpenAIUsageSnapshot records the persisted updates for assertion.
 type sparkShadowUsageTestRepo struct {
 	ports.AccountRepository
 	accounts      map[int64]*domain.Account
 	updateExtraCh chan map[string]any
+	target        protocol.OpenAIUsageSnapshotTarget
 }
 
 func (r *sparkShadowUsageTestRepo) GetByID(_ context.Context, id int64) (*domain.Account, error) {
@@ -34,7 +35,8 @@ func (r *sparkShadowUsageTestRepo) GetByID(_ context.Context, id int64) (*domain
 	return nil, fmt.Errorf("account %d not found", id)
 }
 
-func (r *sparkShadowUsageTestRepo) UpdateExtra(_ context.Context, _ int64, updates map[string]any) error {
+func (r *sparkShadowUsageTestRepo) SaveOpenAIUsageSnapshot(_ context.Context, target protocol.OpenAIUsageSnapshotTarget, updates map[string]any) (bool, error) {
+	r.target = target
 	if r.updateExtraCh != nil {
 		copied := make(map[string]any, len(updates))
 		for k, v := range updates {
@@ -42,7 +44,7 @@ func (r *sparkShadowUsageTestRepo) UpdateExtra(_ context.Context, _ int64, updat
 		}
 		r.updateExtraCh <- copied
 	}
-	return nil
+	return true, nil
 }
 
 // TestGetOpenAIUsage_SparkShadow_WritesExtraAndReturnsNonEmptyWindows covers
@@ -79,7 +81,7 @@ func TestGetOpenAIUsage_SparkShadow_WritesExtraAndReturnsNonEmptyWindows(t *test
 	}
 
 	// Repo shared by both the OpenAIQuotaService (needs shadow+parent for resolve)
-	// and the AccountUsageService (needs UpdateExtra for persist).
+	// and the AccountUsageService for persistence.
 	updateExtraCh := make(chan map[string]any, 1)
 	repo := &sparkShadowUsageTestRepo{
 		accounts:      map[int64]*domain.Account{200: shadow, 100: parent},
@@ -139,12 +141,13 @@ func TestGetOpenAIUsage_SparkShadow_WritesExtraAndReturnsNonEmptyWindows(t *test
 	// Assertion A-2: shadow Extra was persisted with codex_5h_used_percent.
 	select {
 	case updates := <-updateExtraCh:
+		require.Equal(t, protocol.OpenAIUsageSnapshotTarget{AccountID: shadow.ID, OwnerID: pid, Workspace: "org-spark-parent"}, repo.target)
 		require.Contains(t, updates, "codex_5h_used_percent",
 			"persisted extra must contain codex_5h_used_percent")
 		require.InDelta(t, 42.5, updates["codex_5h_used_percent"], 0.01,
 			"codex_5h_used_percent must match the upstream value")
 	case <-time.After(2 * time.Second):
-		t.Fatal("UpdateExtra was not called within timeout — spark shadow persist did not happen")
+		t.Fatal("等待 Spark 影子额度写入超时")
 	}
 
 	// Assertion B (P1-b regression guard): returned UsageInfo must have

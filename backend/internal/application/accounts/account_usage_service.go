@@ -595,6 +595,48 @@ func (s *AccountUsageService) GetPassiveUsage(ctx context.Context, accountID int
 	return s.getPassiveUsageForAccount(ctx, account)
 }
 
+// GetPassiveUsageBatch builds OpenAI OAuth usage from persisted snapshots and
+// fetches local window statistics in two bounded batch queries. It never calls
+// an upstream provider and is intended for list-level snapshot refreshes.
+func (s *AccountUsageService) GetPassiveUsageBatch(ctx context.Context, accounts []*domain.Account) map[int64]*domain.UsageInfo {
+	result := make(map[int64]*domain.UsageInfo, len(accounts))
+	now := time.Now()
+	fiveStarts := make(map[int64]time.Time)
+	sevenStarts := make(map[int64]time.Time)
+	for _, account := range accounts {
+		if account == nil || !account.IsOpenAIOAuth() {
+			continue
+		}
+		usage := &domain.UsageInfo{Source: "passive"}
+		applyExtraToUsage(usage, account.Extra, now)
+		result[account.ID] = usage
+		fiveStarts[account.ID] = codexWindowStatsStart(usage.FiveHour, 5*time.Hour, now)
+		sevenStarts[account.ID] = codexWindowStatsStart(usage.SevenDay, 7*24*time.Hour, now)
+	}
+	// 周期读取时只做两次批量聚合。统计失败不扩散为逐账号查询，额度仍可正常展示。
+	reader, ok := s.usageLogRepo.(accountWindowStatsByStartBatchReader)
+	if !ok || len(result) == 0 {
+		return result
+	}
+	fiveStats, _ := reader.GetAccountWindowStatsByStartBatch(ctx, fiveStarts)
+	sevenStats, _ := reader.GetAccountWindowStatsByStartBatch(ctx, sevenStarts)
+	for id, usage := range result {
+		if stats := fiveStats[id]; stats != nil {
+			if usage.FiveHour == nil {
+				usage.FiveHour = &domain.UsageProgress{UtilizationUnknown: true}
+			}
+			usage.FiveHour.WindowStats = gatewayprotocol.WindowStatsFromAccountStats(stats)
+		}
+		if stats := sevenStats[id]; stats != nil {
+			if usage.SevenDay == nil {
+				usage.SevenDay = &domain.UsageProgress{UtilizationUnknown: true}
+			}
+			usage.SevenDay.WindowStats = gatewayprotocol.WindowStatsFromAccountStats(stats)
+		}
+	}
+	return result
+}
+
 func (s *AccountUsageService) getPassiveUsageForAccount(ctx context.Context, account *domain.Account) (*domain.UsageInfo, error) {
 	if account == nil {
 		return nil, fmt.Errorf("account is required")
@@ -731,7 +773,7 @@ func (s *AccountUsageService) getOpenAIUsage(ctx context.Context, account *domai
 				if quotaUsage, err := s.openAIQuotaService.QueryUsage(ctx, account.ID); err == nil {
 					if updates := openaiupstream.BuildCodexSparkWindowExtraUpdates(quotaUsage, now); hasOpenAIQuotaObservation(updates) {
 						mergeAccountExtra(account, updates)
-						s.persistOpenAICodexProbeSnapshot(account.ID, updates)
+						s.persistOpenAICodexProbeSnapshot(quotaUsage.SnapshotTarget, updates)
 						applyExtraToUsage(usage, account.Extra, now)
 						usage.Source = "active"
 					}
@@ -851,6 +893,7 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 	if account == nil || !account.IsOAuth() {
 		return nil, nil
 	}
+	target := gatewayprotocol.NewOpenAIUsageSnapshotTarget(account.ID, account)
 	accessToken := ""
 	if !account.IsOpenAIAgentIdentity() {
 		accessToken = account.GetOpenAIAccessToken()
@@ -951,24 +994,21 @@ func (s *AccountUsageService) probeOpenAICodexSnapshot(ctx context.Context, acco
 		return nil, err
 	}
 	if hasOpenAIQuotaObservation(updates) {
-		s.persistOpenAICodexProbeSnapshot(account.ID, updates)
+		s.persistOpenAICodexProbeSnapshot(target, updates)
 		return updates, nil
 	}
 	return nil, nil
 }
 
-func (s *AccountUsageService) persistOpenAICodexProbeSnapshot(accountID int64, updates map[string]any) {
-	if s == nil || s.accountRepo == nil || accountID <= 0 {
-		return
-	}
-	if len(updates) == 0 {
+func (s *AccountUsageService) persistOpenAICodexProbeSnapshot(target gatewayprotocol.OpenAIUsageSnapshotTarget, updates map[string]any) {
+	if s.accountRepo == nil || target.AccountID <= 0 || len(updates) == 0 {
 		return
 	}
 
 	go func() {
 		updateCtx, updateCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer updateCancel()
-		_ = s.accountRepo.UpdateExtra(updateCtx, accountID, updates)
+		_ = gatewayprotocol.SaveCodexUsageObservation(updateCtx, s.accountRepo, target, updates)
 	}()
 }
 

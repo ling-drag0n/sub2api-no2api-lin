@@ -10,6 +10,11 @@ export const quotaNumber = (value: unknown): number | null => {
 
 const timestamp = (value: unknown) => typeof value === 'string' ? Date.parse(value) || 0 : 0
 
+// 旧快照仅有秒级 fetched_at。
+export function quotaObservationTime(quota: OpenAIQuotaUsage | null | undefined): number {
+  return timestamp(quota?.observed_at) || (quota?.fetched_at ?? 0) * 1000
+}
+
 const sparkID = 'codex_bengalfox'
 
 // 与后端 BuildCodexSparkWindowExtraUpdates 一致：显式计量项优先，绝不借用母账号的主桶。
@@ -41,6 +46,7 @@ export const readPersistedQuotaSnapshot = (account: Account): OpenAIQuotaUsage |
   const quota: OpenAIQuotaUsage = {
     // 持久化的是额度桶，不是积分查询结果。积分使用独立的 codex_credits_snapshot。
     fetched_at: Number.isFinite(fetchedAt) ? fetchedAt : 0,
+    ...(typeof snapshot.observed_at === 'string' ? { observed_at: snapshot.observed_at } : {}),
     additional_rate_limits: additional,
     rate_limits_by_limit_id: hasBuckets
       ? rateLimits as OpenAIQuotaUsage['rate_limits_by_limit_id']
@@ -155,7 +161,7 @@ function activeWindows(quota: OpenAIQuotaUsage | null, isShadow: boolean) {
 function codexWindowObservation(
   extra: Account['extra'],
   label: '5h' | '7d',
-  active?: { observedAt: number; resetsAt: string | null },
+  active?: { observedAt: number; precise: boolean; resetsAt: string | null },
 ) {
   if (!extra) return null
   let key: string = label
@@ -177,7 +183,10 @@ function codexWindowObservation(
   const observedAt = timestamp(hasWindowTimes ? extra[`codex_${label}_observed_at`] : extra.codex_usage_updated_at)
   let reset = timestamp(extra[`codex_${key}_reset_at`])
   if (active) {
-    if (observedAt <= active.observedAt) return null
+    const sampleIsNotNewer = active.precise
+      ? observedAt <= active.observedAt
+      : Math.floor(observedAt / 1000) <= Math.floor(active.observedAt / 1000)
+    if (sampleIsNotNewer) return null
     // 旧数据只有共享时间：只有绝对重置点已跨窗，才能证明这一窗确实更新过。
     if (!hasWindowTimes) {
       const oldReset = timestamp(active.resetsAt)
@@ -196,14 +205,16 @@ function codexWindowObservation(
 // 不改动主动快照的 fetched_at，避免单窗更新后挡住另一窗的实时推送。
 export function resolveCodexWindows(account: Account, quota = readPersistedQuotaSnapshot(account)) {
   const windows = activeWindows(quota, account.parent_account_id != null)
-  const fetchedAt = (quota?.fetched_at ?? 0) * 1000
+  const fetchedAt = quotaObservationTime(quota)
   let observedAt = windows.length ? fetchedAt : 0
   let passiveCount = 0
   for (const label of ['5h', '7d'] as const) {
     const index = windows.findIndex(window => window.label === label && window.rawDetails == null)
     const current = windows[index]
     const sample = codexWindowObservation(account.extra, label, current && {
-      observedAt: fetchedAt, resetsAt: current.resetsAt,
+      observedAt: fetchedAt,
+      precise: !!quota?.observed_at,
+      resetsAt: current.resetsAt,
     })
     if (!sample) continue
     const window: RateLimitDisplayWindow = {
@@ -215,18 +226,4 @@ export function resolveCodexWindows(account: Account, quota = readPersistedQuota
     observedAt = Math.max(observedAt, sample.observedAt)
   }
   return { windows, observedAt, passiveCount }
-}
-
-// 仅决定是否要重新读取账号状态；是否暂停仍由后端按账号策略判断。
-export function quotaBoundaryChanged(account: Account, previous: OpenAIQuotaUsage | undefined, next: OpenAIQuotaUsage) {
-  const shadow = account.parent_account_id != null
-  const before = resolveCodexWindows(account, previous && selectQuotaWindows(previous, shadow)).windows
-  const after = resolveCodexWindows(account, selectQuotaWindows(next, shadow)).windows
-  return after.some(window => {
-    if (window.label !== '5h' && window.label !== '7d') return false
-    const prior = before.find(item => item.label === window.label)
-    const full = window.usedPercent >= 100
-    return full !== ((prior?.usedPercent ?? 0) >= 100) ||
-      (full && window.resetsAt !== prior?.resetsAt)
-  })
 }

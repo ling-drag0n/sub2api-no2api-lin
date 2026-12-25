@@ -112,6 +112,7 @@ export interface OpenAIQuotaUsage {
   rateLimitsByLimitId?: Record<string, OpenAIAppServerRateLimitBucket | unknown>
   rate_limit_reset_credits?: OpenAIRateLimitResetCredits | null
   server_token_usage?: OpenAIServerTokenUsage | null
+  observed_at?: string
   fetched_at: number
 }
 

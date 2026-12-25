@@ -329,8 +329,6 @@
                   :today-stats-loading="upstream.todayStatsLoading.value"
                   :manual-refresh-token="upstream.usageManualRefreshToken.value"
                   :bulk-openai-quota-result="upstream.bulkOpenAIQuotaResults.get(row.id)"
-                  :live-quota-result="upstream.liveOpenAIQuotaResults.get(row.id)"
-                  :live-transport="upstream.liveOpenAIQuotaTransports.get(row.id)"
                   :upstream-quota-result="upstream.upstreamQuotaResults.get(row.id)"
                   :now="upstream.upstreamBillingNow.value"
                   @account-updated="rowActions.handleAccountUpdated"

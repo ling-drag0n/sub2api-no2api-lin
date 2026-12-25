@@ -108,54 +108,10 @@ func ShouldAutoPauseOpenAIAccountByQuota(ctx context.Context, account *domain.Ac
 
 // EvaluateOpenAIQuotaPause 只读额度快照。列表、统计和探针可复用，不触发用卡或修改开关。
 func EvaluateOpenAIQuotaPause(account *domain.Account, settings domain.OpsOpenAIAccountQuotaAutoPauseSettings, now time.Time) OpenAIQuotaAutoPauseDecision {
-	if account == nil || !account.IsOpenAI() {
+	if account == nil {
 		return OpenAIQuotaAutoPauseDecision{}
 	}
-	var card domain.OpenAIAutoResetCreditConfig
-	if account.Extra[domain.OpenAIAutoResetCreditEnabledExtraKey] == true {
-		card = domain.ResolveOpenAIAutoResetCreditConfig(account)
-	}
-	if !card.Enabled && account.IsCodexPrewarmContinuationEnabled() {
-		return OpenAIQuotaAutoPauseDecision{}
-	}
-	p5, p7 := openAIQuotaThresholds(settings, account)
-	window := func(name string, threshold, cardThreshold float64, cardDisabled bool) OpenAIQuotaAutoPauseDecision {
-		if ResolveAccountExtraBool(account.Extra, "auto_pause_"+name+"_disabled") {
-			threshold = 0
-		}
-		useCard := card.Enabled && !cardDisabled
-		if !useCard && threshold <= 0 {
-			return OpenAIQuotaAutoPauseDecision{}
-		}
-		usage, until := openAIQuotaUsage(account.Extra, name, now)
-		reset := useCard && usage >= cardThreshold
-		if !reset && !(threshold > 0 && usage >= threshold) {
-			return OpenAIQuotaAutoPauseDecision{}
-		}
-		d := OpenAIQuotaAutoPauseDecision{
-			Window: name, Utilization: usage, Threshold: threshold, Until: until, NextChange: until, action: quotaPauseOnly,
-		}
-		if until.IsZero() {
-			if observed, ok := gatewayprotocol.OpenAICodexWindowObservedAt(account.Extra, name); ok {
-				d.NextChange = observed.Add(appsettings.OpenAICodexAutoPauseStaleAfter)
-			}
-		}
-		if reset {
-			d.action = quotaResetPending
-			d.Threshold = cardThreshold
-			d.Reason = "quota_auto_reset_pending_" + name
-		} else if useCard {
-			state := domain.OpenAIAutoResetStateFromExtra(account.Extra)
-			if state != nil && state.Status == domain.OpenAIAutoResetStatusAvailable && state.AvailableCount > 0 && !domain.OpenAIAutoResetStateStale(state, now) {
-				return OpenAIQuotaAutoPauseDecision{}
-			}
-			d.action = quotaCheckCredit
-			d.Reason = "quota_auto_reset_credit_check_" + name
-		}
-		return d
-	}
-	five := window("5h", p5, card.Threshold5h, card.Disabled5h)
-	week := window("7d", p7, card.Threshold7d, card.Disabled7d)
+	five, week := EvaluateOpenAIQuotaWindows(account, settings, account.Extra, now)
 	if five.Window == "" {
 		return week
 	}
@@ -179,6 +135,60 @@ func EvaluateOpenAIQuotaPause(account *domain.Account, settings domain.OpsOpenAI
 		d.Until = five.Until
 	}
 	return d
+}
+
+// EvaluateOpenAIQuotaWindows 按账号配置判定传入的窗口样本。响应头可以只含一窗，
+// 未返回的窗口由调用方保留，不需要复制账号的整份 extra。
+func EvaluateOpenAIQuotaWindows(account *domain.Account, settings domain.OpsOpenAIAccountQuotaAutoPauseSettings, samples map[string]any, now time.Time) (OpenAIQuotaAutoPauseDecision, OpenAIQuotaAutoPauseDecision) {
+	if !account.IsOpenAI() {
+		return OpenAIQuotaAutoPauseDecision{}, OpenAIQuotaAutoPauseDecision{}
+	}
+	var card domain.OpenAIAutoResetCreditConfig
+	if account.Extra[domain.OpenAIAutoResetCreditEnabledExtraKey] == true {
+		card = domain.ResolveOpenAIAutoResetCreditConfig(account)
+	}
+	if !card.Enabled && account.IsCodexPrewarmContinuationEnabled() {
+		return OpenAIQuotaAutoPauseDecision{}, OpenAIQuotaAutoPauseDecision{}
+	}
+	p5, p7 := openAIQuotaThresholds(settings, account, samples)
+	window := func(name string, threshold, cardThreshold float64, cardDisabled bool) OpenAIQuotaAutoPauseDecision {
+		if ResolveAccountExtraBool(account.Extra, "auto_pause_"+name+"_disabled") {
+			threshold = 0
+		}
+		useCard := card.Enabled && !cardDisabled
+		if !useCard && threshold <= 0 {
+			return OpenAIQuotaAutoPauseDecision{}
+		}
+		usage, until := openAIQuotaUsage(samples, name, now)
+		reset := useCard && usage >= cardThreshold
+		if !reset && !(threshold > 0 && usage >= threshold) {
+			return OpenAIQuotaAutoPauseDecision{}
+		}
+		d := OpenAIQuotaAutoPauseDecision{
+			Window: name, Utilization: usage, Threshold: threshold, Until: until, NextChange: until, action: quotaPauseOnly,
+		}
+		if until.IsZero() {
+			if observed, ok := gatewayprotocol.OpenAICodexWindowObservedAt(samples, name); ok {
+				d.NextChange = observed.Add(appsettings.OpenAICodexAutoPauseStaleAfter)
+			}
+		}
+		if reset {
+			d.action = quotaResetPending
+			d.Threshold = cardThreshold
+			d.Reason = "quota_auto_reset_pending_" + name
+		} else if useCard {
+			state := domain.OpenAIAutoResetStateFromExtra(account.Extra)
+			if state != nil && state.Status == domain.OpenAIAutoResetStatusAvailable && state.AvailableCount > 0 && !domain.OpenAIAutoResetStateStale(state, now) {
+				return OpenAIQuotaAutoPauseDecision{}
+			}
+			d.action = quotaCheckCredit
+			d.Reason = "quota_auto_reset_credit_check_" + name
+		}
+		return d
+	}
+	five := window("5h", p5, card.Threshold5h, card.Disabled5h)
+	week := window("7d", p7, card.Threshold7d, card.Disabled7d)
+	return five, week
 }
 
 // ResolveAccountExtraBool reads a bool-like value from account extra, tolerating
@@ -215,10 +225,10 @@ func ResolveAccountExtraBool(extra map[string]any, key string) bool {
 }
 
 func ResolveOpenAIQuotaAutoPauseThresholds(ctx context.Context, account *domain.Account) (float64, float64) {
-	return openAIQuotaThresholds(openAIQuotaAutoPauseSettingsFromContext(ctx), account)
+	return openAIQuotaThresholds(openAIQuotaAutoPauseSettingsFromContext(ctx), account, account.Extra)
 }
 
-func openAIQuotaThresholds(settings domain.OpsOpenAIAccountQuotaAutoPauseSettings, account *domain.Account) (float64, float64) {
+func openAIQuotaThresholds(settings domain.OpsOpenAIAccountQuotaAutoPauseSettings, account *domain.Account, samples map[string]any) (float64, float64) {
 	threshold5h, _ := gatewayprotocol.ResolveAccountExtraNumber(account.Extra, "auto_pause_5h_threshold")
 	threshold7d, _ := gatewayprotocol.ResolveAccountExtraNumber(account.Extra, "auto_pause_7d_threshold")
 	threshold5h = gatewayprotocol.Clamp01(threshold5h)
@@ -235,10 +245,10 @@ func openAIQuotaThresholds(settings domain.OpsOpenAIAccountQuotaAutoPauseSetting
 	// 只有能确定截止时间或采样时间的窗口才应用巡检兜底，避免无时间的历史值永久停调。
 	if settings.PauseExhaustedOAuth && account.IsOpenAIOAuth() {
 		hasTime := func(name string) bool {
-			if _, ok := gatewayprotocol.OpenAICodexWindowResetAt(account.Extra, name); ok {
+			if _, ok := gatewayprotocol.OpenAICodexWindowResetAt(samples, name); ok {
 				return true
 			}
-			_, ok := gatewayprotocol.OpenAICodexWindowObservedAt(account.Extra, name)
+			_, ok := gatewayprotocol.OpenAICodexWindowObservedAt(samples, name)
 			return ok
 		}
 		if threshold5h == 0 && hasTime("5h") {

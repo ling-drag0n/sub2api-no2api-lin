@@ -1,8 +1,15 @@
 package protocol
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
+	"time"
+
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 )
 
 // OpenAIRateLimitWindow describes a single rate-limit window returned by
@@ -110,10 +117,47 @@ type OpenAIUsageSnapshotTarget struct {
 	Workspace, User    string
 }
 
+type OpenAIUsageSnapshotRepository interface {
+	SaveOpenAIUsageSnapshot(ctx context.Context, target OpenAIUsageSnapshotTarget, updates map[string]any) (bool, error)
+}
+
+func OpenAIQuotaWorkspaceID(account *domain.Account) string {
+	if id := strings.TrimSpace(account.GetChatGPTAccountID()); id != "" {
+		return id
+	}
+	return strings.TrimSpace(account.GetOpenAIOrganizationID())
+}
+
+// 请求持证者与落库账号可以不同，例如 Spark 影子使用母账号的凭据。
+func NewOpenAIUsageSnapshotTarget(accountID int64, owner *domain.Account) OpenAIUsageSnapshotTarget {
+	target := OpenAIUsageSnapshotTarget{AccountID: accountID}
+	if owner.IsOpenAIOAuth() {
+		target.OwnerID = owner.ID
+		target.Workspace = OpenAIQuotaWorkspaceID(owner)
+		target.User = strings.TrimSpace(owner.GetChatGPTUserID())
+	}
+	return target
+}
+
+// 响应头和探测只更新额度观测。换绑时丢弃旧结果，只有非 OAuth 账号按原路径写入。
+func SaveCodexUsageObservation(ctx context.Context, repo ports.AccountRepository, target OpenAIUsageSnapshotTarget, updates map[string]any) error {
+	if target.OwnerID == 0 {
+		return repo.UpdateExtra(ctx, target.AccountID, updates)
+	}
+	store, ok := repo.(OpenAIUsageSnapshotRepository)
+	if !ok {
+		return errors.New("usage snapshot repository is not configured")
+	}
+	_, err := store.SaveOpenAIUsageSnapshot(ctx, target, updates)
+	return err
+}
+
 // OpenAIQuotaUsage is the typed projection of the ChatGPT quota and token
 // activity queries exposed to the UI. Local usage-log counters stay on the
 // admin usage endpoint; ServerTokenUsage is the optional upstream view.
 type OpenAIQuotaUsage struct {
+	// HTTP 按发起时间、推送按本地接收时间排序。对外 fetched_at 继续以秒表示。
+	ObservedAt           time.Time                   `json:"observed_at,omitzero" yaml:"-"`
 	SnapshotTarget       OpenAIUsageSnapshotTarget   `json:"-" yaml:"-"`
 	UserID               string                      `json:"user_id,omitempty"`
 	AccountID            string                      `json:"account_id,omitempty"`

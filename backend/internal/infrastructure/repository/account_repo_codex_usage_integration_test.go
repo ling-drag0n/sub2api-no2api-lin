@@ -207,6 +207,55 @@ func (s *AccountRepoSuite) TestCodexUsageRejectsOlderHeaderInSameSecond() {
 	s.EqualValues(10, got.Extra["codex_5h_used_percent"])
 }
 
+func (s *AccountRepoSuite) TestCodexUsageHeadersAfterRebindKeepManualPause() {
+	a := s.newProbeOAuthAccount("usage-rebind-headers")
+	old := gatewayprotocol.NewOpenAIUsageSnapshotTarget(a.ID, a)
+	a.Credentials = map[string]any{"chatgpt_account_id": "new-workspace", "chatgpt_user_id": "new-user"}
+	s.Require().NoError(s.repo.UpdateCredentials(s.ctx, a.ID, a.Credentials))
+	s.Require().NoError(s.repo.SetSchedulable(s.ctx, a.ID, false))
+	write := func(target gatewayprotocol.OpenAIUsageSnapshotTarget, percent float64) {
+		minutes := 300
+		updates := gatewayprotocol.BuildCodexUsageExtraUpdates(&gatewayprotocol.OpenAICodexUsageSnapshot{
+			PrimaryUsedPercent: &percent, PrimaryWindowMinutes: &minutes,
+		}, time.Now())
+		s.Require().NoError(gatewayprotocol.SaveCodexUsageObservation(s.ctx, s.repo, target, updates))
+	}
+	write(gatewayprotocol.NewOpenAIUsageSnapshotTarget(a.ID, a), 10)
+	write(old, 100)
+	got, err := s.repo.GetByID(s.ctx, a.ID)
+	s.Require().NoError(err)
+	s.EqualValues(10, got.Extra["codex_5h_used_percent"])
+	s.False(got.Schedulable)
+}
+
+func (s *AccountRepoSuite) TestCodexUsageLateHTTPKeepsNewerSnapshotAndCompletesOtherWindow() {
+	a := s.newProbeOAuthAccount("usage-late-http")
+	target := gatewayprotocol.OpenAIUsageSnapshotTarget{AccountID: a.ID, OwnerID: a.ID, Workspace: "same-workspace"}
+	at := time.Now().UTC().Truncate(time.Second)
+	for _, ms := range []int{800, 200} {
+		observed := at.Add(time.Duration(ms) * time.Millisecond).Format(time.RFC3339Nano)
+		data := map[string]any{
+			"codex_usage_updated_at":    observed,
+			"codex_5h_observed_at":      observed,
+			"codex_5h_used_percent":     10,
+			"codex_rate_limit_snapshot": map[string]any{"fetched_at": at.Unix(), "observed_at": observed},
+		}
+		if ms == 200 {
+			data["codex_5h_used_percent"] = 100
+			data["codex_7d_used_percent"] = 81
+			data["codex_7d_observed_at"] = observed
+		}
+		ok, err := s.repo.SaveOpenAIUsageSnapshot(s.ctx, target, data)
+		s.Require().NoError(err)
+		s.Require().True(ok)
+	}
+	got, err := s.repo.GetByID(s.ctx, a.ID)
+	s.Require().NoError(err)
+	s.EqualValues(10, got.Extra["codex_5h_used_percent"])
+	s.EqualValues(81, got.Extra["codex_7d_used_percent"])
+	s.Equal(at.Add(800*time.Millisecond).Format(time.RFC3339Nano), got.Extra["codex_rate_limit_snapshot"].(map[string]any)["observed_at"])
+}
+
 func (s *AccountRepoSuite) TestCodexUsageOldRelativeWindowKeepsOriginalTime() {
 	a := s.newProbeOAuthAccount("legacy-relative")
 	old := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
