@@ -42,6 +42,7 @@ const siwcCapabilityDispatchKey = "openai_siwc_capability_dispatch"
 type siwcCapabilityRequest struct {
 	mask      SIWCCapabilityMask
 	transport string
+	body      []byte
 }
 
 type siwcCapabilityDispatch struct {
@@ -81,7 +82,9 @@ func WithSIWCCapabilityRequirements(ctx context.Context, body []byte) context.Co
 		ctx = context.Background()
 	}
 	return context.WithValue(ctx, siwcCapabilityContextKey{}, siwcCapabilityRequest{
-		mask: ExtractSIWCCapabilities(body), transport: "any",
+		// The request owns this immutable body for the duration of scheduling;
+		// avoid a second full-size allocation before normalization.
+		mask: ExtractSIWCCapabilities(body), transport: "any", body: body,
 	})
 }
 
@@ -95,6 +98,26 @@ func WithSIWCCapabilityTransport(ctx context.Context, transport string) context.
 		req.transport = canonicalSIWCTransport(transport)
 	}
 	return context.WithValue(ctx, siwcCapabilityContextKey{}, req)
+}
+
+// canonicalSIWCCapabilityBody uses the same request plan as the SIWC outbound
+// path. Scheduling must inspect the request that will actually be sent, not
+// fields removed or rewritten by the plan.
+func canonicalSIWCCapabilityBody(body []byte, transport string) []byte {
+	planTransport := siwcTransportHTTP
+	switch canonicalSIWCTransport(transport) {
+	case "ws":
+		planTransport = siwcTransportWebSocket
+	case "compact":
+		planTransport = siwcTransportCompact
+	}
+	continuation := planTransport == siwcTransportWebSocket &&
+		openAIResponseIDPattern.MatchString(gjson.GetBytes(body, "previous_response_id").Str)
+	plan, err := prepareSIWCRequestPlan(body, planTransport, continuation, nil)
+	if err != nil {
+		return body
+	}
+	return plan.body
 }
 
 // WithSIWCCapabilityDispatch records the actual model/transport/credential
@@ -178,6 +201,13 @@ func siwcCapabilityVetoed(ctx context.Context, account *domain.Account, requeste
 	if !ok || req.mask == 0 {
 		return false
 	}
+	requestedMask := req.mask
+	if len(req.body) > 0 {
+		requestedMask = ExtractSIWCCapabilities(canonicalSIWCCapabilityBody(req.body, req.transport))
+	}
+	if requestedMask == 0 {
+		return false
+	}
 	model := domain.ResolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)
 	if model == "" {
 		model = requestedModel
@@ -185,11 +215,11 @@ func siwcCapabilityVetoed(ctx context.Context, account *domain.Account, requeste
 	key := siwcCapabilityKey{
 		accountID: account.ID,
 		model:     model,
-		transport: siwcCapabilityTransportForAccount(req.transport, account, requireCompact),
+		transport: siwcCapabilityTransportForAccount(req.transport, requireCompact),
 		credHash:  siwcCredentialHash(account),
 	}
 	mask, ok := getSIWCCapabilities(key)
-	return ok && mask&req.mask != 0
+	return ok && mask&requestedMask != 0
 }
 
 func learnSIWCCapabilityEvidence(c *gin.Context, account *domain.Account, evidence SIWCCapabilityMask) {
@@ -433,7 +463,14 @@ func (s *siwcCapabilityScanner) scanInputItem(item gjson.Result) (mask SIWCCapab
 		mask |= s.scanSIWCContent(item.Get("content"), false)
 	case "additional_tools":
 		mask |= s.scanToolDeclarations(item.Get("tools"), 0)
-	case "", "input_text", "output_text", "reasoning", "configuration_update", "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output", "tool_search_call", "tool_search_output", "web_search_call", "programmatic_tool_call", "programmatic_tool_call_output", "compaction", "compaction_summary":
+	case "", "input_text", "output_text", "reasoning", "configuration_update", "function_call", "tool_search_call", "tool_search_output", "web_search_call", "programmatic_tool_call", "programmatic_tool_call_output", "compaction", "compaction_summary":
+	case "function_call_output", "custom_tool_call_output":
+		// Structured output arrays are converted into Responses content parts;
+		// inspect only those direct protocol parts, never an opaque object result.
+		if output := item.Get("output"); output.IsArray() {
+			mask |= s.scanSIWCContent(output, false)
+		}
+	case "custom_tool_call":
 	default:
 		mask |= SIWCCapabilityUnsupportedInput
 	}
@@ -467,7 +504,7 @@ func (s *siwcCapabilityScanner) scanSIWCContentPart(part gjson.Result, anthropic
 	}
 	var mask SIWCCapabilityMask
 	switch part.Get("type").String() {
-	case "input_image", "input_file", "image_url", "file_url", "input_audio", "input_video":
+	case "input_image", "input_file", "image_url", "file_url", "file", "input_audio", "input_video":
 		mask |= SIWCCapabilityMultimodal
 	case "image":
 		if anthropicMessages {
@@ -482,12 +519,28 @@ func (s *siwcCapabilityScanner) scanSIWCContentPart(part gjson.Result, anthropic
 			return SIWCCapabilityUnsupportedInput
 		}
 	case "", "input_text", "output_text", "text", "refusal":
-	case "tool_use", "tool_result":
+	case "tool_use":
 		if !anthropicMessages {
 			return SIWCCapabilityUnsupportedInput
 		}
 		// Anthropic Messages tool-use blocks carry arguments/results that are
 		// deliberately opaque to this bounded scanner.
+	case "tool_result":
+		if !anthropicMessages {
+			return SIWCCapabilityUnsupportedInput
+		}
+		// The Messages converter lifts direct image/document blocks from a
+		// tool_result into a user message. Do not recurse into tool arguments or
+		// arbitrary nested result objects.
+		if content := part.Get("content"); content.IsArray() {
+			content.ForEach(func(_, child gjson.Result) bool {
+				switch child.Get("type").String() {
+				case "image", "document", "input_image", "input_file", "file":
+					mask |= SIWCCapabilityMultimodal
+				}
+				return true
+			})
+		}
 	default:
 		return SIWCCapabilityUnsupportedInput
 	}
@@ -539,7 +592,7 @@ func siwcCapabilityVersion(key siwcCapabilityKey) uint64 {
 
 func canonicalSIWCTransport(transport string) string {
 	switch strings.ToLower(strings.TrimSpace(transport)) {
-	case "", "http", "httpsse", "http_bridge", "bridge":
+	case "", "http", "http_sse", "http_bridge", "bridge":
 		return "http"
 	case "any":
 		return "any"
@@ -552,15 +605,12 @@ func canonicalSIWCTransport(transport string) string {
 	}
 }
 
-func siwcCapabilityTransportForAccount(transport string, account *domain.Account, requireCompact bool) string {
+func siwcCapabilityTransportForAccount(transport string, requireCompact bool) string {
 	transport = canonicalSIWCTransport(transport)
 	if requireCompact {
 		return "compact"
 	}
 	if transport == "any" {
-		if account != nil && account.IsCodexPrewarmContinuationEnabled() {
-			return "ws"
-		}
 		return "http"
 	}
 	return transport

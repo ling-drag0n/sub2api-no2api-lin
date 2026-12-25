@@ -70,7 +70,7 @@ func (h *siwcWSSearchState) write(payload []byte, write func([]byte) error) erro
 	switch kind {
 	case "response.completed", "response.done", "response.failed", "response.incomplete", "error":
 		h.lastID, h.calls, h.restorer = "", nil, nil
-		if len(events) == 0 || !siwcUniqueSearchFrame(payload) {
+		if len(events) == 0 || !siwcUnambiguousTerminalEnvelope(payload) {
 			return nil
 		}
 		id := openAIWSCompletedParentID(kind, gjson.GetBytes(payload, "response"))

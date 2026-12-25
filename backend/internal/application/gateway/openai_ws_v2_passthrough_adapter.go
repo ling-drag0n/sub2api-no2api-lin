@@ -58,7 +58,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	if len(firstClientMessage) <= openAIRequestIntegrityMaxObservedBytes {
 		integrityOriginalFirstMessage = append([]byte(nil), firstClientMessage...)
 	}
-	firstClientMessage = normalizeCodexBootstrapForOpenAIWS(account.ID, 1, firstClientMessage)
+	if !account.IsOpenAISIWC() {
+		firstClientMessage = normalizeCodexBootstrapForOpenAIWS(account.ID, 1, firstClientMessage)
+	}
 	firstClientMessage = s.normalizeOpenAIRequestTimezone(ctx, nil, account, firstClientMessage, "ws")
 	visibleOutputTTFT := s.useOpenAIVisibleOutputTTFT(ctx)
 	var siwcSearch *siwcWSSearchState
@@ -140,7 +142,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, blocked.Message, blocked)
 	}
 	firstClientMessage = updatedFirst
-	if account.IsOpenAIOAuth() && s.ensureCodexSimulationRequest(c, firstClientMessage) != nil {
+	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && s.ensureCodexSimulationRequest(c, firstClientMessage) != nil {
 		preparedFirstMessage, prepareErr := s.prepareCodexSimulationAttemptForTurn(ctx, c, account, firstClientMessage, 1)
 		if prepareErr != nil {
 			var terminalErr *CodexContinuationTerminalError
@@ -163,7 +165,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	} else if changed {
 		firstClientMessage = fingerprinted
 	}
-	if account.IsOpenAIOAuth() && (fingerprintIDs == nil || fingerprintIDs.mode == domain.CodexFingerprintOff) {
+	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && (fingerprintIDs == nil || fingerprintIDs.mode == domain.CodexFingerprintOff) {
 		ids := resolveCodexOutboundSessionIDs(c, account, firstClientMessage, "")
 		rewritten, rewriteErr := rewriteCodexOutboundSessionMetadata(firstClientMessage, account, ids, c)
 		if rewriteErr != nil {
@@ -463,7 +465,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if err != nil {
 					return payload, nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", err)
 				}
-				payload = normalizeCodexBootstrapForOpenAIWS(account.ID, turnNo, normalized)
+				if !account.IsOpenAISIWC() {
+					payload = normalizeCodexBootstrapForOpenAIWS(account.ID, turnNo, normalized)
+				} else {
+					payload = normalized
+				}
 				payload = s.normalizeOpenAIRequestTimezone(ctx, nil, account, payload, "ws")
 			}
 			acceptedTurn := false
@@ -600,7 +606,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			}
 			out, blocked, policyErr := s.ApplyOpenAIFastPolicyToWSResponseCreate(ctx, account, model, payload)
 			if policyErr == nil && blocked == nil && isResponseCreate {
-				if s.CodexSimulationRequestEnabled(c) {
+				if !account.IsOpenAISIWC() && s.CodexSimulationRequestEnabled(c) {
 					prepared, prepareErr := s.prepareCodexSimulationAttemptForTurn(ctx, c, account, out, turnNo)
 					if prepareErr != nil {
 						var terminalErr *CodexContinuationTerminalError
@@ -622,7 +628,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if changed {
 					out = fingerprinted
 				}
-				if account.IsOpenAIOAuth() && (turnFingerprintIDs == nil || turnFingerprintIDs.mode == domain.CodexFingerprintOff) {
+				if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && (turnFingerprintIDs == nil || turnFingerprintIDs.mode == domain.CodexFingerprintOff) {
 					ids := resolveCodexOutboundSessionIDs(c, account, out, "")
 					rewritten, rewriteErr := rewriteCodexOutboundSessionMetadata(out, account, ids, c)
 					if rewriteErr != nil {
@@ -911,7 +917,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			BufferBeforeFirstSemanticOutput: func(msgType coderws.MessageType, payload []byte) bool {
 				// Keep API-key passthrough timing unchanged outside a tool
 				// continuation. Prior successful turns do not commit this turn.
-				if (!account.IsOpenAIOAuth() || completedTurns.Load() > 0) && !toolHistory.isToolTurn() {
+				if (!account.IsOpenAIOAuth() || account.IsOpenAISIWC() || completedTurns.Load() > 0) && !toolHistory.isToolTurn() {
 					return false
 				}
 				if msgType != coderws.MessageText {

@@ -27,7 +27,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 
 func openAIPassthroughTurnStateKey(c *gin.Context, account *domain.Account, body []byte) string {
 	key := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())
-	if key != "" || account == nil || !account.IsOpenAIOAuth() {
+	if key != "" || account == nil || !account.IsOpenAIOAuth() || account.IsOpenAISIWC() {
 		return key
 	}
 	ids := resolveCodexOutboundSessionIDs(c, account, body, "")
@@ -47,7 +47,11 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthroughWithFingerpr
 ) (*http.Request, error) {
 	// Failover reuses the request context; replace any prior account's plan
 	// before headers are assembled so identities cannot cross account attempts.
-	stageCodexFingerprintIDs(c, fingerprintIDs)
+	if account.IsOpenAISIWC() {
+		stageCodexFingerprintIDs(c, nil)
+	} else {
+		stageCodexFingerprintIDs(c, fingerprintIDs)
+	}
 	targetURL := appsettings.OpenaiPlatformAPIURL
 	var workspaceRouting *openAIWorkspaceRouting
 	useOfficialCodexEndpoint := false
@@ -72,7 +76,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthroughWithFingerpr
 		}
 	}
 	targetURL = AppendOpenAIResponsesRequestPathSuffix(targetURL, gatewayprotocol.OpenAIResponsesRequestPathSuffix(c))
-	if account.IsOpenAIOAuth() {
+	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() {
 		var routingErr error
 		workspaceRouting, routingErr = s.resolveOpenAIWorkspaceRouting(ctx, account, token)
 		if routingErr != nil {
@@ -90,7 +94,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthroughWithFingerpr
 	promptCacheKey := openAIPassthroughTurnStateKey(c, account, body)
 	outboundBody := body
 	var codexSessionIDs *codexOutboundSessionIDs
-	if account.IsOpenAIOAuth() && (fingerprintIDs == nil || fingerprintIDs.mode == domain.CodexFingerprintOff) {
+	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && (fingerprintIDs == nil || fingerprintIDs.mode == domain.CodexFingerprintOff) {
 		codexSessionIDs = resolveCodexOutboundSessionIDs(c, account, body, promptCacheKey)
 		var rewriteErr error
 		outboundBody, rewriteErr = rewriteCodexOutboundSessionMetadata(body, account, codexSessionIDs, c)
@@ -127,14 +131,14 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthroughWithFingerpr
 			}
 		}
 	}
-	if account.IsOpenAIOAuth() && s.CodexSimulationRequestEnabled(c) {
+	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && s.CodexSimulationRequestEnabled(c) {
 		req.Header.Del(CodexProjectIDHeader)
 	}
 	// A pre-semantic keepalive may commit downstream HTTP headers before this
 	// response's turn state is available to the client. Keep the opaque state
 	// server-side as a per-account/session binding and restore it on the next
 	// OAuth request instead of relying on a late HTTP header mutation.
-	if account.IsOpenAIOAuth() && strings.TrimSpace(req.Header.Get(gatewayprotocol.OpenAICodexTurnStateHeader)) == "" {
+	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && strings.TrimSpace(req.Header.Get(gatewayprotocol.OpenAICodexTurnStateHeader)) == "" {
 		savedTurnState := s.getOpenAICompatSessionTurnState(ctx, c, account, promptCacheKey)
 		if savedTurnState == "" {
 			savedTurnState = s.getOpenAIHTTPSharedTurnState(ctx, c, account, body)
@@ -145,9 +149,11 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthroughWithFingerpr
 	}
 	// Failover can reuse the downstream turn-state with a different account.
 	// Strip only values whose provenance is known to be cross-account.
-	s.guardOpenAICodexTurnStateEcho(c, account, req.Header)
-	stageOpenAICodexTurnStateModel(c, gjson.GetBytes(outboundBody, "model").String())
-	s.applyConfiguredCodexTurnStateReplay(c, account, req.Header)
+	if !account.IsOpenAISIWC() {
+		s.guardOpenAICodexTurnStateEcho(c, account, req.Header)
+		stageOpenAICodexTurnStateModel(c, gjson.GetBytes(outboundBody, "model").String())
+		s.applyConfiguredCodexTurnStateReplay(c, account, req.Header)
+	}
 
 	// 覆盖入站鉴权残留，并注入上游认证
 	req.Header.Del("authorization")
@@ -164,7 +170,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthroughWithFingerpr
 	}
 
 	// OAuth 透传到 ChatGPT internal API 时补齐必要头。
-	if account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol() {
+	if (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) && !account.IsOpenAISIWC() {
 		// Current Codex OAuth HTTP no longer negotiates the legacy Responses
 		// experiment. Passthrough may receive it from an older client, so remove
 		// only that token while preserving any independent beta negotiation.
@@ -214,15 +220,17 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthroughWithFingerpr
 		req.Header.Set("accept", "application/json")
 	}
 
-	// 透传模式也支持账户自定义 User-Agent 与 ForceCodexCLI 兜底。
-	customUA := account.GetOpenAIUserAgent()
-	if customUA != "" {
-		req.Header.Set("user-agent", customUA)
+	// SIWC owns its public API identity; Codex UA and fingerprint plans do not apply.
+	if !account.IsOpenAISIWC() {
+		customUA := account.GetOpenAIUserAgent()
+		if customUA != "" {
+			req.Header.Set("user-agent", customUA)
+		}
+		if s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
+			req.Header.Set("user-agent", clientidentity.CodexCanonicalUserAgent())
+		}
 	}
-	if s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
-		req.Header.Set("user-agent", clientidentity.CodexCanonicalUserAgent())
-	}
-	if account.Type == domain.AccountTypeOAuth {
+	if account.Type == domain.AccountTypeOAuth && !account.IsOpenAISIWC() {
 		if !gatewayprotocol.InternalIsOpenAIResponsesCompactPath(c) || (fingerprintIDs != nil && fingerprintIDs.fullSimulation) {
 			applyStagedCodexFingerprintHeaders(c, account, req.Header)
 		}
@@ -236,9 +244,11 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthroughWithFingerpr
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
 	account.ApplyHeaderOverridesWithContext(ctx, req.Header)
 	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, body)
-	applyOpenAICodexBetaFeatures(c, account, req.Header)
-	applyOpenAICodexRoutingHintFromBody(ctx, account, "http_passthrough", req.Header, outboundBody, "not_applicable")
-	applyCodexSimulationProfileHeaders(req.Header, fingerprintIDs)
+	if !account.IsOpenAISIWC() {
+		applyOpenAICodexBetaFeatures(c, account, req.Header)
+		applyOpenAICodexRoutingHintFromBody(ctx, account, "http_passthrough", req.Header, outboundBody, "not_applicable")
+		applyCodexSimulationProfileHeaders(req.Header, fingerprintIDs)
+	}
 	applyOpenAICodexSemanticRequestHeaders(req.Header, c, account, outboundBody)
 	applyOpenAIWorkspaceRoutingHeader(req.Header, workspaceRouting)
 	normalizeOpenAICodexHTTPProtocolHeaders(req, c, account)

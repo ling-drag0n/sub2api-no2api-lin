@@ -196,9 +196,23 @@ func appendChatMessageToResponses(items []ResponsesInputItem, m ChatMessage) ([]
 	case "assistant":
 		return appendChatAssistantToResponses(items, m)
 	case "tool", "function":
-		output, err := parseChatContent(m.Content)
+		parsed, err := parseChatMessageContent(m.Content)
 		if err != nil {
 			return nil, err
+		}
+		output := ""
+		var media []ResponsesContentPart
+		if parsed.Text != nil {
+			output = *parsed.Text
+		} else {
+			for _, part := range parsed.Parts {
+				switch part.Type {
+				case "text":
+					output += part.Text
+				case "image_url", "file":
+					media = append(media, convertChatContentPartsToResponses([]ChatContentPart{part})...)
+				}
+			}
 		}
 		if output == "" {
 			output = "(empty)"
@@ -207,7 +221,15 @@ func appendChatMessageToResponses(items []ResponsesInputItem, m ChatMessage) ([]
 		if m.Role == "function" && callID == "" {
 			callID = m.Name
 		}
-		return append(items, ResponsesInputItem{Type: "function_call_output", CallID: callID, Output: output}), nil
+		items = append(items, ResponsesInputItem{Type: "function_call_output", CallID: callID, Output: output})
+		if len(media) > 0 {
+			content, err := jsonx.Marshal(media)
+			if err != nil {
+				return nil, err
+			}
+			items = append(items, ResponsesInputItem{Type: "message", Role: "user", Content: content})
+		}
+		return items, nil
 	default:
 		role := m.Role
 		if role != "system" && role != "developer" {

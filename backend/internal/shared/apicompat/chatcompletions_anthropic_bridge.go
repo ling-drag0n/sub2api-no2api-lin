@@ -180,36 +180,52 @@ func anthropicUserToChatMessages(raw json.RawMessage) ([]ChatMessage, error) {
 	}
 
 	var out []ChatMessage
-	var toolResultImageParts []ChatContentPart
+	var toolResultMediaParts []ChatContentPart
 
-	// tool_result → "tool" role messages, text extracted; images deferred.
+	// tool_result → "tool" role messages, text extracted; media deferred.
 	for _, b := range blocks {
 		if b.Type != "tool_result" {
 			continue
 		}
-		text, imageParts := convertToolResultOutput(b)
+		text, mediaParts := convertToolResultOutput(b)
 		content, _ := jsonx.Marshal(text)
 		out = append(out, ChatMessage{
 			Role:       "tool",
 			Content:    content,
 			ToolCallID: b.ToolUseID,
 		})
-		for _, ip := range imageParts {
-			toolResultImageParts = append(toolResultImageParts, ChatContentPart{
-				Type:     "image_url",
-				ImageURL: &ChatImageURL{URL: ip.ImageURL},
-			})
+		for _, part := range mediaParts {
+			switch part.Type {
+			case "input_image":
+				if part.ImageURL != "" {
+					toolResultMediaParts = append(toolResultMediaParts, ChatContentPart{
+						Type:     "image_url",
+						ImageURL: &ChatImageURL{URL: part.ImageURL},
+					})
+				}
+			case "input_file":
+				if part.FileData != "" || part.FileID != "" {
+					toolResultMediaParts = append(toolResultMediaParts, ChatContentPart{
+						Type: "file",
+						File: &ChatFile{
+							Filename: part.Filename,
+							FileData: part.FileData,
+							FileID:   part.FileID,
+						},
+					})
+				}
+			}
 		}
 	}
 
-	// Remaining text + image blocks → user message. The double-conversion path
+	// Remaining text + media blocks → user message. The double-conversion path
 	// (responsesContentPartsToChatContent) folds text-only content into a single
-	// string joined with "\n\n" and only uses the parts-array form when an image
+	// string joined with "\n\n" and only uses the parts-array form when media
 	// is present — strict chat upstreams reject array content — so the direct
 	// bridge preserves that folding.
 	var textParts []string
 	var parts []ChatContentPart
-	hasImage := false
+	hasMedia := false
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
@@ -217,22 +233,34 @@ func anthropicUserToChatMessages(raw json.RawMessage) ([]ChatMessage, error) {
 				textParts = append(textParts, b.Text)
 				parts = append(parts, ChatContentPart{Type: "text", Text: b.Text})
 			}
-		case "image":
-			if uri := anthropicImageToDataURI(b.Source); uri != "" {
-				hasImage = true
-				parts = append(parts, ChatContentPart{
-					Type:     "image_url",
-					ImageURL: &ChatImageURL{URL: uri},
-				})
+		case "image", "document":
+			if media, ok := anthropicMediaToResponsesPart(b); ok {
+				hasMedia = true
+				switch media.Type {
+				case "input_image":
+					parts = append(parts, ChatContentPart{
+						Type:     "image_url",
+						ImageURL: &ChatImageURL{URL: media.ImageURL},
+					})
+				case "input_file":
+					parts = append(parts, ChatContentPart{
+						Type: "file",
+						File: &ChatFile{
+							Filename: media.Filename,
+							FileData: media.FileData,
+							FileID:   media.FileID,
+						},
+					})
+				}
 			}
 		}
 	}
-	if len(toolResultImageParts) > 0 {
-		hasImage = true
-		parts = append(parts, toolResultImageParts...)
+	if len(toolResultMediaParts) > 0 {
+		hasMedia = true
+		parts = append(parts, toolResultMediaParts...)
 	}
 
-	if !hasImage {
+	if !hasMedia {
 		if len(textParts) > 0 {
 			content, _ := jsonx.Marshal(strings.Join(textParts, "\n\n"))
 			out = append(out, ChatMessage{Role: "user", Content: content})

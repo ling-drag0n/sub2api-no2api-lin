@@ -364,6 +364,22 @@ func TestHTTPToolTurnKeepsAccountConstraints(t *testing.T) {
 	require.False(t, eligible)
 }
 
+func TestHTTPToolPrincipalRejectsSIWCWithStaleCodexContinuation(t *testing.T) {
+	a := &domain.Account{
+		ID:       2,
+		Platform: domain.PlatformOpenAI,
+		Type:     domain.AccountTypeOAuth,
+		Credentials: map[string]any{
+			"auth_mode":          domain.OpenAIAuthModeSIWC,
+			"chatgpt_account_id": "acct-siwc",
+		},
+		Extra: map[string]any{domain.CodexPrewarmContinuationExtraKey: true},
+	}
+
+	_, eligible := httpToolPrincipal(nil, a, []byte(`{"model":"gpt-5.4","input":"hello"}`))
+	require.False(t, eligible)
+}
+
 func BenchmarkHTTPToolInput(b *testing.B) {
 	large := strings.Repeat("a", 4<<20)
 	for _, tc := range []struct{ name, input string }{

@@ -41,7 +41,7 @@ type openAIResponsesProtocol struct {
 
 func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, c *gin.Context, account *domain.Account, body []byte) (context.Context, openAIResponsesRoute, error) {
 	rememberOpenAIResponsesClientInstructions(c, body)
-	distillation := s.IsDistillationGroupRequest(c, account)
+	distillation := !account.IsOpenAISIWC() && s.IsDistillationGroupRequest(c, account)
 	if distillation {
 		body = stripDistillationCacheFields(body)
 	}
@@ -57,69 +57,28 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 	clearGrokResponsesClientToolMapping(c)
 	clearOpenAIResponsesNamespaceNames(c)
 	startTime := time.Now()
-	if normalizedBody, _, changed := NormalizeCodexCallOutputBootstrapForRequest(c, body); changed {
-		body = normalizedBody
-	}
-	// 固定渠道映射后的请求级 canonical body；账号 normalize/strip 不得改写跨 failover hint。
-	canonicalImageIntentBody := body
+	var err error
 	if c != nil && account != nil && account.IsOpenAI() {
 		c.Set(openAIOriginalRequestReplaySafeKey, !activeHTTPToolTurn(c).Restored() && openaiws.OpenAIWSHTTPReplaySafeBody(body))
 		c.Set(openAIOriginalRequestStreamKey, gjson.GetBytes(body, "stream").Bool())
 		c.Set(openAIOriginalRequestStreamPresentKey, gjson.GetBytes(body, "stream").Exists())
 	}
-	body, _, err := sanitizeOpenAIResponsesToolSchemasForPlatform(body, account.Platform)
-	if err != nil {
-		return ctx, openAIResponsesRoute{}, err
-	}
 	if err := s.openAIAccountRuntimeBlockedFailover(account); err != nil {
 		return ctx, openAIResponsesRoute{}, err
 	}
 
-	restrictionResult := s.detectCodexClientRestriction(c, account, body)
-	apiKeyID := gatewayprotocol.GetAPIKeyIDFromContext(c)
-	logCodexCLIOnlyDetection(ctx, c, account, apiKeyID, restrictionResult, body)
-	if restrictionResult.Enabled && !restrictionResult.Matched {
-		ops.MarkOpsClientBusinessLimited(c, domain.OpsClientBusinessLimitedReasonLocalPolicyDenied)
-		c.JSON(http.StatusForbidden, gin.H{
-			"error": gin.H{
-				"type":    "forbidden_error",
-				"message": CodexClientRestrictionMessage(restrictionResult),
-			},
-		})
-		return ctx, openAIResponsesRoute{}, errors.New("codex_cli_only restriction: only codex official clients are allowed")
-	}
-
-	normalizedBody, normalized, err := normalizeOpenAICodexCompactReasoningEffortForAccount(c, account, body)
-	if err != nil {
-		return ctx, openAIResponsesRoute{}, err
-	}
-	if normalized {
-		body = normalizedBody
-	}
-	responsesLite := account.IsOpenAI() && isOpenAIResponsesLiteHeader(c.GetHeader(gatewayprotocol.ResponsesLiteHeader))
-	if responsesLite {
-		body, err = normalizeOpenAIForwardLiteRequest(c, account, body)
-		if err != nil {
-			return ctx, openAIResponsesRoute{}, err
-		}
-	}
+	compactPath := gatewayprotocol.InternalIsOpenAIResponsesCompactPath(c)
+	codexContinuationEnabled := !account.IsOpenAISIWC() && account.IsCodexPrewarmContinuationEnabled()
 	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
-	// Normal accounts keep the client/upstream protocol boundary. The explicit
-	// Codex continuation bundle is the sole opt-in HTTP -> upstream WSv2 bridge:
-	// Codex clients normally enter through POST /v1/responses, while the empty
-	// prewarm and its business continuation must share one upstream connection.
-	if !account.IsCodexPrewarmContinuationEnabled() {
+	if !codexContinuationEnabled {
 		wsDecision = resolveOpenAIWSDecisionByClientTransport(wsDecision, GetOpenAIClientTransport(c))
 	}
-	// Keep an account on HTTP SSE briefly after a compatible WS handshake
-	// fallback so every request does not pay another rejected upgrade.
 	if wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 && s.isOpenAIWSFallbackCooling(account.ID) {
 		wsDecision = openaiws.OpenAIWSHTTPDecision("ws_fallback_cooling")
 	}
-	// The explicit continuation bundle owns the upstream transport. Keep the
-	// stored passthrough setting intact so disabling the bundle restores it.
-	passthroughEnabled := account.IsOpenAIPassthroughEnabled() && !account.IsCodexPrewarmContinuationEnabled()
-	compactPath := gatewayprotocol.InternalIsOpenAIResponsesCompactPath(c)
+
+	// SIWC has a different request contract. Prepare it before any Codex-only
+	// bootstrap, restriction, metadata, namespace or fingerprint rewrite.
 	if account.IsOpenAISIWC() {
 		continuation := !compactPath && wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 &&
 			openAIResponseIDPattern.MatchString(gjson.GetBytes(body, "previous_response_id").Str)
@@ -136,8 +95,52 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 		}
 		body = plan.body
 		stageSIWCRequestPlan(c, account, plan)
+	} else {
+		if normalizedBody, _, changed := NormalizeCodexCallOutputBootstrapForRequest(c, body); changed {
+			body = normalizedBody
+		}
+		body, _, err = sanitizeOpenAIResponsesToolSchemasForPlatform(body, account.Platform)
+		if err != nil {
+			return ctx, openAIResponsesRoute{}, err
+		}
 	}
-	if shouldFlattenOpenAIResponsesNamespaces(account, wsDecision.Transport, passthroughEnabled, compactPath) {
+	// 固定渠道映射后的请求级 canonical body；账号 normalize/strip 不得改写跨 failover hint。
+	canonicalImageIntentBody := body
+
+	if !account.IsOpenAISIWC() {
+		restrictionResult := s.detectCodexClientRestriction(c, account, body)
+		apiKeyID := gatewayprotocol.GetAPIKeyIDFromContext(c)
+		logCodexCLIOnlyDetection(ctx, c, account, apiKeyID, restrictionResult, body)
+		if restrictionResult.Enabled && !restrictionResult.Matched {
+			ops.MarkOpsClientBusinessLimited(c, domain.OpsClientBusinessLimitedReasonLocalPolicyDenied)
+			c.JSON(http.StatusForbidden, gin.H{
+				"error": gin.H{
+					"type":    "forbidden_error",
+					"message": CodexClientRestrictionMessage(restrictionResult),
+				},
+			})
+			return ctx, openAIResponsesRoute{}, errors.New("codex_cli_only restriction: only codex official clients are allowed")
+		}
+
+		normalizedBody, normalized, err := normalizeOpenAICodexCompactReasoningEffortForAccount(c, account, body)
+		if err != nil {
+			return ctx, openAIResponsesRoute{}, err
+		}
+		if normalized {
+			body = normalizedBody
+		}
+	}
+	responsesLite := account.IsOpenAI() && !account.IsOpenAISIWC() && isOpenAIResponsesLiteHeader(c.GetHeader(gatewayprotocol.ResponsesLiteHeader))
+	if responsesLite {
+		body, err = normalizeOpenAIForwardLiteRequest(c, account, body)
+		if err != nil {
+			return ctx, openAIResponsesRoute{}, err
+		}
+	}
+	// The explicit continuation bundle owns the upstream transport. Keep the
+	// stored passthrough setting intact so disabling the bundle restores it.
+	passthroughEnabled := account.IsOpenAIPassthroughEnabled() && !codexContinuationEnabled
+	if !account.IsOpenAISIWC() && shouldFlattenOpenAIResponsesNamespaces(account, wsDecision.Transport, passthroughEnabled, compactPath) {
 		body, err = flattenOpenAIResponsesNamespaces(c, body)
 		if err != nil {
 			ops.InternalSetOpsUpstreamError(c, http.StatusBadRequest, err.Error(), "")
@@ -147,7 +150,7 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 			return ctx, openAIResponsesRoute{}, err
 		}
 	}
-	if shouldStripOpenAIResponsesInputNamespaces(account, wsDecision.Transport, passthroughEnabled) {
+	if !account.IsOpenAISIWC() && shouldStripOpenAIResponsesInputNamespaces(account, wsDecision.Transport, passthroughEnabled) {
 		keepToolCallNamespaces := shouldKeepOpenAIResponsesToolCallNamespaces(account, wsDecision.Transport, passthroughEnabled, compactPath, c, body)
 		keepExternalMessageNamespaces := shouldKeepOpenAIResponsesExternalMessageNamespaces(
 			account, wsDecision.Transport, passthroughEnabled, compactPath,
@@ -166,7 +169,7 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 	}
 	// Standard OAuth requests are sanitized during their existing decoded input
 	// pass below. API-key and passthrough requests need the raw adapter here.
-	if account.IsOpenAI() && (!account.IsOpenAIOAuth() || passthroughEnabled) {
+	if account.IsOpenAI() && !account.IsOpenAISIWC() && (!account.IsOpenAIOAuth() || passthroughEnabled) {
 		body, _, err = sanitizeOpenAIResponsesInputIDs(body, account.IsOpenAIOAuth())
 		if err != nil {
 			return ctx, openAIResponsesRoute{}, err
@@ -186,7 +189,7 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 	if cacheKeyModel == "" {
 		cacheKeyModel = reqModel
 	}
-	if promptCacheKey == "" && account.IsOpenAIOAuth() && !compactPath && ShouldAutoInjectPromptCacheKeyForCompat(cacheKeyModel) {
+	if promptCacheKey == "" && account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && !compactPath && ShouldAutoInjectPromptCacheKeyForCompat(cacheKeyModel) {
 		if derivedKey := deriveClaudeCodeOpenAIPromptCacheKey(body); derivedKey != "" {
 			if updatedBody, setErr := sjson.SetBytes(body, "prompt_cache_key", derivedKey); setErr == nil {
 				body = updatedBody
@@ -195,7 +198,9 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 			}
 		}
 	}
-	stageOpenAICompatTurnStateKey(c, account, body)
+	if !account.IsOpenAISIWC() {
+		stageOpenAICompatTurnStateKey(c, account, body)
+	}
 
 	return ctx, openAIResponsesRoute{
 		body:                     body,
@@ -225,6 +230,10 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesAlternative(ctx context.Con
 	}
 	if !compactPath {
 		if imageModel, forced := account.ForcedOpenAIResponsesImageModel(originalModel); forced {
+			if account.IsOpenAISIWC() {
+				writeSIWCError(c, http.StatusBadRequest, "unsupported_endpoint", "SIWC accounts cannot use the Images API fallback.", "model")
+				return nil, errors.New("SIWC Images API fallback is unsupported"), true
+			}
 			logger.LegacyPrintf(
 				"service.openai_gateway",
 				"[OpenAI] Forced image-only Responses request onto Images API account_id=%d request_model=%s upstream_model=%s",

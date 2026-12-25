@@ -23,6 +23,20 @@ func newCodexSessionHeaderTestContext(t *testing.T, path string) *gin.Context {
 	return c
 }
 
+func TestOpenAIWSForwardAttemptSIWCSkipsCodexProjection(t *testing.T) {
+	account := &domain.Account{
+		Platform:    domain.PlatformOpenAI,
+		Type:        domain.AccountTypeOAuth,
+		Credentials: map[string]any{"auth_mode": domain.OpenAIAuthModeSIWC},
+	}
+	attempt := &openAIWSForwardAttempt{account: account}
+
+	require.False(t, attempt.usesCodexRequestProjection())
+
+	delete(account.Credentials, "auth_mode")
+	require.True(t, attempt.usesCodexRequestProjection())
+}
+
 func TestBuildUpstreamRequestSynthesizesIsolatedCodexSessionHeaders(t *testing.T) {
 	c := newCodexSessionHeaderTestContext(t, "/v1/responses")
 	c.Request.Header.Set("session-id", "client-session")

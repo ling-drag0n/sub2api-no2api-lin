@@ -133,7 +133,7 @@ func (s *OpenAIGatewayService) codexSimulationIdentitySecret() string {
 
 func (s *OpenAIGatewayService) codexFullSimulationEnabledForAccount(c *gin.Context, account *domain.Account) bool {
 	settings := s.codexSimulationSettingsSnapshot(context.Background(), c)
-	return settings.FullSimulationEnabled && settings.Configured() && account != nil && account.IsOpenAIOAuth() &&
+	return settings.FullSimulationEnabled && settings.Configured() && account != nil && account.IsOpenAIOAuth() && !account.IsOpenAISIWC() &&
 		account.GetCodexFingerprintMode() == domain.CodexFingerprintFull
 }
 
@@ -342,7 +342,7 @@ func (s *OpenAIGatewayService) prepareCodexSimulationAttemptForTurn(
 	body []byte,
 	turn int,
 ) ([]byte, error) {
-	if c == nil || account == nil || !account.IsOpenAIOAuth() {
+	if c == nil || account == nil || !account.IsOpenAIOAuth() || account.IsOpenAISIWC() {
 		return body, nil
 	}
 	requestState := s.ensureCodexSimulationRequest(c, body)
@@ -570,7 +570,7 @@ func codexSimulationUUIDv7(secret, domain string, timestampMS int64, parts ...st
 // database. A fresh request then reuses the account value instead of exposing
 // a caller-provided window identity.
 func (s *OpenAIGatewayService) ensureCodexContextWindowID(ctx context.Context, account *domain.Account) string {
-	if s == nil || account == nil || !account.IsOpenAIOAuth() {
+	if s == nil || account == nil || !account.IsOpenAIOAuth() || account.IsOpenAISIWC() {
 		return ""
 	}
 	s.codexContextWindowMu.Lock()

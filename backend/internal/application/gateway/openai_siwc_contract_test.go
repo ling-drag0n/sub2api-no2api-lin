@@ -63,6 +63,7 @@ func TestSIWCHTTPIsolatedFromCodexPrewarmContinuation(t *testing.T) {
 	for _, passthrough := range []bool{false, true} {
 		svc, account, upstream := siwcForwardFixture(passthrough)
 		account.Extra[domain.CodexPrewarmContinuationExtraKey] = true
+		require.False(t, account.IsCodexPrewarmContinuationEnabled())
 		c, recorder := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
 		_, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.4","previous_response_id":"resp_foreign","input":[{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`))
 		require.Error(t, err)
@@ -100,6 +101,8 @@ func TestSIWCPlanRejectsNestedAmbiguousFieldsBeforeLowering(t *testing.T) {
 		`{"input":"hello","tool_choice":{"type":"function","type":"tool_search"}}`,
 		`{"input":[{"type":"additional_tools","tools":[{"type":"function","name":"a","name":"b"}]}]}`,
 		`{"input":[{"type":"tool_search_output","call_id":"c","tools":[{"type":"function","name":"a","name":"b"}]}]}`,
+		`{"tools":[{"type":"tool_search","execution":"client","parameters":{"type":"object"}}],"input":[{"type":"tool_search_call","call_id":"s","arguments":"{\"query\":\"a\",\"query\":\"b\"}"}]}`,
+		`{"tools":[{"type":"tool_search","execution":"client","parameters":{"type":"object"}}],"input":[{"type":"tool_search_call","call_id":"s","arguments":{"query":"a","query":"b"}}]}`,
 		`{"tools":[{"type":"tool_search","execution":"client","parameters":{"type":"string","type":"object"}}],"input":"hello"}`,
 		`{"input":[{"type":"function_call_output","call_id":"c","output":[{"type":"output_text","text":"a","text":"b"}]}]}`,
 	} {

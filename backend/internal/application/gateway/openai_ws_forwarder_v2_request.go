@@ -59,6 +59,10 @@ type openAIWSForwardAttempt struct {
 	debug                  bool
 }
 
+func (a *openAIWSForwardAttempt) usesCodexRequestProjection() bool {
+	return a != nil && a.account != nil && a.account.IsOpenAIOAuth() && !a.account.IsOpenAISIWC()
+}
+
 func (a *openAIWSForwardAttempt) resolvePayloadJSON() []byte {
 	if a.payloadJSON == nil {
 		a.payloadJSON = openaiws.PayloadAsJSONBytes(a.payload)
@@ -118,7 +122,8 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 	previousResponseID := openaiws.OpenAIWSPayloadString(payload, "previous_response_id")
 	previousResponseIDKind := ClassifyOpenAIPreviousResponseIDKind(previousResponseID)
 	promptCacheKey := openaiws.OpenAIWSPayloadString(payload, "prompt_cache_key")
-	if a.account.IsOpenAIOAuth() && (a.fingerprintIDs == nil || a.fingerprintIDs.mode == domain.CodexFingerprintOff) {
+	usesCodexProjection := a.usesCodexRequestProjection()
+	if usesCodexProjection && (a.fingerprintIDs == nil || a.fingerprintIDs.mode == domain.CodexFingerprintOff) {
 		ids := resolveCodexOutboundSessionIDs(a.c, a.account, openaiws.PayloadAsJSONBytes(payload), promptCacheKey)
 		sanitizeOpenAICodexClientMetadataPayload(payload, a.account, ids)
 		if metadata, ok := payload["client_metadata"].(map[string]any); ok {
@@ -139,7 +144,9 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 		turnState = strings.TrimSpace(a.c.GetHeader(openaiws.OpenAIWSTurnStateHeader))
 		turnMetadata = strings.TrimSpace(a.c.GetHeader(openaiws.OpenAIWSTurnMetadataHeader))
 	}
-	turnMetadata = rewriteCodexTurnMetadataValue(turnMetadata, a.fingerprintIDs)
+	if !a.account.IsOpenAISIWC() {
+		turnMetadata = rewriteCodexTurnMetadataValue(turnMetadata, a.fingerprintIDs)
+	}
 	openaiws.SetOpenAIWSTurnMetadata(payload, turnMetadata)
 	payloadEventType := openaiws.OpenAIWSPayloadString(payload, "type")
 	if payloadEventType == "" {
@@ -223,7 +230,9 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 		a.payload, a.payloadJSON = normalized, headerPayload
 	}
 	syncOpenAIResponsesInstructionsEcho(a.c, headerPayload)
-	stageCodexOutboundSessionBody(a.c, headerPayload)
+	if !a.account.IsOpenAISIWC() {
+		stageCodexOutboundSessionBody(a.c, headerPayload)
+	}
 	wsHeaders, sessionResolution, buildHdrErr := a.service.buildOpenAIWSHeaders(
 		a.ctx,
 		a.c,
@@ -240,12 +249,14 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 	if buildHdrErr != nil {
 		return fmt.Errorf("build ws headers: %w", buildHdrErr)
 	}
-	if a.service.CodexSimulationRequestEnabled(a.c) {
+	if usesCodexProjection && a.service.CodexSimulationRequestEnabled(a.c) {
 		wsHeaders.Del(CodexProjectIDHeader)
 	}
-	stageCodexFingerprintIDs(a.c, a.fingerprintIDs)
-	applyCodexOutboundSessionHeaders(a.c, a.account, headerPayload, promptCacheKey, wsHeaders, a.fingerprintIDs)
-	applyCodexFingerprintWSHeaders(wsHeaders, a.fingerprintIDs)
+	if !a.account.IsOpenAISIWC() {
+		stageCodexFingerprintIDs(a.c, a.fingerprintIDs)
+		applyCodexOutboundSessionHeaders(a.c, a.account, headerPayload, promptCacheKey, wsHeaders, a.fingerprintIDs)
+		applyCodexFingerprintWSHeaders(wsHeaders, a.fingerprintIDs)
+	}
 	applyOpenAIResponsesLiteWebSocketHeader(wsHeaders, headerPayload)
 	applyOpenAICodexSemanticRequestHeaders(wsHeaders, a.c, a.account, headerPayload)
 	openaiws.LogOpenAIWSModeDebug(
@@ -468,7 +479,7 @@ func (a *openAIWSForwardAttempt) sendRequest(lease *openaiws.OpenAIWSConnLease, 
 	// warmup response ID is known. Refresh derived log/size fields before write.
 	a.prewarmContinuation = a.previousResponseID == ""
 	a.previousResponseID = openaiws.OpenAIWSPayloadString(a.payload, "previous_response_id")
-	a.prewarmContinuation = a.prewarmContinuation && a.previousResponseID != "" && a.account.IsCodexPrewarmContinuationEnabled()
+	a.prewarmContinuation = a.prewarmContinuation && a.previousResponseID != "" && a.usesCodexRequestProjection() && a.account.IsCodexPrewarmContinuationEnabled()
 	a.payloadJSON = nil
 
 	if err := checkOpenAIDispatch(a.ctx); err != nil {

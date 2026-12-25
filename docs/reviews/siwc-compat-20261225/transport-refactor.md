@@ -200,3 +200,52 @@ PostgreSQL 集成首次因默认 Ryuk reaper 启动失败而未运行用例。�
 独立 Standards/Spec 复核未发现本轮新的确定缺陷。Standards 提醒未来扩展协议类型时同步维护重键检查范围；当前没有相应可达反例，不为此再加表驱动框架。
 
 未重跑 PostgreSQL 集成或 race detector；未调用真实账号或付费模型，未做成功率 A/B，未部署、未推送。本地测试证明上述确定性误伤和缓存语义回归已修正，不证明上游资格、额度或完整生产兼容。
+
+## 第五轮：已交付长响应后的 WS 续接
+
+本轮以 `239f752cd` 为冻结起点，分别审查成功终态、工具语义、多模态、能力路由与代码标准。首先复现一处前轮未覆盖的真实故障：
+
+```text
+上游 response.completed（长正文 / 较多内容块）
+  -> 已成功写到当前客户端
+  -> siwcUniqueSearchFrame 因 1 MiB / 4096 节点 / 12 层返回 false
+  -> lastID 被清空
+  -> 同一客户端携刚收到的 previous_response_id 续接
+  -> 本地 unresolved_reference，第二轮没有发到上游
+```
+
+### 来源解剖与最小改法
+
+- Dean 固定提交 `9db5762d` 的 `openai_siwc_transport.go:245-275` 用 `siwcContinuationResponseID` 检查终态身份，没有把完整响应正文放进文本摘要预算。
+- 同提交 `openai_siwc_continuation.go:18-53` 的 `siwcUniqueFrame` 另有 1 MiB/节点/深度预算，用于可选文本历史和搜索证明。本仓此前将这个不同职责的函数复用到所有 WS 响应 ID 留存，这是移植范围错误。
+- 改为 `siwcUnambiguousTerminalEnvelope`：保留标准 JSON/UTF-8、根对象与 response 对象重键检查；不遍历正文、参数和扩展数据树。搜索调用证明额外检查每个 output 项外壳的重键，并保留原有最多 64 个小 ID 的缓存边界。
+- 不提高阈值，不新增全局缓存，不改变外部响应 ID、失败终态、写出失败与连接隔离规则，也不改传输帧大小配置。两个生产文件合计净减少 18 行。
+
+### 已取得的红绿证据
+
+- 新增 `openai_siwc_continuation_delivery_test.go`，大于 1 MiB 的正文、1400 个合法文本内容块，分别测试普通请求和客户端搜索。
+- 在原实现上，四个连接状态用例均丢失 lastID；两个真实 WS 双轮用例均成功收到首轮终态，但第二轮被本地关闭、没有出站。
+- 修改后上述六组合与既有搜索证明、重复字段、失败终态、写出失败和连接隔离用例通过，定向命令耗时 3.025 秒。另增加六种非法/重键终态外壳回归，待统一冻结后验证。
+
+本节其余复核与完整验证待收口记录；不引用上一轮整包结果冒充本轮验收。
+
+## 第五轮补充：能力边界、媒体和历史保护
+
+- **owner 续接路径**：`resolveAccountByPreviousResponseIDForCapability` 在返回绑定账号前执行 SIWC capability veto。绑定不删除、不提前占用槽位；命中短期能力缓存时回到普通调度。legacy 与 advanced scheduler 均有真实回归，普通 OAuth 不改变。
+- **规范化后的选前能力**：原始请求需求仍用于建立上下文，但 SIWC 账号真正做 veto 时按同一 transport 的 `prepareSIWCRequestPlan` 计算规范化 mask。这样已删除的 `max_tool_calls`、已转换的 `agent_message` 不会把账号错误挡掉；dispatch 仍以最终出站 body 为证据。
+- **媒体**：Responses `function_call_output`/`custom_tool_call_output` 的数组媒体、Anthropic `tool_result` 直接 image/document，以及 Chat tool/function 结果中的 image/file 均有最小回归。对象型 tool output、参数、schema 和 tool-use 输入内部仍不递归，避免把调用方 opaque 数据误判为能力。
+- **历史保护**：agent_message 标记不再依赖诊断 512 项上限；HTTP 预处理在完整原始 input 上设置保护标记，历史 dedup 不会因 agent_message 位于诊断窗口之后而跨回合修改工具结果。
+
+上述改动均以固定源码和本地 mock 反例为依据；未调用真实账号，不宣称生产成功率或“完美”。
+
+### 第五轮冻结验证
+
+| 命令 | 结果 |
+| --- | --- |
+| `go test -tags=unit -p 1 ./internal/application/gateway -count=1 -timeout=300s` | 通过 |
+| `go test -tags=unit -p 1 ./internal/shared/apicompat ./internal/application/openaiws/... ./internal/domain ./internal/application/scheduler -count=1 -timeout=180s` | 全部通过 |
+| `go test -tags=unit -p 1 ./internal/transport/http/handler -run 'SIWC\|OpenAIResponses\|OpenAIChatCompletions\|OpenAIGatewayMessages\|OpenAIMessages\|WebSocket' -count=1 -timeout=180s` | 通过，43.968 秒 |
+| `go vet -tags=unit -assign=false -p 1 ./internal/application/gateway ./internal/shared/apicompat ./internal/transport/http/handler` | 通过 |
+| `tools/check-docs.sh`、`backend/scripts/check-source-layout.sh`、`git diff --check` | 通过 |
+
+全包回归中曾捕获并修正一处非 SIWC API-key WS 元数据回归：Codex projection 的 SIWC 排除不能改变 API-key 原有的 metadata staging；修正后完整网关包再次通过。未运行 race、PostgreSQL 集成、真实模型 A/B，未部署、未推送。

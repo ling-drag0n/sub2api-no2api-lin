@@ -18,7 +18,7 @@ type siwcSearchCalls map[string]bool
 func siwcTerminalSearchCalls(frame []byte) siwcSearchCalls {
 	event := jsonview.ParseRaw(frame)
 	kind := event.Get("type").Str
-	if (kind != "response.completed" && kind != "response.done") || !siwcUniqueSearchFrame(frame) {
+	if (kind != "response.completed" && kind != "response.done") || !siwcUnambiguousTerminalEnvelope(frame) {
 		return nil
 	}
 	output := event.Get("response.output")
@@ -28,6 +28,10 @@ func siwcTerminalSearchCalls(frame []byte) siwcSearchCalls {
 	var calls siwcSearchCalls
 	seen := make(map[string]bool)
 	output.ForEach(func(_, item gjson.Result) bool {
+		if hasDuplicateJSONObjectKeys(item) {
+			calls = nil
+			return false
+		}
 		id := item.Get("call_id").Str
 		if id == "" {
 			return true
@@ -53,36 +57,14 @@ func siwcTerminalSearchCalls(frame []byte) siwcSearchCalls {
 	return calls
 }
 
-// 与 Dean 的 siwcUniqueFrame 相同的边界，仅用于留存续接证明的终态。
-func siwcUniqueSearchFrame(body []byte) bool {
-	if len(body) > 1<<20 || !utf8.Valid(body) || !json.Valid(body) {
+// 对应 Dean siwcContinuationResponseID 的终态身份边界，而非用于文本摘要的
+// siwcUniqueFrame。只解释 envelope；长正文及不透明扩展不影响已交付响应的 ID。
+func siwcUnambiguousTerminalEnvelope(body []byte) bool {
+	if !utf8.Valid(body) || !json.Valid(body) {
 		return false
 	}
-	nodes := siwcNodeLimit
-	var unique func(gjson.Result, int) bool
-	unique = func(value gjson.Result, depth int) bool {
-		nodes--
-		if nodes < 0 || depth > siwcDepthLimit {
-			return false
-		}
-		if !value.IsObject() && !value.IsArray() {
-			return true
-		}
-		seen := make(map[string]bool)
-		ok := true
-		value.ForEach(func(key, child gjson.Result) bool {
-			if key.Type == gjson.String {
-				if seen[key.Str] {
-					ok = false
-					return false
-				}
-				seen[key.Str] = true
-			}
-			ok = unique(child, depth+1)
-			return ok
-		})
-		return ok
-	}
 	root := jsonview.ParseRaw(body)
-	return root.IsObject() && unique(root, 0)
+	response := root.Get("response")
+	return root.IsObject() && response.IsObject() &&
+		!hasDuplicateJSONObjectKeys(root) && !hasDuplicateJSONObjectKeys(response)
 }

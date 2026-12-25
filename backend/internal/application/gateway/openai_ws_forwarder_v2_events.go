@@ -185,7 +185,7 @@ func (r *openAIWSResponseRelay) handleErrorEvent(message []byte) error {
 	}
 	fallbackReason, canFallback := openaiws.ClassifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
 	statusCode := openaiws.OpenAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
-	if r.account.IsCodexPrewarmContinuationEnabled() && !r.wroteDownstream && fallbackReason != "upgrade_required" && fallbackReason != "ws_unsupported" &&
+	if !r.account.IsOpenAISIWC() && r.account.IsCodexPrewarmContinuationEnabled() && !r.wroteDownstream && fallbackReason != "upgrade_required" && fallbackReason != "ws_unsupported" &&
 		fallbackReason != "ws_connection_limit_reached" && fallbackReason != "previous_response_not_found" &&
 		fallbackReason != "invalid_encrypted_content" {
 		if failoverErr := r.service.handleOpenAIWSPreOutputFailure(
@@ -289,7 +289,7 @@ func (r *openAIWSResponseRelay) handleErrorEvent(message []byte) error {
 }
 
 func (r *openAIWSResponseRelay) checkTerminalFailure(message []byte, eventType string) error {
-	if eventType == "response.failed" && r.account.IsCodexPrewarmContinuationEnabled() && !r.wroteDownstream && !r.clientDisconnected {
+	if eventType == "response.failed" && !r.account.IsOpenAISIWC() && r.account.IsCodexPrewarmContinuationEnabled() && !r.wroteDownstream && !r.clientDisconnected {
 		errCodeRaw, errTypeRaw, _ := openaiws.ParseOpenAIWSErrorEventFields(message)
 		statusCode := openaiws.OpenAIWSPayloadStatusCode(message)
 		if statusCode == 0 {

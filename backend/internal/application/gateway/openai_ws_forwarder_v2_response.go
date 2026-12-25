@@ -270,7 +270,9 @@ func (r *openAIWSResponseRelay) finish(reqBody map[string]any) (*domain.OpenAIFo
 
 	result := r.buildResult(reqBody)
 	if publish && result.SucceededForScheduling() {
-		r.service.completeCodexSimulationSuccess(r.ctx, r.c, r.account, r.responseID, r.lease.ConnID())
+		if !r.account.IsOpenAISIWC() {
+			r.service.completeCodexSimulationSuccess(r.ctx, r.c, r.account, r.responseID, r.lease.ConnID())
+		}
 	}
 	return result, nil
 }

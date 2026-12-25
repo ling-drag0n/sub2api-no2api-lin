@@ -89,7 +89,10 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 		u.c.Set(openAIOriginalRequestReplaySafeKey, openaiws.OpenAIWSHTTPReplaySafeBody(trimmed))
 	}
 
-	normalized := normalizeCodexBootstrapForOpenAIWS(u.account.ID, turn, trimmed)
+	normalized := trimmed
+	if !u.account.IsOpenAISIWC() {
+		normalized = normalizeCodexBootstrapForOpenAIWS(u.account.ID, turn, normalized)
+	}
 	if u.service.IsDistillationGroupRequest(u.c, u.account) {
 		normalized = stripDistillationCacheFields(normalized)
 	}
@@ -360,7 +363,7 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 		)
 	}
 	normalized = policyApplied
-	if u.account.IsOpenAIOAuth() && u.service.ensureCodexSimulationRequest(u.c, normalized) != nil {
+	if u.account.IsOpenAIOAuth() && !u.account.IsOpenAISIWC() && u.service.ensureCodexSimulationRequest(u.c, normalized) != nil {
 		prepared, prepareErr := u.service.prepareCodexSimulationAttemptForTurn(u.ctx, u.c, u.account, normalized, turn)
 		if prepareErr != nil {
 			return openAIWSClientPayload{}, wrapCodexContinuationIngressError(prepareErr)

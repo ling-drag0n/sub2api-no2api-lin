@@ -19,7 +19,7 @@ import (
 func (s *OpenAIGatewayService) prepareOpenAIWSNonStreamingHTTPFallback(
 	ctx context.Context, c *gin.Context, account *domain.Account, wsErr error, body, canonicalBody []byte,
 ) bool {
-	if account == nil || !account.IsCodexPrewarmContinuationEnabled() ||
+	if account == nil || account.IsOpenAISIWC() || !account.IsCodexPrewarmContinuationEnabled() ||
 		openAIOriginalRequestStream(c) || !openAIOriginalRequestStreamPresent(c, canonicalBody) ||
 		!s.openAIWSHTTPRecoveryAllowed(ctx, c, account, body, canonicalBody) {
 		return false

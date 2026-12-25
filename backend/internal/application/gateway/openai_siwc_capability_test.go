@@ -45,10 +45,40 @@ func TestSIWCCapabilityCacheUsesCredentialAndModelKey(t *testing.T) {
 func TestSIWCCapabilityVetoUsesCompactTransportKey(t *testing.T) {
 	resetSIWCCapabilityStoreForTest(t)
 	account := &domain.Account{ID: 44, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc", "refresh_token": "compact"}}
-	ctx := WithSIWCCapabilityRequirements(context.Background(), []byte(`{"model":"gpt-5.4","max_tool_calls":2}`))
-	putSIWCCapabilities(siwcCapabilityKey{account.ID, "gpt-5.4", "compact", siwcCredentialHash(account)}, SIWCCapabilityMaxToolCalls)
+	ctx := WithSIWCCapabilityRequirements(context.Background(), []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,opaque"}]}]}`))
+	putSIWCCapabilities(siwcCapabilityKey{account.ID, "gpt-5.4", "compact", siwcCredentialHash(account)}, SIWCCapabilityMultimodal)
 	require.True(t, siwcCapabilityVetoed(ctx, account, "gpt-5.4", true))
 	require.False(t, siwcCapabilityVetoed(ctx, account, "gpt-5.4", false))
+}
+
+func TestSIWCCapabilityTransportUsesCanonicalPlanMask(t *testing.T) {
+	resetSIWCCapabilityStoreForTest(t)
+	account := &domain.Account{ID: 45, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc", "refresh_token": "canonical"}}
+	body := []byte(`{"model":"gpt-5.4","max_tool_calls":2,"input":[{"type":"agent_message","content":"hello"}]}`)
+	ctx := WithSIWCCapabilityRequirements(context.Background(), body)
+	ctx = WithSIWCCapabilityTransport(ctx, "http_sse")
+	key := siwcCapabilityKey{account.ID, "gpt-5.4", "http", siwcCredentialHash(account)}
+	putSIWCCapabilities(key, SIWCCapabilityMaxToolCalls|SIWCCapabilityUnsupportedInput)
+	require.False(t, siwcCapabilityVetoed(ctx, account, "gpt-5.4", false))
+
+	canonical := canonicalSIWCCapabilityBody(body, "http")
+	require.Zero(t, ExtractSIWCCapabilities(canonical)&SIWCCapabilityMaxToolCalls)
+	require.Zero(t, ExtractSIWCCapabilities(canonical)&SIWCCapabilityUnsupportedInput)
+}
+
+func TestCanonicalSIWCTransportAcceptsHTTPSSE(t *testing.T) {
+	require.Equal(t, "http", canonicalSIWCTransport("http_sse"))
+}
+
+func TestSIWCCapabilityAnyTransportIgnoresCodexPrewarm(t *testing.T) {
+	account := &domain.Account{
+		Platform:    domain.PlatformOpenAI,
+		Type:        domain.AccountTypeOAuth,
+		Credentials: map[string]any{"auth_mode": "siwc"},
+		Extra:       map[string]any{domain.CodexPrewarmContinuationExtraKey: true},
+	}
+	require.True(t, account.IsOpenAISIWC())
+	require.Equal(t, "http", siwcCapabilityTransportForAccount("any", false))
 }
 
 func TestClassifySIWCRejectionKeepsSingleCapabilityEvidence(t *testing.T) {

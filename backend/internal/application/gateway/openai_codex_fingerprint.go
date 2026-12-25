@@ -135,7 +135,7 @@ func stageCodexFingerprintIDs(c *gin.Context, ids *codexFingerprintIDs) {
 // request attempt. The account/type guard prevents stale context values from
 // affecting API-key or non-OAuth failover attempts.
 func applyStagedCodexFingerprintHeaders(c *gin.Context, account *domain.Account, headers http.Header) {
-	if c == nil || account == nil || !account.IsOpenAIOAuth() || headers == nil {
+	if c == nil || account == nil || !account.IsOpenAIOAuth() || account.IsOpenAISIWC() || headers == nil {
 		return
 	}
 	value, ok := c.Get(domain.CodexFingerprintIDsContextKey)
@@ -159,7 +159,7 @@ func deriveCodexStableUUID(seed string) string {
 }
 
 func resolveConvergedInstallationID(account *domain.Account) string {
-	if account == nil {
+	if account == nil || account.IsOpenAISIWC() {
 		return ""
 	}
 	if deviceID := strings.TrimSpace(account.GetOpenAIDeviceID()); deviceID != "" {
@@ -253,7 +253,7 @@ func extractClientSessionID(headers http.Header) string {
 }
 
 func ResolveCodexFingerprintIDsFromRequest(account *domain.Account, headers http.Header) *codexFingerprintIDs {
-	if account == nil {
+	if account == nil || account.IsOpenAISIWC() {
 		return nil
 	}
 	mode := account.GetCodexFingerprintMode()
@@ -264,6 +264,9 @@ func ResolveCodexFingerprintIDsFromRequest(account *domain.Account, headers http
 }
 
 func resolveCodexFingerprintIDsFromGinContext(account *domain.Account, c *gin.Context) *codexFingerprintIDs {
+	if account == nil || account.IsOpenAISIWC() {
+		return nil
+	}
 	if c != nil {
 		if value, exists := c.Get(domain.CodexFingerprintIDsContextKey); exists {
 			// A cleared plan must not revive a previous principal's simulation.

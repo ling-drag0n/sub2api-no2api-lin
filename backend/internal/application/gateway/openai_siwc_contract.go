@@ -145,6 +145,12 @@ func hasDuplicateSIWCInputFields(item gjson.Result) bool {
 		return hasDuplicateJSONObjectKeys(item.Get("reasoning"))
 	case "additional_tools", "tool_search_output":
 		return hasDuplicateSIWCToolFields(item.Get("tools"))
+	case "tool_search_call":
+		arguments := item.Get("arguments")
+		if arguments.Type == gjson.String && json.Valid([]byte(arguments.Str)) {
+			return hasDuplicateJSONObjectKeys(gjson.Parse(arguments.Str))
+		}
+		return hasDuplicateJSONObjectKeys(arguments)
 	}
 	return false
 }
@@ -192,11 +198,18 @@ func prepareSIWCHTTPRequest(c *gin.Context, account *domain.Account, body []byte
 	if account == nil || !account.IsOpenAISIWC() {
 		return body, nil
 	}
+	hasAgentMessage := siwcHasAgentMessage(body)
 	plan, err := prepareSIWCRequestPlan(body, transport, false, nil)
 	if err != nil {
 		return body, err
 	}
 	stageSIWCRequestPlan(c, account, plan)
+	if hasAgentMessage && c != nil {
+		// Diagnostics intentionally cap the item list. Agent history is a
+		// semantic protection for dedup and must not disappear merely because
+		// the marker is beyond that diagnostic budget.
+		c.Set(siwcAgentHistoryKey, true)
+	}
 	return plan.body, nil
 }
 

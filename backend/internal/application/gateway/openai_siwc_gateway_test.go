@@ -107,6 +107,35 @@ func TestSIWCGatewayHTTPPassthroughAndWebSocket(t *testing.T) {
 	require.Equal(t, openaiws.OpenAIWSBetaV2Value, headers.Get("OpenAI-Beta"))
 }
 
+func TestSIWCPassthroughDoesNotUseCodexTurnStateOrFingerprint(t *testing.T) {
+	svc := openAIOAuthCustomRelayTestService()
+	svc.cfg.Gateway.ForceCodexCLI = true
+	account := &domain.Account{
+		ID: 982, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+		Credentials: map[string]any{"access_token": "siwc-at", "auth_mode": "siwc"},
+	}
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	c.Request.Header.Set("Session-Id", "client-session")
+	body := []byte(`{"model":"gpt-5.4","input":"hello"}`)
+
+	require.Empty(t, openAIPassthroughTurnStateKey(c, account, body))
+	ids := &codexFingerprintIDs{
+		mode: domain.CodexFingerprintFull, fullSimulation: true,
+		installationID: "codex-installation", sessionID: "codex-session",
+		threadID: "codex-thread", turnID: "codex-turn",
+		profile: codexSimulationProfile{userAgent: "codex-simulation"},
+	}
+	req, err := svc.buildUpstreamRequestOpenAIPassthroughWithFingerprint(context.Background(), c, account, body, "siwc-at", ids)
+	require.NoError(t, err)
+	require.Contains(t, req.Header.Get("User-Agent"), "Sub2API")
+	require.Empty(t, req.Header.Get("X-Codex-Installation-ID"))
+	require.Empty(t, req.Header.Get("X-Codex-Window-ID"))
+	require.Empty(t, req.Header.Get("X-Codex-Beta-Features"))
+	require.Empty(t, req.Header.Get(gatewayprotocol.OpenAICodexRoutingHintHeader))
+}
+
 func TestSIWCCompactBodyAndLegacyAccountIsolation(t *testing.T) {
 	body := []byte(`{"model":"gpt-6-sol","stream":true,"store":true,"input":"hi"}`)
 	account := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc"}}

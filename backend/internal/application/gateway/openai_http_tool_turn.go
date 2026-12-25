@@ -149,7 +149,7 @@ func (t *HTTPToolTurn) WithAffinity(ctx context.Context) context.Context {
 // 同一个账号也可以在两轮之间切换上游协议。仅原生 HTTP Responses 可以
 // 保存与接收上下文，避免把前一轮输入传给另一个适配器。
 func httpToolPrincipal(c *gin.Context, a *domain.Account, body []byte) ([sha256.Size]byte, bool) {
-	if a == nil || a.ID <= 0 || !a.IsOpenAI() || a.IsCodexPrewarmContinuationEnabled() ||
+	if a == nil || a.ID <= 0 || !a.IsOpenAI() || a.IsOpenAISIWC() || a.IsCodexPrewarmContinuationEnabled() ||
 		a.IsExcelBPSEnabled() || domain.ShouldForwardOpenAIResponsesViaRawChatCompletions(a) ||
 		shouldForwardDeepSeekCompatViaChatCompletions(c, a, body) {
 		return [sha256.Size]byte{}, false

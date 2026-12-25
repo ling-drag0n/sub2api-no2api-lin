@@ -689,6 +689,12 @@ func TestShouldFallbackCodexPrewarmWSForbiddenToHTTP(t *testing.T) {
 
 	require.True(t, shouldFallbackCodexPrewarmWSForbiddenToHTTP(prewarmAccount, forbidden))
 	require.False(t, shouldFallbackCodexPrewarmWSForbiddenToHTTP(&domain.Account{
+		Platform:    domain.PlatformOpenAI,
+		Type:        domain.AccountTypeOAuth,
+		Credentials: map[string]any{"auth_mode": domain.OpenAIAuthModeSIWC},
+		Extra:       map[string]any{domain.CodexPrewarmContinuationExtraKey: true},
+	}, forbidden))
+	require.False(t, shouldFallbackCodexPrewarmWSForbiddenToHTTP(&domain.Account{
 		Platform: domain.PlatformOpenAI,
 		Type:     domain.AccountTypeOAuth,
 	}, forbidden))

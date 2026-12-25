@@ -28,6 +28,25 @@ func siwcReductionFixture(outputs ...any) []any {
 	)
 }
 
+func TestSIWCHistoryAgentProtectionBeyondDiagnosticBudget(t *testing.T) {
+	input := siwcReductionFixture(strings.Repeat("result", 12000), strings.Repeat("result", 12000))
+	for len(input) < siwcInputLimit {
+		input = append(input, map[string]any{"role": "user", "content": "history"})
+	}
+	input = append(input, map[string]any{"type": "agent_message", "content": "agent text"})
+	payload, err := json.Marshal(map[string]any{"model": "gpt-5.4", "input": input})
+	require.NoError(t, err)
+	payload = append(payload, bytes.Repeat([]byte(" "), siwcHistoryThreshold-len(payload))...)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	c.Request.Header.Set(siwcHistoryHeader, "dedup")
+	_, account, _ := siwcForwardFixture(false)
+	prepared, err := prepareSIWCHTTPRequest(c, account, payload, siwcTransportHTTP)
+	require.NoError(t, err)
+	require.True(t, c.GetBool(siwcAgentHistoryKey))
+	require.True(t, bytes.Equal(prepared, reduceSIWCHistoryForRequest(c, prepared)))
+}
+
 func TestSIWCHistoryReductionPreservesCompleteSourceAndCurrentTurn(t *testing.T) {
 	long := strings.Repeat("tool line\n", 10000)
 	different := long[:len(long)-1] + "!"

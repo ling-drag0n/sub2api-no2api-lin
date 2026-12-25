@@ -75,6 +75,19 @@ func TestResolveCodexFingerprintIDsModes(t *testing.T) {
 	}
 }
 
+func TestSIWCDoesNotEnterCodexFingerprintPipeline(t *testing.T) {
+	account := &domain.Account{
+		ID:          43,
+		Platform:    domain.PlatformOpenAI,
+		Type:        domain.AccountTypeOAuth,
+		Credentials: map[string]any{"auth_mode": domain.OpenAIAuthModeSIWC},
+		Extra:       map[string]any{domain.CodexFingerprintModeExtraKey: "full"},
+	}
+
+	require.Nil(t, ResolveCodexFingerprintIDsFromRequest(account, nil))
+	require.Nil(t, resolveCodexFingerprintIDsFromGinContext(account, nil))
+}
+
 func TestCodexFingerprintStableSeedPrefersUpstreamAccountIdentity(t *testing.T) {
 	first := openAIFingerprintAccount(42, nil)
 	first.Credentials = map[string]any{"chatgpt_account_id": "upstream-account"}

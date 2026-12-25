@@ -230,26 +230,26 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 	}
 
 	var out []ResponsesInputItem
-	var toolResultImageParts []ResponsesContentPart
+	var toolResultMediaParts []ResponsesContentPart
 
 	// Extract tool_result blocks → function_call_output items.
-	// Images inside tool_results are extracted separately because the
+	// Media inside tool_results are extracted separately because the
 	// Responses API function_call_output.output only accepts strings.
 	for _, b := range blocks {
 		if b.Type != "tool_result" {
 			continue
 		}
-		outputText, imageParts := convertToolResultOutput(b)
+		outputText, mediaParts := convertToolResultOutput(b)
 		out = append(out, ResponsesInputItem{
 			Type:   "function_call_output",
 			CallID: toResponsesCallID(b.ToolUseID),
 			Output: outputText,
 		})
-		toolResultImageParts = append(toolResultImageParts, imageParts...)
+		toolResultMediaParts = append(toolResultMediaParts, mediaParts...)
 	}
 
-	// Remaining text + image blocks → user message with content parts.
-	// Also include images extracted from tool_results so the model can see them.
+	// Remaining text + media blocks → user message with content parts.
+	// Also include media extracted from tool_results so the model can see them.
 	var parts []ResponsesContentPart
 	for _, b := range blocks {
 		switch b.Type {
@@ -257,13 +257,13 @@ func anthropicUserToResponses(raw json.RawMessage) ([]ResponsesInputItem, error)
 			if b.Text != "" {
 				parts = append(parts, ResponsesContentPart{Type: "input_text", Text: b.Text})
 			}
-		case "image":
-			if uri := anthropicImageToDataURI(b.Source); uri != "" {
-				parts = append(parts, ResponsesContentPart{Type: "input_image", ImageURL: uri})
+		case "image", "document":
+			if part, ok := anthropicMediaToResponsesPart(b); ok {
+				parts = append(parts, part)
 			}
 		}
 	}
-	parts = append(parts, toolResultImageParts...)
+	parts = append(parts, toolResultMediaParts...)
 
 	if len(parts) > 0 {
 		content, err := jsonx.Marshal(parts)
@@ -389,9 +389,9 @@ func anthropicImageToDataURI(src *AnthropicImageSource) string {
 	return "data:" + mediaType + ";base64," + src.Data
 }
 
-// convertToolResultOutput extracts text and image content from a tool_result
+// convertToolResultOutput extracts text and media content from a tool_result
 // block. Returns the text as a string for the function_call_output Output
-// field, plus any image parts that must be sent in a separate user message
+// field, plus any media parts that must be sent in a separate user message
 // (the Responses API output field only accepts strings).
 func convertToolResultOutput(b AnthropicContentBlock) (string, []ResponsesContentPart) {
 	if len(b.Content) == 0 {
@@ -406,24 +406,24 @@ func convertToolResultOutput(b AnthropicContentBlock) (string, []ResponsesConten
 		return s, nil
 	}
 
-	// Array of content blocks — may contain text and/or images.
+	// Array of content blocks — may contain text and/or media.
 	var inner []AnthropicContentBlock
 	if err := jsonx.Unmarshal(b.Content, &inner); err != nil {
 		return "(empty)", nil
 	}
 
-	// Separate text (for function_call_output) from images (for user message).
+	// Separate text (for function_call_output) from media (for user message).
 	var textParts []string
-	var imageParts []ResponsesContentPart
+	var mediaParts []ResponsesContentPart
 	for _, ib := range inner {
 		switch ib.Type {
 		case "text":
 			if ib.Text != "" {
 				textParts = append(textParts, ib.Text)
 			}
-		case "image":
-			if uri := anthropicImageToDataURI(ib.Source); uri != "" {
-				imageParts = append(imageParts, ResponsesContentPart{Type: "input_image", ImageURL: uri})
+		case "image", "document":
+			if part, ok := anthropicMediaToResponsesPart(ib); ok {
+				mediaParts = append(mediaParts, part)
 			}
 		}
 	}
@@ -432,7 +432,7 @@ func convertToolResultOutput(b AnthropicContentBlock) (string, []ResponsesConten
 	if text == "" {
 		text = "(empty)"
 	}
-	return text, imageParts
+	return text, mediaParts
 }
 
 // extractAnthropicTextFromBlocks joins all text blocks, ignoring thinking/

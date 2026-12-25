@@ -76,6 +76,9 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		openaiws.LogOpenAIWSModeInfo("prewarm_skip reason=invalid_state has_lease=%v has_account=%v", lease != nil, account != nil)
 		return nil
 	}
+	if account.IsOpenAISIWC() {
+		return nil
+	}
 	connID := strings.TrimSpace(lease.ConnID())
 	codexContinuationEnabled := account.IsCodexPrewarmContinuationEnabled()
 	if !s.shouldPerformOpenAIWSGeneratePrewarm(account) {
@@ -595,6 +598,13 @@ func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 	}
 	if requireCompact && scheduler.OpenAICompactSupportTier(account) == 0 {
 		_ = store.DeleteResponseAccount(ctx, gatewayprotocol.DerefGroupID(groupID), responseID)
+		return 0, nil, "", nil
+	}
+	// A previous-response owner is still subject to the short-lived SIWC
+	// capability veto. Keep the response binding intact so a later request can
+	// retry after the cache expires or credentials change; callers will continue
+	// with normal load balancing when this owner is vetoed.
+	if siwcCapabilityVetoed(ctx, account, requestedModel, requireCompact) {
 		return 0, nil, "", nil
 	}
 	return accountID, account, responseID, store

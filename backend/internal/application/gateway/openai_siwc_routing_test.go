@@ -45,6 +45,32 @@ func TestSIWCLegacyPreviousResponseVetoFallsBackToHealthyAccount(t *testing.T) {
 	}
 }
 
+func TestSIWCAdvancedPreviousResponseVetoFallsBackToHealthyAccount(t *testing.T) {
+	resetSIWCCapabilityStoreForTest(t)
+	scheduler.ResetOpenAIAdvancedSchedulerSettingCacheForTest()
+	groupID := int64(70702)
+	accounts := []domain.Account{
+		{ID: 7081, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: true, Concurrency: 1, GroupIDs: []int64{groupID}, Credentials: map[string]any{"auth_mode": "siwc", "refresh_token": "advanced"}, Extra: map[string]any{"openai_oauth_responses_websockets_v2_enabled": true}},
+		{ID: 7082, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey, Status: domain.StatusActive, Schedulable: true, Concurrency: 1, Priority: 1, GroupIDs: []int64{groupID}, Credentials: map[string]any{"api_key": "backup"}},
+	}
+	svc := newOpenAICompactionSchedulerTestService(accounts, true)
+	svc.cfg = newSchedulerTestOpenAIWSV2Config()
+	store := svc.getOpenAIWSStateStore()
+	ctx := WithSIWCCapabilityRequirements(context.Background(), []byte(`{"model":"gpt-5.4","tools":[{"type":"web_search"}]}`))
+	require.True(t, svc.isOpenAIAdvancedSchedulerEnabled(ctx))
+	require.NoError(t, store.BindResponseAccount(ctx, groupID, "resp_advanced_siwc", accounts[0].ID, time.Hour))
+	putSIWCCapabilities(siwcCapabilityKey{accounts[0].ID, "gpt-5.4", "http", siwcCredentialHash(&accounts[0])}, SIWCCapabilityHostedTools)
+
+	selection, decision, err := svc.SelectAccountWithScheduler(ctx, &groupID, "resp_advanced_siwc", "", "gpt-5.4", nil, domain.OpenAIUpstreamTransportAny, false)
+	require.NoError(t, err)
+	require.NotNil(t, selection)
+	require.Equal(t, accounts[1].ID, selection.Account.ID)
+	require.Equal(t, "load_balance", decision.Layer)
+	if selection.ReleaseFunc != nil {
+		selection.ReleaseFunc()
+	}
+}
+
 func TestSIWCCapabilityForwardLearningChangesNextSelection(t *testing.T) {
 	resetSIWCCapabilityStoreForTest(t)
 	scheduler.ResetOpenAIAdvancedSchedulerSettingCacheForTest()

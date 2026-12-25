@@ -774,7 +774,7 @@ func classifyOpenAIWSDialHTTPFallback(err error) (string, bool) {
 // with 403 while the HTTP Responses endpoint remains available. Keep this
 // compatibility predicate for callers that specifically distinguish prewarm.
 func shouldFallbackCodexPrewarmWSForbiddenToHTTP(account *domain.Account, err error) bool {
-	if account == nil || !account.IsCodexPrewarmContinuationEnabled() || err == nil {
+	if account == nil || account.IsOpenAISIWC() || !account.IsCodexPrewarmContinuationEnabled() || err == nil {
 		return false
 	}
 	var fallbackErr *openaiws.OpenAIWSFallbackError

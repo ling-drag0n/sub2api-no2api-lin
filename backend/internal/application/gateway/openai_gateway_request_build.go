@@ -23,7 +23,11 @@ func (s *OpenAIGatewayService) buildUpstreamRequestWithFingerprint(ctx context.C
 	// A Gin context can be reused across account failover attempts. The caller's
 	// explicit plan is the source of truth for this attempt, including nil when
 	// the selected account has convergence disabled.
-	stageCodexFingerprintIDs(c, fingerprintIDs)
+	if account.IsOpenAISIWC() {
+		stageCodexFingerprintIDs(c, nil)
+	} else {
+		stageCodexFingerprintIDs(c, fingerprintIDs)
+	}
 	// Determine target URL based on account type
 	var targetURL string
 	var workspaceRouting *openAIWorkspaceRouting
@@ -58,7 +62,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestWithFingerprint(ctx context.C
 		targetURL = appsettings.OpenaiPlatformAPIURL
 	}
 	targetURL = AppendOpenAIResponsesRequestPathSuffix(targetURL, gatewayprotocol.OpenAIResponsesRequestPathSuffix(c))
-	if account.IsOpenAIOAuth() {
+	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() {
 		var routingErr error
 		workspaceRouting, routingErr = s.resolveOpenAIWorkspaceRouting(ctx, account, token)
 		if routingErr != nil {
@@ -84,7 +88,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestWithFingerprint(ctx context.C
 
 	body = NormalizeNativeCNResponsesRequestBody(account, body)
 	body = normalizeDeepSeekResponsesRequestBody(account, body)
-	if account.Platform == domain.PlatformOpenAI {
+	if account.Platform == domain.PlatformOpenAI && !account.IsOpenAISIWC() {
 		if sanitized, changed, sanitizeErr := sanitizeOpenAIResponsesRequestAccessPrograms(c, body); sanitizeErr != nil {
 			return nil, sanitizeErr
 		} else if changed {
@@ -97,7 +101,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestWithFingerprint(ctx context.C
 	if distillation {
 		outboundBody = stripDistillationCacheFields(outboundBody)
 	}
-	if account.IsOpenAIOAuth() && (fingerprintIDs == nil || fingerprintIDs.mode == domain.CodexFingerprintOff) {
+	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && (fingerprintIDs == nil || fingerprintIDs.mode == domain.CodexFingerprintOff) {
 		if distillation {
 			if sessionID, enabled := s.DistillationSessionID(ctx, c, account); enabled {
 				codexSessionIDs = &codexOutboundSessionIDs{sessionID: sessionID, threadID: sessionID, clientRequestID: sessionID}
@@ -161,15 +165,17 @@ func (s *OpenAIGatewayService) buildUpstreamRequestWithFingerprint(ctx context.C
 	}
 	// This namespace signal is consumed only while constructing the request
 	// root. Keep an explicit deletion even though it is not in the whitelist.
-	if account.IsOpenAIOAuth() && s.CodexSimulationRequestEnabled(c) {
+	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && s.CodexSimulationRequestEnabled(c) {
 		req.Header.Del(CodexProjectIDHeader)
 	}
 	// A turn-state minted by another account is incompatible with this
 	// attempt's outbound identity. Unknown and same-account values pass through.
-	s.guardOpenAICodexTurnStateEcho(c, account, req.Header)
-	stageOpenAICodexTurnStateModel(c, outboundModel)
-	s.applyConfiguredCodexTurnStateReplay(c, account, req.Header)
-	if account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol() {
+	if !account.IsOpenAISIWC() {
+		s.guardOpenAICodexTurnStateEcho(c, account, req.Header)
+		stageOpenAICodexTurnStateModel(c, outboundModel)
+		s.applyConfiguredCodexTurnStateReplay(c, account, req.Header)
+	}
+	if (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) && !account.IsOpenAISIWC() {
 		compatMessagesBridge := isOpenAICompatMessagesBridgeContext(c) || isOpenAICompatMessagesBridgeBodyForRequest(c, body)
 		// 清除客户端透传的 session 头，后续用隔离后的值重新设置，防止跨用户会话碰撞。
 		clientConversationID := strings.TrimSpace(req.Header.Get("conversation_id"))
@@ -220,22 +226,24 @@ func (s *OpenAIGatewayService) buildUpstreamRequestWithFingerprint(ctx context.C
 		req.Header.Set("accept", "application/json")
 	}
 
-	// Apply custom User-Agent if configured
-	customUA := account.GetOpenAIUserAgent()
-	if customUA != "" {
-		req.Header.Set("user-agent", customUA)
-	}
+	// SIWC owns its public API identity; Codex UA and fingerprint plans do not apply.
+	if !account.IsOpenAISIWC() {
+		customUA := account.GetOpenAIUserAgent()
+		if customUA != "" {
+			req.Header.Set("user-agent", customUA)
+		}
 
-	// 若开启 ForceCodexCLI，则强制将上游 User-Agent 伪装为 Codex CLI。
-	// 用于网关未透传/改写 User-Agent 时，仍能命中 Codex 侧识别逻辑。
-	if s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
-		req.Header.Set("user-agent", appsettings.CodexCLIUserAgent)
+		// 若开启 ForceCodexCLI，则强制将上游 User-Agent 伪装为 Codex CLI。
+		// 用于网关未透传/改写 User-Agent 时，仍能命中 Codex 侧识别逻辑。
+		if s.cfg != nil && s.cfg.Gateway.ForceCodexCLI {
+			req.Header.Set("user-agent", appsettings.CodexCLIUserAgent)
+		}
+		applyStagedCodexFingerprintHeaders(c, account, req.Header)
 	}
-	applyStagedCodexFingerprintHeaders(c, account, req.Header)
 
 	// OAuth requests leave through one paired identity. Explicit account UAs
 	// retain their engine version and independent application build number.
-	if account.Type == domain.AccountTypeOAuth {
+	if account.Type == domain.AccountTypeOAuth && !account.IsOpenAISIWC() {
 		clientidentity.EnforceCodexIdentityHeadersWithUA(req.Header, s.codexIdentityOverrideUA(account))
 	}
 
@@ -247,10 +255,12 @@ func (s *OpenAIGatewayService) buildUpstreamRequestWithFingerprint(ctx context.C
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
 	account.ApplyHeaderOverridesWithContext(ctx, req.Header)
 	applyOpenCodeSessionHeader(c, account, targetURL, req.Header, body, openCodeSessionHintBody(promptCacheKey))
-	applyOpenAICodexBetaFeatures(c, account, req.Header)
-	applyOpenAICodexRoutingHint(ctx, account, "http", req.Header, outboundModel,
-		gatewayprotocol.OpenAIRequestBodyField(c, outboundBody, "service_tier").String(), "not_applicable")
-	applyCodexSimulationProfileHeaders(req.Header, fingerprintIDs)
+	if !account.IsOpenAISIWC() {
+		applyOpenAICodexBetaFeatures(c, account, req.Header)
+		applyOpenAICodexRoutingHint(ctx, account, "http", req.Header, outboundModel,
+			gatewayprotocol.OpenAIRequestBodyField(c, outboundBody, "service_tier").String(), "not_applicable")
+		applyCodexSimulationProfileHeaders(req.Header, fingerprintIDs)
+	}
 	applyOpenAICodexSemanticRequestHeaders(req.Header, c, account, outboundBody)
 	applyOpenAIWorkspaceRoutingHeader(req.Header, workspaceRouting)
 	normalizeOpenAICodexHTTPProtocolHeaders(req, c, account)
