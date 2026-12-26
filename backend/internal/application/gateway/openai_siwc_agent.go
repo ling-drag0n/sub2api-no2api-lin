@@ -51,7 +51,7 @@ func siwcAgentMessageText(item gjson.Result) (string, bool) {
 		}
 		switch part.Get("type").Str {
 		case "input_text", "output_text", "text":
-			text.WriteString(part.Get("text").Str)
+			_, _ = text.WriteString(part.Get("text").Str)
 		default:
 			valid = false
 		}

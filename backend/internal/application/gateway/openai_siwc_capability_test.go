@@ -93,7 +93,8 @@ func TestClassifySIWCRejectionKeepsSingleCapabilityEvidence(t *testing.T) {
 
 func TestClearSIWCCapabilitySuccessRemovesOnlySentMask(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c, engine := gin.CreateTestContext(httptest.NewRecorder())
+	require.NotNil(t, engine)
 	account := &domain.Account{ID: 43, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc"}}
 	c.Request, _ = http.NewRequest(http.MethodPost, "/v1/responses", nil)
 	c.Request = c.Request.WithContext(WithSIWCCapabilityRequirements(c.Request.Context(), []byte(`{"model":"gpt-5.4","tools":[{"type":"image_generation"}]}`)))
@@ -329,7 +330,9 @@ func TestSIWCCapabilityDispatchKeepsActualModelAndRejectsForeignSnapshot(t *test
 	WithSIWCCapabilityDispatch(c, account, []byte(`{"model":"upstream-a","tools":[{"type":"web_search"}]}`), "http")
 	value, exists := c.Get(siwcCapabilityDispatchKey)
 	require.True(t, exists)
-	require.Equal(t, "upstream-a", value.(siwcCapabilityDispatch).model)
+	dispatch, ok := value.(siwcCapabilityDispatch)
+	require.True(t, ok)
+	require.Equal(t, "upstream-a", dispatch.model)
 	learnSIWCCapabilityEvidence(c, account, SIWCCapabilityHostedTools)
 	ctx := WithSIWCCapabilityRequirements(context.Background(), []byte(`{"model":"public","tools":[{"type":"web_search"}]}`))
 	require.True(t, siwcCapabilityVetoed(ctx, account, "public", false))

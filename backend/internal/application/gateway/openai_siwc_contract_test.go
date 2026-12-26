@@ -118,13 +118,13 @@ func TestSIWCPlanRejectsNestedAmbiguousFieldsBeforeLowering(t *testing.T) {
 func TestSIWCPlanRejectsJSONBeyondStandardParserDepth(t *testing.T) {
 	body := bytes.NewBufferString(`{"input":`)
 	for i := 0; i < 10001; i++ {
-		body.WriteString(`{"x":`)
+		_, _ = body.WriteString(`{"x":`)
 	}
-	body.WriteString(`"hello"`)
+	_, _ = body.WriteString(`"hello"`)
 	for i := 0; i < 10001; i++ {
-		body.WriteByte('}')
+		_ = body.WriteByte('}')
 	}
-	body.WriteString(`}`)
+	_, _ = body.WriteString(`}`)
 	_, err := prepareSIWCRequestPlan(body.Bytes(), siwcTransportHTTP, false, nil)
 	var problem *siwcInputError
 	require.ErrorAs(t, err, &problem)
@@ -155,11 +155,11 @@ func TestSIWCPlanPreservesLargeAndDeepOpaquePayloads(t *testing.T) {
 	properties := bytes.NewBufferString(`{`)
 	for i := 0; i < 11000; i++ {
 		if i > 0 {
-			properties.WriteByte(',')
+			_ = properties.WriteByte(',')
 		}
 		fmt.Fprintf(properties, `"p%d":{"type":"integer"}`, i)
 	}
-	properties.WriteByte('}')
+	_ = properties.WriteByte('}')
 	deep := strings.Repeat(`{"type":"object","properties":{"x":`, 140) + `{"type":"string"}` + strings.Repeat(`}}`, 140)
 	for _, schema := range []string{`{"type":"object","properties":` + properties.String() + `}`, deep} {
 		body := []byte(`{"model":"gpt-5.4","input":"hello","tools":[{"type":"function","name":"lookup","parameters":` + schema + `}]}`)
