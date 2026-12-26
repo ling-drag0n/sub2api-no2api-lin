@@ -254,8 +254,23 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 				if target["description"] != normalized["description"] {
 					return errors.New("conflicting namespace")
 				}
-				for _, raw := range normalized["tools"].([]any) {
-					key := raw.(map[string]any)["name"].(string)
+				tools, ok := normalized["tools"].([]any)
+				if !ok {
+					return errors.New("invalid namespace tools")
+				}
+				targetTools, ok := target["tools"].([]any)
+				if !ok {
+					return errors.New("invalid namespace tools")
+				}
+				for _, raw := range tools {
+					member, ok := raw.(map[string]any)
+					if !ok {
+						return errors.New("invalid namespace member")
+					}
+					key, ok := member["name"].(string)
+					if !ok {
+						return errors.New("invalid namespace member")
+					}
 					if existing, ok := members[key]; ok {
 						if !reflect.DeepEqual(existing, raw) {
 							return errors.New("conflicting namespace member")
@@ -263,8 +278,9 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 						continue
 					}
 					members[key] = raw
-					target["tools"] = append(target["tools"].([]any), raw)
+					targetTools = append(targetTools, raw)
 				}
+				target["tools"] = targetTools
 				return nil
 			}
 		}
@@ -277,9 +293,21 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 		known[name] = normalized
 		if discovered {
 			if normalized["type"] == "namespace" {
+				tools, ok := normalized["tools"].([]any)
+				if !ok {
+					return errors.New("invalid namespace tools")
+				}
 				members := make(map[string]any)
-				for _, raw := range normalized["tools"].([]any) {
-					members[raw.(map[string]any)["name"].(string)] = raw
+				for _, raw := range tools {
+					member, ok := raw.(map[string]any)
+					if !ok {
+						return errors.New("invalid namespace member")
+					}
+					key, ok := member["name"].(string)
+					if !ok {
+						return errors.New("invalid namespace member")
+					}
+					members[key] = raw
 				}
 				namespaces[name] = members
 			}

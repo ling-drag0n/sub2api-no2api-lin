@@ -75,7 +75,7 @@ func validSIWCBase64URL(value string) bool {
 		return false
 	}
 	for _, r := range value {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '-' && r != '_' {
 			return false
 		}
 	}
@@ -87,7 +87,7 @@ func validSIWCBase58(value string) bool {
 		return false
 	}
 	for _, r := range value {
-		if !(r >= '1' && r <= '9' || r >= 'A' && r <= 'H' || r >= 'J' && r <= 'N' || r >= 'P' && r <= 'Z' || r >= 'a' && r <= 'k' || r >= 'm' && r <= 'z') {
+		if (r < '1' || r > '9') && (r < 'A' || r > 'H') && (r < 'J' || r > 'N') && (r < 'P' || r > 'Z') && (r < 'a' || r > 'k') && (r < 'm' || r > 'z') {
 			return false
 		}
 	}
