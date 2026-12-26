@@ -98,7 +98,7 @@
           :now="now"
           :local-window-stats="openAILocalWindowStats"
           :query-local-usage="loadActiveUsage"
-          :query-quota="queryOpenAIQuotaForAccount"
+          :query-quota="props.queryOpenAIQuota ? queryOpenAIQuotaForAccount : undefined"
           :external-quota-result="bulkOpenaiQuotaResult"
           :live-quota-result="liveQuotaResult"
           :live-transport="liveTransport"
