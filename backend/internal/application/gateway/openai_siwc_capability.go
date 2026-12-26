@@ -457,8 +457,14 @@ func (s *siwcCapabilityScanner) scanInputItem(item gjson.Result) (mask SIWCCapab
 	switch typ {
 	case "item_reference":
 		mask |= SIWCCapabilityItemReference
-	case "input_image", "input_file", "input_audio", "input_video":
+	case "input_image", "input_file":
 		mask |= SIWCCapabilityMultimodal
+	case "input_audio", "input_video":
+		// SIWC's subscription-sharing contract lists text, image and file
+		// messages only. Keep these items out of the multimodal capability
+		// bucket: prepareSIWCInput rejects them before dispatch, so routing
+		// must not treat them as a routable capability.
+		mask |= SIWCCapabilityUnsupportedInput
 	case "message":
 		mask |= s.scanSIWCContent(item.Get("content"), false)
 	case "additional_tools":
@@ -504,8 +510,10 @@ func (s *siwcCapabilityScanner) scanSIWCContentPart(part gjson.Result, anthropic
 	}
 	var mask SIWCCapabilityMask
 	switch part.Get("type").String() {
-	case "input_image", "input_file", "image_url", "file_url", "file", "input_audio", "input_video":
+	case "input_image", "input_file", "image_url", "file_url", "file":
 		mask |= SIWCCapabilityMultimodal
+	case "input_audio", "input_video":
+		mask |= SIWCCapabilityUnsupportedInput
 	case "image":
 		if anthropicMessages {
 			mask |= SIWCCapabilityMultimodal

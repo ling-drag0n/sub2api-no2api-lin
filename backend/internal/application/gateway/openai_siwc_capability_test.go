@@ -117,6 +117,15 @@ func TestExtractSIWCCapabilitiesSupportsSingleInputAndChatText(t *testing.T) {
 	require.Zero(t, ExtractSIWCCapabilities(compactionTrigger)&SIWCCapabilityUnsupportedInput)
 }
 
+func TestExtractSIWCCapabilitiesRejectsUnsupportedAudioAndVideo(t *testing.T) {
+	for _, typ := range []string{"input_audio", "input_video"} {
+		body := []byte(`{"model":"gpt-5.4","input":[{"type":"` + typ + `"}]}`)
+		mask := ExtractSIWCCapabilities(body)
+		require.NotZero(t, mask&SIWCCapabilityUnsupportedInput, typ)
+		require.Zero(t, mask&SIWCCapabilityMultimodal, typ)
+	}
+}
+
 func TestExtractSIWCCapabilitiesSupportsAnthropicMessagesBlocks(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"opaque"}},{"type":"tool_result","tool_use_id":"call-1","content":[{"type":"text","text":"` + strings.Repeat("tool output ", 600) + `"}]}]},{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"lookup","input":{"type":"input_file","data":"opaque"}}]}]}`)
 	mask := ExtractSIWCCapabilities(body)
