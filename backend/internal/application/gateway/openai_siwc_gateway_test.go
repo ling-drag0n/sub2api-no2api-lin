@@ -173,7 +173,7 @@ func TestNormalizeSIWCWSConversationItemRejectsUnsupportedItem(t *testing.T) {
 func TestNormalizeSIWCWSConversationItemCanonicalizesSupportedMessage(t *testing.T) {
 	payload := []byte(`{"type":"conversation.item.create","item":{"role":"user","content":[{"type":"text","text":"hello"}]}}`)
 	normalized, err := normalizeSIWCWSConversationItem(payload)
-	require.NoError(t, err)
+	require.Nil(t, err)
 	require.Equal(t, "message", gjson.GetBytes(normalized, "item.type").String())
 	require.Equal(t, "input_text", gjson.GetBytes(normalized, "item.content.0.type").String())
 	require.Equal(t, "hello", gjson.GetBytes(normalized, "item.content.0.text").String())

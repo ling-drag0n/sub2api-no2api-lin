@@ -301,7 +301,11 @@ func normalizeSIWCWSConversationItem(payload []byte) ([]byte, *siwcInputError) {
 	if issue != nil {
 		return payload, issue
 	}
-	out, err := sjson.SetRawBytes(payload, "item", []byte(gjson.GetBytes(normalized, "input.0").Raw))
+	itemRaw := []byte(gjson.GetBytes(normalized, "input.0").Raw)
+	if !gjson.GetBytes(itemRaw, "type").Exists() && gjson.GetBytes(itemRaw, "role").Exists() {
+		itemRaw, _ = sjson.SetBytes(itemRaw, "type", "message")
+	}
+	out, err := sjson.SetRawBytes(payload, "item", itemRaw)
 	if err != nil {
 		return payload, &siwcInputError{"item", "invalid_input", "invalid websocket item"}
 	}
@@ -330,6 +334,9 @@ func normalizeSIWCInputItem(item gjson.Result, kind string, index int) (string, 
 	case "", "message":
 		if kind == "" && item.Get("id").Str != "" && !item.Get("role").Exists() {
 			return raw, nil
+		}
+		if kind == "" {
+			raw, _ = sjson.Set(raw, "type", "message")
 		}
 		role := item.Get("role").Str
 		switch role {
