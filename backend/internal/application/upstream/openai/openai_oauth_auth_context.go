@@ -37,7 +37,7 @@ func (p *OpenAITokenProvider) cachedTokenOwner(ctx context.Context, account *dom
 		return account, ValidateOpenAIOAuthRequestPrincipal(account, token)
 	}
 	expected, actual := openAIExpectedPrincipal(account), openAITokenPrincipal(token)
-	if expected.conflicts(actual) {
+	if openAIOAuthPrincipalConflicts(account, expected, actual) {
 		return nil, NewOpenAIOAuthPrincipalChangedError()
 	}
 	if p.accountRepo == nil || (expected.workspace != "" && expected.user != "" &&

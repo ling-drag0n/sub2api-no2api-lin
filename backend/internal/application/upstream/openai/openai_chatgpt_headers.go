@@ -55,6 +55,16 @@ func (p openAIOAuthPrincipal) conflicts(other openAIOAuthPrincipal) bool {
 		openAIOAuthPlanClassesChanged(p.planClass, other.planClass)
 }
 
+// SIWC bearer rotation can legitimately move the selected ChatGPT workspace
+// while retaining the same user grant. The current bearer is authoritative
+// for that workspace; user and plan-class contradictions remain invalid.
+func openAIOAuthPrincipalConflicts(account *domain.Account, expected, actual openAIOAuthPrincipal) bool {
+	if account != nil && account.IsOpenAISIWC() {
+		expected.workspace = ""
+	}
+	return expected.conflicts(actual)
+}
+
 // JWT claims are used only to reject a known contradictory account binding,
 // never to authenticate or grant access. Opaque tokens and tokens without an
 // account claim retain the existing upstream validation path.
@@ -66,7 +76,7 @@ func ValidateOpenAIOAuthRequestPrincipal(account *domain.Account, accessToken st
 	if accessToken != account.GetOpenAIAccessToken() {
 		expected = openAIExpectedPrincipal(account)
 	}
-	if expected.conflicts(openAITokenPrincipal(accessToken)) {
+	if openAIOAuthPrincipalConflicts(account, expected, openAITokenPrincipal(accessToken)) {
 		return NewOpenAIOAuthPrincipalChangedError()
 	}
 	return nil
@@ -82,7 +92,7 @@ func ValidateOpenAIOAuthRefreshPrincipal(expected, refreshed *domain.Account) er
 		expected.IsOpenAISIWC() != refreshed.IsOpenAISIWC() {
 		return NewOpenAIOAuthPrincipalChangedError()
 	}
-	if openAIExpectedPrincipal(expected).conflicts(openAIExpectedPrincipal(refreshed)) {
+	if openAIOAuthPrincipalConflicts(expected, openAIExpectedPrincipal(expected), openAIExpectedPrincipal(refreshed)) {
 		return NewOpenAIOAuthPrincipalChangedError()
 	}
 	return ValidateOpenAIOAuthRequestPrincipal(refreshed, refreshed.GetOpenAIAccessToken())

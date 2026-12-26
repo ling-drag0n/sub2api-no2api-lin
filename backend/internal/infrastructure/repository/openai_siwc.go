@@ -68,5 +68,10 @@ func (s *openaiOAuthService) requestSIWCToken(ctx context.Context, form url.Valu
 	if err := validate(&token, requireIDToken); err != nil {
 		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_SIWC_GRANT_INVALID", err.Error())
 	}
+	if requireIDToken || strings.TrimSpace(token.IDToken) != "" {
+		if err := s.VerifySIWCIDToken(ctx, token.IDToken, clientID, proxyURL); err != nil {
+			return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_SIWC_IDENTITY_INVALID", err.Error())
+		}
+	}
 	return &token, nil
 }

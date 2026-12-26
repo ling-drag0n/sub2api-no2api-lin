@@ -2,10 +2,12 @@ package repository
 
 import (
 	"context"
+	"crypto/rsa"
 	"errors"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/clientidentity"
@@ -22,8 +24,12 @@ func NewOpenAIOAuthClient() ports.OpenAIOAuthClient {
 }
 
 type openaiOAuthService struct {
-	tokenURL     string
-	siwcTokenURL string
+	tokenURL          string
+	siwcTokenURL      string
+	siwcJWKSURL       string
+	siwcJWKSCacheMu   sync.Mutex
+	siwcJWKSCache     map[string]*rsa.PublicKey
+	siwcJWKSExpiresAt time.Time
 }
 
 func (s *openaiOAuthService) ExchangeCode(ctx context.Context, code, codeVerifier, redirectURI, proxyURL, clientID string) (*openai.TokenResponse, error) {

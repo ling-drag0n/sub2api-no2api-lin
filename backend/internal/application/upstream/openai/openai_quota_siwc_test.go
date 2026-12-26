@@ -2,12 +2,14 @@ package openai
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
@@ -133,6 +135,33 @@ func TestSIWCQuotaQueryHydratesWorkspaceFromAccountsCheck(t *testing.T) {
 	require.Equal(t, "acct-from-check", account.GetCredential("chatgpt_account_id"))
 }
 
+func TestSIWCQuotaQueryUsesRotatedTokenWorkspaceAndPersistsIt(t *testing.T) {
+	rotatedToken := siwcQuotaIDTokenForAccount(t, "acct-rotated")
+	account := &domain.Account{
+		ID: 906, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+		Credentials: map[string]any{
+			"auth_mode":          domain.OpenAIAuthModeSIWC,
+			"access_token":       rotatedToken,
+			"chatgpt_account_id": "acct-legacy",
+		},
+	}
+	repo := &stubQuotaAccountRepo{accounts: map[int64]*domain.Account{account.ID: account}}
+	tokenCache := &stubQuotaTokenCache{tokens: map[string]string{
+		domain.OpenAITokenCacheKey(account): rotatedToken,
+	}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "acct-rotated", r.Header.Get("ChatGPT-Account-Id"))
+		_, _ = w.Write([]byte(`{"plan_type":"plus","rate_limits_by_limit_id":{}}`))
+	}))
+	defer server.Close()
+
+	svc := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, tokenCache, nil), newQuotaRedirectingFactory(server))
+	usage, err := svc.QueryUsage(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.Equal(t, "acct-rotated", account.GetCredential("chatgpt_account_id"))
+}
+
 func TestSIWCQuotaQueryReloadsWorkspacePersistedByRefresh(t *testing.T) {
 	initial := &domain.Account{
 		ID: 904, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
@@ -179,6 +208,16 @@ type siwcReloadQuotaAccountRepo struct {
 	ports.AccountRepository
 	initial, refreshed *domain.Account
 	calls              int
+}
+
+func siwcQuotaIDTokenForAccount(t *testing.T, accountID string) string {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"aud": "oaiapp_issued", "exp": time.Now().Add(time.Hour).Unix(),
+		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": accountID},
+	})
+	require.NoError(t, err)
+	return "e30." + base64.RawURLEncoding.EncodeToString(payload) + ".signature"
 }
 
 func (r *siwcReloadQuotaAccountRepo) GetByID(_ context.Context, id int64) (*domain.Account, error) {

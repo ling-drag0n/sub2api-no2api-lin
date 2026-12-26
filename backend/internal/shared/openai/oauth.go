@@ -36,6 +36,7 @@ const (
 	// current Codex clients. Its issued client_id is returned on the callback
 	// and must be used for both token exchange and refresh.
 	SIWCDynamicClientID  = "dynamic_agent_client"
+	SIWCIssuer           = "https://auth.openai.com"
 	SIWCAgentNameHint    = "Sub2API"
 	SIWCAuthorizeURL     = "https://auth.openai.com/api/accounts/authorize"
 	SIWCTokenURL         = "https://auth.openai.com/api/accounts/oauth/token"

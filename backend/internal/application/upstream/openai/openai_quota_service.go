@@ -552,7 +552,15 @@ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID 
 	if chatGPTAccountID == "" {
 		return "", "", "", false, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_MISSING_ACCOUNT_ID", "chatgpt_account_id is missing; please re-authorize this account")
 	}
-	if account.IsOpenAISIWC() && strings.TrimSpace(account.GetChatGPTAccountID()) == "" {
+	// A rotated SIWC bearer is authoritative for the workspace principal. Keep
+	// the durable row aligned when the token claim changed; opaque tokens still
+	// retain the existing row and only hydrate when no principal is available.
+	tokenWorkspaceID := openAIAuthAccountIDFromToken(accessToken)
+	if tokenWorkspaceID == "" {
+		tokenWorkspaceID = openAIAuthAccountIDFromToken(account.GetCredential("id_token"))
+	}
+	if account.IsOpenAISIWC() && (strings.TrimSpace(account.GetChatGPTAccountID()) == "" ||
+		(tokenWorkspaceID != "" && !strings.EqualFold(strings.TrimSpace(account.GetChatGPTAccountID()), tokenWorkspaceID))) {
 		if err := s.persistSIWCWorkspaceID(ctx, account, chatGPTAccountID); err != nil {
 			return "", "", "", false, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_ACCOUNT_SYNC_FAILED", "failed to persist chatgpt_account_id: %v", err)
 		}
@@ -573,7 +581,7 @@ func (s *OpenAIQuotaService) hydrateSIWCWorkspaceID(ctx context.Context, account
 	if s == nil || account == nil || !account.IsOpenAISIWC() || strings.TrimSpace(accessToken) == "" {
 		return ""
 	}
-	info := FetchChatGPTAccountInfo(ctx, s.privacyClientFactory, accessToken, proxyURL, "")
+	info := FetchChatGPTAccountInfo(ctx, s.privacyClientFactory, accessToken, proxyURL, siwcWorkspaceLookupOrgID(account, accessToken))
 	if info == nil || strings.TrimSpace(info.AccountID) == "" {
 		return ""
 	}
@@ -582,6 +590,18 @@ func (s *OpenAIQuotaService) hydrateSIWCWorkspaceID(ctx context.Context, account
 		slog.Warn("openai_siwc_workspace_persist_failed", "account_id", account.ID, "error", err)
 	}
 	return workspaceID
+}
+
+func siwcWorkspaceLookupOrgID(account *domain.Account, accessToken string) string {
+	if account != nil {
+		if orgID := strings.TrimSpace(account.GetOpenAIOrganizationID()); orgID != "" {
+			return orgID
+		}
+	}
+	if claims, err := openai.DecodeIDToken(strings.TrimSpace(accessToken)); err == nil && claims != nil && claims.OpenAIAuth != nil {
+		return strings.TrimSpace(claims.OpenAIAuth.POID)
+	}
+	return ""
 }
 
 func (s *OpenAIQuotaService) persistSIWCWorkspaceID(ctx context.Context, account *domain.Account, workspaceID string) error {

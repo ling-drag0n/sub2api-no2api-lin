@@ -62,62 +62,62 @@ func FetchChatGPTAccountInfo(ctx context.Context, clientFactory gatewayprotocol.
 
 	info := &ChatGPTAccountInfo{}
 
-	accounts, ok := result["accounts"].(map[string]any)
-	if !ok {
+	accounts := chatGPTAccountEntries(result["accounts"])
+	if len(accounts) == 0 {
 		slog.Debug("chatgpt_account_check_no_accounts", "body", gatewayprotocol.Truncate(resp.String(), 300))
 		return nil
 	}
 
 	// 优先匹配 orgID 对应的账号（access_token JWT 中的 poid）
 	if orgID != "" {
-		if acctRaw, ok := accounts[orgID]; ok {
-			if acct, ok := acctRaw.(map[string]any); ok {
+		for key, acct := range accounts {
+			if strings.EqualFold(key, orgID) || strings.EqualFold(chatGPTAccountOrganizationID(acct), orgID) {
 				if isUsableChatGPTAccountCandidate(acct, time.Now()) {
 					fillAccountInfo(info, acct, orgID)
 				}
+				break
 			}
 		}
 	}
 
-	// 未匹配到时，遍历所有账号：优先 is_default，次选非 free
-	if info.PlanType == "" {
+	// 未匹配到时，遍历所有账号：优先 is_default，次选非 free。
+	// SIWC 的 accounts/check 响应在部分账号上不带 plan_type；账号 ID
+	// 仍然是额度请求所需的权威身份，不能因为展示字段缺失而丢弃候选。
+	if info.AccountID == "" {
 		type candidate struct {
 			planType  string
 			expiresAt string
 			accountID string
+			isDefault bool
 		}
 		var defaultC, paidC, anyC candidate
-		for key, acctRaw := range accounts {
-			acct, ok := acctRaw.(map[string]any)
-			if !ok {
-				continue
-			}
+		for key, acct := range accounts {
 			if !isUsableChatGPTAccountCandidate(acct, time.Now()) {
 				continue
 			}
 			planType := extractPlanType(acct)
-			if planType == "" {
-				continue
-			}
 			ea := extractEntitlementExpiresAt(acct)
 			id := chatGPTAccountObjectID(acct, key)
-			if anyC.planType == "" {
-				anyC = candidate{planType, ea, id}
+			if id == "" {
+				continue
 			}
-			if account, ok := acct["account"].(map[string]any); ok {
-				if isDefault, _ := account["is_default"].(bool); isDefault {
-					defaultC = candidate{planType, ea, id}
-				}
+			isDefault := chatGPTAccountIsDefault(acct)
+			candidateValue := candidate{planType: planType, expiresAt: ea, accountID: id, isDefault: isDefault}
+			if anyC.accountID == "" {
+				anyC = candidateValue
 			}
-			if !strings.EqualFold(planType, "free") && paidC.planType == "" {
-				paidC = candidate{planType, ea, id}
+			if isDefault && defaultC.accountID == "" {
+				defaultC = candidateValue
+			}
+			if planType != "" && !strings.EqualFold(planType, "free") && paidC.accountID == "" {
+				paidC = candidateValue
 			}
 		}
 		// 优先级：default > 非 free > 任意
 		switch {
-		case defaultC.planType != "":
+		case defaultC.accountID != "":
 			info.PlanType, info.SubscriptionExpiresAt, info.AccountID = defaultC.planType, defaultC.expiresAt, defaultC.accountID
-		case paidC.planType != "":
+		case paidC.accountID != "":
 			info.PlanType, info.SubscriptionExpiresAt, info.AccountID = paidC.planType, paidC.expiresAt, paidC.accountID
 		default:
 			info.PlanType, info.SubscriptionExpiresAt, info.AccountID = anyC.planType, anyC.expiresAt, anyC.accountID
@@ -131,6 +131,30 @@ func FetchChatGPTAccountInfo(ctx context.Context, clientFactory gatewayprotocol.
 
 	slog.Info("chatgpt_account_check_success", "plan_type", info.PlanType, "subscription_expires_at", info.SubscriptionExpiresAt, "org_id", orgID)
 	return info
+}
+
+// accounts/check has returned both an object keyed by account ID and an array
+// of account objects. Normalize both forms before selection so quota identity
+// recovery does not depend on a presentation-only response shape.
+func chatGPTAccountEntries(raw any) map[string]map[string]any {
+	entries := make(map[string]map[string]any)
+	switch value := raw.(type) {
+	case map[string]any:
+		for key, item := range value {
+			if acct, ok := item.(map[string]any); ok {
+				entries[key] = acct
+			}
+		}
+	case []any:
+		for _, item := range value {
+			if acct, ok := item.(map[string]any); ok {
+				if key := chatGPTAccountObjectID(acct, ""); key != "" {
+					entries[key] = acct
+				}
+			}
+		}
+	}
+	return entries
 }
 
 // fetchChatGPTSubscriptionExpiresAt reads the lightweight subscription endpoint used by
@@ -198,11 +222,52 @@ func fillAccountInfo(info *ChatGPTAccountInfo, acct map[string]any, fallbackID s
 
 func chatGPTAccountObjectID(acct map[string]any, fallbackID string) string {
 	if account, ok := acct["account"].(map[string]any); ok {
-		if id, ok := account["account_id"].(string); ok && strings.TrimSpace(id) != "" {
+		for _, key := range []string{"account_id", "accountId", "id"} {
+			if id, ok := account[key].(string); ok && strings.TrimSpace(id) != "" {
+				return strings.TrimSpace(id)
+			}
+		}
+	}
+	for _, key := range []string{"account_id", "accountId", "id"} {
+		if id, ok := acct[key].(string); ok && strings.TrimSpace(id) != "" {
 			return strings.TrimSpace(id)
 		}
 	}
 	return strings.TrimSpace(fallbackID)
+}
+
+func chatGPTAccountOrganizationID(acct map[string]any) string {
+	if account, ok := acct["account"].(map[string]any); ok {
+		for _, key := range []string{"organization_id", "organizationId", "poid"} {
+			if id, ok := account[key].(string); ok && strings.TrimSpace(id) != "" {
+				return strings.TrimSpace(id)
+			}
+		}
+	}
+	for _, key := range []string{"organization_id", "organizationId", "poid"} {
+		if id, ok := acct[key].(string); ok && strings.TrimSpace(id) != "" {
+			return strings.TrimSpace(id)
+		}
+	}
+	return ""
+}
+
+func chatGPTAccountIsDefault(acct map[string]any) bool {
+	if account, ok := acct["account"].(map[string]any); ok {
+		if value, ok := account["is_default"].(bool); ok && value {
+			return true
+		}
+		if value, ok := account["isDefault"].(bool); ok && value {
+			return true
+		}
+	}
+	if value, ok := acct["is_default"].(bool); ok && value {
+		return true
+	}
+	if value, ok := acct["isDefault"].(bool); ok && value {
+		return true
+	}
+	return false
 }
 
 // extractPlanType 从单个 account 对象中提取 plan_type

@@ -53,24 +53,39 @@ func quotaWorkspaceID(account *domain.Account) string {
 // OpenAI-auth claim keeps quota requests bound to the rotated credential
 // instead of forcing a re-authorization for recoverable legacy rows.
 func quotaWorkspaceIDForToken(account *domain.Account, accessToken string) string {
+	// SIWC refreshes can rotate the workspace principal while keeping the same
+	// account row. The bearer and its refreshed id_token are the current
+	// credential authority; prefer them before the persisted legacy value.
+	if account != nil && account.IsOpenAISIWC() {
+		if id := openAIAuthAccountIDFromToken(accessToken); id != "" {
+			return id
+		}
+		if id := openAIAuthAccountIDFromToken(account.GetCredential("id_token")); id != "" {
+			return id
+		}
+	}
 	if account != nil {
 		if id := strings.TrimSpace(account.GetChatGPTAccountID()); id != "" {
 			return id
 		}
 	}
-	if claims, err := openaiutil.DecodeIDToken(strings.TrimSpace(accessToken)); err == nil && claims.OpenAIAuth != nil {
-		if id := strings.TrimSpace(claims.OpenAIAuth.ChatGPTAccountID); id != "" {
+	if id := openAIAuthAccountIDFromToken(accessToken); id != "" {
+		return id
+	}
+	if account != nil {
+		if id := openAIAuthAccountIDFromToken(account.GetCredential("id_token")); id != "" {
 			return id
 		}
 	}
-	if account != nil {
-		if claims, err := openaiutil.DecodeIDToken(strings.TrimSpace(account.GetCredential("id_token"))); err == nil && claims.OpenAIAuth != nil {
-			if id := strings.TrimSpace(claims.OpenAIAuth.ChatGPTAccountID); id != "" {
-				return id
-			}
-		}
-	}
 	return quotaWorkspaceID(account)
+}
+
+func openAIAuthAccountIDFromToken(token string) string {
+	claims, err := openaiutil.DecodeIDToken(strings.TrimSpace(token))
+	if err != nil || claims == nil || claims.OpenAIAuth == nil {
+		return ""
+	}
+	return strings.TrimSpace(claims.OpenAIAuth.ChatGPTAccountID)
 }
 
 // These read-only usage resources use the same credentials, proxy, IPv6 route
