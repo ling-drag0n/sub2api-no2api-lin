@@ -239,7 +239,7 @@ func prepareSIWCInput(body []byte, continuation bool) ([]byte, *siwcInputError) 
 func siwcInputItemTypeAllowed(kind string) bool {
 	switch kind {
 	case "message", "input_text", "input_image", "input_file", "output_text",
-		"reasoning", "configuration_update", "compaction", "compaction_summary",
+		"reasoning", "configuration_update", "compaction_trigger", "compaction", "compaction_summary",
 		"function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output",
 		"tool_search_call", "tool_search_output", "item_reference", "agent_message",
 		"additional_tools", "web_search_call", "programmatic_tool_call", "programmatic_tool_call_output":

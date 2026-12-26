@@ -112,6 +112,9 @@ func TestExtractSIWCCapabilitiesSupportsSingleInputAndChatText(t *testing.T) {
 
 	additionalTools := []byte(`{"model":"gpt-5.4","input":{"type":"additional_tools","tools":[{"type":"image_generation"}]}}`)
 	require.Equal(t, SIWCCapabilityHostedTools, ExtractSIWCCapabilities(additionalTools))
+
+	compactionTrigger := []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":"compact"},{"type":"compaction_trigger"}]}`)
+	require.Zero(t, ExtractSIWCCapabilities(compactionTrigger)&SIWCCapabilityUnsupportedInput)
 }
 
 func TestExtractSIWCCapabilitiesSupportsAnthropicMessagesBlocks(t *testing.T) {
