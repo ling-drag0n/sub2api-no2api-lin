@@ -28,7 +28,9 @@ func newSIWCRegistrationSQLiteRepo(t *testing.T) *settingRepository {
 	require.NoError(t, err)
 	client := enttest.NewClient(t, enttest.WithOptions(dbent.Driver(entsql.OpenDB(dialect.SQLite, db))))
 	t.Cleanup(func() { _ = client.Close() })
-	return NewSettingRepository(client).(*settingRepository)
+	repo, ok := NewSettingRepository(client).(*settingRepository)
+	require.True(t, ok)
+	return repo
 }
 
 func TestEnsureSIWCRegistrationValueKeepsFirstValueUnderConcurrency(t *testing.T) {

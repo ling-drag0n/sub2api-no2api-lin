@@ -222,10 +222,11 @@ func TestAdminKeyResourceCatalogCoversAccountAndGroupRoutes(t *testing.T) {
 	router := gin.New()
 	admin := router.Group("/api/v1/admin")
 	handlers := &handler.Handlers{Admin: &handler.AdminHandlers{
-		Account: &adminhandler.AccountHandler{}, Group: &adminhandler.GroupHandler{},
+		Account: &adminhandler.AccountHandler{}, Group: &adminhandler.GroupHandler{}, OpenAIOAuth: &adminhandler.OpenAIOAuthHandler{},
 	}}
 	registerAccountRoutes(admin, handlers, middleware.StepUpAuthMiddleware(func(c *gin.Context) { c.Next() }))
 	registerGroupRoutes(admin, handlers)
+	registerOpenAIOAuthRoutes(admin, handlers)
 
 	denied := map[string]bool{}
 	for _, route := range strings.Split(strings.TrimSpace(adminKeyResourceDeniedRoutes), "\n") {
@@ -275,6 +276,11 @@ POST /accounts/exchange-code
 POST /accounts/exchange-setup-token-code
 POST /accounts/cookie-auth
 POST /accounts/setup-token-cookie-auth
+POST /openai/generate-auth-url
+POST /openai/exchange-code
+POST /openai/refresh-token
+POST /openai/create-from-oauth
+POST /openai/create-from-codex-pat
 GET /groups/usage-summary
 GET /groups/capacity-summary
 GET /groups/live-capability

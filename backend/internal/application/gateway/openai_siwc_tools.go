@@ -91,8 +91,15 @@ func normalizeSIWCTools(request map[string]any) (bool, error) {
 		// 且不含引用 ID 或其他元数据的搜索组，保留消息顺序。
 		keptInput, start := input[:0], 0
 		for _, i := range searchOnly {
-			item := input[i].(map[string]any)
-			if len(item["tools"].([]any)) > 0 {
+			item, ok := input[i].(map[string]any)
+			if !ok {
+				return false, &siwcInputError{fmt.Sprintf("input[%d]", i), "invalid_tools", "additional_tools must be an object"}
+			}
+			itemTools, ok := item["tools"].([]any)
+			if !ok {
+				return false, &siwcInputError{fmt.Sprintf("input[%d].tools", i), "invalid_tools", "additional_tools.tools must be an array"}
+			}
+			if len(itemTools) > 0 {
 				continue
 			}
 			for key := range item {
