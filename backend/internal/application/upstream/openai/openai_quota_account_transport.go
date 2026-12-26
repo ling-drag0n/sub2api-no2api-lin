@@ -128,6 +128,7 @@ func (s *OpenAIQuotaService) queryUsageWithAccountTransport(ctx context.Context,
 		if headerErr != nil {
 			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_AUTH_FAILED", "failed to build upstream authentication: %v", headerErr)
 		}
+		started := time.Now().UTC()
 		status, replyHeaders, body, requestErr := s.doCodexQuotaHTTP(ctx, account, http.MethodGet, chatGPTUsageURL, headers, nil)
 		if requestErr != nil {
 			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_REQUEST_FAILED", "upstream request failed: %v", requestErr)
@@ -145,10 +146,11 @@ func (s *OpenAIQuotaService) queryUsageWithAccountTransport(ctx context.Context,
 		if err := json.Unmarshal(body, &payload); err != nil {
 			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_UPSTREAM_ERROR", "invalid quota response: %v", err)
 		}
+		payload.ObservedAt = started
 		break
 	}
-	payload.FetchedAt = time.Now().Unix()
-	payload.SnapshotTarget = usageSnapshotTarget(accountID, account)
+	payload.FetchedAt = payload.ObservedAt.Unix()
+	payload.SnapshotTarget = gatewayprotocol.NewOpenAIUsageSnapshotTarget(accountID, account)
 	if includeResetCredits {
 		if details := s.queryResetCreditDetailsWithAccountTransport(ctx, accountID, account, accessToken, chatGPTAccountID, fedRAMP); details != nil {
 			applyOpenAIQuotaResetCreditDetails(&payload, details)

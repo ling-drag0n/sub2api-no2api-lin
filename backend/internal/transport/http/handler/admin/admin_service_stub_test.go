@@ -677,7 +677,7 @@ func (s *stubAdminService) ClearAccountError(ctx context.Context, id int64) (*se
 	return &account, nil
 }
 
-func (s *stubAdminService) ScheduleAccountQualityProbe(_ context.Context, account *service.Account) {
+func (s *stubAdminService) ScheduleAccountGrantChecks(_ context.Context, account *service.Account) {
 	s.scheduledQualityProbes = append(s.scheduledQualityProbes, account)
 }
 

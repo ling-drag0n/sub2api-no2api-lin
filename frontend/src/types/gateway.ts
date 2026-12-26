@@ -464,6 +464,10 @@ export interface Account {
   overload_until: string | null
   temp_unschedulable_until: string | null
   temp_unschedulable_reason: string | null
+  quota_pause?: {
+    windows: ('5h' | '7d')[]
+    until?: string
+  }
 
   // Session window fields (5-hour window)
   session_window_start: string | null

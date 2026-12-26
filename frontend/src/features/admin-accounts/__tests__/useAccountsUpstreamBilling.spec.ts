@@ -13,6 +13,7 @@ function setup(shouldAutoHydrateQuota = false) {
   const row = { id: 7, status: 'active', platform: 'openai', type: 'oauth', proxy_id: 1 } as Account
   const rows = shallowRef([row])
   const patchAccountInList = vi.fn()
+  const onQuotaChanged = vi.fn()
   const scope = effectScope()
   onTestFinished(() => scope.stop())
   const billing = scope.run(() => {
@@ -22,7 +23,7 @@ function setup(shouldAutoHydrateQuota = false) {
       isAnyModalOpen: vi.fn(), isActionMenuOpen: vi.fn(), isToolsDropdownOpen: vi.fn(), isAutoRefreshDropdownOpen: vi.fn(),
       syncAccountListDerivedParams: vi.fn(), loadAccounts: vi.fn(), syncAccountRefs: vi.fn(), showError: vi.fn(),
       showSuccess: vi.fn(), showProgress: vi.fn(), hideProgress: vi.fn(),
-      shouldAutoHydrateQuota: () => shouldAutoHydrateQuota,
+      shouldAutoHydrateQuota: () => shouldAutoHydrateQuota, onQuotaChanged,
     })
     service.registerQuotaHydrationWatch(rows)
     return service
@@ -31,16 +32,17 @@ function setup(shouldAutoHydrateQuota = false) {
     results: { 7: { fetched_at, cache_persisted: true, account_auto_enabled: true, account: row } },
     errors: {}, skipped_account_ids: [],
   })
-  return { billing, patchAccountInList, rows, row, reply }
+  return { billing, patchAccountInList, rows, row, reply, onQuotaChanged }
 }
 
 describe('OpenAI OAuth 批量额度', () => {
   beforeEach(() => vi.clearAllMocks())
 
   it('同 ID 重授权后清掉缓存，原账号的在途答复也不能改写新账号', async () => {
-    const { billing, patchAccountInList, rows, row, reply } = setup()
+    const { billing, patchAccountInList, rows, row, reply, onQuotaChanged } = setup()
     vi.mocked(refreshOpenAIQuotaBatch).mockResolvedValueOnce(reply(10))
     await billing.handleBulkQueryOpenAIQuota()
+    expect(onQuotaChanged).toHaveBeenCalledOnce()
     expect(patchAccountInList).toHaveBeenCalledOnce()
     expect(billing.bulkOpenAIQuotaResults.get(7)?.fetched_at).toBe(10)
     let finish!: (result: ReturnType<typeof reply>) => void

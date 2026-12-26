@@ -1,6 +1,10 @@
 # Sub2API 关键请求链路
 
-OpenAI OAuth 模型请求在发送时通知后台额度同步服务：active 账号首次调用触发 WS，后续调用续期，空闲 10 分钟关闭。后台 owner 通过 Celsius discovery、topic/presence 和通知注册持续接收并持久化快照，不依赖管理页面。管理员 WS 仅观察后台结果，失败时继续原主动查询与被动列表刷新；“使用统计”的上游详情使用固定资源 Query，独立管理模型、会话、余额及历史缓存。见 [OpenAI 实时额度与用量详情](OPENAI_USAGE.md)。
+健康巡检与答题质量探针使用独立的停调归属。账号列表保留包含 HTTP 429 的原始运维成功率；健康巡检的停调判定使用单独的健康统计，只计可归责到上游账号的故障，排除临时 429/529、业务限制和客户端输入或明确请求兼容性错误。额度未知不生成额度耗尽结论，实际限流继续由有截止时间的调度冷却处理。
+
+巡检自身关闭的账号在后续轮次继续复核。健康指标不再异常、账号与模型没有有效冷却且支持现有文本测试时，最多四个并发发送简短连接测试；确认非空输出和完整成功终态后才条件恢复。恢复写入同时校验停调来源、停调时间、凭据、代理及状态，人工、答题探针和鉴权停调不能被接管。没有请求样本不会直接判定恢复。恢复时间只重置健康判定窗口，原始用量与运维统计仍保留。
+
+OpenAI OAuth 账号创建或完整重授权后由后台 HTTP 首查，空闲时按窗口到期或采样陈旧补查。模型请求发送时激活上游 WS，后续调用续期，空闲 10 分钟关闭；持续无有效采样时用 HTTP 复查。列表分批读取本地快照，只有打开的检查抽屉订阅单账号管理端 WS。额度暂停按窗口和阈值判断，不改人工调度开关。“使用统计”的上游详情使用固定资源 Query。见 [OpenAI 实时额度与用量详情](OPENAI_USAGE.md)。
 
 账号列表批量同步上游模型由 `admin-accounts` 的同步 composable 顺序分批调用管理端账号路由，经 `account_models_batch.go` 进入 `AccountTestService.BatchSyncUpstreamModels`。该用例复用平台模型查询，通过 repository 的行锁/JSONB 合并新增映射，同时写 scheduler outbox 并刷新缓存；失败账号保留原配置。规则与验证见 [批量同步说明](ACCOUNT_UPSTREAM_MODELS_SYNC.md)。
 
@@ -1137,3 +1141,9 @@ Codex OAuth 的 HTTP、透传和 WS 请求会移除顶层 `max_tool_calls`。普
 Chat 首内容前的 SSE 心跳计入非语义字节，仍允许有界换号和结构化 input 拒绝后的原生 Chat 回退；响应头提交后，Gemini/Antigravity 委派错误也以 Chat SSE 返回。Anthropic ping 不计首 token。按最终映射选择 Claude 历史推理清理，Gemini 原生工具历史仅补齐缺失 ID。
 
 OpenAI 流内结构化 `usage_limit_reached` 按 429 进入既有冷却与错误规则，并使用常规换号预算。猜测性的账号及模型兜底冷却只延长已有重置时间。Anthropic/Bedrock 无响应传输错误复用原 handler 换号，瞬时错误不写持久冷却，可达性 30 秒、代理认证 10 分钟。混跑和回退边界见[本批审查](reviews/upstream-sync-20261223/README.md)。
+
+## 2026-12-25 协议与恢复增量
+
+上游明确拒绝的内容摘要按 API Key、目标账号及可选会话隔离，正常无记录请求只读取进程内指针。HTTP/WS 恢复优先清理明确条目，保留原 continuation 禁止恢复门。已提交 SSE 失败按原始错误匹配管理员文案，只改客户端副本，运维和结算继续使用原数据。
+
+Gemini 原生搜索只有在 Gemini 分组显式配置正数单价时计费，按返回的去重查询数附加到原可靠结算。Antigravity 累计用量同步到 JSON、SSE 终态及结算。Alpha Search 在通用准入和余额预留前排队，默认每用户每进程 3 活跃、6 等待。配置、性能及混跑边界见[本轮复审](reviews/upstream-sync-20261225/README.md)。

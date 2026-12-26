@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/accounttransport"
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	platformegress "github.com/DR-lin-eng/sub2api-no2api/internal/platform/egress"
@@ -29,7 +30,7 @@ func validateUsageOwner(ctx context.Context, current *domain.Account) error {
 		return nil
 	}
 	if ValidateOpenAIOAuthRefreshPrincipal(expected, current) != nil ||
-		!strings.EqualFold(quotaWorkspaceID(expected), quotaWorkspaceID(current)) ||
+		!strings.EqualFold(gatewayprotocol.OpenAIQuotaWorkspaceID(expected), gatewayprotocol.OpenAIQuotaWorkspaceID(current)) ||
 		strings.TrimSpace(expected.GetChatGPTUserID()) != strings.TrimSpace(current.GetChatGPTUserID()) {
 		return infraerrors.Conflict("OPENAI_USAGE_ACCOUNT_CHANGED", "OpenAI usage account changed during the query")
 	}

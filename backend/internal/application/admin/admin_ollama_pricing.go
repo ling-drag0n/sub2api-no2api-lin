@@ -7,6 +7,7 @@ import (
 	appbilling "github.com/DR-lin-eng/sub2api-no2api/internal/application/billing"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/identity"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
+	openaiupstream "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/openai"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
@@ -82,6 +83,7 @@ func ProvideAdminService(
 	cfg *config.Config,
 	pricing *appbilling.BillingService,
 	qualityQueue appaccounts.QualityProbeQueue,
+	quotaRefreshScheduler openaiupstream.QuotaRefreshScheduler,
 ) AdminService {
 	service, ok := NewAdminService(userRepo, groupRepo, accountRepo, proxyRepo, apiKeyRepo, redeemCodeRepo, userGroupRateRepo, userRPMCache, billingCacheService, proxyProber, proxyLatencyCache, authCacheInvalidator, channelCacheInvalidator, entClient, settingService, defaultSubAssigner, userSubRepo, privacyClientFactory, runtimeBlocker, affiliateService, runtimeStateCleaner, compositeRouteRepo, compositeResolver, userPlatformQuotaRepo, cfg).(*adminServiceImpl)
 	if !ok {
@@ -89,5 +91,6 @@ func ProvideAdminService(
 	}
 	service.ollamaModelPricing = pricing
 	service.qualityQueue = qualityQueue
+	service.quotaRefreshScheduler = quotaRefreshScheduler
 	return service
 }

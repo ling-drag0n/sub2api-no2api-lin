@@ -10,6 +10,7 @@ import (
 
 	appbilling "github.com/DR-lin-eng/sub2api-no2api/internal/application/billing"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/mediaprotocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
@@ -346,6 +347,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	// recorded at zero cost and is not charged for search either.
 	if tokenPricingResolved {
 		cost = s.addGrokSearchSurcharge(cost, result, apiKey, baseMultiplier)
+		cost = s.addGeminiGroundingSurcharge(cost, result, apiKey, baseMultiplier)
 	}
 
 	// Determine billing type
@@ -653,6 +655,19 @@ func (s *OpenAIGatewayService) addGrokSearchSurcharge(cost *appbilling.CostBreak
 	if search.TotalCost == 0 && search.ActualCost == 0 {
 		return cost
 	}
+	if cost == nil {
+		return search
+	}
+	cost.TotalCost += search.TotalCost
+	cost.ActualCost += search.ActualCost
+	return cost
+}
+
+func (s *OpenAIGatewayService) addGeminiGroundingSurcharge(cost *appbilling.CostBreakdown, result *domain.OpenAIForwardResult, apiKey *domain.APIKey, multiplier float64) *appbilling.CostBreakdown {
+	if result == nil || result.GeminiGroundingQueryCount <= 0 || apiKey == nil || apiKey.Group == nil || apiKey.Group.Platform != domain.PlatformGemini || apiKey.Group.SearchPricePer1k == nil {
+		return cost
+	}
+	search := s.billingService.CalculateSearchCost(result.GeminiGroundingQueryCount, apiKey.Group.SearchPricePer1k, multiplier)
 	if cost == nil {
 		return search
 	}
@@ -1018,39 +1033,29 @@ func (s *OpenAIGatewayService) ResolveOpenAIChannelPricing(ctx context.Context, 
 	return nil
 }
 
-// updateCodexUsageSnapshot saves the Codex usage snapshot to account's Extra field
-// updateCodexUsageSnapshot 把 /responses 的 x-codex-* 全局头快照写入账号 codex_* Extra。
-// ⚠️ 调用方必须排除 spark 影子账号(account.IsShadow()):影子的 codex_* 仅由 QueryUsage
-// (/wham/usage bengalfox 道)更新,不能被全局头口径污染(外审第7轮 P1)。本函数仅持 accountID,
-// 无法在此自检影子,故守卫前置到各调用点。
-func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, accountID int64, snapshot *gatewayprotocol.OpenAICodexUsageSnapshot) {
-	if snapshot == nil {
+// Spark 影子的窗口来自专用额度桶，不接受母账号的全局响应头。
+func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, account *domain.Account, snapshot *gatewayprotocol.OpenAICodexUsageSnapshot) {
+	if snapshot == nil || account == nil || account.ID <= 0 || account.IsShadow() || s.accountRepo == nil {
 		return
 	}
-	if s == nil || s.accountRepo == nil {
-		return
-	}
-
 	now := time.Now()
 	updates := gatewayprotocol.BuildCodexUsageExtraUpdates(snapshot, now)
-	if len(updates) == 0 {
-		return
+	var settings domain.OpsOpenAIAccountQuotaAutoPauseSettings
+	if s.settingService != nil {
+		settings = s.settingService.GetOpenAIQuotaAutoPauseSettings(ctx)
 	}
-	if !s.getCodexSnapshotThrottle().Allow(accountID, now) {
+	five, week := scheduler.EvaluateOpenAIQuotaWindows(account, settings, updates, now)
+	target := gatewayprotocol.NewOpenAIUsageSnapshotTarget(account.ID, account)
+	if !s.getCodexSnapshotThrottle().allow(target, now, updates, five, week) {
 		return
 	}
 	go func() {
 		updateCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = s.accountRepo.UpdateExtra(updateCtx, accountID, updates)
+		_ = gatewayprotocol.SaveCodexUsageObservation(updateCtx, s.accountRepo, target, updates)
 	}()
 }
 
-func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeaders(ctx context.Context, accountID int64, headers http.Header) {
-	if accountID <= 0 || headers == nil {
-		return
-	}
-	if snapshot := gatewayprotocol.ParseCodexRateLimitHeaders(headers); snapshot != nil {
-		s.updateCodexUsageSnapshot(ctx, accountID, snapshot)
-	}
+func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeaders(ctx context.Context, account *domain.Account, headers http.Header) {
+	s.updateCodexUsageSnapshot(ctx, account, gatewayprotocol.ParseCodexRateLimitHeaders(headers))
 }

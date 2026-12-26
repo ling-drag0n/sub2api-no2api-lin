@@ -105,6 +105,7 @@ func TestEvaluateAccountInspectionOAuthThresholdsAndQuota(t *testing.T) {
 		SuccessfulRequests: 5,
 		SuccessRate:        0.5,
 		AvgFirstTokenMs:    &avg,
+		Health:             &usagestats.AccountHealthStats{SuccessfulRequests: 5, FailedRequests: 5, AvgFirstTokenMs: &avg},
 	}
 	account := &domain.Account{
 		ID: 7, Name: "oauth", Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
@@ -129,6 +130,7 @@ func TestEvaluateAccountInspectionAPIKeyMetrics(t *testing.T) {
 	hitRate := 0.1
 	stats := &usagestats.AccountHourlyUsageStats{
 		TotalRequests: 4, SuccessfulRequests: 4, SuccessRate: 1, CacheHitRate: &hitRate,
+		Health: &usagestats.AccountHealthStats{SuccessfulRequests: 4},
 	}
 	limit := 10.0
 	account := &domain.Account{
@@ -153,7 +155,8 @@ func TestEvaluateAccountInspectionAPIKeyMetrics(t *testing.T) {
 
 func TestAccountInspectionHealthyResultsSerializeEmptyReasonsArray(t *testing.T) {
 	now := time.Now().UTC()
-	stats := &usagestats.AccountHourlyUsageStats{TotalRequests: 2, SuccessfulRequests: 2, SuccessRate: 1}
+	stats := &usagestats.AccountHourlyUsageStats{TotalRequests: 2, SuccessfulRequests: 2, SuccessRate: 1,
+		Health: &usagestats.AccountHealthStats{SuccessfulRequests: 2}}
 	account := &domain.Account{ID: 9, Name: "healthy", Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: true}
 
 	result := evaluateAccountInspection(account, stats, DefaultAccountInspectionSettings(), now)
@@ -178,6 +181,21 @@ func TestAccountInspectionLoadStateNormalizesMissingReasons(t *testing.T) {
 	require.Len(t, state.Results, 1)
 	require.NotNil(t, state.Results[0].Reasons)
 	require.Empty(t, state.Results[0].Reasons)
+}
+
+func TestAccountInspectionUpdateSettingsRefreshesQuotaPauseSettings(t *testing.T) {
+	settingsRepo := &inspectionSettingRepoStub{values: map[string]string{}}
+	svc := NewAccountInspectionService(nil, nil, settingsRepo)
+	refreshed := false
+	svc.SetOpenAIQuotaAutoPauseSettingsRefresh(func(context.Context) appsettings.OpsOpenAIAccountQuotaAutoPauseSettings {
+		refreshed = true
+		return appsettings.OpsOpenAIAccountQuotaAutoPauseSettings{}
+	})
+
+	settings := DefaultAccountInspectionSettings()
+	_, err := svc.UpdateSettings(context.Background(), &settings)
+	require.NoError(t, err)
+	require.True(t, refreshed, "inspection settings save must refresh the complete quota pause snapshot")
 }
 
 func TestAccountInspectionRemainingQuotaIgnoresExpiredWindows(t *testing.T) {
@@ -338,8 +356,10 @@ func TestAccountInspectionRunPersistsSnapshotAndDisablesFlaggedAccounts(t *testi
 	}}
 	avg := 30_001.0
 	usageRepo := &inspectionUsageRepoStub{stats: map[int64]*usagestats.AccountHourlyUsageStats{
-		1: {TotalRequests: 2, SuccessfulRequests: 2, SuccessRate: 1, AvgFirstTokenMs: &avg},
-		2: {TotalRequests: 2, SuccessfulRequests: 2, SuccessRate: 1},
+		1: {TotalRequests: 2, SuccessfulRequests: 2, SuccessRate: 1, AvgFirstTokenMs: &avg,
+			Health: &usagestats.AccountHealthStats{SuccessfulRequests: 2, AvgFirstTokenMs: &avg}},
+		2: {TotalRequests: 2, SuccessfulRequests: 2, SuccessRate: 1,
+			Health: &usagestats.AccountHealthStats{SuccessfulRequests: 2}},
 	}}
 	usageService := NewAccountUsageService(nil, usageRepo, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	svc := NewAccountInspectionService(accountRepo, usageService, settingsRepo)

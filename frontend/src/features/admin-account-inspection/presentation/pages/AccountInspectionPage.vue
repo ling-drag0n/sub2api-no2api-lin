@@ -112,7 +112,7 @@
         </div>
       </section>
 
-      <section aria-label="Inspection summary" class="grid grid-cols-2 overflow-hidden rounded-lg border border-gray-200 bg-white dark:border-dark-700 dark:bg-dark-800 sm:grid-cols-3 xl:grid-cols-6">
+      <section aria-label="Inspection summary" class="grid grid-cols-2 overflow-hidden rounded-lg border border-gray-200 bg-white dark:border-dark-700 dark:bg-dark-800 sm:grid-cols-3" :class="summary.enabled != null ? 'xl:grid-cols-7' : 'xl:grid-cols-6'">
         <div v-for="item in summaryItems" :key="item.key" class="border-b border-r border-gray-200 px-4 py-3 last:border-r-0 dark:border-dark-700 xl:border-b-0">
           <dt class="text-xs text-gray-500 dark:text-gray-400">{{ item.label }}</dt>
           <dd class="mt-1 text-lg font-semibold tabular-nums text-gray-900 dark:text-white">{{ item.value }}</dd>
@@ -172,8 +172,8 @@
                   <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">#{{ row.account_id }} · {{ row.platform }} · {{ typeLabel(row.type) }}</p>
                 </td>
                 <td class="px-4 py-3"><span class="rounded-md px-2 py-1 text-xs font-medium" :class="stateClass(row)">{{ stateLabel(row) }}</span></td>
-                <td class="px-4 py-3 tabular-nums text-gray-700 dark:text-gray-200">{{ formatDuration(row.avg_first_token_ms) }}<span class="mt-1 block text-xs text-gray-400">{{ row.total_requests }} {{ t('admin.accountInspection.results.requests') }}</span></td>
-                <td class="px-4 py-3 tabular-nums text-gray-700 dark:text-gray-200">{{ formatPercent(row.success_rate) }}</td>
+                <td class="px-4 py-3 tabular-nums text-gray-700 dark:text-gray-200">{{ formatDuration(healthFirstTokenMs(row)) }}<span class="mt-1 block text-xs text-gray-400">{{ healthRequestCount(row) }} {{ row.health ? t('admin.accountInspection.results.healthRequests') : t('admin.accountInspection.results.requests') }}</span><span v-if="row.health && row.avg_first_token_ms != null" class="mt-1 block text-xs text-gray-400">{{ t('admin.accountInspection.results.operationalTtft', { value: formatDuration(row.avg_first_token_ms) }) }}</span><span v-if="row.health && row.total_requests !== healthRequestCount(row)" class="mt-1 block text-xs text-gray-400">{{ row.total_requests }} {{ t('admin.accountInspection.results.operationalRequests') }}</span></td>
+                <td class="px-4 py-3 tabular-nums text-gray-700 dark:text-gray-200">{{ formatPercent(healthSuccessRate(row)) }}<span v-if="row.health && row.success_rate != null" class="mt-1 block text-xs text-gray-400">{{ t('admin.accountInspection.results.overallRate', { value: formatPercent(row.success_rate) }) }}</span></td>
                 <td class="px-4 py-3 tabular-nums text-gray-700 dark:text-gray-200">{{ row.type === 'oauth' ? '-' : formatPercent(row.cache_hit_rate) }}</td>
                 <td class="px-4 py-3 tabular-nums text-gray-700 dark:text-gray-200">{{ row.rate_multiplier == null ? '-' : row.rate_multiplier.toFixed(2) }}</td>
                 <td class="px-4 py-3 tabular-nums text-gray-700 dark:text-gray-200">{{ formatRemaining(row) }}</td>
@@ -264,14 +264,18 @@ const summary = computed(() => run.value?.summary ?? {
     buckets: [],
   },
 })
-const summaryItems = computed(() => [
-  { key: 'inspected', label: t('admin.accountInspection.summary.inspected'), value: summary.value.inspected },
-  { key: 'flagged', label: t('admin.accountInspection.summary.flagged'), value: summary.value.flagged },
-  { key: 'disabled', label: t('admin.accountInspection.summary.disabled'), value: summary.value.disabled },
-  { key: 'healthy', label: t('admin.accountInspection.summary.healthy'), value: summary.value.healthy },
-  { key: 'oauth', label: t('admin.accountInspection.summary.oauth'), value: summary.value.oauth_accounts },
-  { key: 'apikey', label: t('admin.accountInspection.summary.apiKey'), value: summary.value.api_key_accounts },
-])
+const summaryItems = computed(() => {
+  const items = [
+    { key: 'inspected', label: t('admin.accountInspection.summary.inspected'), value: summary.value.inspected },
+    { key: 'flagged', label: t('admin.accountInspection.summary.flagged'), value: summary.value.flagged },
+    { key: 'disabled', label: t('admin.accountInspection.summary.disabled'), value: summary.value.disabled },
+    { key: 'healthy', label: t('admin.accountInspection.summary.healthy'), value: summary.value.healthy },
+    { key: 'oauth', label: t('admin.accountInspection.summary.oauth'), value: summary.value.oauth_accounts },
+    { key: 'apikey', label: t('admin.accountInspection.summary.apiKey'), value: summary.value.api_key_accounts },
+  ]
+  if (summary.value.enabled != null) items.push({ key: 'enabled', label: t('admin.accountInspection.summary.enabled'), value: summary.value.enabled })
+  return items
+})
 const resultRangeLabel = computed(() => {
   const total = pagination.total
   if (!total) return t('admin.accountInspection.results.noResults')
@@ -365,6 +369,24 @@ function formatDuration(value?: number | null): string {
   return `${Math.round(value)}ms`
 }
 
+function healthRequestCount(row: AccountInspectionResult): number {
+  if (!row.health) return row.total_requests
+  return row.health.successful_requests + row.health.failed_requests
+}
+
+function healthSuccessRate(row: AccountInspectionResult): number | null {
+  if (row.health) {
+    const total = healthRequestCount(row)
+    return total > 0 ? row.health.successful_requests / total : null
+  }
+  if (row.success_rate != null) return row.success_rate
+  return row.total_requests > 0 ? row.successful_requests / row.total_requests : null
+}
+
+function healthFirstTokenMs(row: AccountInspectionResult): number | null {
+  return row.health ? row.health.avg_first_token_ms ?? null : row.avg_first_token_ms ?? null
+}
+
 function formatRemaining(row: AccountInspectionResult): string {
   if (row.type === 'oauth') return '-'
   if (row.quota_unlimited) return t('admin.accountInspection.results.unlimited')
@@ -393,13 +415,14 @@ function stateClass(row: AccountInspectionResult): string {
 function actionLabel(action: string): string {
   if (action === 'disabled') return t('admin.accountInspection.results.actionDisabled')
   if (action === 'already_disabled') return t('admin.accountInspection.results.actionAlreadyDisabled')
+  if (action === 'enabled') return t('admin.accountInspection.results.actionEnabled')
   if (action === 'reported') return t('admin.accountInspection.results.actionReported')
   if (action === 'error') return t('admin.accountInspection.results.actionError')
   return '-'
 }
 
 function actionClass(action: string): string {
-  if (action === 'disabled') return 'text-emerald-600 dark:text-emerald-400'
+  if (action === 'disabled' || action === 'enabled') return 'text-emerald-600 dark:text-emerald-400'
   if (action === 'error') return 'text-red-600 dark:text-red-400'
   if (action === 'reported' || action === 'already_disabled') return 'text-amber-600 dark:text-amber-400'
   return 'text-gray-400'
@@ -413,6 +436,7 @@ function reasonLabel(reason: string): string {
   if (reason === 'rate_multiplier_over_threshold') return t('admin.accountInspection.reasons.multiplier')
   if (reason === 'remaining_quota_below_threshold') return t('admin.accountInspection.reasons.remaining')
   if (reason === 'metrics_unavailable') return t('admin.accountInspection.reasons.metricsUnavailable')
+  if (reason === 'recovery_probe_failed') return t('admin.accountInspection.reasons.recoveryProbeFailed')
   return reason
 }
 

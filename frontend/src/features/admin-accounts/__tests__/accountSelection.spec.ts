@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { accountMatchesFilters, fetchAllAccountIds } from '@/features/admin-accounts/presentation/composables/accountSelection'
 import { mergeRuntimeFields } from '@/features/admin-accounts/presentation/accountListTransforms'
+import { resolveCodexWindows } from '@/features/admin-accounts/presentation/codexWindowObservation'
 import type { Account } from '@/types'
 
 describe('fetchAllAccountIds', () => {
@@ -120,6 +121,51 @@ describe('accountMatchesFilters', () => {
     expect(matches(mergeRuntimeFields(temporary, limited))).toEqual(['rate_limited'])
     const restored = mergeRuntimeFields(temporary, { ...limited, temp_unschedulable_until: future })
     expect(matches(restored)).toEqual(['temp_unschedulable'])
+  })
+
+  it('does not invent a reset for a full window without a deadline', () => {
+    const sample = {
+      fetched_at: 10,
+      rate_limits_by_limit_id: {
+        codex: { primary: { used_percent: 100, window_duration_mins: 300, reset_after_seconds: 0 } }
+      }
+    }
+    expect(resolveCodexWindows({ ...account, extra: {} }, sample).windows[0].resetsAt).toBeNull()
+  })
+
+  it('uses precise quota observation timestamps when merging a window', () => {
+    const accountWithOldSample = {
+      ...account,
+      extra: {
+        codex_5h_used_percent: 100,
+        codex_5h_observed_at: '2026-12-10T12:00:00.200Z',
+        codex_5h_reset_at: '2026-12-10T15:00:00Z',
+      },
+    }
+    const quota = {
+      fetched_at: Date.parse('2026-12-10T12:00:00Z') / 1000,
+      observed_at: '2026-12-10T12:00:00.800Z',
+      rate_limit: {
+        primary_window: {
+          used_percent: 10,
+          window_duration_mins: 300,
+          reset_after_seconds: 3600,
+        },
+      },
+    }
+    expect(resolveCodexWindows(accountWithOldSample, quota).windows[0].usedPercent).toBe(10)
+    expect(resolveCodexWindows(accountWithOldSample, { ...quota, observed_at: undefined }).windows[0].usedPercent).toBe(10)
+    expect(resolveCodexWindows(accountWithOldSample, { ...quota, observed_at: '2026-12-10T12:00:00.100Z' }).windows[0].usedPercent).toBe(100)
+  })
+
+  it('matches quota-paused rows without masking higher-priority states', () => {
+    const future = new Date(now + 60_000).toISOString()
+    const paused = { ...account, quota_pause: { windows: ['5h'] as ('5h' | '7d')[], until: future } }
+    expect(accountMatchesFilters(paused, { status: 'quota_paused' }, now)).toBe(true)
+    expect(accountMatchesFilters(paused, { status: 'active' }, now)).toBe(false)
+    expect(accountMatchesFilters({ ...paused, schedulable: false }, { status: 'quota_paused' }, now)).toBe(false)
+    expect(accountMatchesFilters({ ...paused, rate_limit_reset_at: future }, { status: 'quota_paused' }, now)).toBe(false)
+    expect(accountMatchesFilters({ ...paused, quota_pause: { windows: ['5h'], until: new Date(now - 1).toISOString() } }, { status: 'quota_paused' }, now)).toBe(false)
   })
 
   it('stops treating an expired quota snapshot as exhausted', () => {

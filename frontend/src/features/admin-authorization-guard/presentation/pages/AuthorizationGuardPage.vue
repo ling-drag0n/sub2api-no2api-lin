@@ -69,10 +69,10 @@
         :columns="columns"
         :filters="filters"
         :query="query"
-        :default-sort="{ key: 'updated_at', order: 'desc' }"
+        :default-sort="{ key: 'created_at', order: 'desc' }"
         @retry="loadRegistrations()"
         @query="query = $event; loadRegistrations(1)"
-        @page="loadRegistrations"
+        @page="loadRegistrations($event)"
         @page-size="pageSize = $event; loadRegistrations(1)"
       >
         <template #description>
@@ -116,6 +116,10 @@
               </div>
               <time v-if="item.last_checked_at" class="muted block tabular-nums" :datetime="item.last_checked_at">{{ formatDate(item.last_checked_at) }}</time>
               <span v-else-if="!item.last_reason" class="muted">—</span>
+            </td>
+            <td class="created muted tabular-nums">
+              <span class="mobile-label">{{ t('admin.authorizationGuard.created') }}</span>
+              <time :datetime="item.created_at">{{ formatDate(item.created_at) }}</time>
             </td>
             <td class="updated muted tabular-nums">
               <span class="mobile-label">{{ t('admin.authorizationGuard.updated') }}</span>
@@ -234,11 +238,12 @@ const {
 const importReady = computed(() => Boolean(settings.value?.enabled && settings.value.has_key && settings.value.encryption_ready && settings.value.endpoint_url))
 
 const columns = computed(() => [
-  { key: 'email', label: t('admin.authorizationGuard.email'), class: 'w-[21%]' },
-  { key: 'account_id', label: t('admin.authorizationGuard.boundAccount'), class: 'w-[8%]' },
-  { key: 'recovery', label: t('admin.authorizationGuard.recovery'), class: 'w-[11%]' },
-  { key: 'job_status', label: t('admin.authorizationGuard.job'), class: 'w-[15%]' },
-  { key: 'last_checked_at', label: t('admin.authorizationGuard.lastCheck'), class: 'w-[14%]' },
+  { key: 'email', label: t('admin.authorizationGuard.email'), class: 'w-[20%]' },
+  { key: 'account_id', label: t('admin.authorizationGuard.boundAccount'), class: 'w-[7%]' },
+  { key: 'recovery', label: t('admin.authorizationGuard.recovery'), class: 'w-[10%]' },
+  { key: 'job_status', label: t('admin.authorizationGuard.job'), class: 'w-[14%]' },
+  { key: 'last_checked_at', label: t('admin.authorizationGuard.lastCheck'), class: 'w-[12%]' },
+  { key: 'created_at', label: t('admin.authorizationGuard.created'), class: 'w-[12%]' },
   { key: 'updated_at', label: t('admin.authorizationGuard.updated'), class: 'w-[12%]' },
 ])
 const filters = computed(() => [
@@ -412,7 +417,8 @@ watch(editItem, item => {
     grid-template-areas:
       "identity identity id"
       "job check recovery"
-      "updated operations operations";
+      "created updated updated"
+      "operations operations operations";
     @apply items-start gap-3 px-4 py-3;
   }
   .registration + .registration { @apply border-t; }
@@ -424,10 +430,11 @@ watch(editItem, item => {
   .recovery { grid-area: recovery; text-align: right; }
   .job { grid-area: job; }
   .last-check { grid-area: check; }
+  .created { grid-area: created; align-self: center; }
   .updated { grid-area: updated; align-self: center; }
   .operations { grid-area: operations; }
   .mobile-label { @apply mb-1 block; }
-  .updated .mobile-label { @apply mb-0 mr-1 inline; }
+  .created .mobile-label, .updated .mobile-label { @apply mb-0 mr-1 inline; }
 }
 @container (max-width: 36rem) {
   .registration {
@@ -436,7 +443,7 @@ watch(editItem, item => {
       "identity identity"
       "id recovery"
       "job check"
-      "updated updated"
+      "created updated"
       "operations operations";
     @apply gap-y-2;
   }

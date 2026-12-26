@@ -295,6 +295,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		// ChatCompletionsToResponses always sets Stream=true (upstream always streams).
 		responsesReq, err = gatewayprotocol.ChatCompletionsToResponses(s.cfg, &chatReq)
 		if err != nil {
+			gatewayprotocol.WriteChatInputAudioValidationError(c, err)
 			return nil, fmt.Errorf("convert chat completions to responses: %w", err)
 		}
 		responsesReq.Model = upstreamModel
@@ -551,7 +552,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 	if handleErr == nil && account.Type == domain.AccountTypeOAuth && !account.IsShadow() {
 		if snapshot := gatewayprotocol.ParseCodexRateLimitHeaders(resp.Header); snapshot != nil {
-			s.updateCodexUsageSnapshot(ctx, account.ID, snapshot)
+			s.updateCodexUsageSnapshot(ctx, account, snapshot)
 		}
 	}
 
@@ -965,6 +966,17 @@ func (s *OpenAIGatewayService) HandleChatStreamingResponse(
 	missingTerminalErr := func() (*domain.OpenAIForwardResult, error) {
 		return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
+	finishReadErr := func(err error) (*domain.OpenAIForwardResult, error) {
+		handleScanErr(err)
+		if clientDisconnected || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
+		}
+		if isOpenAIUpstreamStreamReadFailure(err, c.Request.Context()) && !openAIStreamClientOutputStarted(c, clientOutputStarted) {
+			return nil, s.newOpenAIStreamReadFailoverError(c, account, resp.Header, requestID, err)
+		}
+		s.recordOpenAIStreamReadErrorAfterOutput(c, account, false, requestID, err)
+		return resultWithUsage(), newOpenAIUpstreamStreamReadError(err)
+	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
 		payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
 		if strings.TrimSpace(payload) == "[DONE]" {
@@ -996,11 +1008,7 @@ func (s *OpenAIGatewayService) HandleChatStreamingResponse(
 			}
 		}
 		if err := scanner.Err(); err != nil {
-			handleScanErr(err)
-			if clientDisconnected || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", err)
-			}
-			return resultWithUsage(), newOpenAIUpstreamStreamReadError(err)
+			return finishReadErr(err)
 		}
 		if frame, ok := parser.Finish(); ok {
 			if strings.TrimSpace(frame.Data) == "[DONE]" {
@@ -1049,11 +1057,7 @@ func (s *OpenAIGatewayService) HandleChatStreamingResponse(
 				return missingTerminalErr()
 			}
 			if ev.Err != nil {
-				handleScanErr(ev.Err)
-				if clientDisconnected || errors.Is(ev.Err, context.Canceled) || errors.Is(ev.Err, context.DeadlineExceeded) {
-					return resultWithUsage(), fmt.Errorf("stream usage incomplete: %w", ev.Err)
-				}
-				return resultWithUsage(), newOpenAIUpstreamStreamReadError(ev.Err)
+				return finishReadErr(ev.Err)
 			}
 			lastDataAt = time.Now()
 			line := ev.Line

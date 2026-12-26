@@ -51,34 +51,13 @@ func (r *accountRepository) GetAccountStatusSummary(
 	ctx context.Context,
 	filter domain.AccountStatusSummaryFilter,
 ) (*domain.AccountStatusSummary, error) {
-	baseQuery := r.accountListFilteredQuery(
-		ctx,
-		filter.Platform,
-		filter.AccountType,
-		"",
-		filter.Search,
-		filter.GroupID,
-		filter.PrivacyMode,
-	)
-
-	var err error
-	if filter.OAuthQuotaFilter != "" {
-		baseQuery, err = applyOAuthQuotaFilter(baseQuery, filter.OAuthQuotaFilter)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if filter.ExcelBPSFilter != "" {
-		baseQuery, err = applyExcelBPSFilter(baseQuery, filter.ExcelBPSFilter)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if filter.PlanTypeFilter != "" {
-		baseQuery, err = applyOAuthPlanTypeFilter(baseQuery, filter.PlanTypeFilter)
-		if err != nil {
-			return nil, err
-		}
+	baseQuery, err := r.buildFilteredAccountQuery(ctx, accountListFilterOptions{
+		platform: filter.Platform, accountType: filter.AccountType, search: filter.Search,
+		groupID: filter.GroupID, privacyMode: filter.PrivacyMode,
+		oauthQuotaFilter: filter.OAuthQuotaFilter, excelBPSFilter: filter.ExcelBPSFilter, planTypeFilter: filter.PlanTypeFilter,
+	})
+	if err != nil {
+		return nil, err
 	}
 
 	total, err := baseQuery.Clone().Count(ctx)
@@ -101,9 +80,21 @@ func (r *accountRepository) GetAccountStatusSummary(
 		return int64(n), nil
 	}
 
-	if summary.Active, err = countBucket(domain.StatusActive); err != nil {
+	active := baseQuery.Clone().Where(accountListStatusPredicates(domain.StatusActive, now)...)
+	paused, err := r.quotaPausedAccounts(ctx, active, now)
+	if err != nil {
 		return nil, err
 	}
+	summary.QuotaPaused = int64(len(paused.ids))
+	summary.QuotaPauseUntil = paused.firstUntil
+	if len(paused.ids) > 0 {
+		active.Where(dbaccount.Not(quotaPausedIDsPredicate(paused.ids)))
+	}
+	normal, err := active.Count(ctx)
+	if err != nil {
+		return nil, err
+	}
+	summary.Active = int64(normal)
 	if summary.RateLimited, err = countBucket("rate_limited"); err != nil {
 		return nil, err
 	}

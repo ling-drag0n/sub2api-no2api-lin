@@ -193,6 +193,7 @@ type openAI429SnapshotRepo struct {
 	testutil.MockAccountRepoForGemini
 	rateLimitedID      int64
 	updatedExtra       map[string]any
+	snapshotTarget     gatewayprotocol.OpenAIUsageSnapshotTarget
 	bulkUpdatedIDs     []int64
 	bulkUpdatedPayload domain.AccountBulkUpdate
 }
@@ -200,6 +201,11 @@ type openAI429SnapshotRepo struct {
 func (r *openAI429SnapshotRepo) SetRateLimited(_ context.Context, id int64, _ time.Time) error {
 	r.rateLimitedID = id
 	return nil
+}
+
+func (r *openAI429SnapshotRepo) SaveOpenAIUsageSnapshot(ctx context.Context, target gatewayprotocol.OpenAIUsageSnapshotTarget, updates map[string]any) (bool, error) {
+	r.snapshotTarget = target
+	return true, r.UpdateExtra(ctx, target.AccountID, updates)
 }
 
 func (r *openAI429SnapshotRepo) UpdateExtra(_ context.Context, _ int64, updates map[string]any) error {
@@ -216,7 +222,8 @@ func (r *openAI429SnapshotRepo) BulkUpdate(_ context.Context, ids []int64, updat
 func TestHandle429_OpenAIPersistsCodexSnapshotImmediately(t *testing.T) {
 	repo := &openAI429SnapshotRepo{}
 	svc := NewRateLimitService(repo, nil, nil, nil, nil)
-	account := &domain.Account{ID: 123, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth}
+	account := &domain.Account{ID: 123, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+		Credentials: map[string]any{"organization_id": "ws-a", "chatgpt_user_id": "u1"}}
 
 	headers := http.Header{}
 	headers.Set("x-codex-primary-used-percent", "100")
@@ -228,6 +235,7 @@ func TestHandle429_OpenAIPersistsCodexSnapshotImmediately(t *testing.T) {
 
 	svc.Handle429(context.Background(), account, headers, nil, "")
 
+	require.Equal(t, gatewayprotocol.OpenAIUsageSnapshotTarget{AccountID: 123, OwnerID: 123, Workspace: "ws-a", User: "u1"}, repo.snapshotTarget)
 	if repo.rateLimitedID != account.ID {
 		t.Fatalf("rateLimitedID = %d, want %d", repo.rateLimitedID, account.ID)
 	}

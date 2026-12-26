@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"time"
 
 	dbent "github.com/DR-lin-eng/sub2api-no2api/ent"
 	dbaccount "github.com/DR-lin-eng/sub2api-no2api/ent/account"
@@ -22,7 +23,7 @@ type accountListFilterOptions struct {
 }
 
 func (r *accountRepository) buildFilteredAccountQuery(ctx context.Context, opts accountListFilterOptions) (*dbent.AccountQuery, error) {
-	q := r.accountListFilteredQuery(ctx, opts.platform, opts.accountType, opts.status, opts.search, opts.groupID, opts.privacyMode)
+	q := r.accountListFilteredQuery(ctx, opts.platform, opts.accountType, opts.search, opts.groupID, opts.privacyMode)
 	var err error
 	if opts.oauthQuotaFilter != "" {
 		q, err = applyOAuthQuotaFilter(q, opts.oauthQuotaFilter)
@@ -41,6 +42,22 @@ func (r *accountRepository) buildFilteredAccountQuery(ctx context.Context, opts 
 		if err != nil {
 			return nil, err
 		}
+	}
+	now := time.Now()
+	if opts.status != domain.StatusActive && opts.status != "quota_paused" {
+		return q.Where(accountListStatusPredicates(opts.status, now)...), nil
+	}
+	// 分页、全选和摘要都只在原本正常的账号中分出额度暂停。
+	q.Where(accountListStatusPredicates(domain.StatusActive, now)...)
+	paused, err := r.quotaPausedAccounts(ctx, q, now)
+	if err != nil {
+		return nil, err
+	}
+	if opts.status == "quota_paused" {
+		return q.Where(quotaPausedIDsPredicate(paused.ids)), nil
+	}
+	if len(paused.ids) > 0 {
+		q.Where(dbaccount.Not(quotaPausedIDsPredicate(paused.ids)))
 	}
 	return q, nil
 }

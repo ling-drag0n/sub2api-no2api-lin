@@ -34,6 +34,26 @@ func (r *openAIQuotaCacheRepo) SaveOpenAIUsageSnapshot(ctx context.Context, targ
 	return true, r.UpdateExtra(ctx, target.AccountID, updates)
 }
 
+func TestQuotaSnapshotDistinguishesMissingAndExpiredReset(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	usage := &gatewayprotocol.OpenAIQuotaUsage{
+		FetchedAt: now.Unix(),
+		RateLimitsByLimitID: map[string]gatewayprotocol.OpenAIAppServerRateLimitBucket{
+			"codex": {
+				Primary:   &gatewayprotocol.OpenAIAppServerRateLimitWindow{UsedPercent: 100, WindowDurationMins: 300},
+				Secondary: &gatewayprotocol.OpenAIAppServerRateLimitWindow{UsedPercent: 100, WindowDurationMins: 10080, ResetsAt: now.Unix() - 10},
+			},
+		},
+	}
+	updates := codexMainWindowUpdates(usage, now)
+	require.EqualValues(t, 100, updates["codex_5h_used_percent"])
+	require.Contains(t, updates, "codex_5h_reset_at")
+	require.Nil(t, updates["codex_5h_reset_at"])
+	require.Nil(t, updates["codex_5h_reset_after_seconds"])
+	require.False(t, gatewayprotocol.OpenAIQuotaWindowReset(updates, "5h", now))
+	require.True(t, gatewayprotocol.OpenAIQuotaWindowReset(updates, "7d", now))
+}
+
 func TestCacheRateLimitSnapshotProjectsOnlySelectedWindow(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -49,8 +69,10 @@ func TestCacheRateLimitSnapshotProjectsOnlySelectedWindow(t *testing.T) {
 			repo := &openAIQuotaCacheRepo{}
 			svc := &OpenAIQuotaService{accountRepo: repo}
 			at := time.Now().Unix()
+			observed := time.Unix(at, 800123456).UTC()
 			usage := &gatewayprotocol.OpenAIQuotaUsage{
-				FetchedAt: at,
+				ObservedAt: observed,
+				FetchedAt:  at,
 				RateLimit: &gatewayprotocol.OpenAIRateLimit{PrimaryWindow: &gatewayprotocol.OpenAIRateLimitWindow{
 					LimitWindowSeconds: 18000, ResetAt: at + 600, UsedPercent: 14,
 				}},
@@ -71,6 +93,7 @@ func TestCacheRateLimitSnapshotProjectsOnlySelectedWindow(t *testing.T) {
 			raw, err := json.Marshal(usage)
 			require.NoError(t, err)
 			require.NotContains(t, string(raw), "private-workspace")
+			require.Contains(t, string(raw), observed.Format(time.RFC3339Nano))
 			require.NoError(t, svc.CacheRateLimitSnapshot(t.Context(), id, usage))
 			updates := repo.updates[id]
 			if tc.want == 0 {
@@ -78,12 +101,16 @@ func TestCacheRateLimitSnapshotProjectsOnlySelectedWindow(t *testing.T) {
 				require.Nil(t, updates[openAIQuotaRateLimitSnapshotKey])
 			} else {
 				require.EqualValues(t, tc.want, updates["codex_5h_used_percent"])
-				require.Equal(t, time.Unix(at, 0).UTC().Format(time.RFC3339), updates["codex_usage_updated_at"])
+				require.Equal(t, observed.Format(time.RFC3339Nano), updates["codex_usage_updated_at"])
+				raw, err := json.Marshal(updates[openAIQuotaRateLimitSnapshotKey])
+				require.NoError(t, err)
+				var replay gatewayprotocol.OpenAIQuotaUsage
+				require.NoError(t, json.Unmarshal(raw, &replay))
+				require.Equal(t, observed, replay.ObservedAt)
+				require.Equal(t, at, replay.FetchedAt)
 				if tc.shadow {
-					raw, err := json.Marshal(updates[openAIQuotaRateLimitSnapshotKey])
-					require.NoError(t, err)
-					var replay gatewayprotocol.OpenAIQuotaUsage
-					require.NoError(t, json.Unmarshal(raw, &replay))
+					probe := BuildCodexSparkWindowExtraUpdates(usage, time.Unix(at, 0))
+					require.Equal(t, updates["codex_5h_observed_at"], probe["codex_5h_observed_at"])
 					require.Nil(t, replay.RateLimit)
 					require.Equal(t, usage.AdditionalRateLimits, replay.AdditionalRateLimits)
 				}
@@ -110,6 +137,9 @@ func TestSparkPushSnapshotKeepsOnlySparkAndItsAbsoluteReset(t *testing.T) {
 	updates := repo.updates[43]
 	snapshot, ok := updates[openAIQuotaRateLimitSnapshotKey].(*OpenAIRateLimitSnapshot)
 	require.True(t, ok)
+	raw, err := json.Marshal(snapshot)
+	require.NoError(t, err)
+	require.NotContains(t, string(raw), "observed_at", "旧数据不编造精确时间")
 	require.Len(t, snapshot.RateLimitsByLimitID, 1)
 	require.Contains(t, snapshot.RateLimitsByLimitID, "codex_bengalfox")
 	require.EqualValues(t, 72, updates["codex_5h_used_percent"])

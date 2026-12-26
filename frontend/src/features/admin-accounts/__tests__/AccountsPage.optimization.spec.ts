@@ -10,6 +10,7 @@ import AccountActionMenu from '@/features/admin-accounts/presentation/widgets/Ac
 
 const {
   listAccounts,
+  readOpenAIQuotaSnapshots,
   listWithEtag,
   getStatusSummary,
   getBatchTodayStats,
@@ -26,6 +27,7 @@ const {
   showWarning
 } = vi.hoisted(() => ({
   listAccounts: vi.fn(),
+  readOpenAIQuotaSnapshots: vi.fn(),
   listWithEtag: vi.fn(),
   getStatusSummary: vi.fn(),
   getBatchTodayStats: vi.fn(),
@@ -41,6 +43,8 @@ const {
   showSuccess: vi.fn(),
   showWarning: vi.fn()
 }))
+
+vi.mock('@/features/admin-accounts/data/datasources/openAIQuotaSnapshots', () => ({ readOpenAIQuotaSnapshots }))
 
 vi.mock('@/features/admin-accounts/data/datasources/adminAccountQueries', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/features/admin-accounts/data/datasources/adminAccountQueries')>()),
@@ -159,6 +163,7 @@ describe('AccountsPage P0-P3 optimizations', () => {
   beforeEach(() => {
     localStorage.clear()
     vi.clearAllMocks()
+    readOpenAIQuotaSnapshots.mockResolvedValue([])
     listAccounts.mockResolvedValue({ items: [sampleAccount], total: 1, page: 1, page_size: 20, pages: 1 })
     listWithEtag.mockResolvedValue({ notModified: true, etag: null, data: null })
     getStatusSummary.mockResolvedValue({
@@ -181,6 +186,18 @@ describe('AccountsPage P0-P3 optimizations', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     document.body.innerHTML = ''
+  })
+
+  it('reads the whole visible OAuth page once, including unschedulable accounts', async () => {
+    listAccounts.mockResolvedValueOnce({
+      items: [sampleAccount, { ...sampleAccount, id: 12, schedulable: false }, { ...sampleAccount, id: 13, type: 'apikey' }],
+      total: 3, page: 1, page_size: 20, pages: 1
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(readOpenAIQuotaSnapshots).toHaveBeenCalledTimes(1)
+    expect(readOpenAIQuotaSnapshots).toHaveBeenCalledWith([11, 12], expect.any(AbortSignal))
+    wrapper.unmount()
   })
 
   it('keeps one bottom pager and resets only the desktop table when paging or sorting', async () => {
@@ -299,6 +316,29 @@ describe('AccountsPage P0-P3 optimizations', () => {
       await vi.advanceTimersByTimeAsync(600)
       expect(listAccounts).toHaveBeenCalledOnce()
       expect(getStatusSummary).toHaveBeenCalledExactlyOnceWith({ search: '003' })
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
+    }
+  })
+
+  it('refreshes once when an off-page quota pause expires, without losing selection', async () => {
+    vi.useFakeTimers()
+    getStatusSummary.mockResolvedValueOnce({
+      total: 2, active: 1, quota_paused: 1, quota_pause_until: new Date(Date.now() + 1000).toISOString()
+    })
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      const selected = wrapper.get<HTMLInputElement>('[data-test="row-11"] input')
+      await selected.setValue(true)
+      vi.clearAllMocks()
+      await vi.advanceTimersByTimeAsync(900)
+      expect(listWithEtag).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(8000)
+      expect(listWithEtag).toHaveBeenCalledOnce()
+      expect(getStatusSummary).toHaveBeenCalledOnce()
+      expect(selected.element.checked).toBe(true)
     } finally {
       wrapper.unmount()
       vi.useRealTimers()

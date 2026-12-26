@@ -75,6 +75,7 @@ func TestApplyOAuthCredentialsSchedulesQualityProbe(t *testing.T) {
 			}
 			if tc.wantProbe {
 				require.NotZero(t, svc.lastUpdateAccountInput.Credentials["_token_version"])
+				require.NotZero(t, svc.lastUpdateAccountInput.Credentials["_oauth_granted_at"])
 				require.Len(t, svc.scheduledQualityProbes, 1)
 				require.Same(t, svc.cleared, svc.scheduledQualityProbes[0])
 			} else {
@@ -82,6 +83,7 @@ func TestApplyOAuthCredentialsSchedulesQualityProbe(t *testing.T) {
 			}
 			if tc.replay {
 				require.Equal(t, int64(42), svc.lastUpdateAccountInput.Credentials["_token_version"])
+				require.NotContains(t, svc.lastUpdateAccountInput.Credentials, "_oauth_granted_at")
 			}
 		})
 	}

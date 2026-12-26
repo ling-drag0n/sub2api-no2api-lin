@@ -2,6 +2,8 @@
 
 拥有 OpenAI OAuth 会话、token provider/refresher、账号 quota/reset、usage push/details、活跃账号后台同步和 OAuth 模型能力同步。账号请求使用原有出口、TLS、凭据重读及持久化规则；HTTP/WS 协议值与解码由 protocol 复用。
 
+`openai_usage_sync.go` 管理后台租约、唤醒与热账号 WS；`openai_usage_recheck.go` 按持证账号合并首查和空闲补查。授权时间随凭据保存，普通令牌轮换不触发额外首查。`openai_usage_push_protocol.go` 处理静默复查和分窗合并。管理页面只读快照，不负责维持后台同步。见 [用量说明](../../../../../docs/OPENAI_USAGE.md)。
+
 OAuthRefreshAPI 通过消费方刷新接口注入，token 与账号缓存接口归 ports。网关仍负责请求准入、重试和可靠结算。PAT 元数据构建返回凭据更新，网关保留发布和持久化顺序；凭据轮换后的 WS 清理通过端口回调。
 
 wire.go 导出 OAuth/token provider 的 ProviderSet；quota、usage sync 与网关之间的生命周期绑定由根装配完成。可变 worker、推送连接和缓存状态保持私有。

@@ -3,7 +3,6 @@ package openai
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
@@ -131,7 +130,7 @@ func (s *OpenAIQuotaService) subscribeUsage(ctx context.Context, accountID int64
 		streamCtx, cancel := context.WithCancel(context.WithValue(ctx, usageExpectedOwnerKey{}, owner))
 		stream = &openAIUsagePushStream{identity: identity, listeners: make(map[chan OpenAIUsagePushEvent]struct{}), cancel: cancel, done: make(chan struct{}), background: background}
 		s.usagePushStreams[accountID] = stream
-		target := usageSnapshotTarget(accountID, owner)
+		target := gatewayprotocol.NewOpenAIUsageSnapshotTarget(accountID, owner)
 		go s.runSharedUsagePush(streamCtx, target, stream)
 	}
 	channel := make(chan OpenAIUsagePushEvent, 1)
@@ -175,13 +174,6 @@ func (s *OpenAIQuotaService) attachUsageObserverLocked(accountID int64, stream *
 		}
 		s.usagePushMu.Unlock()
 	}, nil
-}
-
-func usageSnapshotTarget(accountID int64, owner *domain.Account) gatewayprotocol.OpenAIUsageSnapshotTarget {
-	return gatewayprotocol.OpenAIUsageSnapshotTarget{
-		AccountID: accountID, OwnerID: owner.ID,
-		Workspace: quotaWorkspaceID(owner), User: strings.TrimSpace(owner.GetChatGPTUserID()),
-	}
 }
 
 func (s *OpenAIQuotaService) runSharedUsagePush(ctx context.Context, target gatewayprotocol.OpenAIUsageSnapshotTarget, stream *openAIUsagePushStream) {

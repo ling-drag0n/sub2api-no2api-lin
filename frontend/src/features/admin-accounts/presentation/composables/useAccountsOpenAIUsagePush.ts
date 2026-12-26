@@ -3,6 +3,7 @@ import { openAIUsageIdentity } from '@/core/utils/accountUsageRefresh'
 import type { Account } from '@/types'
 import type { OpenAIQuotaUsage } from '../../data/dtos/openAIQuotaDtos'
 import { openOpenAIUsageSocket, type OpenAIUsagePushEvent } from '../../data/datasources/openAIUsageDatasource'
+import { quotaObservationTime } from '../codexWindowObservation'
 
 export type OpenAIUsageLiveTransport = 'connecting' | 'websocket' | 'polling' | 'timeout' | 'failed'
 
@@ -14,7 +15,7 @@ interface UsagePushEntry {
   socket: WebSocket | null
   deadline: number
   attempts: number
-  lastFetchedAt: number
+  lastObservedAt: number
 }
 
 interface AccountsOpenAIUsagePushOptions {
@@ -29,7 +30,7 @@ function isNormalOpenAIAccount(account: Account): boolean {
   return account.status === 'active' && account.platform === 'openai' && account.type === 'oauth'
 }
 
-/** Maintains one WS for every normal OpenAI OAuth account in the current list. */
+/** 只观察调用方明确指定的账号；账号管理页仅在抽屉打开时传入当前账号。 */
 export function useAccountsOpenAIUsagePush(options: AccountsOpenAIUsagePushOptions) {
   const transports = reactive(new Map<number, OpenAIUsageLiveTransport>())
   const entries = new Map<number, UsagePushEntry>()
@@ -127,9 +128,10 @@ export function useAccountsOpenAIUsagePush(options: AccountsOpenAIUsagePushOptio
           entry.deadline = Infinity
           setTransport(entry, message.transport)
           if (message.transport === 'websocket') entry.attempts = 0
-          // 页面快照也供新挂载的表格行和抽屉使用，重连后的旧样本不能回填。
-          if (message.quota.fetched_at < entry.lastFetchedAt) return
-          entry.lastFetchedAt = message.quota.fetched_at
+          // 重连后的旧样本不能覆盖当前额度。
+          const observedAt = quotaObservationTime(message.quota)
+          if (observedAt < entry.lastObservedAt) return
+          entry.lastObservedAt = observedAt
           options.onQuota(entry.id, message.quota)
         } catch { retry(entry, 'failed') }
       }
@@ -145,7 +147,7 @@ export function useAccountsOpenAIUsagePush(options: AccountsOpenAIUsagePushOptio
     }
     for (const [id, identity] of desired) {
       if (entries.has(id)) continue
-      const entry: UsagePushEntry = { id, identity, socket: null, deadline: Infinity, attempts: 0, lastFetchedAt: 0 }
+      const entry: UsagePushEntry = { id, identity, socket: null, deadline: Infinity, attempts: 0, lastObservedAt: 0 }
       entries.set(id, entry)
       connect(entry)
     }

@@ -207,7 +207,7 @@ func (s *OpenAIQuotaService) fetchUsageDetails(ctx context.Context, accountID in
 		if err != nil {
 			return nil, err
 		}
-		principal := quotaWorkspaceID(account)
+		principal := gatewayprotocol.OpenAIQuotaWorkspaceID(account)
 		if principal == "" {
 			return nil, usageInvalid("account identity is unavailable")
 		}

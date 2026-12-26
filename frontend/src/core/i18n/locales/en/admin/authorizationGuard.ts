@@ -61,6 +61,7 @@ export default {
   job: 'Job',
   noJob: 'Not started',
   actions: 'Actions',
+  created: 'Registered',
   updated: 'Updated',
   retry: 'Retry authorization',
   cancelPending: 'Request external cancellation again',

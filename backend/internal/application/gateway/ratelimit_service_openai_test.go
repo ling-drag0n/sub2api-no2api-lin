@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"testing"
 
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	appscheduler "github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/nilcontract"
@@ -14,8 +15,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type prewarmQuotaRepo struct {
+	testutil.RateLimitAccountRepoStub
+	target gatewayprotocol.OpenAIUsageSnapshotTarget
+}
+
+func (r *prewarmQuotaRepo) SaveOpenAIUsageSnapshot(ctx context.Context, target gatewayprotocol.OpenAIUsageSnapshotTarget, updates map[string]any) (bool, error) {
+	r.target = target
+	return true, r.UpdateExtra(ctx, target.AccountID, updates)
+}
+
 func TestCodexPrewarmContinuation429KeepsObservationWithoutSchedulingBlocks(t *testing.T) {
-	repo := &testutil.RateLimitAccountRepoStub{}
+	repo := &prewarmQuotaRepo{}
 	rateSvc := appscheduler.NewRateLimitService(repo, nil, nil, nil, nil)
 	gateway := &OpenAIGatewayService{rateLimitService: nilcontract.Normalize[GatewayRateLimitPolicy](rateSvc)}
 	account := &domain.Account{
@@ -54,5 +65,7 @@ func TestCodexPrewarmContinuation429KeepsObservationWithoutSchedulingBlocks(t *t
 	require.Zero(t, repo.SetErrorCalls)
 	require.False(t, gateway.IsOpenAIAccountRuntimeBlocked(account))
 	require.Equal(t, 1, repo.UpdateExtraCalls, "Codex usage headers remain observational")
+	require.Equal(t, account.ID, repo.target.OwnerID)
+	require.Equal(t, 100.0, repo.LastExtraUpdates["codex_7d_used_percent"])
 	require.Equal(t, "free", account.Credentials["plan_type"])
 }

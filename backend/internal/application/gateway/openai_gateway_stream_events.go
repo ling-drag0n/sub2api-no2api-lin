@@ -291,6 +291,10 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 			line = "data: " + data
 			eventType = strings.TrimSpace(gjson.GetBytes(dataBytes, "type").String())
 		}
+		ruleMatchPayload := dataBytes
+		if eventType != "error" && eventType != "response.failed" {
+			ruleMatchPayload = nil
+		}
 		if sanitizedData, sanitized := sanitizeOpenAIResponseFailedEventForClient(
 			dataBytes,
 			eventType,
@@ -300,6 +304,16 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 			data = string(sanitizedData)
 			trimmedData = strings.TrimSpace(data)
 			line = "data: " + data
+		}
+		if f.account != nil && ruleMatchPayload != nil && openAIStreamClientOutputStarted(f.c, f.clientOutputStarted) {
+			if message, ok := openAIStreamFailedErrorPassthroughMessage(f.c, f.account.Platform, ruleMatchPayload, eventType); ok {
+				if rewritten, changed := rewriteOpenAIStreamFailedErrorMessage(dataBytes, message); changed {
+					dataBytes = rewritten
+					data = string(rewritten)
+					trimmedData = strings.TrimSpace(data)
+					line = "data: " + data
+				}
+			}
 		}
 		if stampedData, stamped := f.createdAtStamper.Stamp(dataBytes, eventType); stamped {
 			dataBytes = stampedData
@@ -441,6 +455,9 @@ func (f *openAIResponsesStream) handleFailureEnvelope(dataBytes []byte, eventTyp
 	clientHadSemanticOutput := openAIStreamClientOutputStarted(f.c, f.clientOutputStarted)
 	if clientHadSemanticOutput {
 		f.failureRules.apply(f.service, f.c, f.account, dataBytes, f.mappedModel)
+		if !openAIStreamFailureIsExplicitlyRetryable(dataBytes, f.failedMessage) {
+			f.service.recordOpenAIStreamUpstreamError(f.c, f.account, false, f.upstreamRequestID, openAIStreamFailedAfterOutputKind, dataBytes, f.failedMessage)
+		}
 	}
 	if !clientHadSemanticOutput {
 		if handledErr, handled := f.service.handleOpenAIResponseFailedBeforeOutput(

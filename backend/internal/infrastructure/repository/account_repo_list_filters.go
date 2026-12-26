@@ -3,7 +3,6 @@ package repository
 import (
 	"context"
 	"strings"
-	"time"
 
 	dbent "github.com/DR-lin-eng/sub2api-no2api/ent"
 	dbaccount "github.com/DR-lin-eng/sub2api-no2api/ent/account"
@@ -17,7 +16,7 @@ import (
 	"entgo.io/ent/dialect/sql/sqljson"
 )
 
-func (r *accountRepository) accountListFilteredQuery(ctx context.Context, platform, accountType, status, search string, groupID int64, privacyMode string) *dbent.AccountQuery {
+func (r *accountRepository) accountListFilteredQuery(ctx context.Context, platform, accountType, search string, groupID int64, privacyMode string) *dbent.AccountQuery {
 	q := r.client.Account.Query()
 	if scope, restricted := adminScopeAccountPredicate(ctx); restricted {
 		q = q.Where(scope)
@@ -28,9 +27,6 @@ func (r *accountRepository) accountListFilteredQuery(ctx context.Context, platfo
 	}
 	if accountType != "" {
 		q = q.Where(dbaccount.TypeEQ(accountType))
-	}
-	if status != "" {
-		q = q.Where(accountListStatusPredicates(status, time.Now())...)
 	}
 	if search != "" {
 		q = q.Where(dbaccount.NameContainsFold(search))

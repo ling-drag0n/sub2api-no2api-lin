@@ -12,6 +12,7 @@ import (
 	routing "github.com/DR-lin-eng/sub2api-no2api/internal/application/routing"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
 	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
+	openaiupstream "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/openai"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
@@ -106,7 +107,7 @@ type AdminService interface {
 	DeleteAccount(ctx context.Context, id int64) error
 	BatchDeleteAccounts(ctx context.Context, ids []int64) (*AccountBatchDeleteResult, error)
 	RefreshAccountCredentials(ctx context.Context, id int64) (*domain.Account, error)
-	ScheduleAccountQualityProbe(ctx context.Context, account *domain.Account)
+	ScheduleAccountGrantChecks(ctx context.Context, account *domain.Account)
 	ClearAccountError(ctx context.Context, id int64) (*domain.Account, error)
 	SetAccountError(ctx context.Context, id int64, errorMsg string) error
 	// EnsureOpenAIPrivacy 检查 OpenAI OAuth 账号 privacy_mode，未设置则尝试关闭训练数据共享并持久化。
@@ -670,6 +671,7 @@ type adminServiceImpl struct {
 	groupDuplicateRepo      ports.GroupDuplicateRepository
 	accountRepo             ports.AccountRepository
 	qualityQueue            appaccounts.QualityProbeQueue
+	quotaRefreshScheduler   openaiupstream.QuotaRefreshScheduler
 	accountDuplicateRepo    ports.AccountDuplicateRepository
 	accountBillingRepo      ports.AccountBillingSettingsRepository
 	proxyRepo               ports.ProxyRepository

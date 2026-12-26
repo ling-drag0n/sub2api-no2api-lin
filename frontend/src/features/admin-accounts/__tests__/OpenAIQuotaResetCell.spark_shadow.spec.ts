@@ -262,6 +262,7 @@ describe('用量窗口与探针', () => {
     } })
     expect(wrapper.text()).toContain('77%')
     await wrapper.setProps({ liveQuotaResult: quota(3, 55, 1) })
+    expect(wrapper.emitted('quota-changed')).toBeUndefined()
     expect(wrapper.text()).toContain('77%')
     expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
     wrapper.unmount()
@@ -283,6 +284,7 @@ describe('用量窗口与探针', () => {
     await wrapper.get('[data-test="confirm"]').trigger('click')
     await flushPromises()
     expect(resetOpenAIQuota).toHaveBeenCalledExactlyOnceWith(account.id)
+    expect(wrapper.emitted('quota-changed')).toHaveLength(1)
     expect(wrapper.emitted('account-updated')).toBeUndefined()
     expect(bulkUpdate).not.toHaveBeenCalled()
     expect(resetButton(wrapper).attributes('disabled')).toBeDefined()
@@ -316,6 +318,7 @@ describe('用量窗口与探针', () => {
     await flushPromises()
     expect(wrapper.get('[data-testid="openai-reset-credit-count"]').text()).toContain('0')
     expect(wrapper.text()).not.toContain('admin.accounts.openaiQuotaReset.resetCacheRefreshFailed')
+    expect(wrapper.emitted('quota-changed')).toHaveLength(2)
     wrapper.unmount()
   })
 
@@ -1234,6 +1237,23 @@ describe('OpenAI quota observation freshness', () => {
     expect(wrapper.text()).toContain('82%')
     await wrapper.setProps({ externalQuotaResult: { ...quota(102, 83), cache_persisted: true } })
     expect(wrapper.text()).toContain('83%')
+    wrapper.unmount()
+  })
+
+  it('同秒内按采样时间更新，迟到的推送和列表旧窗口都不覆盖恢复结果', async () => {
+    const older = { ...quota(at, 100), observed_at: iso(at + 0.2) }
+    const newer = { ...quota(at, 10), observed_at: iso(at + 0.8) }
+    const row = (snapshot: typeof older) => makeAccount({ extra: {
+      codex_rate_limit_snapshot: snapshot, codex_5h_observed_at: older.observed_at, codex_5h_used_percent: 100,
+    } })
+    const wrapper = mount(OpenAIQuotaResetCell, { props: { account: row(older) } })
+    expect(wrapper.get(windows).text()).toContain('100%')
+    await wrapper.setProps({ account: row(newer) })
+    expect(wrapper.get(windows).text()).toContain('10%')
+    await wrapper.setProps({ liveQuotaResult: older })
+    expect(wrapper.get(windows).text()).toContain('10%')
+    await wrapper.setProps({ account: row(older) })
+    expect(wrapper.get(windows).text()).toContain('10%')
     wrapper.unmount()
   })
 

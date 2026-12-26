@@ -2,6 +2,8 @@ package settings
 
 import (
 	"time"
+
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/usagestats"
 )
 
 const (
@@ -13,6 +15,7 @@ const (
 	AccountInspectionActionNone            = "none"
 	AccountInspectionActionReported        = "reported"
 	AccountInspectionActionDisabled        = "disabled"
+	AccountInspectionActionEnabled         = "enabled"
 	AccountInspectionActionAlreadyDisabled = "already_disabled"
 	AccountInspectionActionError           = "error"
 
@@ -78,4 +81,6 @@ type AccountInspectionAccountResult struct {
 	QualityReasoningTokens     *int64                   `json:"quality_reasoning_tokens,omitempty"`
 	QualityTurnStates          []string                 `json:"quality_turn_states,omitempty"`
 	QualityInjectedTurnStates  []string                 `json:"quality_injected_turn_states,omitempty"`
+
+	Health *usagestats.AccountHealthStats `json:"health,omitempty"`
 }

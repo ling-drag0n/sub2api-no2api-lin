@@ -1,5 +1,5 @@
 import { inject, onScopeDispose, provide, ref, watch, type InjectionKey } from 'vue'
-import type { AccountUsageInfo } from '@/types'
+import type { AccountUsageInfo, WindowStats } from '@/types'
 
 const ttl = 5 * 60_000
 
@@ -48,6 +48,22 @@ export function createAccountUsageCache(capacity = 512) {
 }
 
 export const accountUsageCacheKey: InjectionKey<ReturnType<typeof createAccountUsageCache>> = Symbol('account usage')
+
+export type OpenAIWindowStats = {
+  five_hour: WindowStats | null
+  seven_day: WindowStats | null
+}
+export type OpenAIWindowStatsMap = Map<number, OpenAIWindowStats>
+
+export const openAIWindowStatsKey: InjectionKey<OpenAIWindowStatsMap> = Symbol('OpenAI window stats')
+
+export function provideOpenAIWindowStats(stats: OpenAIWindowStatsMap) {
+  provide(openAIWindowStatsKey, stats)
+}
+
+export function useOpenAIWindowStats() {
+  return inject(openAIWindowStatsKey, null)
+}
 
 export function provideAccountUsageCache(adminID: () => number | undefined) {
   const cache = createAccountUsageCache()

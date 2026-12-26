@@ -2913,7 +2913,8 @@ func TestOpenAIValidateUpstreamBaseURLEnabledEnforcesAllowlist(t *testing.T) {
 
 func TestOpenAIUpdateCodexUsageSnapshotFromHeaders(t *testing.T) {
 	repo := &snapshotUpdateAccountRepo{updateExtraCalls: make(chan map[string]any, 1)}
-	svc := &OpenAIGatewayService{accountRepo: repo}
+	account := &domain.Account{ID: 123, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive}
+	svc := &OpenAIGatewayService{accountRepo: repo, codexSnapshotThrottle: NewAccountWriteThrottle(time.Minute)}
 	headers := http.Header{}
 	headers.Set("x-codex-primary-used-percent", "12")
 	headers.Set("x-codex-secondary-used-percent", "34")
@@ -2922,7 +2923,7 @@ func TestOpenAIUpdateCodexUsageSnapshotFromHeaders(t *testing.T) {
 	headers.Set("x-codex-primary-reset-after-seconds", "600")
 	headers.Set("x-codex-secondary-reset-after-seconds", "86400")
 
-	svc.UpdateCodexUsageSnapshotFromHeaders(context.Background(), 123, headers)
+	svc.UpdateCodexUsageSnapshotFromHeaders(context.Background(), account, headers)
 
 	select {
 	case updates := <-repo.updateExtraCalls:
@@ -2931,8 +2932,29 @@ func TestOpenAIUpdateCodexUsageSnapshotFromHeaders(t *testing.T) {
 		require.Equal(t, 600, updates["codex_5h_reset_after_seconds"])
 		require.Equal(t, 86400, updates["codex_7d_reset_after_seconds"])
 	case <-time.After(2 * time.Second):
-		t.Fatal("expected UpdateExtra to be called")
+		t.Fatal("等待 OAuth 额度快照写入超时")
 	}
+}
+
+func TestOpenAIUsageHeadersFollowCredentialOwner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		account := &domain.Account{ID: 123, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+			Credentials: map[string]any{"organization_id": "old", "chatgpt_user_id": "u1"}}
+		current := gatewayprotocol.OpenAIUsageSnapshotTarget{AccountID: 123, OwnerID: 123, Workspace: "new", User: "u2"}
+		repo := &snapshotUpdateAccountRepo{updateExtraCalls: make(chan map[string]any, 2), current: &current}
+		svc := &OpenAIGatewayService{accountRepo: repo, codexSnapshotThrottle: NewAccountWriteThrottle(time.Hour)}
+		headers := http.Header{}
+		headers.Set("x-codex-primary-window-minutes", "300")
+		headers.Set("x-codex-primary-used-percent", "100")
+		svc.UpdateCodexUsageSnapshotFromHeaders(t.Context(), account, headers)
+		synctest.Wait()
+		require.Empty(t, repo.updateExtraCalls, "旧工作区的迟到响应必须被拒绝")
+		account.Credentials = map[string]any{"chatgpt_account_id": "new", "chatgpt_user_id": "u2"}
+		svc.UpdateCodexUsageSnapshotFromHeaders(t.Context(), account, headers)
+		synctest.Wait()
+		require.Len(t, repo.updateExtraCalls, 1, "换绑后首次同样满额的观测不能被旧节流挡住")
+		require.Equal(t, 100.0, (<-repo.updateExtraCalls)["codex_5h_used_percent"])
+	})
 }
 
 func TestOpenAIUsageHeadersNeverOverwriteModelCooldowns(t *testing.T) {
@@ -2955,7 +2977,7 @@ func TestOpenAIUsageHeadersNeverOverwriteModelCooldowns(t *testing.T) {
 				headers := http.Header{}
 				headers.Set("x-codex-primary-used-percent", used)
 				headers.Set("x-codex-primary-window-minutes", "300")
-				svc.UpdateCodexUsageSnapshotFromHeaders(t.Context(), 223, headers)
+				svc.UpdateCodexUsageSnapshotFromHeaders(t.Context(), &repo.accounts[0], headers)
 				synctest.Wait()
 				require.Len(t, repo.updateExtraCalls, 1, "额度头只更新用量，不得清理模型冷却")
 				updates := <-repo.updateExtraCalls
@@ -4005,6 +4027,14 @@ func (c stubConcurrencyCache) AcquireAccountSlot(ctx context.Context, accountID 
 type snapshotUpdateAccountRepo struct {
 	stubOpenAIAccountRepo
 	updateExtraCalls chan map[string]any
+	current          *gatewayprotocol.OpenAIUsageSnapshotTarget
+}
+
+func (r *snapshotUpdateAccountRepo) SaveOpenAIUsageSnapshot(ctx context.Context, target gatewayprotocol.OpenAIUsageSnapshotTarget, updates map[string]any) (bool, error) {
+	if r.current != nil && target != *r.current {
+		return false, nil
+	}
+	return true, r.UpdateExtra(ctx, target.AccountID, updates)
 }
 
 func (r *snapshotUpdateAccountRepo) UpdateExtra(ctx context.Context, id int64, updates map[string]any) error {

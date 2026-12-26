@@ -48,10 +48,7 @@ func (s *OpenAIUsageSyncService) NotifyAccountUsed(account *domain.Account) {
 	}
 	s.activityMu.Unlock()
 	if previous.IsZero() || now.Sub(previous) >= s.opts.idleWindow {
-		select {
-		case s.wake <- struct{}{}:
-		default:
-		}
+		s.ScheduleQuotaRefresh()
 	}
 }
 

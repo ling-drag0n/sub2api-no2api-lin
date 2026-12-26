@@ -214,6 +214,31 @@ describe('AccountStatusIndicator', () => {
     expect(wrapper.text()).toBe('admin.accounts.status.inactive')
   })
 
+  it('shows a dynamic quota pause until its latest reset', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-21T12:00:00Z'))
+    const wrapper = mount(AccountStatusIndicator, {
+      props: { account: makeAccount({ quota_pause: { windows: ['5h', '7d'], until: '2026-12-21T12:00:02Z' } }) },
+    })
+    expect(wrapper.text()).toContain('admin.accounts.status.quotaPaused')
+    expect(wrapper.text()).toContain('admin.accounts.status.quotaPausedAutoResume 2s')
+    await vi.advanceTimersByTimeAsync(2000)
+    expect(wrapper.text()).not.toContain('admin.accounts.status.quotaPaused')
+    wrapper.unmount()
+  })
+
+  it('keeps error, 429, temporary and manual pause ahead of quota pause', () => {
+    const quotaPause = { windows: ['5h'] as ('5h' | '7d')[], until: '2099-03-15T01:00:00Z' }
+    const error = mount(AccountStatusIndicator, { props: { account: makeAccount({ status: 'error', error_message: 'HTTP 500: private', quota_pause: quotaPause }) } })
+    expect(error.text()).toContain('admin.accounts.status.errorWithCode 500')
+    const rateLimited = mount(AccountStatusIndicator, { props: { account: makeAccount({ rate_limit_reset_at: quotaPause.until, quota_pause: quotaPause }) } })
+    expect(rateLimited.text()).toContain('429')
+    const temporary = mount(AccountStatusIndicator, { props: { account: makeAccount({ temp_unschedulable_until: quotaPause.until, quota_pause: quotaPause }) } })
+    expect(temporary.text()).toContain('admin.accounts.status.tempUnschedulable')
+    const manual = mount(AccountStatusIndicator, { props: { account: makeAccount({ schedulable: false, quota_pause: quotaPause }) } })
+    expect(manual.text()).toContain('admin.accounts.status.paused')
+  })
+
   it('keeps a temporary 401 clickable during overlapping limits, then falls back to the remaining limit', async () => {
     vi.useFakeTimers()
     vi.setSystemTime(new Date('2026-12-21T12:00:00Z'))

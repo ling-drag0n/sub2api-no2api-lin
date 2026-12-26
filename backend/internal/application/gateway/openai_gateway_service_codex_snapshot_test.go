@@ -224,8 +224,11 @@ func TestBuildCodexUsageExtraUpdates_WithoutNormalizedWindowFields(t *testing.T)
 	if _, ok := updates["codex_5h_reset_at"]; ok {
 		t.Fatalf("did not expect codex_5h_reset_at in updates: %v", updates["codex_5h_reset_at"])
 	}
-	if _, ok := updates["codex_7d_reset_at"]; ok {
-		t.Fatalf("did not expect codex_7d_reset_at in updates: %v", updates["codex_7d_reset_at"])
+	// 未标时长的 primary 沿用 7d 默认映射。只清理该窗的历史重置点。
+	for _, key := range []string{"codex_7d_reset_at", "codex_7d_reset_after_seconds"} {
+		if v, ok := updates[key]; !ok || v != nil {
+			t.Fatalf("%s should explicitly clear the old reset, got %v", key, updates)
+		}
 	}
 }
 

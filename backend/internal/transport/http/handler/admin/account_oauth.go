@@ -315,7 +315,7 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		}
 	}
 	if newGrant && clearErr == nil && cleared != nil && invalidateErr == nil {
-		h.adminService.ScheduleAccountQualityProbe(ctx, cleared)
+		h.adminService.ScheduleAccountGrantChecks(ctx, cleared)
 	}
 
 	response.Success(c, h.buildAccountResponseWithRuntime(ctx, updatedAccount))

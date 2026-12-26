@@ -59,12 +59,14 @@ export function useAuthorizationGuardWorkspace(dialogOpen: Ref<boolean>) {
     }
   }
 
-  async function loadRegistrations(nextPage = page.value) {
+  async function loadRegistrations(nextPage = page.value, background = false) {
     listController?.abort()
     const controller = new AbortController()
     listController = controller
-    loading.value = true
-    error.value = ''
+    if (!background) {
+      loading.value = true
+      error.value = ''
+    }
     try {
       const result = await listAuthorizationGuardRegistrations(
         { ...query.value, page: nextPage, page_size: pageSize.value },
@@ -74,13 +76,19 @@ export function useAuthorizationGuardWorkspace(dialogOpen: Ref<boolean>) {
       page.value = result.page
       total.value = result.total
       registrations.value = result.items
+      error.value = ''
     } catch {
       if (!active || controller.signal.aborted) return
+      // 轮询失败保留上次成功的表格，下次继续刷新。
+      if (background) return
       registrations.value = []
       total.value = 0
       error.value = 'loadRegistrationsFailed'
     } finally {
-      if (!controller.signal.aborted) loading.value = false
+      if (listController === controller) {
+        listController = undefined
+        loading.value = false
+      }
     }
   }
 
@@ -117,6 +125,8 @@ export function useAuthorizationGuardWorkspace(dialogOpen: Ref<boolean>) {
       const result = await importAuthorizationGuard(request)
       const failed = result.items.filter(item => !item.registration || !item.job).length
       lastImport.value = { success: result.items.length - failed, failed }
+      // 新登记按创建顺序置于首屏，旧筛选或显式排序不应遮住本次提交。
+      if (lastImport.value.success > 0) query.value = {}
       await loadRegistrations(1)
       return result
     } finally {
@@ -213,8 +223,8 @@ export function useAuthorizationGuardWorkspace(dialogOpen: Ref<boolean>) {
     stopPolling()
     const interval = hasActiveJobs.value ? ACTIVE_POLL_INTERVAL_MS : IDLE_POLL_INTERVAL_MS
     pollTimer = window.setInterval(() => {
-      if (document.hidden || dialogOpen.value || loading.value) return
-      void loadRegistrations()
+      if (document.hidden || dialogOpen.value || importBusy.value || listController) return
+      void loadRegistrations(page.value, true)
     }, interval)
   }
 

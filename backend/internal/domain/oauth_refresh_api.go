@@ -23,6 +23,13 @@ func (a *Account) StampOAuthGrant(credentials map[string]any, now time.Time) (bo
 	}
 	access, _ := credentials["access_token"].(string)
 	refresh, _ := credentials["refresh_token"].(string)
+	// 完整重授权和后台换令牌都会更新 _token_version，只有前者需要重新首查额度。
+	if a != nil && a.IsOpenAIOAuth() {
+		delete(credentials, "_oauth_granted_at")
+		if granted := a.GetCredentialAsInt64("_oauth_granted_at"); granted > 0 {
+			credentials["_oauth_granted_at"] = granted
+		}
+	}
 	if a != nil && (access == "" || access == a.GetCredential("access_token")) &&
 		(refresh == "" || refresh == a.GetCredential("refresh_token")) {
 		delete(credentials, "_token_version")
@@ -35,6 +42,9 @@ func (a *Account) StampOAuthGrant(credentials map[string]any, now time.Time) (bo
 		return false, errors.New("invalid OAuth token version")
 	}
 	credentials["_token_version"] = max(now.UnixMilli(), previous+1)
+	if a != nil && a.IsOpenAIOAuth() {
+		credentials["_oauth_granted_at"] = now.UnixMilli()
+	}
 	return true, nil
 }
 

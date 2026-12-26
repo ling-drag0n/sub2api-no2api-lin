@@ -29,11 +29,12 @@
             :manual-refresh-token="upstream.usageManualRefreshToken.value"
             :bulk-openai-quota-result="upstream.bulkOpenAIQuotaResults.get(account.id)"
             :query-openai-quota="upstream.queryOpenAIQuota"
-            :live-quota-result="upstream.liveOpenAIQuotaResults.get(account.id)"
-            :live-transport="upstream.liveOpenAIQuotaTransports.get(account.id)"
+            :live-quota-result="liveQuota"
+            :live-transport="transports.get(account.id)"
             :upstream-quota-result="upstream.upstreamQuotaResults.get(account.id)"
             :now="upstream.upstreamBillingNow.value"
             @account-updated="rowActions.handleAccountUpdated"
+            @quota-changed="upstream.onQuotaChanged"
           />
         </div>
         <div class="grid grid-cols-1 gap-3 border-t border-gray-100 pt-3 sm:grid-cols-2 dark:border-dark-700">
@@ -238,7 +239,9 @@
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue'
+import { computed, shallowRef } from 'vue'
+import { useAccountsOpenAIUsagePush } from '../composables/useAccountsOpenAIUsagePush'
+import type { OpenAIQuotaUsage } from '../../data/dtos/openAIQuotaDtos'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/common/widgets/icons/Icon.vue'
 import AccountUsageCell from './AccountUsageCell.vue'
@@ -261,6 +264,14 @@ const props = defineProps<{
 }>()
 
 const { t } = useI18n()
+
+// 抽屉仅在打开时挂载，列表本身不建立逐账号连接。
+const liveQuota = shallowRef<OpenAIQuotaUsage>()
+const { transports } = useAccountsOpenAIUsagePush({
+  getAccounts: () => [props.account],
+  onQuota: (_, quota) => { liveQuota.value = quota },
+  onStopped: () => { liveQuota.value = undefined }
+})
 
 const schedulerScoreRows = computed(() => props.presentation.getSchedulerScoreRows(props.account))
 </script>

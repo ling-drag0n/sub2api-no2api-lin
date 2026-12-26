@@ -30,14 +30,15 @@ import (
 )
 
 type CRSSyncService struct {
-	accountRepo        ports.AccountRepository
-	qualityQueue       appaccounts.QualityProbeQueue
-	proxyRepo          ports.ProxyRepository
-	oauthService       CRSClaudeOAuth
-	openaiOAuthService CRSOpenAIOAuth
-	geminiOAuthService CRSGeminiOAuth
-	settingService     CRSProxySettings
-	cfg                *config.Config
+	accountRepo           ports.AccountRepository
+	qualityQueue          appaccounts.QualityProbeQueue
+	quotaRefreshScheduler openaiupstream.QuotaRefreshScheduler
+	proxyRepo             ports.ProxyRepository
+	oauthService          CRSClaudeOAuth
+	openaiOAuthService    CRSOpenAIOAuth
+	geminiOAuthService    CRSGeminiOAuth
+	settingService        CRSProxySettings
+	cfg                   *config.Config
 }
 
 func NewCRSSyncService(
@@ -705,6 +706,9 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 				_ = tokenrefresh.PersistAccountCredentials(ctx, s.accountRepo, account, refreshedCreds)
 			}
 			appaccounts.ScheduleNewAccountProbe(ctx, s.qualityQueue, account)
+			if s.quotaRefreshScheduler != nil && account.IsActive() {
+				s.quotaRefreshScheduler.ScheduleQuotaRefresh()
+			}
 			item.Action = "created"
 			result.Created++
 			result.Items = append(result.Items, item)

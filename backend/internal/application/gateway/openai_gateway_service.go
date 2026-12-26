@@ -124,7 +124,20 @@ type openAIWSRetryMetrics struct {
 type accountWriteThrottle struct {
 	minInterval time.Duration
 	mu          sync.Mutex
-	lastByID    map[int64]time.Time
+	lastByID    map[int64]accountWriteThrottleEntry
+}
+
+type accountWriteThrottleEntry struct {
+	at       time.Time
+	target   gatewayprotocol.OpenAIUsageSnapshotTarget
+	fiveHour quotaWindowBoundary
+	week     quotaWindowBoundary
+}
+
+type quotaWindowBoundary struct {
+	full   bool
+	paused bool
+	until  int64
 }
 
 const maxAccountWriteThrottleEntries = 4096
@@ -132,11 +145,17 @@ const maxAccountWriteThrottleEntries = 4096
 func NewAccountWriteThrottle(minInterval time.Duration) *accountWriteThrottle {
 	return &accountWriteThrottle{
 		minInterval: minInterval,
-		lastByID:    make(map[int64]time.Time),
+		lastByID:    make(map[int64]accountWriteThrottleEntry),
 	}
 }
 
 func (t *accountWriteThrottle) Allow(id int64, now time.Time) bool {
+	return t.allow(gatewayprotocol.OpenAIUsageSnapshotTarget{AccountID: id}, now, nil, scheduler.OpenAIQuotaAutoPauseDecision{}, scheduler.OpenAIQuotaAutoPauseDecision{})
+}
+
+// 只记录本次带回的窗口。满额、暂停或解除时间变化时立即写入，其余沿用普通节流。
+func (t *accountWriteThrottle) allow(target gatewayprotocol.OpenAIUsageSnapshotTarget, now time.Time, updates map[string]any, five, week scheduler.OpenAIQuotaAutoPauseDecision) bool {
+	id := target.AccountID
 	if t == nil || id <= 0 || t.minInterval <= 0 {
 		return true
 	}
@@ -144,31 +163,41 @@ func (t *accountWriteThrottle) Allow(id int64, now time.Time) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if last, ok := t.lastByID[id]; ok && now.Sub(last) < t.minInterval {
+	last, seen := t.lastByID[id]
+	next := last
+	if last.target != target {
+		next = accountWriteThrottleEntry{target: target}
+	}
+	if used, ok := updates["codex_5h_used_percent"].(float64); ok {
+		next.fiveHour = quotaWindowBoundary{gatewayprotocol.IsOpenAIQuotaPercentExhausted(used), five.Window != "", five.Until.Unix()}
+	}
+	if used, ok := updates["codex_7d_used_percent"].(float64); ok {
+		next.week = quotaWindowBoundary{gatewayprotocol.IsOpenAIQuotaPercentExhausted(used), week.Window != "", week.Until.Unix()}
+	}
+	if seen && next == last && now.Sub(last.at) < t.minInterval {
 		return false
 	}
-	t.lastByID[id] = now
-
+	next.at = now
+	t.lastByID[id] = next
 	if len(t.lastByID) > maxAccountWriteThrottleEntries {
 		cutoff := now.Add(-4 * t.minInterval)
-		for accountID, writtenAt := range t.lastByID {
-			if writtenAt.Before(cutoff) {
+		for accountID, entry := range t.lastByID {
+			if entry.at.Before(cutoff) {
 				delete(t.lastByID, accountID)
 			}
 		}
 		for len(t.lastByID) > maxAccountWriteThrottleEntries {
 			var oldestID int64
 			var oldestAt time.Time
-			for accountID, writtenAt := range t.lastByID {
-				if oldestID == 0 || writtenAt.Before(oldestAt) {
+			for accountID, entry := range t.lastByID {
+				if oldestID == 0 || entry.at.Before(oldestAt) {
 					oldestID = accountID
-					oldestAt = writtenAt
+					oldestAt = entry.at
 				}
 			}
 			delete(t.lastByID, oldestID)
 		}
 	}
-
 	return true
 }
 
@@ -239,6 +268,7 @@ type OpenAIGatewayService struct {
 	agentIdentityTaskMu            sync.Mutex
 	openaiWSPool                   *openaiws.OpenAIWSConnPool
 	openaiWSStateStore             ports.OpenAIWSStateStore
+	invalidEncryptedLineage        atomic.Pointer[openaiws.InvalidEncryptedLineage]
 	codexSimulationStateStore      *codexSimulationStateStore
 	openaiScheduler                scheduler.OpenAIAccountScheduler
 	openaiWSPassthroughDialer      openaiws.OpenAIWSClientDialer
@@ -1123,44 +1153,4 @@ func (s *OpenAIGatewayService) GetAccessToken(ctx context.Context, account *doma
 	default:
 		return "", "", fmt.Errorf("unsupported account type: %s", account.Type)
 	}
-}
-
-type GatewayUsageActivityNotifier interface{ NotifyAccountUsed(*domain.Account) }
-
-// RuntimeSettingsAvailable reports the presence used by optional transport policy.
-func (s *OpenAIGatewayService) RuntimeSettingsAvailable() bool {
-	return s != nil && s.settingService != nil
-}
-
-// SetOpenAIQuotaLimitChecker binds quota recovery to the existing rate policy.
-func (s *OpenAIGatewayService) SetOpenAIQuotaLimitChecker(checker ports.OpenAIQuotaLimitChecker) {
-	if s != nil && s.rateLimitService != nil {
-		gatewayOptionalRateLimitService(s.rateLimitService).SetOpenAIQuotaLimitChecker(checker)
-	}
-}
-
-func (s *OpenAIGatewayService) SetOpenAIUsageActivityNotifier(notifier GatewayUsageActivityNotifier) {
-	if s != nil {
-		s.usageSync = nilcontract.Normalize(notifier)
-	}
-}
-
-// SetRuntimeDependencies completes startup-only routing and probe bindings.
-func (s *OpenAIGatewayService) SetRuntimeDependencies(capabilities ports.CustomModelCapabilityResolver, proxyRepo ports.ProxyRepository, probeLock leaderlock.LeaderLockCache) {
-	s.customModelCapabilities = capabilities
-	s.proxyRepo = proxyRepo
-	s.codexAutoProbeLock = probeLock
-	s.enableOpenAIWorkspaceRouting()
-}
-
-// LegacyImagesEnabled delegates the existing nil-safe settings behavior.
-func (s *OpenAIGatewayService) LegacyImagesEnabled(ctx context.Context) bool {
-	return gatewaySettings(s.settingService).OpenAIImagesLegacyEnabled(ctx)
-}
-
-func (s *OpenAIGatewayService) DefaultRateMultiplier() float64 {
-	if s.cfg != nil {
-		return s.cfg.Default.RateMultiplier
-	}
-	return 1
 }

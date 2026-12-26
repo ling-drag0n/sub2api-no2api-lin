@@ -33,7 +33,7 @@ func (r *usageTestRepository) SaveOpenAIUsageSnapshot(_ context.Context, target 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	owner := r.accounts[target.OwnerID]
-	if owner == nil || target.Workspace != quotaWorkspaceID(owner) || target.User != owner.GetChatGPTUserID() {
+	if owner == nil || target.Workspace != gatewayprotocol.OpenAIQuotaWorkspaceID(owner) || target.User != owner.GetChatGPTUserID() {
 		return false, nil
 	}
 	if r.updates == nil {
@@ -59,23 +59,42 @@ func newUsageTestService(t *testing.T, handler http.HandlerFunc) (*OpenAIQuotaSe
 func TestOpenAIUsageSnapshotValidation(t *testing.T) {
 	expected := &gatewayprotocol.OpenAIQuotaUsage{AccountID: "acct-41", UserID: "user-41", PlanType: "plus"}
 	state := &openAIUsageSnapshotState{}
-	usage, err := state.parse(usageSnapshot(1, 1000, "user-41"), expected)
+	received := time.Now().Add(-time.Second)
+	usage, err := state.parse(usageSnapshot(1, 1000, "user-41"), expected, received)
 	require.NoError(t, err)
+	require.True(t, usage.ObservedAt.Equal(received))
+	require.Equal(t, usage.ObservedAt.Unix(), usage.FetchedAt)
 	require.Equal(t, 25.0, usage.RateLimit.PrimaryWindow.UsedPercent)
 	require.JSONEq(t, `{"balance":12}`, string(usage.Credits))
-	usage, err = state.parse(usageSnapshot(1, 1000, "user-41"), expected)
+	usage, err = state.parse(usageSnapshot(1, 1000, "user-41"), expected, received)
 	require.NoError(t, err)
 	require.Nil(t, usage)
-	_, err = state.parse(usageSnapshot(2, 2000, "another-user"), expected)
+	_, err = state.parse(usageSnapshot(2, 2000, "another-user"), expected, received)
 	require.ErrorContains(t, err, "identity")
-	_, err = state.parse(usageSnapshot(3, 3000, "user-41"), expected)
+	_, err = state.parse(usageSnapshot(3, 3000, "user-41"), expected, received)
 	require.ErrorContains(t, err, "gap")
-	_, err = state.parse([]byte(strings.Replace(string(usageSnapshot(2, 2000, "user-41")), `"version":1`, `"version":2`, 1)), expected)
+	_, err = state.parse([]byte(strings.Replace(string(usageSnapshot(2, 2000, "user-41")), `"version":1`, `"version":2`, 1)), expected, received)
 	require.Error(t, err)
-	_, err = state.parse([]byte(`{"type":"usage.snapshot","payload":{}}`), expected)
+	_, err = state.parse([]byte(`{"type":"usage.snapshot","payload":{}}`), expected, received)
 	require.Error(t, err)
-	_, err = state.parse([]byte(strings.Replace(string(usageSnapshot(2, 2000, "user-41")), `"plan_type":"plus"`, `"plan_type":"team"`, 1)), expected)
+	_, err = state.parse([]byte(strings.Replace(string(usageSnapshot(2, 2000, "user-41")), `"plan_type":"plus"`, `"plan_type":"team"`, 1)), expected, received)
 	require.ErrorContains(t, err, "identity")
+}
+
+func TestOpenAIUsageSameMillisecondUsesStreamSequence(t *testing.T) {
+	expected := &gatewayprotocol.OpenAIQuotaUsage{AccountID: "acct-41", UserID: "user-41", PlanType: "plus"}
+	state := &openAIUsageSnapshotState{}
+	now := time.Now()
+	parse := func(seq int, generated int64) *gatewayprotocol.OpenAIQuotaUsage {
+		usage, err := state.parse(usageSnapshot(seq, generated, expected.UserID), expected, now)
+		require.NoError(t, err)
+		return usage
+	}
+	require.NotNil(t, parse(1, 1000))
+	require.NotNil(t, parse(2, 1000), "同一毫秒内第二条连续推送仍是新采样")
+	require.Nil(t, parse(2, 1000), "重复序号不覆盖")
+	require.Nil(t, parse(3, 999), "时间倒退的样本不覆盖")
+	require.NotNil(t, parse(3, 1001), "接收同毫秒样本后，下一帧不误报跳号")
 }
 
 func TestOpenAIUsageResourceContractsAndCache(t *testing.T) {
@@ -339,6 +358,14 @@ func TestOpenAIUsageResetBoundariesAndSocketURL(t *testing.T) {
 		require.False(t, ValidUsageWebSocketURL(value), value)
 	}
 	require.True(t, ValidUsageWebSocketURL("wss://ws.chatgpt.com/signed?token=fixture"))
+}
+
+func TestUsageResetDeadlineAfterTimerPreservesFutureBoundary(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	future := now.Add(2 * time.Minute)
+	require.Equal(t, future, usageResetDeadlineAfterTimer(now, future))
+	require.True(t, usageResetDeadlineAfterTimer(now, now.Add(-time.Second)).IsZero())
+	require.True(t, usageResetDeadlineAfterTimer(now, time.Time{}).IsZero())
 }
 
 func TestOpenAIUsageReauthorizationReplacesSharedSubscription(t *testing.T) {

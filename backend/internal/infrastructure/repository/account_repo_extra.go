@@ -420,6 +420,7 @@ func (r *accountRepository) BulkUpdate(ctx context.Context, ids []int64, updates
 	}
 	if updates.InspectionPause {
 		pauseExtra = `jsonb_build_object('` + domain.AccountAutoEnableSourceExtraKey + `', '` + domain.AccountAutoEnableSourceInspection + `',
+			'` + domain.AccountInspectionPausedAtExtraKey + `', FLOOR(EXTRACT(EPOCH FROM NOW()) * 1000)::bigint,
 			'` + domain.AccountSchedulingDisabledReasonExtraKey + `', '健康巡检未通过')`
 	}
 	clearSchedulingDisabledReason := updates.Schedulable != nil && (*updates.Schedulable || pauseExtra != "")

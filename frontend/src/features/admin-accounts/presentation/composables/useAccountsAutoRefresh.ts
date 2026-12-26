@@ -50,6 +50,8 @@ export function shouldReplaceAutoRefreshRow(current: Account, next: Account): bo
     current.overload_until !== next.overload_until ||
     current.temp_unschedulable_until !== next.temp_unschedulable_until ||
     current.temp_unschedulable_ignored !== next.temp_unschedulable_ignored ||
+    current.quota_pause?.until !== next.quota_pause?.until ||
+    current.quota_pause?.windows.join(',') !== next.quota_pause?.windows.join(',') ||
     current.stream_degraded !== next.stream_degraded ||
     current.stream_degradation_level !== next.stream_degradation_level ||
     current.stream_next_probe_at !== next.stream_next_probe_at ||

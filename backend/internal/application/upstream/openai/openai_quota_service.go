@@ -189,6 +189,7 @@ func (s *OpenAIQuotaService) queryUsage(ctx context.Context, accountID int64, in
 		if headerErr != nil {
 			return nil, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_AUTH_FAILED", "failed to build upstream authentication: %v", headerErr)
 		}
+		started := time.Now().UTC()
 		resp, err := client.R().
 			SetContext(callCtx).
 			SetHeaders(quotaHeaders).
@@ -208,11 +209,12 @@ func (s *OpenAIQuotaService) queryUsage(ctx context.Context, accountID int64, in
 			status := resp.StatusCode
 			return nil, s.quotaQueryError(ctx, refresh, owner, accessToken, status, resp.Header, resp.Bytes())
 		}
+		payload.ObservedAt = started
 		break
 	}
 
-	payload.FetchedAt = time.Now().Unix()
-	payload.SnapshotTarget = usageSnapshotTarget(accountID, owner)
+	payload.FetchedAt = payload.ObservedAt.Unix()
+	payload.SnapshotTarget = gatewayprotocol.NewOpenAIUsageSnapshotTarget(accountID, owner)
 	if includeResetCredits {
 		details := s.queryResetCreditDetails(callCtx, client, accessToken, chatGPTAccountID, fedRAMP, accountID)
 		if details != nil {
@@ -753,11 +755,15 @@ func generateRedeemRequestID() (string, error) {
 }
 
 // BuildCodexSparkWindowExtraUpdates 将影子账号的 Spark 额度投影到通用的 5h/7d 窗口。
-func BuildCodexSparkWindowExtraUpdates(usage *gatewayprotocol.OpenAIQuotaUsage, now time.Time) map[string]any {
+func BuildCodexSparkWindowExtraUpdates(usage *gatewayprotocol.OpenAIQuotaUsage, fallback time.Time) map[string]any {
 	if usage == nil {
 		return nil
 	}
-	_, windows := projectSparkUsage(usage, now)
+	at := usage.ObservedAt
+	if at.IsZero() {
+		at = fallback
+	}
+	_, windows := projectSparkUsage(usage, at)
 	return windows
 }
 

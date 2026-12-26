@@ -37,6 +37,7 @@ func CodexUsageExtraKeys() []string {
 // Keeping the bucket map separate also prevents a refresh from persisting
 // credentials or unrelated upstream response fields.
 type OpenAIRateLimitSnapshot struct {
+	ObservedAt           time.Time                                                 `json:"observed_at,omitzero"`
 	FetchedAt            int64                                                     `json:"fetched_at"`
 	RateLimit            *gatewayprotocol.OpenAIRateLimit                          `json:"rate_limit,omitempty"`
 	RateLimitsByLimitID  map[string]gatewayprotocol.OpenAIAppServerRateLimitBucket `json:"rate_limits_by_limit_id,omitempty"`
@@ -45,7 +46,10 @@ type OpenAIRateLimitSnapshot struct {
 
 // 手查、用卡回读与实时推送按同一份数据同时生成展示桶和调度窗口。
 func projectCodexUsage(target gatewayprotocol.OpenAIUsageSnapshotTarget, usage *gatewayprotocol.OpenAIQuotaUsage) (*OpenAIRateLimitSnapshot, map[string]any) {
-	at := time.Unix(usage.FetchedAt, 0).UTC()
+	at := usage.ObservedAt
+	if at.IsZero() {
+		at = time.Unix(usage.FetchedAt, 0).UTC()
+	}
 	if target.AccountID != target.OwnerID {
 		return projectSparkUsage(usage, at)
 	}
@@ -53,6 +57,7 @@ func projectCodexUsage(target gatewayprotocol.OpenAIUsageSnapshotTarget, usage *
 		return nil, nil
 	}
 	return &OpenAIRateLimitSnapshot{
+		ObservedAt:          usage.ObservedAt,
 		FetchedAt:           usage.FetchedAt,
 		RateLimit:           usage.RateLimit,
 		RateLimitsByLimitID: usage.RateLimitsByLimitID,
@@ -65,6 +70,7 @@ func projectSparkUsage(usage *gatewayprotocol.OpenAIQuotaUsage, at time.Time) (*
 	for _, item := range usage.AdditionalRateLimits {
 		if item.MeteredFeature == id && item.RateLimit != nil {
 			return &OpenAIRateLimitSnapshot{
+				ObservedAt:           usage.ObservedAt,
 				FetchedAt:            usage.FetchedAt,
 				AdditionalRateLimits: []gatewayprotocol.OpenAIAdditionalRateLimit{item},
 			}, codexLimitWindowUpdates(item.RateLimit, at)
@@ -72,6 +78,7 @@ func projectSparkUsage(usage *gatewayprotocol.OpenAIQuotaUsage, at time.Time) (*
 	}
 	if bucket, ok := usage.RateLimitsByLimitID[id]; ok {
 		return &OpenAIRateLimitSnapshot{
+			ObservedAt:          usage.ObservedAt,
 			FetchedAt:           usage.FetchedAt,
 			RateLimitsByLimitID: map[string]gatewayprotocol.OpenAIAppServerRateLimitBucket{id: bucket},
 		}, codexLimitWindowUpdates(gatewayprotocol.AppServerRateLimitBucketToLegacy(&bucket), at)
@@ -97,19 +104,23 @@ func codexLimitWindowUpdates(limit *gatewayprotocol.OpenAIRateLimit, at time.Tim
 	if limit == nil || limit.PrimaryWindow == nil && limit.SecondaryWindow == nil {
 		return nil
 	}
-	snapshot := &gatewayprotocol.OpenAICodexUsageSnapshot{UpdatedAt: at.UTC().Format(time.RFC3339)}
+	snapshot := &gatewayprotocol.OpenAICodexUsageSnapshot{UpdatedAt: at.UTC().Format(time.RFC3339Nano)}
 	for i, window := range []*gatewayprotocol.OpenAIRateLimitWindow{limit.PrimaryWindow, limit.SecondaryWindow} {
 		if window == nil {
 			continue
 		}
 		percent, minutes, seconds := window.UsedPercent, int(window.LimitWindowSeconds/60), int(window.ResetAfterSeconds)
+		resetAfter := &seconds
 		if window.ResetAt > 0 {
 			seconds = max(0, int(window.ResetAt-at.Unix()))
+		} else if seconds == 0 && percent > 0 {
+			// App Server 缺失重置时间不代表刚刚重置；明确过期的绝对时间仍按到期处理。
+			resetAfter = nil
 		}
 		if i == 0 {
-			snapshot.PrimaryUsedPercent, snapshot.PrimaryWindowMinutes, snapshot.PrimaryResetAfterSeconds = &percent, &minutes, &seconds
+			snapshot.PrimaryUsedPercent, snapshot.PrimaryWindowMinutes, snapshot.PrimaryResetAfterSeconds = &percent, &minutes, resetAfter
 		} else {
-			snapshot.SecondaryUsedPercent, snapshot.SecondaryWindowMinutes, snapshot.SecondaryResetAfterSeconds = &percent, &minutes, &seconds
+			snapshot.SecondaryUsedPercent, snapshot.SecondaryWindowMinutes, snapshot.SecondaryResetAfterSeconds = &percent, &minutes, resetAfter
 		}
 	}
 	return gatewayprotocol.BuildCodexUsageExtraUpdates(snapshot, at)
@@ -125,7 +136,7 @@ func (s *OpenAIQuotaService) CacheRateLimitSnapshot(ctx context.Context, account
 		)
 	}
 
-	repo, ok := s.accountRepo.(usageSnapshotRepository)
+	repo, ok := s.accountRepo.(gatewayprotocol.OpenAIUsageSnapshotRepository)
 	if !ok {
 		return infraerrors.New(http.StatusInternalServerError, "OPENAI_QUOTA_NOT_CONFIGURED", "usage snapshot repository is not configured")
 	}

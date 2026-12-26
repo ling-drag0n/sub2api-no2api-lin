@@ -61,6 +61,7 @@ export default {
   job: '任务',
   noJob: '尚未执行',
   actions: '操作',
+  created: '登记时间',
   updated: '更新时间',
   retry: '重试授权',
   cancelPending: '再次请求外部取消',

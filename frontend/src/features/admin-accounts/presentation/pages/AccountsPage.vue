@@ -12,6 +12,7 @@
       :groups="groups"
       @accounts-created="handleAccountsCreated"
       @sync-completed="handleSyncCompleted"
+      @grant-applied="quotaSnapshotRefresh.afterGrant"
     />
     <ErrorPassthroughRulesModal
       v-if="dialogs.showErrorPassthrough.value"
@@ -60,11 +61,10 @@ import { useAccountTablePresentation } from '@/features/admin-accounts/presentat
 import { useAccountColumnPreferences } from '@/features/admin-accounts/presentation/composables/useAccountColumnPreferences'
 import { useAccountTodayStats } from '@/features/admin-accounts/presentation/composables/useAccountTodayStats'
 import { useAccountStatusSummary } from '@/features/admin-accounts/presentation/composables/useAccountStatusSummary'
-import { useAccountsOpenAIUsagePush } from '@/features/admin-accounts/presentation/composables/useAccountsOpenAIUsagePush'
 import { provideAccountTableViewContext, type AccountTableViewContext } from '@/features/admin-accounts/presentation/accountTableViewContext'
 import { buildAccountQueryFiltersFromState } from '@/features/admin-accounts/presentation/accountListTransforms'
 import type { Account, AdminGroup, Proxy as AccountProxy } from '@/types'
-import type { OpenAIQuotaUsage } from '@/features/admin-accounts/data/dtos/openAIQuotaDtos'
+import { useOpenAIQuotaSnapshotRefresh } from '../composables/useOpenAIQuotaSnapshotRefresh'
 
 // Cross-feature settings modals kept on the page owner and split into async chunks.
 const ErrorPassthroughRulesModal = defineAsyncComponent(() => import('@/features/admin-settings/errorPassthroughRulesDialog'))
@@ -153,6 +153,7 @@ const upstreamBilling = useAccountsUpstreamBilling({
   loadAccounts: options => load(options),
   syncAccountRefs: account => dialogs.syncAccountRefs(account),
   patchAccountInList: account => rowActions.patchAccountInList(account),
+  onQuotaChanged: () => queueQuotaStateRefresh(),
   showError: message => appStore.showError(message),
   showSuccess: message => appStore.showSuccess(message),
   showProgress: message => appStore.showToast('info', message),
@@ -160,19 +161,6 @@ const upstreamBilling = useAccountsUpstreamBilling({
   shouldAutoHydrateQuota: () => !columnPrefs.hiddenColumns.has('usage'),
   clearSelection: () => bulkActions.clearSelection(),
   confirmAction: options => dialogs.openActionConfirm({ ...options, cancelText: t('common.cancel') })
-})
-
-const liveOpenAIQuotaResults = reactive(new Map<number, OpenAIQuotaUsage>())
-
-const { transports: liveOpenAIQuotaTransports } = useAccountsOpenAIUsagePush({
-  getAccounts: () => accounts.value,
-  onQuota: (accountID, quota) => {
-    liveOpenAIQuotaResults.set(accountID, quota)
-    upstreamBilling.upstreamBillingNow.value = Date.now()
-  },
-  onStopped: accountID => {
-    liveOpenAIQuotaResults.delete(accountID)
-  }
 })
 
 // 先注册额度回填监听，再初始化列表勾选。
@@ -212,6 +200,15 @@ const autoRefresh = useAccountsAutoRefresh({
   loadAccounts: () => load()
 })
 
+const quotaSnapshotRefresh = useOpenAIQuotaSnapshotRefresh({
+  getAccounts: () => accounts.value,
+  getAdminID: () => authStore.user?.id,
+  isLoading: () => loading.value || filterReload.isPending.value,
+  isModalOpen: () => dialogs.isAnyModalOpen.value,
+  getQuotaFilter: () => params.oauth_quota,
+  onListChanged: () => queueQuotaStateRefresh()
+})
+
 type AccountLoadOptions = { refreshTodayStats?: boolean }
 let pendingListChange: AccountListChange | undefined
 
@@ -222,6 +219,7 @@ const prepareListLoad = (change?: AccountListChange) => {
     void refreshStatusSummary()
   }
   pendingListChange = change
+  quotaSnapshotRefresh.invalidate()
   columnPrefs.syncAccountListDerivedParams()
   autoRefresh.hasPendingListSync.value = false
   autoRefresh.resetAutoRefreshCache()
@@ -339,6 +337,16 @@ function applyQuery() {
   return baseReload()
 }
 
+// 增量刷新已包含统计；摘要给出跨页下一个到期点，正常筛选下也能看到恢复的账号。
+const { start: queueQuotaStateRefresh } = useTimeoutFn(() => {
+  void autoRefresh.refreshAccountsIncrementally()
+}, 300, { immediate: false })
+watch(() => statusSummary.value?.quota_pause_until, (until, _, onCleanup) => {
+  if (!until) return
+  const timer = setTimeout(queueQuotaStateRefresh, Math.max(0, Date.parse(until) - Date.now()))
+  onCleanup(() => clearTimeout(timer))
+})
+
 const debouncedReload = () => {
   saveAccountFilterState({ platform: params.platform, status: params.status })
   bulkActions.clearSelection()
@@ -368,6 +376,7 @@ const handleSort = (key: string, order: AccountSortOrder) => {
 
 watch(loading, (isLoading) => {
   if (isLoading) return
+  void quotaSnapshotRefresh.refreshNow()
   upstreamBilling.upstreamBillingNow.value = Date.now()
   const change = pendingListChange
   if (!change) return
@@ -393,6 +402,7 @@ const handleManualRefresh = async () => {
 }
 
 const handleSyncCompleted = () => {
+  quotaSnapshotRefresh.afterGrant()
   upstreamBilling.invalidateUpstreamQuotaState()
   dialogs.showSync.value = false
   void reload()
@@ -462,8 +472,6 @@ const tableViewContext: AccountTableViewContext = {
     todayStatsLoading,
     todayStatsError,
     usageManualRefreshToken: autoRefresh.usageManualRefreshToken,
-    liveOpenAIQuotaResults,
-    liveOpenAIQuotaTransports,
     ...upstreamBilling
   },
   rowActions
@@ -490,7 +498,8 @@ watch([dialogs.showCreate, dialogs.showEdit, dialogs.showBulkEdit], (current, pr
   if (current.some((open, i) => open && !previous[i])) void loadProxies()
 })
 
-function handleAccountsCreated() {
+function handleAccountsCreated(account?: Account) {
+  quotaSnapshotRefresh.afterGrant(account)
   void reload()
   void refreshStatusSummary()
   if (dialogs.showCreate.value) void loadProxies()

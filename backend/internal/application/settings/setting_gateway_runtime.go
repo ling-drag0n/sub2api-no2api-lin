@@ -983,7 +983,7 @@ func (s *SettingService) GetOpenAIQuotaAutoPauseSettings(ctx context.Context) Op
 	// singleflight.DoChan dedupes concurrent refreshes; we deliberately ignore the
 	// returned channel — the result is observable via the atomic cache.
 	s.openAIQuotaAutoPauseSettingsSF.DoChan(openAIQuotaAutoPauseSettingsRefreshKey, func() (any, error) {
-		s.refreshOpenAIQuotaAutoPauseSettings(context.Background())
+		s.WarmOpenAIQuotaAutoPauseSettings(context.Background())
 		return nil, nil
 	})
 	if cached != nil {
@@ -1000,12 +1000,38 @@ func (s *SettingService) WarmOpenAIQuotaAutoPauseSettings(ctx context.Context) O
 	if s == nil {
 		return OpsOpenAIAccountQuotaAutoPauseSettings{}
 	}
+	s.openAIQuotaAutoPauseSettingsMu.Lock()
+	defer s.openAIQuotaAutoPauseSettingsMu.Unlock()
 	s.refreshOpenAIQuotaAutoPauseSettings(ctx)
 	cached, _ := s.openAIQuotaAutoPauseSettingsCache.Load().(*cachedOpenAIQuotaAutoPauseSettings)
 	if cached == nil {
 		return OpsOpenAIAccountQuotaAutoPauseSettings{}
 	}
 	return cached.settings
+}
+
+// ResolveOpenAIQuotaAutoPauseSettings assembles the runtime quota auto-pause
+// settings from the persisted Ops and account-inspection JSON values. The
+// PauseExhaustedOAuth flag is derived from inspection policy and is never read
+// from the Ops JSON itself.
+func ResolveOpenAIQuotaAutoPauseSettings(values map[string]string) domain.OpsOpenAIAccountQuotaAutoPauseSettings {
+	cfg := DefaultOpsAdvancedSettings()
+	if raw := strings.TrimSpace(values[domain.SettingKeyOpsAdvancedSettings]); raw != "" {
+		if err := json.Unmarshal([]byte(raw), cfg); err == nil {
+			NormalizeOpsAdvancedSettings(cfg)
+		}
+	}
+
+	settings := cfg.OpenAIAccountQuotaAutoPause
+	inspection := struct {
+		Enabled     bool `json:"enabled"`
+		AutoDisable bool `json:"auto_disable"`
+		CheckQuota  bool `json:"oauth_quota_check_enabled"`
+	}{AutoDisable: true, CheckQuota: true}
+	if raw := values[domain.SettingKeyAccountInspectionSettings]; strings.TrimSpace(raw) != "" && json.Unmarshal([]byte(raw), &inspection) == nil {
+		settings.PauseExhaustedOAuth = inspection.Enabled && inspection.AutoDisable && inspection.CheckQuota
+	}
+	return settings
 }
 
 // refreshOpenAIQuotaAutoPauseSettings reads the latest settings from the DB and stores
@@ -1020,26 +1046,11 @@ func (s *SettingService) refreshOpenAIQuotaAutoPauseSettings(ctx context.Context
 	dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), openAIQuotaAutoPauseSettingsDBTimeout)
 	defer cancel()
 
-	settings := OpsOpenAIAccountQuotaAutoPauseSettings{}
 	ttl := openAIQuotaAutoPauseSettingsCacheTTL
+	settings := OpsOpenAIAccountQuotaAutoPauseSettings{}
 	values, err := s.settingRepo.GetMultiple(dbCtx, []string{domain.SettingKeyOpsAdvancedSettings, domain.SettingKeyAccountInspectionSettings})
 	if err == nil {
-		cfg := DefaultOpsAdvancedSettings()
-		if raw := values[domain.SettingKeyOpsAdvancedSettings]; strings.TrimSpace(raw) != "" {
-			if jsonErr := json.Unmarshal([]byte(raw), cfg); jsonErr == nil {
-				NormalizeOpsAdvancedSettings(cfg)
-			}
-		}
-		settings = cfg.OpenAIAccountQuotaAutoPause
-		// 复用调度器按窗判断，既不持久关闭开关，也不写入真实的 429 冷却。
-		inspection := struct {
-			Enabled     bool `json:"enabled"`
-			AutoDisable bool `json:"auto_disable"`
-			CheckQuota  bool `json:"oauth_quota_check_enabled"`
-		}{AutoDisable: true, CheckQuota: true}
-		if raw := values[domain.SettingKeyAccountInspectionSettings]; raw != "" && json.Unmarshal([]byte(raw), &inspection) == nil {
-			settings.PauseExhaustedOAuth = inspection.Enabled && inspection.AutoDisable && inspection.CheckQuota
-		}
+		settings = ResolveOpenAIQuotaAutoPauseSettings(values)
 	} else if !errors.Is(err, domain.ErrSettingNotFound) {
 		// Real error: keep serving prior value but refresh sooner.
 		if prior, _ := s.openAIQuotaAutoPauseSettingsCache.Load().(*cachedOpenAIQuotaAutoPauseSettings); prior != nil {
@@ -1051,18 +1062,5 @@ func (s *SettingService) refreshOpenAIQuotaAutoPauseSettings(ctx context.Context
 	s.openAIQuotaAutoPauseSettingsCache.Store(&cachedOpenAIQuotaAutoPauseSettings{
 		settings:  settings,
 		expiresAt: time.Now().Add(ttl).UnixNano(),
-	})
-}
-
-// SetOpenAIQuotaAutoPauseSettings writes the given settings directly into the in-memory
-// cache. Called from settings-write code paths so that the next read reflects the new
-// value immediately, without waiting for the background refresh.
-func (s *SettingService) SetOpenAIQuotaAutoPauseSettings(settings OpsOpenAIAccountQuotaAutoPauseSettings) {
-	if s == nil {
-		return
-	}
-	s.openAIQuotaAutoPauseSettingsCache.Store(&cachedOpenAIQuotaAutoPauseSettings{
-		settings:  settings,
-		expiresAt: time.Now().Add(openAIQuotaAutoPauseSettingsCacheTTL).UnixNano(),
 	})
 }

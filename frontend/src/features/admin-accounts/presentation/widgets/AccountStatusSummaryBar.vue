@@ -1,6 +1,6 @@
 <template>
   <div
-    class="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6"
+    class="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-7"
     role="tablist"
     :aria-label="t('admin.accounts.columns.status')"
     data-test="account-status-summary-bar"
@@ -105,6 +105,17 @@ const cards = computed(() => [
     activeLabelClass: 'text-emerald-800 dark:text-emerald-200',
     activeCountClass: 'text-emerald-700 dark:text-emerald-300',
     nonZeroCountClass: 'text-emerald-700 dark:text-emerald-400'
+  },
+  {
+    key: 'quota_paused',
+    status: 'quota_paused',
+    label: t('admin.accounts.statusSummary.quotaPaused'),
+    count: props.summary?.quota_paused ?? 0,
+    dotClass: 'bg-yellow-500',
+    activeClass: 'border-yellow-500/70 bg-yellow-50/80 shadow-sm dark:border-yellow-500/60 dark:bg-yellow-900/20',
+    activeLabelClass: 'text-yellow-800 dark:text-yellow-200',
+    activeCountClass: 'text-yellow-700 dark:text-yellow-300',
+    nonZeroCountClass: 'text-yellow-700 dark:text-yellow-400'
   },
   {
     key: 'rate_limited',

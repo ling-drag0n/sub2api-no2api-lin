@@ -9,7 +9,8 @@ vi.mock('vue-i18n', () => ({
 describe('AccountStatusSummaryBar', () => {
   const sampleSummary = {
     total: 50,
-    active: 35,
+    active: 29,
+    quota_paused: 6,
     rate_limited: 5,
     temp_unschedulable: 2,
     error: 4,
@@ -17,13 +18,14 @@ describe('AccountStatusSummaryBar', () => {
     inactive: 1
   }
 
-  it('renders all 6 KPI status cards with counts and active selection state', () => {
+  it('renders all 7 KPI status cards with counts and active selection state', () => {
     const wrapper = mount(AccountStatusSummaryBar, {
       props: { summary: sampleSummary, activeStatus: 'error' }
     })
 
     expect(wrapper.get('[data-test="status-kpi-all"]').text()).toContain('50')
-    expect(wrapper.get('[data-test="status-kpi-active"]').text()).toContain('35')
+    expect(wrapper.get('[data-test="status-kpi-active"]').text()).toContain('29')
+    expect(wrapper.get('[data-test="status-kpi-quota_paused"]').text()).toContain('6')
     expect(wrapper.get('[data-test="status-kpi-rate_limited"]').text()).toContain('5')
     expect(wrapper.get('[data-test="status-kpi-temp_unschedulable"]').text()).toContain('2')
     expect(wrapper.get('[data-test="status-kpi-error"]').text()).toContain('4')

@@ -68,9 +68,9 @@
     :show="dialogs.showReAuth.value"
     :account="dialogs.reAuthAcc.value"
     @close="dialogs.closeReAuthModal"
-    @reauthorized="rowActions.handleAccountUpdated"
+    @reauthorized="$emit('grant-applied', $event); rowActions.handleAccountUpdated($event)"
     @authorization-changed="tableViewContext.authorizationGuard.refresh"
-    @authorization-completed="$emit('accounts-created')"
+    @authorization-completed="$emit('accounts-created', dialogs.reAuthAcc.value ?? undefined)"
   />
   <AccountTestModal
     v-if="dialogs.showTest.value"
@@ -101,7 +101,7 @@
     v-if="dialogs.showImportData.value"
     :show="dialogs.showImportData.value"
     @close="dialogs.closeImportData"
-    @imported="bulkActions.handleDataImported"
+    @imported="$emit('grant-applied'); bulkActions.handleDataImported()"
   />
   <AccountProxyBalanceDialog
     v-if="dialogs.showProxyBalance.value"
@@ -222,7 +222,8 @@ defineProps<{
 }>()
 
 defineEmits<{
-  'accounts-created': []
+  'accounts-created': [account?: Account]
+  'grant-applied': [account?: Account]
   'sync-completed': []
 }>()
 

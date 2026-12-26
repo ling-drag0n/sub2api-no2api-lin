@@ -142,6 +142,7 @@ type AccountInspectionSummary struct {
 	Flagged                int                                `json:"flagged"`
 	Disabled               int                                `json:"disabled"`
 	AlreadyDisabled        int                                `json:"already_disabled"`
+	Enabled                int                                `json:"enabled"`
 	OAuthAccounts          int                                `json:"oauth_accounts"`
 	APIKeyAccounts         int                                `json:"api_key_accounts"`
 	QuotaUsageDistribution AccountInspectionQuotaDistribution `json:"quota_usage_distribution"`
@@ -211,12 +212,15 @@ func inspectionRunView(state AccountInspectionRunState) AccountInspectionRunView
 }
 
 type AccountInspectionService struct {
-	accountRepo  ports.AccountRepository
-	usageService *AccountUsageService
-	settingRepo  ports.SettingRepository
-	lockCache    leaderlock.LeaderLockCache
-	db           *sql.DB
-	instanceID   string
+	accountRepo           ports.AccountRepository
+	usageService          *AccountUsageService
+	settingRepo           ports.SettingRepository
+	quotaAutoPauseRefresh func(context.Context) appsettings.OpsOpenAIAccountQuotaAutoPauseSettings
+	recoveryRepo          AccountInspectionRecoveryRepository
+	recoveryProbe         AccountQualityProbeRunner
+	lockCache             leaderlock.LeaderLockCache
+	db                    *sql.DB
+	instanceID            string
 
 	parentCtx    context.Context
 	parentCancel context.CancelFunc
@@ -251,6 +255,16 @@ func (s *AccountInspectionService) SetLeaderLock(lockCache leaderlock.LeaderLock
 	}
 	s.lockCache = lockCache
 	s.db = db
+}
+
+// SetOpenAIQuotaAutoPauseSettingsRefresh wires the settings cache refresh used
+// after inspection policy updates. The callback reloads both persisted setting
+// groups so the derived quota-pause switch remains consistent.
+func (s *AccountInspectionService) SetOpenAIQuotaAutoPauseSettingsRefresh(refresh func(context.Context) appsettings.OpsOpenAIAccountQuotaAutoPauseSettings) {
+	if s == nil {
+		return
+	}
+	s.quotaAutoPauseRefresh = refresh
 }
 
 func (s *AccountInspectionService) Start() {
@@ -354,6 +368,9 @@ func (s *AccountInspectionService) UpdateSettings(ctx context.Context, settings 
 	}
 	if err := s.settingRepo.Set(ctx, domain.SettingKeyAccountInspectionSettings, string(data)); err != nil {
 		return AccountInspectionSettings{}, fmt.Errorf("save account inspection settings: %w", err)
+	}
+	if s.quotaAutoPauseRefresh != nil {
+		_ = s.quotaAutoPauseRefresh(ctx)
 	}
 	return normalized, nil
 }
@@ -538,6 +555,9 @@ func (s *AccountInspectionService) execute(ctx context.Context, trigger string) 
 			result.Schedulable = false
 		}
 	}
+	if runHealth && settings.AutoDisable {
+		s.recoverInspectionAccounts(ctx, eligible, results, settings)
+	}
 	// 存储上限只约束结果展示，不能截掉待处理账号和汇总计数。
 	state.Summary = summarizeInspectionResults(results)
 	state.Summary.QuotaUsageDistribution = summarizeAccountInspectionQuotaDistribution(results)
@@ -675,15 +695,22 @@ func evaluateAccountInspection(account *domain.Account, stats *usagestats.Accoun
 	result.CacheHitRate = stats.CacheHitRate
 	result.CacheReadTokens = stats.CacheReadTokens
 	result.CacheCreationTokens = stats.CacheCreationTokens
+	result.Health = stats.Health
 	if stats.TotalRequests > 0 {
 		rate := stats.SuccessRate
 		result.SuccessRate = &rate
 	}
-	if stats.TotalRequests >= int64(settings.MinRequests) {
-		if stats.AvgFirstTokenMs != nil && *stats.AvgFirstTokenMs > float64(settings.TTFTThresholdMs) {
+	if stats.Health == nil {
+		result.Status = "unknown"
+		result.Reasons = []string{"metrics_unavailable"}
+		result.Action = appsettings.AccountInspectionActionReported
+		return result
+	}
+	if health := stats.Health; health.TotalRequests() >= int64(settings.MinRequests) {
+		if health.AvgFirstTokenMs != nil && *health.AvgFirstTokenMs > float64(settings.TTFTThresholdMs) {
 			result.Reasons = append(result.Reasons, "first_token_over_threshold")
 		}
-		if stats.SuccessRate < settings.SuccessRateThreshold {
+		if health.SuccessRate() < settings.SuccessRateThreshold {
 			result.Reasons = append(result.Reasons, "success_rate_below_threshold")
 		}
 	}
@@ -730,6 +757,8 @@ func summarizeInspectionResults(results []appsettings.AccountInspectionAccountRe
 		switch result.Action {
 		case appsettings.AccountInspectionActionDisabled:
 			summary.Disabled++
+		case appsettings.AccountInspectionActionEnabled:
+			summary.Enabled++
 		case appsettings.AccountInspectionActionAlreadyDisabled:
 			summary.AlreadyDisabled++
 		}

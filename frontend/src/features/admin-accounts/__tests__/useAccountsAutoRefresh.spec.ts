@@ -79,6 +79,14 @@ describe('useAccountsAutoRefresh shallow comparisons', () => {
     expect(refreshSummary).toHaveBeenCalledTimes(2)
   })
 
+  it('detects a pause changing without a database row update', () => {
+    const paused: Account = { ...baseAccount, quota_pause: { windows: ['5h', '7d'] } }
+    expect(shouldReplaceAutoRefreshRow(baseAccount, paused)).toBe(true)
+    expect(shouldReplaceAutoRefreshRow(paused, baseAccount)).toBe(true)
+    expect(shouldReplaceAutoRefreshRow(paused, { ...paused, quota_pause: { windows: ['7d'] } })).toBe(true)
+    expect(shouldReplaceAutoRefreshRow(paused, { ...paused, quota_pause: { windows: ['5h', '7d'] } })).toBe(false)
+  })
+
   it('compares CPACapacityStatus fields without JSON.stringify', () => {
     expect(isSameCPACapacity(undefined, undefined)).toBe(true)
     expect(isSameCPACapacity(baseCapacity, { ...baseCapacity })).toBe(true)

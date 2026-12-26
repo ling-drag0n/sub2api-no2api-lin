@@ -253,8 +253,15 @@ func (r *accountRepository) applyQualityPause(ctx context.Context, observed *dom
 		if err != nil {
 			return appaccounts.QualityProbeSkipped, err
 		}
+		var policy domain.OpsOpenAIAccountQuotaAutoPauseSettings
+		if observed.IsOpenAI() && len(groups) > 0 {
+			policy, err = r.quotaPauseSettings(ctx)
+			if err != nil {
+				return appaccounts.QualityProbeSkipped, err
+			}
+		}
 		for _, groupID := range groups {
-			available, err := r.qualityGroupHasBackup(ctx, groupID, observed)
+			available, err := r.qualityGroupHasBackup(ctx, groupID, observed, policy)
 			if err != nil {
 				return appaccounts.QualityProbeSkipped, err
 			}
@@ -270,10 +277,11 @@ func (r *accountRepository) applyQualityPause(ctx context.Context, observed *dom
 	return appaccounts.QualityProbeSaved, nil
 }
 
-func (r *accountRepository) qualityGroupHasBackup(ctx context.Context, groupID int64, observed *domain.Account) (bool, error) {
+func (r *accountRepository) qualityGroupHasBackup(ctx context.Context, groupID int64, observed *domain.Account, policy domain.OpsOpenAIAccountQuotaAutoPauseSettings) (bool, error) {
 	// 复用调度筛选，额度周期交给领域规则判断。只读必要字段，不加载整组凭据。
 	const batch = 16
-	query := r.schedulableAccountsQuery(ctx, time.Now()).Where(
+	now := time.Now()
+	query := r.schedulableAccountsQuery(ctx, now).Where(
 		dbaccount.IDNEQ(observed.ID),
 		dbaccount.PlatformEQ(observed.Platform),
 		dbaccount.ParentAccountIDIsNil(),
@@ -285,7 +293,10 @@ func (r *accountRepository) qualityGroupHasBackup(ctx context.Context, groupID i
 			return false, err
 		}
 		for _, candidate := range candidates {
-			a := domain.Account{Type: candidate.Type, Extra: candidate.Extra}
+			a := domain.Account{Platform: observed.Platform, Type: candidate.Type, Extra: candidate.Extra}
+			if a.IsOpenAIOAuth() && scheduler.EvaluateOpenAIQuotaPause(&a, policy, now).Window != "" {
+				continue
+			}
 			if !a.SupportsAccountQuota() || !a.IsQuotaExceeded() {
 				return true, nil
 			}
