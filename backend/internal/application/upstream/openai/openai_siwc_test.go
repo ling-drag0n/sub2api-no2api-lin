@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
 	"time"
@@ -63,6 +65,68 @@ func TestSIWCAuthorizationExchangeRefreshLifecycle(t *testing.T) {
 	require.Equal(t, "rotated-rt", refreshed.RefreshToken)
 	require.Equal(t, openai.SIWCScope, refreshed.Scope)
 	require.Equal(t, session.DeviceID, refreshed.DeviceID)
+	require.Equal(t, "acct-siwc", refreshed.ChatGPTAccountID)
+}
+
+func TestSIWCExchangeHydratesAccountIDFromAccountsCheck(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == ChatGPTAccountsCheckURL[len("https://chatgpt.com"):] {
+			_, _ = w.Write([]byte(`{"accounts":{"acct-from-check":{"account":{"account_id":"acct-from-check","plan_type":"plus","is_default":true}}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	client := &siwcOAuthClientStub{}
+	svc := NewOpenAIOAuthService(nil, client)
+	defer svc.Stop()
+	svc.SetPrivacyClientFactory(newQuotaRedirectingFactory(server))
+	result, err := svc.GenerateAuthURLWithFlow(context.Background(), nil, "", domain.PlatformOpenAI, OpenAIAuthFlowSIWC)
+	require.NoError(t, err)
+	session, ok := svc.sessionStore.Get(result.SessionID)
+	require.True(t, ok)
+	client.token = &openai.TokenResponse{
+		AccessToken: "siwc-at", RefreshToken: "siwc-rt", IDToken: siwcTestIDTokenWithoutAccount(t, session.Nonce),
+		ExpiresIn: 3600, Scope: openai.SIWCScope,
+	}
+	callback := openai.SIWCRedirectURI + "?" + url.Values{"code": {"issued-code"}, "state": {session.State}, "client_id": {"oaiapp_issued"}}.Encode()
+
+	info, err := svc.ExchangeCode(context.Background(), &OpenAIExchangeCodeInput{SessionID: result.SessionID, Code: callback, State: session.State})
+	require.NoError(t, err)
+	require.Equal(t, "acct-from-check", info.ChatGPTAccountID)
+	require.Equal(t, "acct-from-check", svc.BuildAccountCredentials(info)["chatgpt_account_id"])
+}
+
+func TestSIWCRefreshHydratesMissingPersistedAccountID(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == ChatGPTAccountsCheckURL[len("https://chatgpt.com"):] {
+			_, _ = w.Write([]byte(`{"accounts":{"acct-refreshed":{"account":{"account_id":"acct-refreshed","plan_type":"plus","is_default":true}}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer server.Close()
+
+	client := &siwcOAuthClientStub{token: &openai.TokenResponse{
+		AccessToken: "siwc-refreshed-at", RefreshToken: "siwc-refreshed-rt", ExpiresIn: 3600, Scope: openai.SIWCScope,
+	}}
+	svc := NewOpenAIOAuthService(nil, client)
+	defer svc.Stop()
+	svc.SetPrivacyClientFactory(newQuotaRedirectingFactory(server))
+	account := &domain.Account{
+		Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+		Credentials: map[string]any{
+			"auth_mode": domain.OpenAIAuthModeSIWC, "client_id": "oaiapp_issued",
+			"refresh_token": "siwc-old-rt", "device_id": "device-1",
+		},
+	}
+
+	info, err := svc.RefreshAccountToken(context.Background(), account)
+	require.NoError(t, err)
+	require.Equal(t, "acct-refreshed", info.ChatGPTAccountID)
 }
 
 func TestSIWCRejectsNonceMismatchAndMissingScope(t *testing.T) {
@@ -96,6 +160,16 @@ func siwcTestIDToken(t *testing.T, nonce string) string {
 	payload, err := json.Marshal(map[string]any{
 		"aud": "oaiapp_issued", "nonce": nonce, "email": "siwc@example.com", "exp": time.Now().Add(time.Hour).Unix(),
 		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "acct-siwc", "chatgpt_user_id": "user-siwc", "chatgpt_plan_type": "plus"},
+	})
+	require.NoError(t, err)
+	return "e30." + base64.RawURLEncoding.EncodeToString(payload) + ".signature"
+}
+
+func siwcTestIDTokenWithoutAccount(t *testing.T, nonce string) string {
+	t.Helper()
+	payload, err := json.Marshal(map[string]any{
+		"aud": "oaiapp_issued", "nonce": nonce, "email": "siwc@example.com", "exp": time.Now().Add(time.Hour).Unix(),
+		"https://api.openai.com/auth": map[string]any{"chatgpt_user_id": "user-siwc", "chatgpt_plan_type": "plus"},
 	})
 	require.NoError(t, err)
 	return "e30." + base64.RawURLEncoding.EncodeToString(payload) + ".signature"

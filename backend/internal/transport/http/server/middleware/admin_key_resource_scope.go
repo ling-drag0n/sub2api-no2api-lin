@@ -84,6 +84,9 @@ var adminScopeCatalog = map[string]adminScopeRouteKind{
 	"GET /accounts/:id/today-stats":                     adminScopeAccountByID,
 	"POST /accounts/:id/clear-rate-limit":               adminScopeAccountByID,
 	"POST /accounts/:id/reset-quota":                    adminScopeAccountByID,
+	"GET /openai/accounts/:id/quota":                    adminScopeAccountByID,
+	"POST /openai/accounts/:id/quota/refresh":           adminScopeAccountByID,
+	"POST /openai/accounts/:id/reset-quota":             adminScopeAccountByID,
 	"GET /accounts/:id/temp-unschedulable":              adminScopeAccountByID,
 	"DELETE /accounts/:id/temp-unschedulable":           adminScopeAccountByID,
 	"POST /accounts/:id/schedulable":                    adminScopeAccountByID,
@@ -99,6 +102,8 @@ var adminScopeCatalog = map[string]adminScopeRouteKind{
 	"POST /accounts/batch-delete":                 adminScopeAccountBatch,
 	"POST /accounts/batch-clear-error":            adminScopeAccountBatch,
 	"POST /accounts/batch-refresh":                adminScopeAccountBatch,
+	"POST /openai/accounts/quota/refresh/batch":   adminScopeAccountBatch,
+	"POST /openai/accounts/quota/reset/batch":     adminScopeAccountBatch,
 	"POST /accounts/bulk-update":                  adminScopeAccountBulkUpdate,
 
 	"GET /groups":                            adminScopeGroupList,

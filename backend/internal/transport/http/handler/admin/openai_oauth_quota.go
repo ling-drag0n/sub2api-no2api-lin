@@ -38,14 +38,15 @@ type openAIQuotaAccountAutoEnabler interface {
 }
 
 const (
-	openAIQuotaResetWarningCacheRefreshFailed    = "reset_credit_cache_refresh_failed"
-	openAIQuotaResetWarningAccountRecoveryFailed = "account_state_recovery_failed"
-	openAIQuotaResetWarningAccountRefreshFailed  = "account_state_refresh_failed"
-	openAIQuotaResetPostProcessTimeout           = 8 * time.Second
-	openAIQuotaRefreshBatchConcurrency           = 4
-	openAIQuotaRefreshBatchMaxAccounts           = 20
-	openAIQuotaResetBatchConcurrency             = 2
-	openAIQuotaResetBatchMaxAccounts             = 20
+	openAIQuotaResetWarningCacheRefreshFailed      = "reset_credit_cache_refresh_failed"
+	openAIQuotaResetWarningAccountRecoveryFailed   = "account_state_recovery_failed"
+	openAIQuotaResetWarningAccountRefreshFailed    = "account_state_refresh_failed"
+	openAIQuotaRefreshWarningAccountRecoveryFailed = "account_state_recovery_failed"
+	openAIQuotaResetPostProcessTimeout             = 8 * time.Second
+	openAIQuotaRefreshBatchConcurrency             = 4
+	openAIQuotaRefreshBatchMaxAccounts             = 20
+	openAIQuotaResetBatchConcurrency               = 2
+	openAIQuotaResetBatchMaxAccounts               = 20
 )
 
 var errOpenAIQuotaEmptyResult = errors.New("openai quota query returned an empty result")
@@ -65,6 +66,7 @@ type openAIQuotaRefreshResponse struct {
 	RateLimitSnapshotPersisted bool         `json:"rate_limit_snapshot_persisted"`
 	AccountAutoEnabled         bool         `json:"account_auto_enabled"`
 	Account                    *dto.Account `json:"account,omitempty"`
+	WarningCode                string       `json:"warning_code,omitempty"`
 }
 
 // OpenAIQuotaUsage implements json.Unmarshaler for the upstream protocol.
@@ -142,11 +144,16 @@ func (h *OpenAIOAuthHandler) refreshOpenAIQuota(ctx context.Context, accountID i
 	if enabler := h.rateLimitService; enabler != nil {
 		account, enabled, err := enabler.MaybeAutoEnableOpenAIAccountAfterQuotaQuery(ctx, accountID, usage)
 		if err != nil {
-			return nil, err
-		}
-		result.AccountAutoEnabled = enabled
-		if enabled && account != nil {
-			result.Account = dto.AccountFromService(account)
+			// Quota data is already authoritative and persisted above. Account
+			// recovery is a follow-up state transition; it must not turn a
+			// successful SIWC quota refresh into a failed response.
+			slog.Warn("openai_quota_refresh_auto_enable_failed", "account_id", accountID, "error", err)
+			result.WarningCode = openAIQuotaRefreshWarningAccountRecoveryFailed
+		} else {
+			result.AccountAutoEnabled = enabled
+			if enabled && account != nil {
+				result.Account = dto.AccountFromService(account)
+			}
 		}
 	}
 	return result, nil

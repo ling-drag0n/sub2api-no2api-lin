@@ -144,4 +144,5 @@ export interface OpenAIQuotaRefreshResult extends OpenAIQuotaUsage {
   rate_limit_snapshot_persisted?: boolean
   account_auto_enabled?: boolean
   account?: Account | null
+  warning_code?: 'account_state_recovery_failed'
 }

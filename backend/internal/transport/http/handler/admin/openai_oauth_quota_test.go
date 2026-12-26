@@ -501,6 +501,19 @@ func TestOpenAIRefreshQuotaReturnsAutoEnabledAccount(t *testing.T) {
 	require.Equal(t, 1, recoverer.calls)
 }
 
+func TestOpenAIRefreshQuotaKeepsUsageWhenAutoEnableFails(t *testing.T) {
+	quota := successfulOpenAIQuotaWorkflowStub()
+	recoverer := &openAIQuotaAutoEnableRecovererStub{err: errors.New("recovery failed")}
+	handler := &OpenAIOAuthHandler{quotaService: quota, rateLimitService: recoverer}
+
+	status, envelope := performOpenAIQuotaRefreshRequest(t, handler)
+
+	require.Equal(t, http.StatusOK, status)
+	require.Equal(t, int64(123), envelope.Data.FetchedAt)
+	require.True(t, envelope.Data.CachePersisted)
+	require.True(t, envelope.Data.RateLimitSnapshotPersisted)
+}
+
 func TestOpenAIRefreshQuotaBatchQueriesOnlyOpenAIOAuthAndIsolatesFailures(t *testing.T) {
 	quota := &openAIQuotaBatchWorkflowStub{queryError: map[int64]error{
 		4: errors.New("upstream unavailable"),

@@ -94,7 +94,9 @@ func (s *OpenAIOAuthService) exchangeSIWCCode(ctx context.Context, input *OpenAI
 	// not turn a cleanup outage into a failed authorization: consume the
 	// short-lived session independently and keep the successful grant.
 	s.consumeSIWCSession(input.SessionID)
-	return siwcTokenInfo(token, clientID, session.DeviceID), nil
+	tokenInfo := siwcTokenInfo(token, clientID, session.DeviceID)
+	s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
+	return tokenInfo, nil
 }
 
 func (s *OpenAIOAuthService) consumeSIWCSession(sessionID string) {
@@ -135,7 +137,25 @@ func (s *OpenAIOAuthService) refreshSIWCAccountToken(ctx context.Context, accoun
 	if strings.TrimSpace(token.Scope) == "" {
 		token.Scope = priorScope
 	}
-	return siwcTokenInfo(token, clientID, account.GetCredential("device_id")), nil
+	tokenInfo := siwcTokenInfo(token, clientID, account.GetCredential("device_id"))
+	// SIWC refresh responses commonly omit id_token and do not repeat the
+	// account principal. Keep the principal bound to the account while rotating
+	// access/refresh tokens; a newly returned trusted claim still wins.
+	if strings.TrimSpace(tokenInfo.ChatGPTAccountID) == "" {
+		tokenInfo.ChatGPTAccountID = strings.TrimSpace(account.GetChatGPTAccountID())
+	}
+	// Only the legacy rows that lack a persisted principal need the account
+	// lookup. Avoid adding a network round-trip to normal SIWC refreshes.
+	if strings.TrimSpace(tokenInfo.ChatGPTAccountID) == "" {
+		s.enrichTokenInfo(ctx, tokenInfo, proxyURL)
+	}
+	if strings.TrimSpace(tokenInfo.ChatGPTUserID) == "" {
+		tokenInfo.ChatGPTUserID = strings.TrimSpace(account.GetChatGPTUserID())
+	}
+	if strings.TrimSpace(tokenInfo.OrganizationID) == "" {
+		tokenInfo.OrganizationID = strings.TrimSpace(account.GetOpenAIOrganizationID())
+	}
+	return tokenInfo, nil
 }
 
 func siwcTokenInfo(token *openai.TokenResponse, clientID, deviceID string) *domain.OpenAITokenInfo {

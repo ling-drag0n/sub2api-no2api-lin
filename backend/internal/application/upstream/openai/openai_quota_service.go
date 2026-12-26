@@ -22,6 +22,7 @@ import (
 	platformegress "github.com/DR-lin-eng/sub2api-no2api/internal/platform/egress"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	infraerrors "github.com/DR-lin-eng/sub2api-no2api/internal/shared/errors"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/maputil"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/nilcontract"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openai"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/tlsfingerprint"
@@ -493,8 +494,7 @@ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID 
 	if err := validateUsageOwner(ctx, account); err != nil {
 		return "", "", "", false, err
 	}
-	chatGPTAccountID = quotaWorkspaceID(account)
-	if chatGPTAccountID == "" {
+	if quotaWorkspaceID(account) == "" && !account.IsOpenAISIWC() {
 		return "", "", "", false, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_MISSING_ACCOUNT_ID", "chatgpt_account_id is missing; please re-authorize this account")
 	}
 
@@ -514,8 +514,23 @@ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID 
 			return "", "", "", false, infraerrors.New(http.StatusBadGateway, "OPENAI_QUOTA_TOKEN_UNAVAILABLE", "access token is empty")
 		}
 	}
-	fedRAMP = account.IsChatGPTAccountFedRAMP()
-
+	// SIWC accounts created before claim rehydration may not have a persisted
+	// chatgpt_account_id. Resolve it from the already refreshed bearer so those
+	// accounts remain usable without a needless re-authorization.
+	chatGPTAccountID = quotaWorkspaceIDForToken(account, accessToken)
+	if chatGPTAccountID == "" && s.accountRepo != nil {
+		// The refresh coordinator persists newly recovered SIWC claims on a
+		// durable account snapshot. Reload only when the in-memory projection
+		// still has no principal; normal quota requests stay single-read.
+		latest, reloadErr := s.accountRepo.GetByID(ctx, account.ID)
+		if reloadErr != nil {
+			return "", "", "", false, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_ACCOUNT_STATE_UNAVAILABLE", "failed to reload account credentials: %v", reloadErr)
+		}
+		if latest != nil {
+			account = latest
+			chatGPTAccountID = quotaWorkspaceIDForToken(account, accessToken)
+		}
+	}
 	// account.Proxy is eager-loaded by accountRepo.GetByID (see
 	// repository.accountsToService), so we can read the proxy URL directly
 	// instead of round-tripping the DB again. Fall back to proxyRepo only
@@ -531,11 +546,63 @@ func (s *OpenAIQuotaService) prepareUpstreamCall(ctx context.Context, accountID 
 			}
 		}
 	}
+	if chatGPTAccountID == "" && account.IsOpenAISIWC() {
+		chatGPTAccountID = s.hydrateSIWCWorkspaceID(ctx, account, accessToken, proxyURL)
+	}
+	if chatGPTAccountID == "" {
+		return "", "", "", false, infraerrors.New(http.StatusBadRequest, "OPENAI_QUOTA_MISSING_ACCOUNT_ID", "chatgpt_account_id is missing; please re-authorize this account")
+	}
+	if account.IsOpenAISIWC() && strings.TrimSpace(account.GetChatGPTAccountID()) == "" {
+		if err := s.persistSIWCWorkspaceID(ctx, account, chatGPTAccountID); err != nil {
+			return "", "", "", false, infraerrors.Newf(http.StatusBadGateway, "OPENAI_QUOTA_ACCOUNT_SYNC_FAILED", "failed to persist chatgpt_account_id: %v", err)
+		}
+	}
+	fedRAMP = account.IsChatGPTAccountFedRAMP()
 	if route != nil {
 		*route = accounttransport.AccountEgressRoute(account, proxyURL)
 	}
 
 	return accessToken, chatGPTAccountID, proxyURL, fedRAMP, nil
+}
+
+// hydrateSIWCWorkspaceID resolves the workspace from ChatGPT's account-check
+// response when a legacy SIWC row has no persisted chatgpt_account_id. SIWC
+// access tokens are opaque, so account-check is the upstream source for the
+// header value. Persist the recovered identity and return it immediately.
+func (s *OpenAIQuotaService) hydrateSIWCWorkspaceID(ctx context.Context, account *domain.Account, accessToken, proxyURL string) string {
+	if s == nil || account == nil || !account.IsOpenAISIWC() || strings.TrimSpace(accessToken) == "" {
+		return ""
+	}
+	info := FetchChatGPTAccountInfo(ctx, s.privacyClientFactory, accessToken, proxyURL, "")
+	if info == nil || strings.TrimSpace(info.AccountID) == "" {
+		return ""
+	}
+	workspaceID := strings.TrimSpace(info.AccountID)
+	if err := s.persistSIWCWorkspaceID(ctx, account, workspaceID); err != nil {
+		slog.Warn("openai_siwc_workspace_persist_failed", "account_id", account.ID, "error", err)
+	}
+	return workspaceID
+}
+
+func (s *OpenAIQuotaService) persistSIWCWorkspaceID(ctx context.Context, account *domain.Account, workspaceID string) error {
+	if s == nil || s.accountRepo == nil || account == nil {
+		return fmt.Errorf("account repository is unavailable")
+	}
+	credentials := maputil.ShallowCopyMap(account.Credentials)
+	credentials["chatgpt_account_id"] = strings.TrimSpace(workspaceID)
+	if updater, ok := s.accountRepo.(ports.AccountCredentialsUpdater); ok {
+		if err := updater.UpdateCredentials(ctx, account.ID, credentials); err != nil {
+			return err
+		}
+	} else {
+		updated := *account
+		updated.Credentials = credentials
+		if err := s.accountRepo.Update(ctx, &updated); err != nil {
+			return err
+		}
+	}
+	account.Credentials = credentials
+	return nil
 }
 
 func (s *OpenAIQuotaService) recoverAgentIdentityTask(ctx context.Context, accountID int64, expectedTaskID string) error {
@@ -588,7 +655,7 @@ func (s *OpenAIQuotaService) buildCodexQuotaHeaders(ctx context.Context, account
 	if err != nil {
 		return nil, "", err
 	}
-	if !account.IsOpenAIOAuth() || !strings.EqualFold(quotaWorkspaceID(account), chatGPTAccountID) ||
+	if !account.IsOpenAIOAuth() || !strings.EqualFold(quotaWorkspaceIDForToken(account, accessToken), chatGPTAccountID) ||
 		account.IsOpenAIAgentIdentity() != (strings.TrimSpace(accessToken) == "") {
 		return nil, "", NewOpenAIOAuthPrincipalChangedError()
 	}

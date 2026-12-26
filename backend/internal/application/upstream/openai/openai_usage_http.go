@@ -13,6 +13,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	platformegress "github.com/DR-lin-eng/sub2api-no2api/internal/platform/egress"
 	infraerrors "github.com/DR-lin-eng/sub2api-no2api/internal/shared/errors"
+	openaiutil "github.com/DR-lin-eng/sub2api-no2api/internal/shared/openai"
 )
 
 const openAIUsageBaseURL = "https://chatgpt.com/backend-api"
@@ -36,11 +37,40 @@ func validateUsageOwner(ctx context.Context, current *domain.Account) error {
 }
 
 func quotaWorkspaceID(account *domain.Account) string {
+	if account == nil {
+		return ""
+	}
 	if id := strings.TrimSpace(account.GetChatGPTAccountID()); id != "" {
 		return id
 	}
 	// Legacy quota-only imports persisted the organization id.
 	return strings.TrimSpace(account.GetOpenAIOrganizationID())
+}
+
+// quotaWorkspaceIDForToken resolves the principal from the current bearer when
+// an older SIWC row has no persisted chatgpt_account_id. The access token is
+// already obtained through the shared refresh coordinator, so using its
+// OpenAI-auth claim keeps quota requests bound to the rotated credential
+// instead of forcing a re-authorization for recoverable legacy rows.
+func quotaWorkspaceIDForToken(account *domain.Account, accessToken string) string {
+	if account != nil {
+		if id := strings.TrimSpace(account.GetChatGPTAccountID()); id != "" {
+			return id
+		}
+	}
+	if claims, err := openaiutil.DecodeIDToken(strings.TrimSpace(accessToken)); err == nil && claims.OpenAIAuth != nil {
+		if id := strings.TrimSpace(claims.OpenAIAuth.ChatGPTAccountID); id != "" {
+			return id
+		}
+	}
+	if account != nil {
+		if claims, err := openaiutil.DecodeIDToken(strings.TrimSpace(account.GetCredential("id_token"))); err == nil && claims.OpenAIAuth != nil {
+			if id := strings.TrimSpace(claims.OpenAIAuth.ChatGPTAccountID); id != "" {
+				return id
+			}
+		}
+	}
+	return quotaWorkspaceID(account)
 }
 
 // These read-only usage resources use the same credentials, proxy, IPv6 route

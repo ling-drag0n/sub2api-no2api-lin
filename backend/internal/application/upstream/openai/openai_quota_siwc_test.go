@@ -3,12 +3,14 @@ package openai
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openai"
 	"github.com/stretchr/testify/require"
 )
@@ -75,6 +77,92 @@ func TestSIWCQuotaQueryAndResetUseSIWCHeadersAndWHAMWindows(t *testing.T) {
 	require.Equal(t, 2, reset.WindowsReset)
 }
 
+func TestSIWCQuotaQueryRecoversWorkspaceFromAccessToken(t *testing.T) {
+	account := &domain.Account{
+		ID: 903, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+		Credentials: map[string]any{
+			"auth_mode":    domain.OpenAIAuthModeSIWC,
+			"access_token": siwcTestIDToken(t, ""),
+		},
+	}
+	repo := &stubQuotaAccountRepo{accounts: map[int64]*domain.Account{account.ID: account}}
+	tokenCache := &stubQuotaTokenCache{tokens: map[string]string{
+		domain.OpenAITokenCacheKey(account): account.GetOpenAIAccessToken(),
+	}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "acct-siwc", r.Header.Get("ChatGPT-Account-Id"))
+		_, _ = w.Write([]byte(`{"plan_type":"plus","rate_limits_by_limit_id":{}}`))
+	}))
+	defer server.Close()
+
+	svc := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, tokenCache, nil), newQuotaRedirectingFactory(server))
+	usage, err := svc.QueryUsage(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+}
+
+func TestSIWCQuotaQueryHydratesWorkspaceFromAccountsCheck(t *testing.T) {
+	account := &domain.Account{
+		ID: 905, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+		Credentials: map[string]any{
+			"auth_mode": domain.OpenAIAuthModeSIWC, "access_token": "opaque-siwc-token",
+		},
+	}
+	repo := &stubQuotaAccountRepo{accounts: map[int64]*domain.Account{account.ID: account}}
+	tokenCache := &stubQuotaTokenCache{tokens: map[string]string{
+		domain.OpenAITokenCacheKey(account): "opaque-siwc-token",
+	}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case ChatGPTAccountsCheckURL[len("https://chatgpt.com"):]:
+			require.Equal(t, "Bearer opaque-siwc-token", r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"accounts":{"acct-from-check":{"account":{"account_id":"acct-from-check","plan_type":"plus","is_default":true}}}}`))
+		case "/backend-api/wham/usage":
+			require.Equal(t, "acct-from-check", r.Header.Get("ChatGPT-Account-Id"))
+			_, _ = w.Write([]byte(`{"plan_type":"plus","rate_limits_by_limit_id":{}}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer server.Close()
+
+	svc := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, tokenCache, nil), newQuotaRedirectingFactory(server))
+	usage, err := svc.QueryUsage(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.Equal(t, "acct-from-check", account.GetCredential("chatgpt_account_id"))
+}
+
+func TestSIWCQuotaQueryReloadsWorkspacePersistedByRefresh(t *testing.T) {
+	initial := &domain.Account{
+		ID: 904, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+		Credentials: map[string]any{
+			"auth_mode": domain.OpenAIAuthModeSIWC, "access_token": "opaque-siwc-token",
+		},
+	}
+	refreshed := &domain.Account{
+		ID: 904, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+		Credentials: map[string]any{
+			"auth_mode": domain.OpenAIAuthModeSIWC, "access_token": "opaque-siwc-token", "chatgpt_account_id": "acct-reloaded",
+		},
+	}
+	repo := &siwcReloadQuotaAccountRepo{initial: initial, refreshed: refreshed}
+	tokenCache := &stubQuotaTokenCache{tokens: map[string]string{
+		domain.OpenAITokenCacheKey(initial): "opaque-siwc-token",
+	}}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "acct-reloaded", r.Header.Get("ChatGPT-Account-Id"))
+		_, _ = w.Write([]byte(`{"plan_type":"plus","rate_limits_by_limit_id":{}}`))
+	}))
+	defer server.Close()
+
+	svc := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, tokenCache, nil), newQuotaRedirectingFactory(server))
+	usage, err := svc.QueryUsage(context.Background(), initial.ID)
+	require.NoError(t, err)
+	require.NotNil(t, usage)
+	require.GreaterOrEqual(t, repo.calls, 2)
+}
+
 func TestSIWCQuotaAccountStillUsesExistingSnapshotAndFilterShape(t *testing.T) {
 	account := &domain.Account{
 		ID: 902, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
@@ -85,4 +173,21 @@ func TestSIWCQuotaAccountStillUsesExistingSnapshotAndFilterShape(t *testing.T) {
 	}
 	require.True(t, account.IsOpenAISIWC())
 	require.Contains(t, strings.ToLower(account.GetCredential("auth_mode")), "siwc")
+}
+
+type siwcReloadQuotaAccountRepo struct {
+	ports.AccountRepository
+	initial, refreshed *domain.Account
+	calls              int
+}
+
+func (r *siwcReloadQuotaAccountRepo) GetByID(_ context.Context, id int64) (*domain.Account, error) {
+	r.calls++
+	if id != r.initial.ID {
+		return nil, fmt.Errorf("account %d not found", id)
+	}
+	if r.calls == 1 {
+		return r.initial, nil
+	}
+	return r.refreshed, nil
 }

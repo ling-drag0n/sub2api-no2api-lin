@@ -124,8 +124,8 @@ func FetchChatGPTAccountInfo(ctx context.Context, clientFactory gatewayprotocol.
 		}
 	}
 
-	if info.PlanType == "" {
-		slog.Debug("chatgpt_account_check_no_plan_type", "body", gatewayprotocol.Truncate(resp.String(), 300))
+	if info.PlanType == "" && info.AccountID == "" {
+		slog.Debug("chatgpt_account_check_no_account", "body", gatewayprotocol.Truncate(resp.String(), 300))
 		return nil
 	}
 

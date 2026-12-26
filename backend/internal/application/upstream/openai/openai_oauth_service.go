@@ -317,6 +317,12 @@ func (s *OpenAIOAuthService) enrichTokenInfo(ctx context.Context, tokenInfo *dom
 	}
 	forcePersonalSubscriptionLookup := false
 	if info := FetchChatGPTAccountInfo(ctx, s.privacyClientFactory, tokenInfo.AccessToken, proxyURL, orgID); info != nil {
+		// SIWC ID/access tokens can omit chatgpt_account_id. The account-check
+		// response is the authoritative workspace mapping for the bearer token;
+		// persist it so quota requests can send ChatGPT-Account-Id.
+		if tokenInfo.AuthMode == domain.OpenAIAuthModeSIWC && strings.TrimSpace(tokenInfo.ChatGPTAccountID) == "" {
+			tokenInfo.ChatGPTAccountID = strings.TrimSpace(info.AccountID)
+		}
 		// chatgpt_plan_type from the ID token is the canonical personal-plan value.
 		// accounts/check is a multi-account/workspace endpoint; inactive team or
 		// business workspaces can otherwise overwrite Pro/Free with internal
