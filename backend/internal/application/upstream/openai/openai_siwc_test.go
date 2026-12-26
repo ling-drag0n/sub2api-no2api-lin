@@ -90,22 +90,24 @@ func TestSIWCRefreshRejectsIdentityScopeAndRotatingTokenFailures(t *testing.T) {
 					"siwc_subject":  "subject-siwc",
 				},
 			}
-			if scenario == "subject mismatch" {
+			switch scenario {
+			case "subject mismatch":
 				account.Credentials["siwc_subject"] = "another-subject"
 				client.token = &openai.TokenResponse{AccessToken: "new-access-token", RefreshToken: "new-refresh-token", IDToken: identity.IDToken(""), ExpiresIn: 3600, Scope: openai.SIWCScope}
-			} else if scenario == "scope reduction" {
+			case "scope reduction":
 				client.token = &openai.TokenResponse{AccessToken: "new-access-token", RefreshToken: "new-refresh-token", ExpiresIn: 3600, Scope: "openid profile"}
-			} else {
+			default:
 				client.token = &openai.TokenResponse{AccessToken: "new-access-token", ExpiresIn: 3600, Scope: openai.SIWCScope}
 			}
 			repo := newSIWCJournalRepo(account)
 			svc := newDurableSIWCService(t, client, repo, &siwcJournalEncryptor{}, identity.Verifier)
 			_, err := svc.RefreshAccountToken(context.Background(), account)
-			if scenario == "subject mismatch" {
+			switch scenario {
+			case "subject mismatch":
 				require.ErrorContains(t, err, "identity")
-			} else if scenario == "scope reduction" {
+			case "scope reduction":
 				require.ErrorContains(t, err, openai.SIWCDirectTokenScope)
-			} else {
+			default:
 				require.ErrorContains(t, err, "refresh_token")
 			}
 		})

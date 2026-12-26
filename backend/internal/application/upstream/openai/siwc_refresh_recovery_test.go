@@ -26,8 +26,8 @@ func (f siwcReviewRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 
 func siwcReviewIdentityHTTPClient(t *testing.T, key *rsa.PrivateKey) *http.Client {
 	t.Helper()
-	n := base64.RawURLEncoding.EncodeToString(key.PublicKey.N.Bytes())
-	e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.PublicKey.E)).Bytes())
+	n := base64.RawURLEncoding.EncodeToString(key.N.Bytes())
+	e := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.E)).Bytes())
 	document := fmt.Sprintf(`{"keys":[{"kty":"RSA","alg":"RS256","use":"sig","kid":"recovery","n":%q,"e":%q}]}`, n, e)
 	return &http.Client{Transport: siwcReviewRoundTripper(func(req *http.Request) (*http.Response, error) {
 		if req.URL.String() != "https://auth.openai.com/.well-known/jwks.json" {

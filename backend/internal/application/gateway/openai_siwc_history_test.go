@@ -111,13 +111,48 @@ func TestSIWCHistoryReductionSkipsProtectedHistory(t *testing.T) {
 			}
 			return in
 		}},
-		{"blank reply", func(in []any) []any { in[3].(map[string]any)["content"] = "  "; return in }},
-		{"empty parts", func(in []any) []any { in[3].(map[string]any)["content"] = []any{}; return in }},
-		{"incomplete", func(in []any) []any { in[3].(map[string]any)["status"] = "incomplete"; return in }},
-		{"unfinished call", func(in []any) []any { in[1].(map[string]any)["status"] = "in_progress"; return in }},
-		{"encrypted arguments", func(in []any) []any { in[1].(map[string]any)["encrypted_function_args"] = "opaque"; return in }},
-		{"encrypted output", func(in []any) []any { in[2].(map[string]any)["encrypted_content"] = "opaque"; return in }},
-		{"extra output metadata", func(in []any) []any { in[2].(map[string]any)["annotations"] = []any{}; return in }},
+		{"blank reply", func(in []any) []any {
+			if item, ok := in[3].(map[string]any); ok {
+				item["content"] = "  "
+			}
+			return in
+		}},
+		{"empty parts", func(in []any) []any {
+			if item, ok := in[3].(map[string]any); ok {
+				item["content"] = []any{}
+			}
+			return in
+		}},
+		{"incomplete", func(in []any) []any {
+			if item, ok := in[3].(map[string]any); ok {
+				item["status"] = "incomplete"
+			}
+			return in
+		}},
+		{"unfinished call", func(in []any) []any {
+			if item, ok := in[1].(map[string]any); ok {
+				item["status"] = "in_progress"
+			}
+			return in
+		}},
+		{"encrypted arguments", func(in []any) []any {
+			if item, ok := in[1].(map[string]any); ok {
+				item["encrypted_function_args"] = "opaque"
+			}
+			return in
+		}},
+		{"encrypted output", func(in []any) []any {
+			if item, ok := in[2].(map[string]any); ok {
+				item["encrypted_content"] = "opaque"
+			}
+			return in
+		}},
+		{"extra output metadata", func(in []any) []any {
+			if item, ok := in[2].(map[string]any); ok {
+				item["annotations"] = []any{}
+			}
+			return in
+		}},
 		{"referenced result", func(in []any) []any {
 			in[2].(map[string]any)["id"] = "result"
 			return append(in, map[string]any{"type": "item_reference", "id": "result"})

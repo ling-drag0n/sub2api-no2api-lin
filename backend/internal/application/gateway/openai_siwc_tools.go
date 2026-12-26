@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const siwcSearchHint = "Use client tool_search or declare tools explicitly."
+const siwcSearchHint = "Use client tool_search or declare tools explicitly"
 
 // 移植自 DeanZFC/sub2api-custom 9db5762d 的静态工具声明契约。
 // 客户端搜索先由 lowerSIWCClientSearch 降级；此处实体化声明并移除旧搜索标记。
@@ -161,7 +161,7 @@ func (s *siwcToolDeclarations) explicit(raw any) (map[string]any, error) {
 			return nil, errors.New("requires a tool name")
 		}
 	default:
-		return nil, errors.New("is unsupported. Use functions, custom tools, namespaces or web search.")
+		return nil, errors.New("is unsupported: use functions, custom tools, namespaces or web search")
 	}
 	if flag, ok := tool["defer_loading"]; ok {
 		if _, ok := flag.(bool); !ok {
@@ -183,7 +183,7 @@ func (s *siwcToolDeclarations) explicit(raw any) (map[string]any, error) {
 	for i, raw := range members {
 		member, _ := raw.(map[string]any)
 		if member["type"] != "function" && member["type"] != "custom" {
-			return nil, fmt.Errorf("namespace[%d] unsupported. Disable tool_search.", i)
+			return nil, fmt.Errorf("namespace[%d] unsupported: disable tool_search", i)
 		}
 		var err error
 		explicit[i], err = s.explicit(member)

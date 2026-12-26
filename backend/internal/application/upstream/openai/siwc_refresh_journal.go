@@ -108,7 +108,7 @@ func (s *OpenAIOAuthService) siwcRefreshWithJournal(ctx context.Context, account
 	if err := ctx.Err(); err != nil {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		applied, rollbackErr, restored := s.rollbackSIWCRefreshIntent(cleanup, current.ID, op, fingerprint, writer)
+		applied, restored, rollbackErr := s.rollbackSIWCRefreshIntent(cleanup, current.ID, op, fingerprint, writer)
 		if restored != nil {
 			*account = *domain.SnapshotOAuthRefreshAccount(restored)
 		}
@@ -123,7 +123,7 @@ func (s *OpenAIOAuthService) siwcRefreshWithJournal(ctx context.Context, account
 	if refreshErr != nil {
 		var notSent *sharedopenai.SIWCRequestNotSentError
 		if errors.As(refreshErr, &notSent) {
-			applied, rollbackErr, restored := s.rollbackSIWCRefreshIntent(finishCtx, current.ID, op, fingerprint, writer)
+			applied, restored, rollbackErr := s.rollbackSIWCRefreshIntent(finishCtx, current.ID, op, fingerprint, writer)
 			if restored != nil {
 				*account = *domain.SnapshotOAuthRefreshAccount(restored)
 			}
@@ -164,31 +164,31 @@ func (s *OpenAIOAuthService) siwcRefreshWithJournal(ctx context.Context, account
 	return s.recoverSIWCRefresh(finishCtx, account, current, journal, writer)
 }
 
-func (s *OpenAIOAuthService) rollbackSIWCRefreshIntent(ctx context.Context, accountID int64, operationID, fingerprint string, writer ports.OpenAIOAuthRefreshSuccessRepository) (bool, error, *domain.Account) {
+func (s *OpenAIOAuthService) rollbackSIWCRefreshIntent(ctx context.Context, accountID int64, operationID, fingerprint string, writer ports.OpenAIOAuthRefreshSuccessRepository) (bool, *domain.Account, error) {
 	for attempt := 0; attempt < 3; attempt++ {
 		current, err := s.siwcAccounts.GetByID(ctx, accountID)
 		if err != nil || current == nil {
-			return false, err, nil
+			return false, nil, err
 		}
 		journal, err := readSIWCRefreshJournal(current)
 		if err != nil {
-			return false, err, nil
+			return false, nil, err
 		}
 		if journal == nil || journal.OperationID != operationID || journal.Fingerprint != fingerprint || journal.State != "intent" || journal.Receipt != "" {
-			return false, nil, current
+			return false, current, nil
 		}
 		next := maputil.ShallowCopyMap(current.Credentials)
 		delete(next, siwcRefreshJournalKey)
 		applied, err := writer.UpdateOpenAIOAuthCredentialsIfUnchanged(ctx, accountID, current.Credentials, current.ProxyID, next)
 		if err != nil {
-			return false, err, nil
+			return false, nil, err
 		}
 		if applied {
 			current.Credentials = next
-			return true, nil, current
+			return true, current, nil
 		}
 	}
-	return false, siwcRefreshError("OPENAI_SIWC_REFRESH_PERSIST_PENDING", "SIWC refresh intent rollback is not confirmed"), nil
+	return false, nil, siwcRefreshError("OPENAI_SIWC_REFRESH_PERSIST_PENDING", "SIWC refresh intent rollback is not confirmed")
 }
 
 func (s *OpenAIOAuthService) writeSIWCRefreshJournal(ctx context.Context, accountID int64, journal *siwcRefreshJournal, writer ports.OpenAIOAuthRefreshSuccessRepository) (*domain.Account, error) {
