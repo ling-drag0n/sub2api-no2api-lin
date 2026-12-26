@@ -236,6 +236,73 @@ func prepareSIWCInput(body []byte, continuation bool) ([]byte, *siwcInputError) 
 	return replaceOpenAIRawInput(body, input, items), nil
 }
 
+// normalizeSIWCInputItemsForWire is the final, context-free item contract
+// check used by passthrough/replay encoders. Those paths may not have the
+// earlier request plan or tool-history owner map, so they must not re-run
+// continuation pairing here. They still need the same item and content
+// normalization; otherwise an unsupported item can reach SIWC directly.
+func normalizeSIWCInputItemsForWire(body []byte) ([]byte, *siwcInputError) {
+	input := jsonview.ParseRaw(body).Get("input")
+	if !input.IsArray() && !input.IsObject() {
+		return body, nil
+	}
+	if input.IsObject() {
+		body = replaceOpenAIRawInput(body, input, []string{input.Raw})
+		input = jsonview.ParseRaw(body).Get("input")
+	}
+	items := make([]string, 0, int(input.Get("#").Int()))
+	changed := false
+	var problem *siwcInputError
+	input.ForEach(func(_, item gjson.Result) bool {
+		index := len(items)
+		if !item.IsObject() {
+			problem = &siwcInputError{fmt.Sprintf("input[%d]", index), "ambiguous_input", "provide an item with unique fields"}
+			return false
+		}
+		kind := item.Get("type").Str
+		if kind != "" && !siwcInputItemTypeAllowed(kind) {
+			problem = &siwcInputError{fmt.Sprintf("input[%d].type", index), "unsupported_input", "this input item type is not supported by SIWC"}
+			return false
+		}
+		raw, issue := normalizeSIWCInputItem(item, kind, index)
+		if issue != nil {
+			problem = issue
+			return false
+		}
+		changed = changed || raw != item.Raw
+		items = append(items, raw)
+		return true
+	})
+	if problem != nil || !changed {
+		return body, problem
+	}
+	return replaceOpenAIRawInput(body, input, items), nil
+}
+
+// normalizeSIWCWSConversationItem keeps Responses WS control frames on the
+// same item contract as response.create. Passthrough otherwise forwards these
+// frames without touching their `item` object, which lets an unsupported item
+// bypass the request-plan path entirely.
+func normalizeSIWCWSConversationItem(payload []byte) ([]byte, *siwcInputError) {
+	if strings.TrimSpace(gjson.GetBytes(payload, "type").String()) != "conversation.item.create" {
+		return payload, nil
+	}
+	item := gjson.GetBytes(payload, "item")
+	if !item.IsObject() {
+		return payload, nil
+	}
+	wrapper := []byte(`{"input":[` + item.Raw + `]}`)
+	normalized, issue := normalizeSIWCInputItemsForWire(wrapper)
+	if issue != nil {
+		return payload, issue
+	}
+	out, err := sjson.SetRawBytes(payload, "item", []byte(gjson.GetBytes(normalized, "input.0").Raw))
+	if err != nil {
+		return payload, &siwcInputError{"item", "invalid_input", "invalid websocket item"}
+	}
+	return out, nil
+}
+
 func siwcInputItemTypeAllowed(kind string) bool {
 	switch kind {
 	case "message", "input_text", "input_image", "input_file", "output_text",

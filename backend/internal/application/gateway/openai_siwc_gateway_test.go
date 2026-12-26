@@ -143,6 +143,28 @@ func TestNormalizeOpenAISIWCFieldsAddsEmptyInputArray(t *testing.T) {
 	require.Equal(t, int64(0), gjson.GetBytes(wire, "input.#").Int())
 }
 
+func TestNormalizeOpenAISIWCBodyRejectsUnsupportedPassthroughItems(t *testing.T) {
+	_, err := normalizeOpenAISIWCBody([]byte(`{"model":"gpt-5.4","input":[{"type":"computer_call","call_id":"call_1"}]}`), false, false)
+	var problem *siwcInputError
+	require.ErrorAs(t, err, &problem)
+	require.Equal(t, "unsupported_input", problem.code)
+}
+
+func TestNormalizeOpenAISIWCBodyCanonicalizesPassthroughMessage(t *testing.T) {
+	wire, err := normalizeOpenAISIWCBody([]byte(`{"model":"gpt-5.4","input":[{"role":"user","content":[{"type":"text","text":"hello"}]}]}`), false, false)
+	require.NoError(t, err)
+	require.Equal(t, "input_text", gjson.GetBytes(wire, "input.0.content.0.type").String())
+	require.True(t, gjson.GetBytes(wire, "stream").Bool())
+	require.False(t, gjson.GetBytes(wire, "store").Bool())
+}
+
+func TestNormalizeSIWCWSConversationItemRejectsUnsupportedItem(t *testing.T) {
+	_, err := normalizeSIWCWSConversationItem([]byte(`{"type":"conversation.item.create","item":{"type":"computer_call"}}`))
+	var problem *siwcInputError
+	require.ErrorAs(t, err, &problem)
+	require.Equal(t, "unsupported_input", problem.code)
+}
+
 func TestSIWCPassthroughDoesNotUseCodexTurnStateOrFingerprint(t *testing.T) {
 	svc := openAIOAuthCustomRelayTestService()
 	svc.cfg.Gateway.ForceCodexCLI = true

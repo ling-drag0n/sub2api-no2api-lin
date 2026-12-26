@@ -91,6 +91,10 @@ func normalizeOpenAISIWCBody(body []byte, compact, websocket bool) ([]byte, erro
 	if err != nil {
 		return nil, err
 	}
+	normalized, inputErr := normalizeSIWCInputItemsForWire(normalized)
+	if inputErr != nil {
+		return nil, inputErr
+	}
 	if websocket {
 		normalized, err = sjson.DeleteBytes(normalized, "stream")
 	} else {
