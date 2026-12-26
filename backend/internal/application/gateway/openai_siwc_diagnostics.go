@@ -43,7 +43,7 @@ func siwcDiagnosticType(raw any) string {
 	kind, _ := item["type"].(string)
 	for _, known := range [...]string{
 		"message", "input_text", "output_text", "input_image", "input_file", "input_audio",
-		"reasoning", "compaction", "compaction_summary", "agent_message", "configuration_update",
+		"reasoning", "timing", "compaction", "compaction_summary", "agent_message", "configuration_update",
 		"encrypted_content", "programmatic_tool_call", "programmatic_tool_call_output", "compaction_trigger", "item_reference", "additional_tools",
 		"function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output",
 		"tool_search_call", "tool_search_output", "web_search_call", "file_search_call",

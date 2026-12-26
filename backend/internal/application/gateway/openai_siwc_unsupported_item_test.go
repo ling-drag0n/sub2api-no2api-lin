@@ -81,3 +81,11 @@ func TestSIWCUnsupportedInputFamiliesAreRejectedBeforeDispatch(t *testing.T) {
 		})
 	}
 }
+
+func TestSIWCNativeCompactionAndTimingItemsReachFinalWire(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":"compact"},{"type":"compaction_trigger"},{"type":"timing","duration_ms":12}]}`)
+	plan, err := prepareSIWCRequestPlan(body, siwcTransportHTTP, false, nil)
+	require.NoError(t, err)
+	require.Equal(t, "compaction_trigger", gjson.GetBytes(plan.body, "input.1.type").String())
+	require.Equal(t, "timing", gjson.GetBytes(plan.body, "input.2.type").String())
+}

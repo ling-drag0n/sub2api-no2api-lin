@@ -463,7 +463,7 @@ func (s *siwcCapabilityScanner) scanInputItem(item gjson.Result) (mask SIWCCapab
 		mask |= s.scanSIWCContent(item.Get("content"), false)
 	case "additional_tools":
 		mask |= s.scanToolDeclarations(item.Get("tools"), 0)
-	case "", "input_text", "output_text", "reasoning", "configuration_update", "function_call", "tool_search_call", "tool_search_output", "web_search_call", "programmatic_tool_call", "programmatic_tool_call_output", "compaction_trigger", "compaction", "compaction_summary":
+	case "", "input_text", "output_text", "reasoning", "timing", "configuration_update", "function_call", "tool_search_call", "tool_search_output", "web_search_call", "programmatic_tool_call", "programmatic_tool_call_output", "compaction_trigger", "compaction", "compaction_summary":
 	case "function_call_output", "custom_tool_call_output":
 		// Structured output arrays are converted into Responses content parts;
 		// inspect only those direct protocol parts, never an opaque object result.
