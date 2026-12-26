@@ -98,6 +98,7 @@
           :now="now"
           :local-window-stats="openAILocalWindowStats"
           :query-local-usage="loadActiveUsage"
+          :query-quota="queryOpenAIQuotaForAccount"
           :external-quota-result="bulkOpenaiQuotaResult"
           :live-quota-result="liveQuotaResult"
           :live-transport="liveTransport"
@@ -592,6 +593,7 @@ const props = withDefaults(
     todayStatsLoading?: boolean
     manualRefreshToken?: number
     bulkOpenaiQuotaResult?: OpenAIQuotaRefreshResult | null
+    queryOpenAIQuota?: (account: Account) => Promise<OpenAIQuotaRefreshResult | null>
     liveQuotaResult?: OpenAIQuotaUsage | null
     liveTransport?: OpenAIUsageLiveTransport
     upstreamQuotaResult?: UpstreamQuotaQueryResult | null
@@ -626,6 +628,7 @@ type OpenAIQuotaResetCellHandle = {
   clear?: () => void
 }
 const openAIQuotaResetRef = ref<OpenAIQuotaResetCellHandle | null>(null)
+const queryOpenAIQuotaForAccount = () => props.queryOpenAIQuota?.(props.account) ?? Promise.resolve(null)
 const isDesktopViewport = ref(
   typeof window === 'undefined' ? true : window.matchMedia(desktopViewportQuery).matches
 )

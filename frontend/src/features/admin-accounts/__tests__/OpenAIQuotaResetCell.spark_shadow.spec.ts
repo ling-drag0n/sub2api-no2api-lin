@@ -80,24 +80,13 @@ const confirmation = {
 }
 
 describe('用量窗口与探针', () => {
-  it('SIWC 账号没有历史快照时首次挂载主动加载上游额度', async () => {
-    vi.mocked(refreshOpenAIQuota).mockResolvedValueOnce({
-      fetched_at: Math.floor(Date.now() / 1000),
-      rate_limits_by_limit_id: {
-        codex: { primary: { used_percent: 42, window_duration_mins: 300 } },
-      },
-      rate_limit_reset_credits: { available_count: 1 },
-      cache_persisted: true,
-    })
-
+  it('SIWC 额度首屏回填由页面批量协调器负责，额度格不再自行发起请求', async () => {
     const wrapper = mount(OpenAIQuotaResetCell, {
       props: { account: makeAccount({ credentials: { auth_mode: 'siwc' } }) },
     })
     await flushPromises()
 
-    expect(refreshOpenAIQuota).toHaveBeenCalledWith(1)
-    expect(wrapper.text()).toContain('42%')
-    expect(wrapper.get('[data-testid="openai-reset-credit-count"]').text()).toContain('1')
+    expect(refreshOpenAIQuota).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 

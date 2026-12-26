@@ -157,6 +157,7 @@ const upstreamBilling = useAccountsUpstreamBilling({
   showSuccess: message => appStore.showSuccess(message),
   showProgress: message => appStore.showToast('info', message),
   hideProgress: toastID => appStore.hideToast(toastID),
+  shouldAutoHydrateQuota: () => !columnPrefs.hiddenColumns.has('usage'),
   clearSelection: () => bulkActions.clearSelection(),
   confirmAction: options => dialogs.openActionConfirm({ ...options, cancelText: t('common.cancel') })
 })

@@ -260,7 +260,7 @@
 import OpenAIAutoResetCreditStatus from './OpenAIAutoResetCreditStatus.vue'
 import AccountUsageProbeSection from './AccountUsageProbeSection.vue'
 import AccountUsageWindowPanel from './AccountUsageWindowPanel.vue'
-import { ref, computed, watch, useId, onBeforeUnmount, onMounted } from 'vue'
+import { ref, computed, watch, useId, onBeforeUnmount } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { extractApiErrorCode, extractApiErrorMetadata } from '@/core/utils/apiError'
 import { openAIUsageIdentity } from '@/core/utils/accountUsageRefresh'
@@ -285,6 +285,7 @@ import { formatWindowDuration, readPersistedQuotaSnapshot, resolveCodexWindows, 
 
 const props = defineProps<{
   account: Account
+  queryQuota?: () => Promise<OpenAIQuotaRefreshResult | null>
   now?: number
   localWindowStats?: {
     five_hour?: WindowStats | null
@@ -320,11 +321,6 @@ const autoNeedsAttention = computed(() => {
 // Visible only for OpenAI OAuth accounts.
 const visible = computed(() => props.account.platform === 'openai' && props.account.type === 'oauth')
 const isShadow = computed(() => props.account.parent_account_id != null)
-const isSIWC = computed(() => {
-  const credentials = props.account.credentials
-  const authMode = credentials?.auth_mode ?? credentials?.openai_auth_mode
-  return String(authMode ?? '').trim().toLowerCase() === 'siwc'
-})
 
 const loading = ref(false)
 const resetting = ref(false)
@@ -341,7 +337,6 @@ const data = ref<OpenAIQuotaUsage | null>(null)
 const resetMessage = ref<string | null>(null)
 const resetWarning = ref<string | null>(null)
 const showResetConfirm = ref(false)
-let autoSIWCQuotaQueryStarted = false
 
 const displayedLiveTransport = computed(() => props.liveTransport ?? 'polling')
 const liveLabel = computed(() => {
@@ -571,11 +566,12 @@ const handleQuery = async () => {
   try {
     // Start both reads together. The primary 查询 action therefore refreshes
     // local counters and the authoritative App Server snapshot as one gesture.
-    const quotaPromise = refreshOpenAIQuota(accountID)
+    const quotaPromise = props.queryQuota?.() ?? refreshOpenAIQuota(accountID)
     const localPromise = props.queryLocalUsage?.() ?? Promise.resolve()
     const result = await quotaPromise
     await localPromise
     if (request !== quotaQueryVersion || props.account.id !== accountID) return
+    if (!result) return
     applyQuota(result, 'query', atStart)
     if (result.account_auto_enabled && result.account) {
       emit('account-updated', result.account)
@@ -598,19 +594,6 @@ const handleQuery = async () => {
     if (request === quotaQueryVersion) loading.value = false
   }
 }
-
-// SIWC 额度不再因为“首屏没有历史快照”而永久显示为空：首次挂载且没有
-// 持久化额度桶时主动查询一次。普通 OAuth 账号仍保持原有手动查询策略，
-// 避免账号列表加载时对所有 OpenAI 账号产生 N+1 个 WHAM 请求。
-const autoQuerySIWCQuota = () => {
-  if (!visible.value || !isSIWC.value || autoSIWCQuotaQueryStarted) return
-  if (props.liveQuotaResult) return
-  if (readPersistedQuotaSnapshot(props.account)) return
-  autoSIWCQuotaQueryStarted = true
-  void handleQuery()
-}
-
-onMounted(autoQuerySIWCQuota)
 
 const clearQuotaSnapshot = () => {
   data.value = null

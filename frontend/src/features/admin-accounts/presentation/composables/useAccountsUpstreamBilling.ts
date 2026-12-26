@@ -27,6 +27,7 @@ import type {
   UpstreamBillingProbeSnapshot,
   UpstreamQuotaQueryResult
 } from '@/types'
+import { readPersistedQuotaSnapshot } from '../codexWindowObservation'
 
 type UpstreamActionFeedback = 'success' | 'error'
 
@@ -62,6 +63,7 @@ interface AccountsUpstreamBillingOptions {
   showSuccess: (message: string) => void
   showProgress: (message: string) => string
   hideProgress: (toastID: string) => void
+  shouldAutoHydrateQuota?: () => boolean
   clearSelection?: () => void
   confirmAction?: (options: {
     title: string
@@ -74,6 +76,18 @@ interface AccountsUpstreamBillingOptions {
 const UPSTREAM_BILLING_PROBE_BATCH_SIZE = 20
 const UPSTREAM_QUOTA_QUERY_BATCH_SIZE = 4
 const OPENAI_QUOTA_BATCH_SIZE = 20
+
+interface OpenAIQuotaRequestOutcome {
+  quota?: OpenAIQuotaRefreshResult
+  error?: string
+  skipped: boolean
+}
+
+interface OpenAIQuotaDeferred {
+  promise: Promise<OpenAIQuotaRequestOutcome>
+  resolve: (outcome: OpenAIQuotaRequestOutcome) => void
+  reject: (error: unknown) => void
+}
 
 export function useAccountsUpstreamBilling(options: AccountsUpstreamBillingOptions) {
   const { t } = useI18n()
@@ -88,6 +102,10 @@ export function useAccountsUpstreamBilling(options: AccountsUpstreamBillingOptio
   const bulkQueryingOpenAIQuota = ref(false)
   const bulkResettingOpenAIQuota = ref(false)
   const bulkOpenAIQuotaResults = reactive(new Map<number, OpenAIQuotaRefreshResult>())
+  // Single-account buttons, SIWC首屏回填和批量操作必须复用同一个在途请求。
+  // 否则同一账号会同时发出多个 WHAM 请求，旧答复还可能覆盖新授权。
+  const openAIQuotaInFlight = new Map<number, OpenAIQuotaDeferred>()
+  const siwcQuotaHydrationStarted = new Map<number, string>()
   const upstreamBillingFeedback = reactive(new Map<number, UpstreamActionFeedback>())
   const upstreamQuotaFeedback = reactive(new Map<number, UpstreamActionFeedback>())
   const upstreamBillingFeedbackTimers = new Map<number, ReturnType<typeof setTimeout>>()
@@ -132,6 +150,8 @@ export function useAccountsUpstreamBilling(options: AccountsUpstreamBillingOptio
       queryingUpstreamQuota.clear()
       upstreamQuotaResults.clear()
       bulkOpenAIQuotaResults.clear()
+      cancelAllOpenAIQuotaRequests()
+      siwcQuotaHydrationStarted.clear()
       upstreamQuotaStateIdentities.clear()
       upstreamQuotaErrors.clear()
       upstreamQuotaFeedbackTimers.forEach(timer => clearTimeout(timer))
@@ -144,6 +164,8 @@ export function useAccountsUpstreamBilling(options: AccountsUpstreamBillingOptio
     queryingUpstreamQuota.delete(accountID)
     upstreamQuotaResults.delete(accountID)
     bulkOpenAIQuotaResults.delete(accountID)
+    cancelOpenAIQuotaRequest(accountID)
+    siwcQuotaHydrationStarted.delete(accountID)
     upstreamQuotaStateIdentities.delete(accountID)
     upstreamQuotaErrors.delete(accountID)
     clearUpstreamActionFeedback(upstreamQuotaFeedback, upstreamQuotaFeedbackTimers, accountID)
@@ -157,15 +179,182 @@ export function useAccountsUpstreamBilling(options: AccountsUpstreamBillingOptio
   let upstreamBillingRateAbortController: AbortController | null = null
   useIntervalFn(() => { upstreamBillingNow.value = Date.now() }, 60_000)
 
+  const cancelOpenAIQuotaRequest = (accountID: number) => {
+    const pending = openAIQuotaInFlight.get(accountID)
+    if (!pending) return
+    // Release callers waiting on an invalidated credential generation. The
+    // HTTP request may still finish, but its result is no longer admissible.
+    pending.resolve({ skipped: true })
+    openAIQuotaInFlight.delete(accountID)
+  }
+
+  const cancelAllOpenAIQuotaRequests = () => {
+    for (const accountID of [...openAIQuotaInFlight.keys()]) cancelOpenAIQuotaRequest(accountID)
+  }
+
+  const requestOpenAIQuotaBatch = async (accountIDs: number[]): Promise<Map<number, OpenAIQuotaRequestOutcome>> => {
+    const uniqueIDs = [...new Set(accountIDs)]
+    const deferredByID = new Map<number, OpenAIQuotaDeferred>()
+    const ownedByID = new Map<number, OpenAIQuotaDeferred>()
+
+    for (const accountID of uniqueIDs) {
+      let deferred = openAIQuotaInFlight.get(accountID)
+      if (!deferred) {
+        let resolve!: OpenAIQuotaDeferred['resolve']
+        let reject!: OpenAIQuotaDeferred['reject']
+        const promise = new Promise<OpenAIQuotaRequestOutcome>((resolvePromise, rejectPromise) => {
+          resolve = resolvePromise
+          reject = rejectPromise
+        })
+        deferred = { promise, resolve, reject }
+        openAIQuotaInFlight.set(accountID, deferred)
+        ownedByID.set(accountID, deferred)
+      }
+      deferredByID.set(accountID, deferred)
+    }
+
+    if (ownedByID.size > 0) {
+      const ownedIDs = [...ownedByID.keys()]
+      void refreshOpenAIQuotaBatch(ownedIDs)
+        .then(result => {
+          for (const accountID of ownedIDs) {
+            // Use the request's own deferred even if an account identity
+            // change removed the map entry while the old HTTP call was live.
+            const deferred = ownedByID.get(accountID)
+            const key = String(accountID)
+            if (!deferred) continue
+            if (result.results[key]) {
+              deferred.resolve({ quota: result.results[key], skipped: false })
+            } else if (result.errors[key]) {
+              deferred.resolve({ error: result.errors[key], skipped: false })
+            } else {
+              deferred.resolve({ skipped: result.skipped_account_ids.includes(accountID) })
+            }
+          }
+        })
+        .catch(error => {
+          ownedByID.forEach(deferred => deferred.reject(error))
+        })
+        .finally(() => {
+          for (const accountID of ownedIDs) {
+            const deferred = openAIQuotaInFlight.get(accountID)
+            if (deferred === ownedByID.get(accountID)) openAIQuotaInFlight.delete(accountID)
+          }
+        })
+    }
+
+    const entries = await Promise.all([...deferredByID.entries()].map(async ([accountID, deferred]) => [
+      accountID,
+      await deferred.promise
+    ] as const))
+    return new Map(entries)
+  }
+
   let hydratedUpstreamQuotaAdminID: number | null | undefined
+  const isSIWCAccount = (account: Account) => {
+    if (account.platform !== 'openai' || account.type !== 'oauth') return false
+    const authMode = account.credentials?.auth_mode ?? account.credentials?.openai_auth_mode
+    return String(authMode ?? '').trim().toLowerCase() === 'siwc'
+  }
+
+  const applyOpenAIQuotaOutcome = (
+    accountID: number,
+    outcome: OpenAIQuotaRequestOutcome,
+    generation: number,
+    targets: Map<number, { identity: string; generation: number | undefined }>
+  ): 'succeeded' | 'failed' | 'skipped' => {
+    if (outcome.error) return 'failed'
+    if (outcome.skipped || !outcome.quota) return 'skipped'
+    const account = options.getAccounts().find(item => item.id === accountID)
+    const target = targets.get(accountID)
+    if (account && target &&
+        generation === upstreamQuotaGlobalGeneration &&
+        target.generation === upstreamQuotaAccountGenerations.get(accountID) &&
+        target.identity === openAIUsageIdentity(account)) {
+      const previous = bulkOpenAIQuotaResults.get(accountID)
+      const isNewer = !previous || outcome.quota.fetched_at >= previous.fetched_at
+      if (isNewer) {
+        upstreamQuotaStateIdentities.set(accountID, target.identity)
+        bulkOpenAIQuotaResults.set(accountID, outcome.quota)
+      }
+      if (isNewer && outcome.quota.account_auto_enabled && outcome.quota.account) {
+        options.patchAccountInList(outcome.quota.account)
+      }
+    }
+    return 'succeeded'
+  }
+
+  const hydrateSIWCQuotaSnapshots = (visibleAccounts: Account[]) => {
+    if (options.shouldAutoHydrateQuota?.() !== true) return
+    const generation = upstreamQuotaGlobalGeneration
+    const targets = new Map<number, { identity: string; generation: number | undefined }>()
+    const accountIDs: number[] = []
+    for (const account of visibleAccounts) {
+      if (!isSIWCAccount(account) || readPersistedQuotaSnapshot(account) || bulkOpenAIQuotaResults.has(account.id)) continue
+      const identity = openAIUsageIdentity(account)
+      const previousIdentity = siwcQuotaHydrationStarted.get(account.id)
+      if (previousIdentity && previousIdentity !== identity) invalidateUpstreamQuotaState(account.id)
+      if (siwcQuotaHydrationStarted.get(account.id) === identity) continue
+      siwcQuotaHydrationStarted.set(account.id, identity)
+      targets.set(account.id, { identity, generation: upstreamQuotaAccountGenerations.get(account.id) })
+      accountIDs.push(account.id)
+    }
+    if (accountIDs.length === 0) return
+
+    void (async () => {
+      for (let start = 0; start < accountIDs.length; start += OPENAI_QUOTA_BATCH_SIZE) {
+        if (generation !== upstreamQuotaGlobalGeneration) return
+        const batch = accountIDs.slice(start, start + OPENAI_QUOTA_BATCH_SIZE)
+        const outcomes = await requestOpenAIQuotaBatch(batch)
+        if (generation !== upstreamQuotaGlobalGeneration || upstreamFeedbackDisposed) return
+        outcomes.forEach((outcome, accountID) => {
+          const state = applyOpenAIQuotaOutcome(accountID, outcome, generation, targets)
+          if (state !== 'succeeded') siwcQuotaHydrationStarted.delete(accountID)
+        })
+      }
+    })().catch(error => {
+      for (const accountID of accountIDs) {
+        const account = options.getAccounts().find(item => item.id === accountID)
+        const target = targets.get(accountID)
+        if (account && target && target.identity === openAIUsageIdentity(account)) {
+          siwcQuotaHydrationStarted.delete(accountID)
+        }
+      }
+      console.error('Failed to hydrate SIWC OpenAI quota:', error)
+    })
+  }
+
+  const queryOpenAIQuota = async (account: Account): Promise<OpenAIQuotaRefreshResult | null> => {
+    const generation = upstreamQuotaGlobalGeneration
+    const target = new Map<number, { identity: string; generation: number | undefined }>([
+      [account.id, {
+        identity: openAIUsageIdentity(account),
+        generation: upstreamQuotaAccountGenerations.get(account.id),
+      }]
+    ])
+    const outcomes = await requestOpenAIQuotaBatch([account.id])
+    const outcome = outcomes.get(account.id)
+    if (!outcome) return null
+    if (outcome.error) throw new Error(outcome.error)
+    if (!outcome.quota || outcome.skipped) return null
+    applyOpenAIQuotaOutcome(account.id, outcome, generation, target)
+    return outcome.quota
+  }
+
   const registerQuotaHydrationWatch = (accounts: Ref<Account[]>) => watch(
-    () => ({ accounts: accounts.value, adminID: options.currentAdminID() }),
+    () => ({
+      accounts: accounts.value,
+      adminID: options.currentAdminID(),
+      autoHydrate: options.shouldAutoHydrateQuota?.() === true,
+    }),
     ({ accounts: visibleAccounts, adminID }) => {
       if (hydratedUpstreamQuotaAdminID !== adminID) {
         upstreamQuotaGlobalGeneration += 1
         queryingUpstreamQuota.clear()
         upstreamQuotaResults.clear()
         bulkOpenAIQuotaResults.clear()
+        cancelAllOpenAIQuotaRequests()
+        siwcQuotaHydrationStarted.clear()
         upstreamQuotaStateIdentities.clear()
         upstreamQuotaErrors.clear()
         upstreamBillingFeedbackTimers.forEach(timer => clearTimeout(timer))
@@ -201,6 +390,7 @@ export function useAccountsUpstreamBilling(options: AccountsUpstreamBillingOptio
         upstreamQuotaResults.set(account.id, cached)
         upstreamQuotaStateIdentities.set(account.id, identity)
       }
+      hydrateSIWCQuotaSnapshots(visibleAccounts)
     },
     { immediate: true }
   )
@@ -448,26 +638,14 @@ export function useAccountsUpstreamBilling(options: AccountsUpstreamBillingOptio
       for (let batchIndex = 0; batchIndex < batches.length; batchIndex += 1) {
         const batch = batches[batchIndex]
         try {
-          const result = await refreshOpenAIQuotaBatch(batch)
+          const outcomes = await requestOpenAIQuotaBatch(batch)
           if (generation !== upstreamQuotaGlobalGeneration || upstreamFeedbackDisposed) return
-          for (const account of options.getAccounts()) {
-            const { id } = account
-            const quota = result.results[id]
-            const target = targets.get(id)
-            if (!quota || !target || target.generation !== upstreamQuotaAccountGenerations.get(id) ||
-                target.identity !== openAIUsageIdentity(account)) continue
-            const previous = bulkOpenAIQuotaResults.get(id)
-            if (!previous || quota.fetched_at >= previous.fetched_at) {
-              upstreamQuotaStateIdentities.set(id, target.identity)
-              bulkOpenAIQuotaResults.set(id, quota)
-            }
-            if (quota.account_auto_enabled && quota.account) {
-              options.patchAccountInList(quota.account)
-            }
-          }
-          succeeded += Object.keys(result.results).length
-          failed += Object.keys(result.errors).length
-          skipped += result.skipped_account_ids.length
+          outcomes.forEach((outcome, accountID) => {
+            const state = applyOpenAIQuotaOutcome(accountID, outcome, generation, targets)
+            if (state === 'succeeded') succeeded += 1
+            else if (state === 'failed') failed += 1
+            else skipped += 1
+          })
         } catch (error) {
           failed += batch.length
           console.error('Failed to query OpenAI quota batch:', error)
@@ -708,6 +886,7 @@ export function useAccountsUpstreamBilling(options: AccountsUpstreamBillingOptio
     refreshUpstreamBillingSortedList,
     handleProbeUpstreamBilling,
     handleQueryUpstreamQuota,
+    queryOpenAIQuota,
     handleBulkProbeUpstreamBilling,
     handleBulkQueryUpstreamQuota,
     handleBulkQueryOpenAIQuota,

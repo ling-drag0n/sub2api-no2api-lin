@@ -28,6 +28,7 @@
             :today-stats-loading="upstream.todayStatsLoading.value"
             :manual-refresh-token="upstream.usageManualRefreshToken.value"
             :bulk-openai-quota-result="upstream.bulkOpenAIQuotaResults.get(account.id)"
+            :query-openai-quota="upstream.queryOpenAIQuota"
             :live-quota-result="upstream.liveOpenAIQuotaResults.get(account.id)"
             :live-transport="upstream.liveOpenAIQuotaTransports.get(account.id)"
             :upstream-quota-result="upstream.upstreamQuotaResults.get(account.id)"

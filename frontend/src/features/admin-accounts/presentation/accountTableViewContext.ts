@@ -178,6 +178,7 @@ export interface AccountTableViewContext {
     upstreamQuotaFeedback: Map<number, UpstreamFeedback>
     handleProbeUpstreamBilling: (account: Account) => Promise<void>
     handleQueryUpstreamQuota: (account: Account) => Promise<boolean>
+    queryOpenAIQuota: (account: Account) => Promise<OpenAIQuotaRefreshResult | null>
   }
   rowActions: {
     handleShowTempUnsched: (account: Account) => void
