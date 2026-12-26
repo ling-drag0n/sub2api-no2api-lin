@@ -52,7 +52,8 @@ func TestSIWCAuthorizationExchangeRefreshLifecycle(t *testing.T) {
 	require.Equal(t, session.DeviceID, credentials["device_id"])
 	_, err = svc.ExchangeCode(ctx, &OpenAIExchangeCodeInput{SessionID: result.SessionID, Code: callback, State: session.State})
 	require.Error(t, err, "completed authorization sessions cannot be replayed")
-	client.token = &openai.TokenResponse{AccessToken: "rotated-at", RefreshToken: "rotated-rt", ExpiresIn: 3600, Scope: openai.SIWCScope}
+	// Refresh responses may omit scope when the granted scope is unchanged.
+	client.token = &openai.TokenResponse{AccessToken: "rotated-at", RefreshToken: "rotated-rt", ExpiresIn: 3600}
 	refreshed, err := svc.RefreshAccountToken(ctx, account)
 	require.NoError(t, err)
 	require.Equal(t, 1, client.refreshCalls)
@@ -60,6 +61,7 @@ func TestSIWCAuthorizationExchangeRefreshLifecycle(t *testing.T) {
 	require.Equal(t, "oaiapp_issued", client.clientID)
 	require.Equal(t, domain.OpenAIAuthModeSIWC, refreshed.AuthMode)
 	require.Equal(t, "rotated-rt", refreshed.RefreshToken)
+	require.Equal(t, openai.SIWCScope, refreshed.Scope)
 	require.Equal(t, session.DeviceID, refreshed.DeviceID)
 }
 

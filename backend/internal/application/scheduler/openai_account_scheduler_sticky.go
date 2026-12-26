@@ -58,6 +58,14 @@ func (s *DefaultOpenAIAccountScheduler) SelectBySessionHash(
 	if domain.CompositePoolActive(ctx) && domain.CompositePoolPlatformDenied(ctx, account.Platform) {
 		return nil, 0, nil
 	}
+	if s.service.IsOpenAISIWCCapabilityVetoed(ctx, account, req.RequestedModel, req.RequireCompact) {
+		if req.EphemeralStickyAccount {
+			s.sticky.DropOpenAIContentSessionCandidate(ctx, req.GroupID, sessionHash, accountID)
+		} else {
+			_ = s.sticky.DeleteStickySessionAccountID(ctx, req.GroupID, sessionHash)
+		}
+		return nil, 0, nil
+	}
 	if gatewayprotocol.ShouldClearStickySessionWithContext(ctx, account, req.RequestedModel) || !domain.CompositeSchedulingPlatformMatchesAccount(ctx, account, NormalizeOpenAICompatiblePlatform(req.Platform)) || !account.IsOpenAICompatible() || !account.IsSchedulableWithContext(ctx) {
 		if req.EphemeralStickyAccount {
 			s.sticky.DropOpenAIContentSessionCandidate(ctx, req.GroupID, sessionHash, accountID)

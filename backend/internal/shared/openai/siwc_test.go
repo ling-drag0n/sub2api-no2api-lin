@@ -18,6 +18,14 @@ func TestSIWCGrantValidation(t *testing.T) {
 	missingScope := valid
 	missingScope.Scope = "openid " + SIWCDirectTokenScope + ".invalid"
 	require.Error(t, ValidateSIWCTokenResponse(&missingScope, true))
+	emptyScope := valid
+	emptyScope.Scope = ""
+	require.NoError(t, ValidateSIWCTokenResponseWithPriorScope(&emptyScope, false, SIWCScope))
+	require.Error(t, ValidateSIWCTokenResponseWithPriorScope(&emptyScope, false, "openid profile"))
+	require.NoError(t, ValidateSIWCRefreshTokenResponse(&emptyScope, false))
+	explicitInvalidRefreshScope := valid
+	explicitInvalidRefreshScope.Scope = "openid profile"
+	require.Error(t, ValidateSIWCRefreshTokenResponse(&explicitInvalidRefreshScope, false))
 }
 
 func TestSIWCAudienceSupportsArrayAndString(t *testing.T) {

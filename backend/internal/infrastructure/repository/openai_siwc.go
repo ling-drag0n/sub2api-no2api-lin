@@ -61,7 +61,11 @@ func (s *openaiOAuthService) requestSIWCToken(ctx context.Context, form url.Valu
 	if !resp.IsSuccessState() {
 		return nil, gatewayprotocol.OpenAIAuthenticatedError(http.StatusBadGateway, "OPENAI_SIWC_TOKEN_FAILED", "SIWC token request failed", resp.StatusCode, resp.Header, resp.Bytes())
 	}
-	if err := openai.ValidateSIWCTokenResponse(&token, requireIDToken); err != nil {
+	validate := openai.ValidateSIWCTokenResponse
+	if !requireIDToken {
+		validate = openai.ValidateSIWCRefreshTokenResponse
+	}
+	if err := validate(&token, requireIDToken); err != nil {
 		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_SIWC_GRANT_INVALID", err.Error())
 	}
 	return &token, nil

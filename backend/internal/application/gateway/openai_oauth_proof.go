@@ -43,7 +43,7 @@ func (s *OpenAIGatewayService) prepareOpenAIOAuthProof(ctx context.Context, acco
 	}
 	if owner == nil || owner.IsOpenAIAgentIdentity() || owner.IsOpenAIPersonalAccessToken() || owner.IsOpenAISIWC() {
 		if owner.IsOpenAISIWC() {
-			ApplyOpenAISIWCHeaders(headers)
+			ApplyOpenAISIWCHeadersForAccount(headers, owner)
 		}
 		return s.attachIntegrityState(ctx, headers, ""), nil
 	}

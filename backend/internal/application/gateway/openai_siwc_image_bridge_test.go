@@ -27,6 +27,21 @@ func TestSIWCDisablesAutomaticImageBridgeOverride(t *testing.T) {
 	}
 }
 
+func TestSIWCHTTPPreservesImageInputWithoutInjectingHostedTool(t *testing.T) {
+	svc, account, upstream := siwcForwardFixture(false)
+	svc.cfg.Gateway.CodexImageGenerationBridgeEnabled = true
+	c, _ := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+
+	result, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"Describe this picture"},{"type":"input_image","image_url":"data:image/png;base64,fixture"}]}],"stream":false}`))
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.NotNil(t, upstream.LastReq)
+	require.False(t, gjson.GetBytes(upstream.LastBody, `tools.#(type=="image_generation")`).Exists())
+	require.False(t, gjson.GetBytes(upstream.LastBody, "tool_choice").Exists())
+	require.NotContains(t, gjson.GetBytes(upstream.LastBody, "instructions").String(), "image_generation")
+	require.Equal(t, "data:image/png;base64,fixture", gjson.GetBytes(upstream.LastBody, "input.0.content.1.image_url").String())
+}
+
 func TestSIWCWebSocketPreservesImageInputWithoutImageTool(t *testing.T) {
 	svc, account, _ := siwcForwardFixture(false)
 	svc.cfg.Gateway.CodexImageGenerationBridgeEnabled = true

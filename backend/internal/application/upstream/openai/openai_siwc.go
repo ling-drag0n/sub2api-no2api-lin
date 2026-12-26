@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"crypto/subtle"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -89,10 +90,22 @@ func (s *OpenAIOAuthService) exchangeSIWCCode(ctx context.Context, input *OpenAI
 	if err != nil || session.Nonce == "" || subtle.ConstantTimeCompare([]byte(claimsNonce(claims)), []byte(session.Nonce)) != 1 {
 		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_SIWC_NONCE_INVALID", "SIWC ID token does not match the authorization nonce")
 	}
-	if err := s.sessionStore.DeleteContext(ctx, input.SessionID); err != nil {
-		return nil, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_OAUTH_SESSION_STORE_FAILED", "failed to consume SIWC authorization session")
-	}
+	// The code exchange has already succeeded and the grant is validated. Do
+	// not turn a cleanup outage into a failed authorization: consume the
+	// short-lived session independently and keep the successful grant.
+	s.consumeSIWCSession(input.SessionID)
 	return siwcTokenInfo(token, clientID, session.DeviceID), nil
+}
+
+func (s *OpenAIOAuthService) consumeSIWCSession(sessionID string) {
+	if s == nil || s.sessionStore == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := s.sessionStore.DeleteContext(cleanupCtx, sessionID); err != nil {
+		slog.Warn("failed to consume SIWC authorization session", "error", err)
+	}
 }
 
 func claimsNonce(claims *openai.IDTokenClaims) string {
@@ -115,8 +128,12 @@ func (s *OpenAIOAuthService) refreshSIWCAccountToken(ctx context.Context, accoun
 	if err != nil {
 		return nil, err
 	}
-	if err := openai.ValidateSIWCTokenResponse(token, false); err != nil {
+	priorScope := strings.TrimSpace(account.GetCredential("scope"))
+	if err := openai.ValidateSIWCTokenResponseWithPriorScope(token, false, priorScope); err != nil {
 		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_SIWC_GRANT_INVALID", err.Error())
+	}
+	if strings.TrimSpace(token.Scope) == "" {
+		token.Scope = priorScope
 	}
 	return siwcTokenInfo(token, clientID, account.GetCredential("device_id")), nil
 }

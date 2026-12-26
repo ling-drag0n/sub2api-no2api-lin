@@ -14,7 +14,7 @@ func PrepareOpenAISIWCProbe(req *http.Request, account *domain.Account) error {
 	if req == nil || !account.IsOpenAISIWC() {
 		return nil
 	}
-	ApplyOpenAISIWCHeaders(req.Header)
+	ApplyOpenAISIWCHeadersForAccount(req.Header, account)
 	if req.Method != http.MethodPost || req.Body == nil || !strings.Contains(req.URL.Path, "/responses") {
 		return nil
 	}

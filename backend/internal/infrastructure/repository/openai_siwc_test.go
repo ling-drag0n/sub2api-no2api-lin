@@ -55,3 +55,16 @@ func TestSIWCRefreshPreservesPermanentErrorCodeWithoutTokenBody(t *testing.T) {
 	require.Contains(t, err.Error(), "invalid_grant")
 	require.NotContains(t, err.Error(), "sensitive-token-body")
 }
+
+func TestSIWCRefreshAllowsOmittedScopeAtHTTPBoundary(t *testing.T) {
+	server := newLocalTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		require.Equal(t, "refresh_token", r.PostForm.Get("grant_type"))
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"access_token":"at","refresh_token":"rt","expires_in":3600}`)
+	}))
+	defer server.Close()
+	client := &openaiOAuthService{siwcTokenURL: server.URL}
+	_, err := client.RefreshSIWCToken(context.Background(), "rt", "", "oaiapp_issued")
+	require.NoError(t, err)
+}

@@ -382,6 +382,7 @@ type OpenAIAccountCandidateReader interface {
 	OpenAIVideoCandidateVeto(context.Context, *int64, *domain.Account, string) string
 	CodexContinuationCandidateMatches(ctx context.Context, account *domain.Account) bool
 	GetSchedulableAccount(ctx context.Context, accountID int64) (*domain.Account, error)
+	IsOpenAISIWCCapabilityVetoed(ctx context.Context, account *domain.Account, requestedModel string, requireCompact bool) bool
 	IsOpenAIAccountRequestRuntimeBlocked(account *domain.Account, requestedModel string) bool
 	IsOpenAIAccountTransportCompatible(account *domain.Account, requiredTransport domain.OpenAIUpstreamTransport) bool
 	IsOpenAIProxyStreamQuarantined(ctx context.Context, account *domain.Account) bool

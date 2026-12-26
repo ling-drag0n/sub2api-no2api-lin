@@ -340,7 +340,7 @@ func (s *OpenAIGatewayService) FetchCodexModelsManifest(ctx context.Context, acc
 	}
 	headers.Set("Version", headerVersion)
 	if credAccount.IsOpenAISIWC() {
-		ApplyOpenAISIWCHeaders(headers)
+		ApplyOpenAISIWCHeadersForAccount(headers, credAccount)
 	}
 
 	proxyURL := ""

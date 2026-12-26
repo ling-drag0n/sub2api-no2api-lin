@@ -5,16 +5,33 @@ import (
 	"fmt"
 	"net/http"
 	"runtime"
+	"strconv"
 	"strings"
 
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openai"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
-// SIWC direct grants use a public API identity. Session IDs have already
-// passed through the gateway's existing isolation before this boundary.
+const siwcSessionScopeHeader = "X-Sub2API-SIWC-Session-Scope"
+
+// ApplyOpenAISIWCHeadersForAccount supplies an internal, stable account scope
+// before the public SIWC header projection removes account metadata. Callers
+// that already have the selected credential account should use this entry
+// point so a client session alias cannot collide when ChatGPT account headers
+// are absent.
+func ApplyOpenAISIWCHeadersForAccount(headers http.Header, account *domain.Account) {
+	if headers != nil && account != nil && account.ID > 0 {
+		headers.Set(siwcSessionScopeHeader, strconv.FormatInt(account.ID, 10))
+	}
+	ApplyOpenAISIWCHeaders(headers)
+}
+
+// SIWC direct grants use a public API identity. Rebuild session IDs at this
+// boundary so client-provided aliases cannot collide across OAuth principals.
 func ApplyOpenAISIWCHeaders(headers http.Header) {
 	if headers == nil {
 		return
@@ -32,16 +49,24 @@ func ApplyOpenAISIWCHeaders(headers http.Header) {
 			delete(headers, key)
 		}
 	}
+	scope := strings.TrimSpace(headers.Get(siwcSessionScopeHeader))
+	if scope == "" {
+		scope = strings.TrimSpace(headers.Get("chatgpt-account-id"))
+	}
 	for _, name := range []string{
 		"originator", "version", "chatgpt-account-id", "x-openai-fedramp", "conversation_id",
 		"session-id", "session_id", "thread-id", "thread_id", "x-client-request-id",
-		"x-openai-expected-account-id", "x-openai-subagent", "cookie", siwcHistoryHeader,
+		"x-openai-expected-account-id", "x-openai-subagent", "cookie", siwcHistoryHeader, siwcSessionScopeHeader,
 	} {
 		deleteOpenAIHeaderEqualFold(headers, name)
 	}
 	headers.Set("User-Agent", fmt.Sprintf("%s (%s; %s)", openai.SIWCAgentNameHint, runtime.GOOS, runtime.GOARCH))
 	if sessionValues == 1 && validSIWCSessionHeader(sessionID) {
-		headers.Set("session_id", sessionID)
+		// SIWC expects a UUID-shaped, stable session identity. Scope it with
+		// the selected account/request namespace before deriving the UUID so the
+		// same client value cannot collide across tenants or OAuth accounts.
+		seed := "siwc-session:" + scope + ":" + sessionID
+		headers.Set("session_id", gatewayprotocol.InternalGenerateSessionUUID(seed))
 	}
 	// 与 ranxi 的请求身份保持一致：每次发送独立生成，不复用会话 ID。
 	headers.Set("X-Client-Request-Id", uuid.NewString())
@@ -110,6 +135,14 @@ func normalizeOpenAISIWCFields(body []byte, compact, websocket bool) ([]byte, er
 		content, _ := json.Marshal(input.String())
 		message := []byte(`[{"type":"message","role":"user","content":` + string(content) + `}]`)
 		normalized, err = sjson.SetRawBytes(normalized, "input", message)
+		if err != nil {
+			return nil, err
+		}
+	} else if !gjson.GetBytes(normalized, "input").Exists() {
+		// The SIWC Responses envelope always carries an input array, including
+		// metadata-only turns. Omitting it makes the request differ from the
+		// upstream contract and can be rejected before dispatch.
+		normalized, err = sjson.SetRawBytes(normalized, "input", []byte(`[]`))
 		if err != nil {
 			return nil, err
 		}

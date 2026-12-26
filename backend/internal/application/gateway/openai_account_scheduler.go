@@ -68,6 +68,15 @@ func (s *OpenAIGatewayService) SelectAccountWithScheduler(
 	return selection, decision, err
 }
 
+// IsOpenAISIWCCapabilityVetoed bridges the gateway's request-scoped SIWC
+// capability evidence into the scheduler without importing gateway code into
+// the scheduler package. Sticky sessions must use the same veto as ordinary
+// candidate selection or they can repeatedly route known-incompatible turns
+// to one account.
+func (s *OpenAIGatewayService) IsOpenAISIWCCapabilityVetoed(ctx context.Context, account *domain.Account, requestedModel string, requireCompact bool) bool {
+	return siwcCapabilityVetoed(ctx, account, requestedModel, requireCompact)
+}
+
 // SelectAccountWithSchedulerForCapability 按能力要求调度账号。
 // previousResponseCanMove 表示首包 input 可自行重建工具续链，previous_response_id 允许跨账号迁移
 // （粘性加权模式下改为加权偏好而非硬粘连）。

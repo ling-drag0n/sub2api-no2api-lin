@@ -1119,7 +1119,7 @@ func (s *OpenAIGatewayService) buildOpenAIImagesRequestReader(
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
 	account.ApplyHeaderOverridesWithContext(ctx, req.Header)
 	if credentialAccount.IsOpenAISIWC() {
-		ApplyOpenAISIWCHeaders(req.Header)
+		ApplyOpenAISIWCHeadersForAccount(req.Header, credentialAccount)
 	}
 	s.applyOpenAILocationHeader(ctx, req.Header, account)
 	return req, nil

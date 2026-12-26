@@ -17,6 +17,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/testutil"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -103,8 +104,43 @@ func TestSIWCGatewayHTTPPassthroughAndWebSocket(t *testing.T) {
 	applyOpenAICodexSemanticRequestHeaders(headers, nil, account, wsBody)
 	require.Empty(t, headers.Get("Originator"))
 	require.Empty(t, headers.Get("Chatgpt-Account-Id"))
-	require.Equal(t, "isolated", headers.Get("session_id"))
+	gotSession := headers.Get("session_id")
+	_, err = uuid.Parse(gotSession)
+	require.NoError(t, err)
+	require.NotEqual(t, "isolated", gotSession)
 	require.Equal(t, openaiws.OpenAIWSBetaV2Value, headers.Get("OpenAI-Beta"))
+}
+
+func TestSIWCSessionIdentityIsStableAndScoped(t *testing.T) {
+	first := http.Header{"Chatgpt-Account-Id": {"acct-a"}, "Session-Id": {"client-session"}}
+	second := http.Header{"Chatgpt-Account-Id": {"acct-b"}, "Session-Id": {"client-session"}}
+	ApplyOpenAISIWCHeaders(first)
+	ApplyOpenAISIWCHeaders(second)
+	firstID, secondID := first.Get("session_id"), second.Get("session_id")
+	_, err := uuid.Parse(firstID)
+	require.NoError(t, err)
+	_, err = uuid.Parse(secondID)
+	require.NoError(t, err)
+	require.NotEqual(t, firstID, secondID)
+
+	repeat := http.Header{"Chatgpt-Account-Id": {"acct-a"}, "Session-Id": {"client-session"}}
+	ApplyOpenAISIWCHeaders(repeat)
+	require.Equal(t, firstID, repeat.Get("session_id"))
+
+	accountA := &domain.Account{ID: 101}
+	accountB := &domain.Account{ID: 202}
+	withoutChatGPTIDa := http.Header{"Session-Id": {"client-session"}}
+	withoutChatGPTIDb := http.Header{"Session-Id": {"client-session"}}
+	ApplyOpenAISIWCHeadersForAccount(withoutChatGPTIDa, accountA)
+	ApplyOpenAISIWCHeadersForAccount(withoutChatGPTIDb, accountB)
+	require.NotEqual(t, withoutChatGPTIDa.Get("session_id"), withoutChatGPTIDb.Get("session_id"))
+}
+
+func TestNormalizeOpenAISIWCFieldsAddsEmptyInputArray(t *testing.T) {
+	wire, err := normalizeOpenAISIWCFields([]byte(`{"model":"gpt-5.4"}`), false, false)
+	require.NoError(t, err)
+	require.True(t, gjson.GetBytes(wire, "input").IsArray())
+	require.Equal(t, int64(0), gjson.GetBytes(wire, "input.#").Int())
 }
 
 func TestSIWCPassthroughDoesNotUseCodexTurnStateOrFingerprint(t *testing.T) {

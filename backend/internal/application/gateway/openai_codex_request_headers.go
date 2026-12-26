@@ -72,7 +72,7 @@ func applyOpenAICodexSemanticRequestHeaders(headers http.Header, c *gin.Context,
 		return
 	}
 	if account.IsOpenAISIWC() {
-		ApplyOpenAISIWCHeaders(headers)
+		ApplyOpenAISIWCHeadersForAccount(headers, account)
 		return
 	}
 	normalizeOpenAICodexDesktopIdentityHeaders(headers, c, account)
