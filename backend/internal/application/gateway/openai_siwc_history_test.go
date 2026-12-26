@@ -52,7 +52,9 @@ func TestSIWCHistoryReductionPreservesCompleteSourceAndCurrentTurn(t *testing.T)
 	different := long[:len(long)-1] + "!"
 	input := siwcReductionFixture(long, long, long, different)
 	input[3] = map[string]any{"type": "custom_tool_call", "name": "read", "input": "file", "call_id": "private_call_1"}
-	input[4].(map[string]any)["type"] = "custom_tool_call_output"
+	item, ok := input[4].(map[string]any)
+	require.True(t, ok)
+	item["type"] = "custom_tool_call_output"
 	input = append(input,
 		map[string]any{"role": "developer", "content": long},
 		map[string]any{"type": "reasoning", "encrypted_content": long},
@@ -102,7 +104,13 @@ func TestSIWCHistoryReductionSkipsProtectedHistory(t *testing.T) {
 		{"no earlier user", func(in []any) []any { return in[1:] }},
 		{"no later user", func(in []any) []any { return in[:4] }},
 		{"steering", func(in []any) []any { return append(in[:3], in[4]) }},
-		{"commentary", func(in []any) []any { in[3].(map[string]any)["phase"] = "commentary"; return in }},
+		{"commentary", func(in []any) []any {
+			item, ok := in[3].(map[string]any)
+			if ok {
+				item["phase"] = "commentary"
+			}
+			return in
+		}},
 		{"blank reply", func(in []any) []any { in[3].(map[string]any)["content"] = "  "; return in }},
 		{"empty parts", func(in []any) []any { in[3].(map[string]any)["content"] = []any{}; return in }},
 		{"incomplete", func(in []any) []any { in[3].(map[string]any)["status"] = "incomplete"; return in }},

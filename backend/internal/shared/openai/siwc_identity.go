@@ -294,7 +294,7 @@ func (v *siwcIdentityVerifier) fetchJWKS(ctx context.Context) (map[string]*rsa.P
 	if err != nil {
 		return nil, fmt.Errorf("%w: request failed", errSIWCJWKSUnavailable)
 	}
-	defer response.Body.Close()
+	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		return nil, fmt.Errorf("%w: unexpected response status", errSIWCJWKSUnavailable)
 	}

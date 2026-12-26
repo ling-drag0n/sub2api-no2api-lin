@@ -60,7 +60,9 @@ func TestSIWCTerminalInvalidGrantReturnsFullCallerSnapshot(t *testing.T) {
 	require.NotNil(t, result.Account)
 	require.Equal(t, 1, client.callCount())
 	require.True(t, reflect.DeepEqual(cloneSIWCCredentials(result.Account.Credentials), cloneSIWCCredentials(repo.snapshot().Credentials)), "handoff snapshot must match durable credentials")
-	require.Equal(t, "terminal", repo.snapshot().Credentials[siwcRefreshJournalKey].(map[string]any)["state"])
+	journal, ok := repo.snapshot().Credentials[siwcRefreshJournalKey].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, "terminal", journal["state"])
 }
 
 func TestSIWCRequestWrapperRejectsIdentityBindingReplacementWithoutPOST(t *testing.T) {

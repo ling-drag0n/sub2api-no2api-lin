@@ -96,7 +96,7 @@ func normalizeSIWCTools(request map[string]any) (bool, error) {
 				continue
 			}
 			for key := range item {
-				if key != "tools" && key != "type" && !(key == "role" && item[key] == "developer") {
+				if key != "tools" && key != "type" && (key != "role" || item[key] != "developer") {
 					return false, &siwcInputError{fmt.Sprintf("input[%d]", i), "invalid_tools", "cannot remove a referenced tool_search group. Start a new session."}
 				}
 			}
@@ -147,8 +147,8 @@ func (s *siwcToolDeclarations) explicit(raw any) (map[string]any, error) {
 	switch tool["type"] {
 	case "tool_search":
 		for key, value := range tool {
-			if key != "type" && !(key == "execution" && value == "server") {
-				return nil, errors.New("uses dynamic discovery. " + siwcSearchHint)
+			if key != "type" && (key != "execution" || value != "server") {
+				return nil, errors.New("uses dynamic discovery: " + siwcSearchHint)
 			}
 		}
 		s.search, s.changed = true, true

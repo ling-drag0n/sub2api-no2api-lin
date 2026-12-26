@@ -186,6 +186,7 @@ func (s *Service) importOne(ctx context.Context, actorID int64, cfg StoredSettin
 	if err != nil {
 		return Registration{}, Job{}, err
 	}
+	login.OAuthProfile = profile
 	draft := batch.Options
 	draft.Name = strings.TrimSpace(input.Name)
 	if draft.Name == "" {
