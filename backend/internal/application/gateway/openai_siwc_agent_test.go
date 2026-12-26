@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"fmt"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -39,7 +38,8 @@ func TestSIWCAgentMessageWithoutVisibleTextStaysRejected(t *testing.T) {
 		`{"type":"agent_message","content":[]}`,
 		`{"type":"agent_message","role":42,"content":"private_text"}`,
 		`{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"private_blob"}]}`,
-		`{"type":"agent_message","content":[{"type":"input_image","image_url":"private_url"}]}`,
+		`{"type":"agent_message","content":[{"type":"input_text","text":42}]}`,
+		`{"type":"agent_message","content":[{"type":"unknown_part","text":"private_text"}]}`,
 	} {
 		_, issue := prepareSIWCInput([]byte(`{"input":[`+item+`]}`), false)
 		require.NotNil(t, issue)
@@ -48,21 +48,63 @@ func TestSIWCAgentMessageWithoutVisibleTextStaysRejected(t *testing.T) {
 	}
 }
 
-func TestSIWCAgentMessageExtractsVisibleTextFromOpaqueParts(t *testing.T) {
-	items := make([]string, 0, 7)
-	for i := 0; i < 6; i++ {
-		items = append(items, fmt.Sprintf(`{"type":"message","role":"user","content":"turn-%d"}`, i))
-	}
-	items = append(items, `{"type":"agent_message","status":"completed","phase":"final_answer","metadata":{"opaque":true},"encrypted_content":"top-level-cipher","role":"assistant","content":[{"type":"input_text","text":"first "},{"type":"encrypted_content","encrypted_content":"inner-cipher"},{"type":"input_image","image_url":"data:image/png;base64,AA=="},{"type":"text","text":"second"}]}`)
-
-	prepared, issue := prepareSIWCInput([]byte(`{"input":[`+strings.Join(items, ",")+`]}`), false)
+func TestSIWCAgentMessagePreservesProvenPlaintextEnvelope(t *testing.T) {
+	const header = "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n"
+	item := `{"type":"agent_message","id":"amsg_1","author":"/root","recipient":"/root/worker","status":"completed","phase":"final_answer","internal_chat_message_metadata_passthrough":{"turn_id":"turn-1"},"content":[{"type":"input_text","text":"` + header + `"},{"type":"encrypted_content","encrypted_content":"ALPHA"}]}`
+	prepared, issue := prepareSIWCInput([]byte(`{"input":[`+item+`]}`), false)
 	require.Nil(t, issue)
-	require.Equal(t, "message", gjson.GetBytes(prepared, "input.6.type").Str)
-	require.Equal(t, "user", gjson.GetBytes(prepared, "input.6.role").Str)
-	require.Equal(t, "first second", gjson.GetBytes(prepared, "input.6.content").Str)
-	require.NotContains(t, string(prepared), "top-level-cipher")
-	require.NotContains(t, string(prepared), "inner-cipher")
-	require.NotContains(t, string(prepared), "data:image/png")
+	require.Equal(t, "message", gjson.GetBytes(prepared, "input.0.type").Str)
+	require.Equal(t, "user", gjson.GetBytes(prepared, "input.0.role").Str)
+	require.Equal(t, header+"ALPHA", gjson.GetBytes(prepared, "input.0.content").Str)
+	require.NotContains(t, string(prepared), "encrypted_content")
+}
+
+func TestSIWCAgentMessageAcceptsShortPlaintextPayload(t *testing.T) {
+	const header = "Message Type: MESSAGE\nTask name: /root/worker\nSender: /root\nPayload:\n"
+	for _, payload := range []string{"42", "task-123", "9007199254740993"} {
+		t.Run(payload, func(t *testing.T) {
+			item := `{"type":"agent_message","author":"/root","recipient":"/root/worker","content":[{"type":"input_text","text":"` + header + `"},{"type":"encrypted_content","encrypted_content":"` + payload + `"}]}`
+			prepared, issue := prepareSIWCInput([]byte(`{"input":[`+item+`]}`), false)
+			require.Nil(t, issue)
+			require.Equal(t, header+payload, gjson.GetBytes(prepared, "input.0.content").Str)
+		})
+	}
+}
+
+func TestSIWCAgentMessageRejectsUnprovenOpaquePayload(t *testing.T) {
+	for _, item := range []string{
+		`{"type":"agent_message","author":"/root","recipient":"/root/worker","content":[{"type":"input_text","text":"Payload:\n"},{"type":"encrypted_content","encrypted_content":"opaque"}]}`,
+		`{"type":"agent_message","author":"/root","recipient":"/root/worker","content":[{"type":"input_text","text":"Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n"},{"type":"encrypted_content","encrypted_content":"gAAAAABopaque"}]}`,
+		`{"type":"agent_message","author":"/root","recipient":"/root/worker","content":[{"type":"input_text","text":"Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n"},{"type":"encrypted_content","encrypted_content":"YWJjZGVmZ2hpamtsbW5vcA=="}]}`,
+		`{"type":"agent_message","author":"/root","recipient":"/root/worker","encrypted_content":"opaque","content":"visible header"}`,
+		`{"type":"agent_message","author":"/root","recipient":"/root/worker","metadata":{"opaque":true},"content":"visible text"}`,
+	} {
+		_, issue := prepareSIWCInput([]byte(`{"input":[`+item+`]}`), false)
+		require.NotNil(t, issue)
+		require.Equal(t, "opaque_history", issue.code)
+		require.NotContains(t, issue.Error(), "opaque")
+	}
+}
+
+func TestSIWCAgentMessagePreservesMediaParts(t *testing.T) {
+	item := `{"type":"agent_message","status":"completed","phase":"final_answer","content":[{"type":"input_text","text":"inspect this"},{"type":"input_image","image_url":"data:image/png;base64,AA=="},{"type":"input_file","file_data":"data:application/pdf;base64,AA=="}]}`
+	prepared, issue := prepareSIWCInput([]byte(`{"input":[`+item+`]}`), false)
+	require.Nil(t, issue)
+	require.Equal(t, "message", gjson.GetBytes(prepared, "input.0.type").Str)
+	require.Equal(t, "user", gjson.GetBytes(prepared, "input.0.role").Str)
+	require.Equal(t, "inspect this", gjson.GetBytes(prepared, "input.0.content.0.text").Str)
+	require.Equal(t, "input_image", gjson.GetBytes(prepared, "input.0.content.1.type").Str)
+	require.Equal(t, "input_file", gjson.GetBytes(prepared, "input.0.content.2.type").Str)
+}
+
+func TestSIWCAgentMessagePreservesEnvelopePayloadAndMedia(t *testing.T) {
+	const header = "Message Type: MESSAGE\nTask name: /root/worker\nSender: /root\nPayload:\n"
+	item := `{"type":"agent_message","author":"/root","recipient":"/root/worker","content":[{"type":"input_text","text":"` + header + `"},{"type":"encrypted_content","encrypted_content":"ALPHA"},{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}`
+	prepared, issue := prepareSIWCInput([]byte(`{"input":[`+item+`]}`), false)
+	require.Nil(t, issue)
+	require.Equal(t, header+"ALPHA", gjson.GetBytes(prepared, "input.0.content.0.text").Str)
+	require.Equal(t, "input_image", gjson.GetBytes(prepared, "input.0.content.1.type").Str)
+	require.NotContains(t, string(prepared), "encrypted_content")
 }
 
 func TestSIWCAgentMessageReferencesAreNotRebound(t *testing.T) {

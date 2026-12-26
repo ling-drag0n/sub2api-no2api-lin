@@ -158,7 +158,7 @@ PostgreSQL 集成首次因默认 Ryuk reaper 启动失败而未运行用例。�
 | 来源行为与位置 | 目标 | 取舍 |
 | --- | --- | --- |
 | `openai_siwc_input.go:25,168` 的输入、内容归一与工具配对 | `openai_siwc_input.go` | 采用规则；保留本仓原始 JSON、长 call ID、Chat 别名及结构化结果；duplicate 检查限于协议对象，不扫描调用方数据树 |
-| `openai_siwc_agent.go:11,67` 的 agent 明文提取 | `openai_siwc_agent.go` | 采用纯文本和文本片段拼接；不采用含 encrypted_content 的特殊明文重建，符合本仓 opaque 历史边界 |
+| `openai_siwc_agent.go` 的 agent 明文提取 | `openai_siwc_agent.go` | 纯文本与合法媒体按顺序保留；仅在标准协作信封、author/recipient 对齐、可打印 UTF-8 payload 证明时重建 `encrypted_content` 明文，其他 opaque 历史明确拒绝 |
 | `openai_siwc_tools.go:14` 的静态声明和搜索载体处理 | `openai_siwc_tools.go` | 采用函数迁移、additional_tools 合并、namespace 成员与冲突判定；保持错误脱敏、语义改写标记，不整体覆盖网关 |
 | `openai_siwc_history_reduction.go:43,94` 的重复输出与回合边界 | `openai_siwc_history.go` | 采用显式 dedup 和完整旧回合判定；不默认开启 excerpt、不丢独特结果、不另建全局历史缓存 |
 

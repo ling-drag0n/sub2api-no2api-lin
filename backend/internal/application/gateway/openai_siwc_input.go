@@ -374,9 +374,12 @@ func normalizeSIWCInputItem(item gjson.Result, kind string, index int) (string, 
 		}
 		field = "output"
 	case "agent_message":
-		text, ok := siwcAgentMessageText(item)
+		text, parts, ok := siwcAgentMessageContent(item)
 		if !ok {
 			return raw, &siwcInputError{param, "opaque_history", "resend the original text or start a new thread with a text summary"}
+		}
+		if parts != nil {
+			return `{"type":"message","role":"user","content":[` + strings.Join(parts, ",") + `]}`, nil
 		}
 		encoded, _ := json.Marshal(text)
 		return `{"type":"message","role":"user","content":` + string(encoded) + `}`, nil
