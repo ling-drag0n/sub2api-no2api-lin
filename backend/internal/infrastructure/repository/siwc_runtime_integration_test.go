@@ -90,22 +90,6 @@ func TestSIWCRuntimePostgresRedisRegistrationExchangeAndRotation(t *testing.T) {
 	}))
 	t.Cleanup(tokenServer.Close)
 
-	// The production verifier keeps the OpenAI issuer fixed. The transport only
-	// redirects its JWKS request to this local fixture; every other request uses
-	// the original transport unchanged.
-	previousTransport := http.DefaultTransport
-	localJWKS, err := url.Parse(tokenServer.URL + "/jwks")
-	require.NoError(t, err)
-	http.DefaultTransport = integrationRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.Host == "auth.openai.com" && r.URL.Path == "/.well-known/jwks.json" {
-			clone := r.Clone(r.Context())
-			clone.URL = localJWKS
-			return previousTransport.RoundTrip(clone)
-		}
-		return previousTransport.RoundTrip(r)
-	})
-	t.Cleanup(func() { http.DefaultTransport = previousTransport })
-
 	serveJWKS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{{
@@ -115,13 +99,23 @@ func TestSIWCRuntimePostgresRedisRegistrationExchangeAndRotation(t *testing.T) {
 		}}})
 	}))
 	t.Cleanup(serveJWKS.Close)
-	localJWKS, err = url.Parse(serveJWKS.URL)
-	require.NoError(t, err)
+	jwksClient := &http.Client{Transport: integrationRoundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "auth.openai.com" && r.URL.Path == "/.well-known/jwks.json" {
+			clone := r.Clone(r.Context())
+			local, err := url.Parse(serveJWKS.URL)
+			if err != nil {
+				return nil, err
+			}
+			clone.URL = local
+			return http.DefaultTransport.RoundTrip(clone)
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})}
 
 	newService := func() *openaiupstream.OpenAIOAuthService {
 		svc, provideErr := openaiupstream.ProvideOpenAIOAuthService(
 			nil,
-			&openaiOAuthService{siwcTokenURL: tokenServer.URL},
+			&openaiOAuthService{siwcTokenURL: tokenServer.URL, siwcJWKSURL: serveJWKS.URL},
 			nil,
 			sharedopenai.NewRedisSessionStore(rdb),
 			nil,
@@ -132,6 +126,7 @@ func TestSIWCRuntimePostgresRedisRegistrationExchangeAndRotation(t *testing.T) {
 			host,
 		)
 		require.NoError(t, provideErr)
+		svc.SetSIWCIdentityVerifier(sharedopenai.NewSIWCIdentityVerifierWithHTTPClient(jwksClient))
 		t.Cleanup(svc.Stop)
 		return svc
 	}
