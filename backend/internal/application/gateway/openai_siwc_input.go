@@ -296,6 +296,13 @@ func normalizeSIWCWSConversationItem(payload []byte) ([]byte, *siwcInputError) {
 	if !item.IsObject() {
 		return payload, nil
 	}
+	if strings.TrimSpace(item.Get("type").String()) == "configuration_update" {
+		return payload, &siwcInputError{
+			"item.type",
+			"unsupported_input",
+			"configuration_update must be included in response.create input",
+		}
+	}
 	wrapper := []byte(`{"input":[` + item.Raw + `]}`)
 	normalized, issue := normalizeSIWCInputItemsForWire(wrapper)
 	if issue != nil {

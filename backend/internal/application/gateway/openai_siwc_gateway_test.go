@@ -170,6 +170,14 @@ func TestNormalizeSIWCWSConversationItemRejectsUnsupportedItem(t *testing.T) {
 	require.Equal(t, "unsupported_input", problem.code)
 }
 
+func TestNormalizeSIWCWSConversationItemRejectsStandaloneConfigurationUpdate(t *testing.T) {
+	_, err := normalizeSIWCWSConversationItem([]byte(`{"type":"conversation.item.create","item":{"type":"configuration_update","reasoning":{"effort":"high"}}}`))
+	var problem *siwcInputError
+	require.ErrorAs(t, err, &problem)
+	require.Equal(t, "item.type", problem.param)
+	require.Equal(t, "unsupported_input", problem.code)
+}
+
 func TestNormalizeSIWCWSConversationItemCanonicalizesSupportedMessage(t *testing.T) {
 	payload := []byte(`{"type":"conversation.item.create","item":{"role":"user","content":[{"type":"text","text":"hello"}]}}`)
 	normalized, err := normalizeSIWCWSConversationItem(payload)
