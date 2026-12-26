@@ -154,7 +154,9 @@ func TestSIWCHistoryReductionSkipsProtectedHistory(t *testing.T) {
 			return in
 		}},
 		{"referenced result", func(in []any) []any {
-			in[2].(map[string]any)["id"] = "result"
+			if item, ok := in[2].(map[string]any); ok {
+				item["id"] = "result"
+			}
 			return append(in, map[string]any{"type": "item_reference", "id": "result"})
 		}},
 		{"compaction", func(in []any) []any {

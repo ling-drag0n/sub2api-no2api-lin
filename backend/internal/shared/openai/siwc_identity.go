@@ -205,7 +205,7 @@ func (v *siwcIdentityVerifier) verifyAt(ctx context.Context, rawToken, clientID,
 	}
 
 	now := at
-	if claims.IssuedAt.Time.After(now.Add(siwcIdentityClockSkew)) {
+	if claims.IssuedAt.After(now.Add(siwcIdentityClockSkew)) {
 		return nil, siwcIdentityInvalid("issued-at claim is in the future")
 	}
 

@@ -132,11 +132,11 @@ func (r *lateGrantReplacementRepo) UpdateOpenAIOAuthCredentialsIfUnchanged(
 	replace := r.calls == r.replaceAt
 	r.mu.Unlock()
 	if replace {
-		r.siwcJournalRepo.mu.Lock()
-		r.siwcJournalRepo.account = cloneSIWCJournalAccount(r.replacement)
-		r.siwcJournalRepo.mu.Unlock()
+		r.mu.Lock()
+		r.account = cloneSIWCJournalAccount(r.replacement)
+		r.mu.Unlock()
 	}
-	return r.siwcJournalRepo.UpdateOpenAIOAuthCredentialsIfUnchanged(ctx, id, expectedCredentials, expectedProxyID, credentials)
+	return r.UpdateOpenAIOAuthCredentialsIfUnchanged(ctx, id, expectedCredentials, expectedProxyID, credentials)
 }
 
 func TestSIWCRefreshLateGrantReplacementCannotBeOverwrittenByReceiptPublication(t *testing.T) {

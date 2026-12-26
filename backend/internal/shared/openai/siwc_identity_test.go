@@ -393,8 +393,8 @@ func newSIWCIdentityTestServer(t *testing.T, key siwcIdentityTestJWKS) *httptest
 }
 
 func writeSIWCIdentityJWKS(w http.ResponseWriter, key *siwcIdentityTestJWKS) {
-	modulus := base64.RawURLEncoding.EncodeToString(key.private.PublicKey.N.Bytes())
-	exponent := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.private.PublicKey.E)).Bytes())
+	modulus := base64.RawURLEncoding.EncodeToString(key.private.N.Bytes())
+	exponent := base64.RawURLEncoding.EncodeToString(big.NewInt(int64(key.private.E)).Bytes())
 	_, _ = w.Write([]byte(`{"keys":[{"kty":"RSA","use":"sig","alg":"RS256","kid":"` + key.kid + `","n":"` + modulus + `","e":"` + exponent + `"}]}`))
 }
 

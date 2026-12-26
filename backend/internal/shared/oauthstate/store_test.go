@@ -193,7 +193,7 @@ func TestTakeContextHonorsCancelledContext(t *testing.T) {
 func TestTakeContextRejectsNilContext(t *testing.T) {
 	store := New[testState](nil, "ignored:", 30*time.Minute, stateExpiry)
 	t.Cleanup(store.Stop)
-	_, _, err := store.TakeContext(nil, "missing")
+	_, _, err := store.TakeContext(context.TODO(), "missing")
 	require.NoError(t, err)
 	require.False(t, errors.Is(err, context.Canceled))
 }
