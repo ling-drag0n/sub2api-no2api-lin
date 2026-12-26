@@ -148,7 +148,7 @@ func TestSIWCInvalidHistoryStopsBeforeDispatch(t *testing.T) {
 		{"search mismatch", `{"type":"tool_search_call","execution":"client","call_id":"a"},{"type":"tool_search_output","execution":"client","call_id":"b","tools":[]}`, "input[1].call_id"},
 		{"unknown reference", `{"type":"item_reference","id":"msg_private_id"}`, "input[0].id"},
 		{"invalid content text", `{"role":"user","content":[{"type":"input_text","text":42}]}`, "input[0].content[0]"},
-		{"opaque agent content", `{"type":"agent_message","content":[{"type":"text","text":"private_text"},{"type":"encrypted_content","encrypted_content":"private_blob"}]}`, "input[0]"},
+		{"opaque agent content", `{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"private_blob"}]}`, "input[0]"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			body := []byte(`{"model":"gpt-5.4","instructions":"fixture","input":[` + tt.input + `]}`)
