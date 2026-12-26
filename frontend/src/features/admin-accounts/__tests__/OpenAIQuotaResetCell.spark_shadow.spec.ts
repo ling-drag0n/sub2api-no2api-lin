@@ -80,6 +80,50 @@ const confirmation = {
 }
 
 describe('用量窗口与探针', () => {
+  it('SIWC 账号没有历史快照时首次挂载主动加载上游额度', async () => {
+    vi.mocked(refreshOpenAIQuota).mockResolvedValueOnce({
+      fetched_at: Math.floor(Date.now() / 1000),
+      rate_limits_by_limit_id: {
+        codex: { primary: { used_percent: 42, window_duration_mins: 300 } },
+      },
+      rate_limit_reset_credits: { available_count: 1 },
+      cache_persisted: true,
+    })
+
+    const wrapper = mount(OpenAIQuotaResetCell, {
+      props: { account: makeAccount({ credentials: { auth_mode: 'siwc' } }) },
+    })
+    await flushPromises()
+
+    expect(refreshOpenAIQuota).toHaveBeenCalledWith(1)
+    expect(wrapper.text()).toContain('42%')
+    expect(wrapper.get('[data-testid="openai-reset-credit-count"]').text()).toContain('1')
+    wrapper.unmount()
+  })
+
+  it('SIWC 账号已有持久化额度快照时不重复主动查询', async () => {
+    const wrapper = mount(OpenAIQuotaResetCell, {
+      props: {
+        account: makeAccount({
+          credentials: { auth_mode: 'siwc' },
+          extra: {
+            codex_rate_limit_snapshot: {
+              fetched_at: Math.floor(Date.now() / 1000),
+              rate_limits_by_limit_id: {
+                codex: { primary: { used_percent: 17, window_duration_mins: 300 } },
+              },
+            },
+          },
+        }),
+      },
+    })
+    await flushPromises()
+
+    expect(refreshOpenAIQuota).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('17%')
+    wrapper.unmount()
+  })
+
   it('额度格独立挂载时不注册账号级 WS', () => {
     const wrapper = mount(OpenAIQuotaResetCell, { props: { account: makeAccount({}) } })
     expect(openOpenAIUsageSocket).not.toHaveBeenCalled()
