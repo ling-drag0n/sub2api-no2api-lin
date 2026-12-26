@@ -452,6 +452,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			}
 			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
 			isResponseCreate := eventType == "response.create"
+			if account.IsOpenAISIWC() && !isResponseCreate {
+				payload, filterErr = normalizeSIWCWSConversationItem(payload)
+				if filterErr != nil {
+					return payload, nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, filterErr.Error(), filterErr)
+				}
+			}
 			var integrityOriginalPayload []byte
 			if len(payload) <= openAIRequestIntegrityMaxObservedBytes {
 				integrityOriginalPayload = append([]byte(nil), payload...)
@@ -708,6 +714,13 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			}
 			if msgType == coderws.MessageText && strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "response.create" {
 				return msgType, payload, nil
+			}
+			if account.IsOpenAISIWC() && msgType == coderws.MessageText {
+				if normalized, inputErr := normalizeSIWCWSConversationItem(payload); inputErr != nil {
+					return msgType, payload, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, inputErr.Error(), inputErr)
+				} else {
+					payload = normalized
+				}
 			}
 			if writeErr := upstreamFrameConn.WriteFrame(readCtx, msgType, payload); writeErr != nil {
 				return msgType, payload, writeErr
