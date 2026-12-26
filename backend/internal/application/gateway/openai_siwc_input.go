@@ -259,7 +259,12 @@ func normalizeSIWCInputItemsForWire(body []byte) ([]byte, *siwcInputError) {
 			problem = &siwcInputError{fmt.Sprintf("input[%d]", index), "ambiguous_input", "provide an item with unique fields"}
 			return false
 		}
-		kind := item.Get("type").Str
+		typeField := item.Get("type")
+		if typeField.Exists() && (typeField.Type != gjson.String || typeField.Str == "" || strings.TrimSpace(typeField.Str) != typeField.Str) {
+			problem = &siwcInputError{fmt.Sprintf("input[%d].type", index), "invalid_input", "provide a non-empty item type"}
+			return false
+		}
+		kind := typeField.Str
 		if kind != "" && !siwcInputItemTypeAllowed(kind) {
 			problem = &siwcInputError{fmt.Sprintf("input[%d].type", index), "unsupported_input", "this input item type is not supported by SIWC"}
 			return false

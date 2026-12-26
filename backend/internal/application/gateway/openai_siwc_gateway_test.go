@@ -144,10 +144,15 @@ func TestNormalizeOpenAISIWCFieldsAddsEmptyInputArray(t *testing.T) {
 }
 
 func TestNormalizeOpenAISIWCBodyRejectsUnsupportedPassthroughItems(t *testing.T) {
-	_, err := normalizeOpenAISIWCBody([]byte(`{"model":"gpt-5.4","input":[{"type":"computer_call","call_id":"call_1"}]}`), false, false)
-	var problem *siwcInputError
-	require.ErrorAs(t, err, &problem)
-	require.Equal(t, "unsupported_input", problem.code)
+	for _, body := range []string{
+		`{"model":"gpt-5.4","input":[{"type":"computer_call","call_id":"call_1"}]}`,
+		`{"model":"gpt-5.4","input":[{"type":123,"id":"item_1"}]}`,
+	} {
+		_, err := normalizeOpenAISIWCBody([]byte(body), false, false)
+		var problem *siwcInputError
+		require.ErrorAs(t, err, &problem)
+		require.Contains(t, []string{"unsupported_input", "invalid_input"}, problem.code)
+	}
 }
 
 func TestNormalizeOpenAISIWCBodyCanonicalizesPassthroughMessage(t *testing.T) {
@@ -163,6 +168,15 @@ func TestNormalizeSIWCWSConversationItemRejectsUnsupportedItem(t *testing.T) {
 	var problem *siwcInputError
 	require.ErrorAs(t, err, &problem)
 	require.Equal(t, "unsupported_input", problem.code)
+}
+
+func TestNormalizeSIWCWSConversationItemCanonicalizesSupportedMessage(t *testing.T) {
+	payload := []byte(`{"type":"conversation.item.create","item":{"role":"user","content":[{"type":"text","text":"hello"}]}}`)
+	normalized, err := normalizeSIWCWSConversationItem(payload)
+	require.NoError(t, err)
+	require.Equal(t, "message", gjson.GetBytes(normalized, "item.type").String())
+	require.Equal(t, "input_text", gjson.GetBytes(normalized, "item.content.0.type").String())
+	require.Equal(t, "hello", gjson.GetBytes(normalized, "item.content.0.text").String())
 }
 
 func TestSIWCPassthroughDoesNotUseCodexTurnStateOrFingerprint(t *testing.T) {
