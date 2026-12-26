@@ -3,9 +3,27 @@ package openai
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 )
+
+// ValidateSIWCRedirectURI limits SIWC callbacks to the registered loopback
+// route. The exact value is then retained for the matching code exchange.
+func ValidateSIWCRedirectURI(value string) error {
+	u, err := url.Parse(value)
+	if err != nil || len(value) > 256 || u == nil || u.Scheme != "http" || u.User != nil ||
+		u.Opaque != "" || u.Hostname() != "127.0.0.1" || u.Path != "/auth/callback" ||
+		u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" {
+		return fmt.Errorf("SIWC redirect_uri must use the registered loopback callback")
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil || port < 1 || port > 65535 || u.Host != "127.0.0.1:"+strconv.Itoa(port) {
+		return fmt.Errorf("SIWC redirect_uri requires a valid loopback port")
+	}
+	return nil
+}
 
 // ValidateSIWCTokenResponse rejects partial grants that cannot make direct
 // model requests or refresh later. SIWC refresh rotates both tokens.
@@ -47,6 +65,26 @@ func validateSIWCTokenResponse(token *TokenResponse, requireIDToken bool, priorS
 	}
 	if !slices.Contains(strings.Fields(scope), SIWCDirectTokenScope) {
 		return fmt.Errorf("SIWC grant is missing %s", SIWCDirectTokenScope)
+	}
+	return nil
+}
+
+// ValidateSIWCRefreshTokenResponseWithPriorScope validates the rotating refresh response.
+// The provider may omit scope when the granted set is unchanged, so callers
+// must pass the previously persisted scope and normalize it before persisting.
+func ValidateSIWCRefreshTokenResponseWithPriorScope(token *TokenResponse, previousScope string) error {
+	if token == nil || strings.TrimSpace(token.AccessToken) == "" || strings.TrimSpace(token.RefreshToken) == "" {
+		return fmt.Errorf("SIWC refresh response requires access_token and refresh_token")
+	}
+	if token.ExpiresIn <= 0 {
+		return fmt.Errorf("SIWC refresh response requires a positive expires_in")
+	}
+	scope := strings.TrimSpace(token.Scope)
+	if scope == "" && !token.ScopePresent {
+		scope = strings.TrimSpace(previousScope)
+	}
+	if !slices.Contains(strings.Fields(scope), SIWCDirectTokenScope) {
+		return fmt.Errorf("SIWC refresh grant is missing %s", SIWCDirectTokenScope)
 	}
 	return nil
 }

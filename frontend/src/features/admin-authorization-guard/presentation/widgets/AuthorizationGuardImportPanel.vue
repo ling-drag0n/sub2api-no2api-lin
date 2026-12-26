@@ -42,6 +42,24 @@
         <label class="input-label" for="authorization-guard-import-workspace">{{ t('admin.authorizationGuard.workspace') }}</label>
         <input id="authorization-guard-import-workspace" v-model="workspaceID" class="input font-mono" :placeholder="t('admin.authorizationGuard.workspacePlaceholder')" autocomplete="off" :disabled="submitting" />
       </div>
+      <p v-if="isBindingAccount" class="input-hint sm:col-span-2" role="status">
+        {{ t('admin.authorizationGuard.boundAccountProfileHint') }}
+      </p>
+      <fieldset v-else class="sm:col-span-2" :class="{ 'opacity-60': submitting }">
+        <legend class="input-label">{{ t('admin.accounts.oauth.openai.passwordTotpProfileLabel') }}</legend>
+        <div class="mt-2 grid gap-2 sm:grid-cols-2">
+          <label
+            v-for="option in profileOptions"
+            :key="option.value"
+            class="cursor-pointer rounded-lg border px-3 py-2 transition-colors focus-within:ring-2 focus-within:ring-primary-400"
+            :class="oauthProfile === option.value ? 'border-primary-500 bg-primary-50 dark:border-primary-400 dark:bg-primary-900/20' : 'border-gray-200 hover:border-gray-400 dark:border-dark-600'"
+          >
+            <input v-model="oauthProfile" type="radio" name="authorization-guard-oauth-profile" :value="option.value" class="sr-only" :disabled="submitting" />
+            <span class="block text-sm font-medium text-gray-900 dark:text-white">{{ option.label }}</span>
+            <span class="mt-0.5 block text-xs text-gray-500 dark:text-gray-400">{{ option.detail }}</span>
+          </label>
+        </div>
+      </fieldset>
     </div>
 
     <p v-if="error" role="alert" class="text-sm text-red-600 dark:text-red-400">{{ error }}</p>
@@ -64,7 +82,7 @@ import {
   parseAuthorizationGuardImportText,
   type AuthorizationGuardImportEntry,
 } from '../../authorizationGuardImport'
-import type { AuthorizationGuardAccountDraft, AuthorizationGuardImportRequest } from '../../data/datasources/authorizationGuardQueries'
+import type { AuthorizationGuardAccountDraft, AuthorizationGuardImportRequest, AuthorizationProfile } from '../../data/datasources/authorizationGuardQueries'
 
 const props = withDefaults(defineProps<{
   options?: AuthorizationGuardAccountDraft
@@ -79,7 +97,21 @@ const { t } = useI18n()
 const rawText = ref('')
 const name = ref('')
 const accountID = ref('')
+const isBindingAccount = computed(() => accountID.value.trim() !== '')
 const workspaceID = ref('')
+const oauthProfile = ref<AuthorizationProfile>('codex')
+const profileOptions = computed(() => [
+  {
+    value: 'codex' as const,
+    label: t('admin.accounts.oauth.openai.codexProfile'),
+    detail: t('admin.accounts.oauth.openai.codexProfileDesc'),
+  },
+  {
+    value: 'siwc' as const,
+    label: t('admin.accounts.oauth.openai.siwcAuth'),
+    detail: t('admin.accounts.oauth.openai.siwcProfileDesc'),
+  },
+])
 const parseResult = computed(() => parseAuthorizationGuardImportText(rawText.value))
 let clientRequestID: string | undefined
 
@@ -88,6 +120,7 @@ function reset() {
   name.value = ''
   accountID.value = ''
   workspaceID.value = ''
+  oauthProfile.value = 'codex'
   clientRequestID = undefined
 }
 
@@ -106,7 +139,7 @@ function keepEntries(indexes: number[]) {
 defineExpose({ keepEntries })
 
 watch(() => props.resetKey, reset)
-watch([rawText, name, accountID, workspaceID, () => props.options], () => {
+watch([rawText, name, accountID, workspaceID, oauthProfile, () => props.options], () => {
   clientRequestID = undefined
 }, { deep: true, flush: 'sync' })
 
@@ -122,6 +155,7 @@ function submit() {
     name: name.value.trim() || undefined,
     account_id: parsedAccountID,
     expected_workspace_id: workspaceID.value.trim() || undefined,
+    ...(parsedAccountID === undefined ? { oauth_profile: oauthProfile.value } : {}),
   }))
   const request = createAuthorizationGuardImportRequest(
     entries,

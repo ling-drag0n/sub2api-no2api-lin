@@ -39,6 +39,7 @@ func provideAuthorizationGuardRuntime(
 	quota *openaiupstream.OpenAIQuotaService,
 	cfg *config.Config,
 ) *authorizationGuardRuntime {
+	guard.SetSIWCSessionOwner(token)
 	rateLimit.SetOpenAIAuthorizationFailureSink(guard)
 	refresh.SetOpenAIAuthorizationFailureSink(guard)
 	token.SetOpenAIAuthorizationFailureSink(guard)

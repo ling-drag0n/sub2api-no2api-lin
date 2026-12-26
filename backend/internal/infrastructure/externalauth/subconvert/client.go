@@ -78,6 +78,36 @@ func (c *Client) Authorize(
 	if key == "" || len(key) > 4096 || strings.ContainsAny(key, "\x00\r\n") {
 		return authguard.ExternalResult{}, errInvalidKey
 	}
+	profile, err := authguard.NormalizeOAuthProfile(login.OAuthProfile)
+	if err != nil {
+		return authguard.ExternalResult{}, errResponseInvalid
+	}
+	if profile == authguard.OAuthProfileSIWC {
+		if err := authguard.ValidateSIWCSession(login.SIWCSession); err != nil {
+			return authguard.ExternalResult{}, errResponseInvalid
+		}
+		request := requestWire{
+			Action:            "start",
+			Email:             login.Email,
+			AuthMode:          "password_2fa",
+			Password:          login.Password,
+			MFASecret:         login.TOTPSecret,
+			AuthorizationMode: "oauth",
+			OAuthProfile:      authguard.OAuthProfileSIWC,
+			ResultMode:        authguard.SIWCResultMode,
+			OAuthSession: &siwcSessionWire{
+				SessionID:        login.SIWCSession.SessionID,
+				AuthorizationURL: login.SIWCSession.AuthorizationURL,
+				RedirectURI:      login.SIWCSession.RedirectURI,
+			},
+			AccountID: login.ExpectedWorkspaceID,
+		}
+		raw, err := json.Marshal(request)
+		if err != nil || len(raw) > maxResponseBytes {
+			return authguard.ExternalResult{}, errResponseInvalid
+		}
+		return c.doSIWC(ctx, base, key, cfg.AllowPrivate, raw, login.SIWCSession)
+	}
 	request := requestWire{
 		Action:            "start",
 		Email:             login.Email,
@@ -119,13 +149,22 @@ type errorEnvelope struct {
 }
 
 type requestWire struct {
-	Action            string `json:"action"`
-	Email             string `json:"email"`
-	AuthMode          string `json:"auth_mode"`
-	Password          string `json:"password"`
-	MFASecret         string `json:"mfa_secret"`
-	AuthorizationMode string `json:"authorization_mode"`
-	AccountID         string `json:"account_id,omitempty"`
+	Action            string           `json:"action"`
+	Email             string           `json:"email"`
+	AuthMode          string           `json:"auth_mode"`
+	Password          string           `json:"password"`
+	MFASecret         string           `json:"mfa_secret"`
+	AuthorizationMode string           `json:"authorization_mode"`
+	OAuthProfile      string           `json:"oauth_profile,omitempty"`
+	ResultMode        string           `json:"result_mode,omitempty"`
+	OAuthSession      *siwcSessionWire `json:"oauth_session,omitempty"`
+	AccountID         string           `json:"account_id,omitempty"`
+}
+
+type siwcSessionWire struct {
+	SessionID        string `json:"session_id"`
+	AuthorizationURL string `json:"authorization_url"`
+	RedirectURI      string `json:"redirect_uri"`
 }
 
 type cancelRequestWire struct {
@@ -160,6 +199,10 @@ func normalizeCredentials(input map[string]any) map[string]any {
 type resultEnvelope struct {
 	Status            string         `json:"status"`
 	AuthorizationMode string         `json:"authorization_mode"`
+	OAuthProfile      string         `json:"oauth_profile"`
+	ResultMode        string         `json:"result_mode"`
+	SessionID         string         `json:"session_id"`
+	CallbackURL       string         `json:"callback_url"`
 	Credential        map[string]any `json:"credential"`
 	Error             errorWire      `json:"error"`
 	Challenge         *challengeWire `json:"challenge"`
@@ -168,6 +211,40 @@ type resultEnvelope struct {
 type ndjsonEvent struct {
 	Type    string          `json:"type"`
 	Payload json.RawMessage `json:"payload"`
+}
+
+// hasForbiddenSIWCPayloadField rejects token-bearing callback envelopes even
+// when a remote worker hides them under credential/data/result nesting. The
+// callback-only contract has no token fields; silently discarding one would
+// make a misconfigured worker look successful.
+func hasForbiddenSIWCPayloadField(raw json.RawMessage) bool {
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return true
+	}
+	var walk func(any) bool
+	walk = func(node any) bool {
+		switch item := node.(type) {
+		case map[string]any:
+			for key, nested := range item {
+				switch strings.ToLower(strings.TrimSpace(key)) {
+				case "access_token", "refresh_token", "id_token", "codex", "web_session":
+					return true
+				}
+				if walk(nested) {
+					return true
+				}
+			}
+		case []any:
+			for _, nested := range item {
+				if walk(nested) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	return walk(value)
 }
 
 func (c *Client) do(ctx context.Context, target *url.URL, key string, allowPrivate bool, body []byte) (map[string]any, error) {
@@ -266,6 +343,117 @@ func (c *Client) do(ctx context.Context, target *url.URL, key string, allowPriva
 	return nil, errResponseInvalid
 }
 
+// doSIWC consumes the callback-only SIWC result. The callback is deliberately
+// returned as an opaque string to the OAuth owner; this adapter never calls it
+// and never treats callback fields as access/refresh/id tokens.
+func (c *Client) doSIWC(
+	ctx context.Context,
+	target *url.URL,
+	key string,
+	allowPrivate bool,
+	body []byte,
+	session *authguard.SIWCSession,
+) (authguard.ExternalResult, error) {
+	requestContext, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	request, err := http.NewRequestWithContext(requestContext, http.MethodPost, target.String(), bytes.NewReader(body))
+	if err != nil {
+		return authguard.ExternalResult{}, errInvalidEndpoint
+	}
+	request.Header.Set("Accept", "application/x-ndjson")
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-Authorization-Service-Key", key)
+	request.Header.Set("X-Session-Studio-Client", sessionClientID)
+
+	client := c.httpClient(target, allowPrivate)
+	defer client.CloseIdleConnections()
+	response, err := client.Do(request)
+	if err != nil {
+		if errors.Is(err, errRedirect) {
+			return authguard.ExternalResult{}, errRedirect
+		}
+		return authguard.ExternalResult{}, &authguard.ExternalError{Reason: "service_unavailable"}
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		raw, readErr := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
+		if readErr != nil {
+			return authguard.ExternalResult{}, &authguard.ExternalError{Reason: "service_unavailable"}
+		}
+		if len(raw) > maxResponseBytes {
+			return authguard.ExternalResult{}, errResponseTooBig
+		}
+		return authguard.ExternalResult{}, responseError(response.StatusCode, raw)
+	}
+
+	limited := &io.LimitedReader{R: response.Body, N: maxResponseBytes + 1}
+	scanner := bufio.NewScanner(limited)
+	scanner.Buffer(make([]byte, 4096), maxNDJSONLineBytes)
+	for scanner.Scan() {
+		if limited.N <= 0 {
+			return authguard.ExternalResult{}, errResponseTooBig
+		}
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var event ndjsonEvent
+		if json.Unmarshal(line, &event) != nil {
+			return authguard.ExternalResult{}, errResponseInvalid
+		}
+		if event.Type == "progress" {
+			continue
+		}
+		if event.Type != "result" {
+			return authguard.ExternalResult{}, errResponseInvalid
+		}
+		var result resultEnvelope
+		if json.Unmarshal(event.Payload, &result) != nil {
+			return authguard.ExternalResult{}, errResponseInvalid
+		}
+		switch strings.ToLower(strings.TrimSpace(result.Status)) {
+		case "callback_ready":
+			if hasForbiddenSIWCPayloadField(event.Payload) {
+				return authguard.ExternalResult{}, errResponseInvalid
+			}
+			if result.AuthorizationMode != "" && result.AuthorizationMode != "oauth" ||
+				result.OAuthProfile != authguard.OAuthProfileSIWC ||
+				result.ResultMode != authguard.SIWCResultMode ||
+				result.SessionID == "" || result.SessionID != session.SessionID ||
+				result.CallbackURL == "" || authguard.ValidateSIWCCallback(session, result.CallbackURL) != nil {
+				return authguard.ExternalResult{}, errResponseInvalid
+			}
+			return authguard.ExternalResult{
+				OAuthProfile: authguard.OAuthProfileSIWC,
+				SessionID:    result.SessionID,
+				CallbackURL:  result.CallbackURL,
+			}, nil
+		case "challenge_required":
+			external := &authguard.ExternalError{Reason: challengeReason(result.Challenge)}
+			if challenge := normalizeChallenge(result.Challenge); challenge != nil {
+				external.Challenge = challenge
+			}
+			return authguard.ExternalResult{}, external
+		case "failed", "error":
+			return authguard.ExternalResult{}, resultError(result.Error)
+		default:
+			// A SIWC worker must not turn a token-shaped completed result into a
+			// callback result. Token exchange belongs to no2api.
+			return authguard.ExternalResult{}, errResponseInvalid
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		if strings.Contains(err.Error(), "token too long") {
+			return authguard.ExternalResult{}, errResponseTooBig
+		}
+		return authguard.ExternalResult{}, &authguard.ExternalError{Reason: "service_unavailable"}
+	}
+	if limited.N <= 0 {
+		return authguard.ExternalResult{}, errResponseTooBig
+	}
+	return authguard.ExternalResult{}, errResponseInvalid
+}
+
 func challengeReason(challenge *challengeWire) string {
 	if challenge == nil {
 		return "additional_verification"
@@ -321,7 +509,8 @@ func resultError(body errorWire) error {
 
 func normalizeErrorReason(code string) string {
 	switch strings.TrimSpace(code) {
-	case "security_challenge_required", "security_verification_incomplete":
+	case "security_challenge_required", "security_verification_incomplete",
+		"interaction_required", "SIWC_INTERACTION_REQUIRED":
 		return "additional_verification"
 	case "fresh_code_required":
 		return "mfa_otp_required"
@@ -447,6 +636,8 @@ func responseError(status int, raw []byte) error {
 	case "invalid_credentials", "additional_verification", "workspace_mismatch",
 		"workspace_selection_required", "account_disabled", "workspace_deactivated":
 		return &authguard.ExternalError{Reason: reason}
+	case "interaction_required", "SIWC_INTERACTION_REQUIRED":
+		return &authguard.ExternalError{Reason: "additional_verification"}
 	}
 	if status == http.StatusTooManyRequests || status >= http.StatusInternalServerError {
 		return &authguard.ExternalError{Reason: "service_unavailable"}

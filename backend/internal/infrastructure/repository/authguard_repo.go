@@ -556,6 +556,7 @@ func (r *authorizationGuardStore) SaveJob(ctx context.Context, job authguard.Job
 		   AND lease_token=$12
 		   AND config_version=$13
 		   AND secret_version=$14
+		   AND (stage <> 'sync' OR $3='sync' OR $2='succeeded')
 	`, nullableID(job.AccountID), job.Status, job.Stage, authguard.Reason(job.Reason),
 		job.Attempt, job.BaselineCiphertext, job.ChallengeCiphertext,
 		job.NextRunAt, job.Deadline, job.Resumed, job.ID, job.LeaseToken,

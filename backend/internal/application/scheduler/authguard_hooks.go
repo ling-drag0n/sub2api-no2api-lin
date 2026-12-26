@@ -23,6 +23,5 @@ func openAIAuthorizationGuardOwner(account *domain.Account) bool {
 		account.Type == domain.AccountTypeOAuth &&
 		!account.IsCredentialShadow() &&
 		!account.IsOpenAIPersonalAccessToken() &&
-		!account.IsOpenAIAgentIdentity() &&
-		!account.IsOpenAISIWC()
+		!account.IsOpenAIAgentIdentity()
 }

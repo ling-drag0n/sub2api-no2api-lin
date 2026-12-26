@@ -69,7 +69,7 @@ func openAIOAuthPrincipalConflicts(account *domain.Account, expected, actual ope
 // never to authenticate or grant access. Opaque tokens and tokens without an
 // account claim retain the existing upstream validation path.
 func ValidateOpenAIOAuthRequestPrincipal(account *domain.Account, accessToken string) error {
-	if account == nil || !account.UsesOpenAICodexProtocol() || account.IsOpenAIPersonalAccessToken() || account.IsOpenAIAgentIdentity() {
+	if account == nil || !account.UsesOpenAICodexProtocol() || account.IsOpenAIPersonalAccessToken() || account.IsOpenAIAgentIdentity() || account.IsOpenAISIWC() {
 		return nil
 	}
 	expected := openAIStoredPrincipal(account)
@@ -91,6 +91,16 @@ func ValidateOpenAIOAuthRefreshPrincipal(expected, refreshed *domain.Account) er
 		expected.IsOpenAIPersonalAccessToken() != refreshed.IsOpenAIPersonalAccessToken() ||
 		expected.IsOpenAISIWC() != refreshed.IsOpenAISIWC() {
 		return NewOpenAIOAuthPrincipalChangedError()
+	}
+	if expected.IsOpenAISIWC() {
+		// SIWC identity is established by the verified ID token, never by
+		// optional Codex workspace claims inside an opaque access token.
+		for _, key := range []string{"client_id", "siwc_subject", "siwc_host_id"} {
+			if expected.GetCredential(key) == "" || expected.GetCredential(key) != refreshed.GetCredential(key) {
+				return NewOpenAIOAuthPrincipalChangedError()
+			}
+		}
+		return nil
 	}
 	if openAIOAuthPrincipalConflicts(expected, openAIExpectedPrincipal(expected), openAIExpectedPrincipal(refreshed)) {
 		return NewOpenAIOAuthPrincipalChangedError()

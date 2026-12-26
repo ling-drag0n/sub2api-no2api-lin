@@ -224,6 +224,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
   it('defaults new accounts to concurrency 20', async () => {
     const wrapper = await fillPasswordTotp()
     expect((concurrencyInput(wrapper).element as HTMLInputElement).value).toBe('20')
+    expect(wrapper.get('[data-tour="account-form-submit"]').text()).toBe('admin.authorizationGuard.accountAuthorize')
     wrapper.unmount()
   })
 
@@ -246,8 +247,91 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     wrapper.unmount()
   })
 
+  it('defaults password/TOTP to Codex and submits SIWC when selected', async () => {
+    const wrapper = await fillPasswordTotp()
+    await wrapper.get('#create-account-form').trigger('submit')
+    await flushPromises()
+    expect(importAuthorizationGuardMock.mock.calls[0][0].entries[0].oauth_profile).toBe('codex')
+    wrapper.unmount()
+
+    const siwcWrapper = await fillPasswordTotp()
+    await siwcWrapper.get('input[value="siwc"]').setValue(true)
+    await siwcWrapper.get('#create-account-form').trigger('submit')
+    await flushPromises()
+    expect(importAuthorizationGuardMock.mock.calls[1][0].entries[0].oauth_profile).toBe('siwc')
+    siwcWrapper.unmount()
+  })
+
+  it('locks the selected password/TOTP protocol while its import is pending', async () => {
+    let finish!: (value: unknown) => void
+    importAuthorizationGuardMock.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = await fillPasswordTotp()
+    await wrapper.get('input[value="siwc"]').setValue(true)
+    await wrapper.get('#create-account-form').trigger('submit')
+    for (const radio of wrapper.findAll('input[name="create-openai-password-totp-profile"]')) {
+      expect((radio.element as HTMLInputElement).disabled).toBe(true)
+    }
+    for (const id of ['email', 'password', 'totp', 'workspace']) {
+      expect(wrapper.get<HTMLInputElement>(`#create-openai-login-${id}`).element.disabled).toBe(true)
+    }
+    expect(wrapper.get('#create-openai-login-totp').attributes('autocomplete')).toBe('off')
+    expect(wrapper.get('[data-tour="account-form-submit"]').text()).toBe('admin.authorizationGuard.importing')
+    expect(importAuthorizationGuardMock.mock.calls[0][0].entries[0].oauth_profile).toBe('siwc')
+    finish({ items: [{ index: 0, reason: 'storage_unavailable' }] })
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('input[value="siwc"]').element.disabled).toBe(false)
+    expect(wrapper.get<HTMLInputElement>('input[value="siwc"]').element.checked).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('starts a new import when the password/TOTP protocol changes after a failed request', async () => {
+    importAuthorizationGuardMock.mockRejectedValue(new Error('response lost'))
+    const wrapper = await fillPasswordTotp()
+    await wrapper.get('#create-account-form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('input[value="siwc"]').setValue(true)
+    await wrapper.get('#create-account-form').trigger('submit')
+    await flushPromises()
+    const [codex, siwc] = importAuthorizationGuardMock.mock.calls.map(([request]) => request)
+    expect(siwc.entries[0].oauth_profile).toBe('siwc')
+    expect(siwc.client_request_id).not.toBe(codex.client_request_id)
+    wrapper.unmount()
+  })
+
+  it('resets the password/TOTP protocol when leaving that authorization mode', async () => {
+    const wrapper = await fillPasswordTotp()
+    await wrapper.get('input[value="siwc"]').setValue(true)
+    await wrapper.get('input[name="create-account-auth-type"][value="apikey"]').setValue(true)
+    await wrapper.get('input[name="create-account-auth-type"][value="password_totp"]').setValue(true)
+    expect(wrapper.get<HTMLInputElement>('input[value="codex"]').element.checked).toBe(true)
+    wrapper.unmount()
+  })
+
+  it.each(['success', 'failure'])('ignores a late password/TOTP %s after the dialog closes', async outcome => {
+    let finish!: () => void
+    importAuthorizationGuardMock.mockImplementationOnce(() => new Promise((resolve, reject) => {
+      finish = () => outcome === 'success'
+        ? resolve({ items: [{ index: 0, registration: { id: 'old' }, job: { id: 'old' } }] })
+        : reject(new Error('old response'))
+    }))
+    const wrapper = await fillPasswordTotp()
+    await wrapper.get('#create-account-form').trigger('submit')
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({ show: true })
+    finish()
+    await flushPromises()
+    expect(wrapper.emitted('created')).toBeUndefined()
+    expect(wrapper.emitted('close')).toBeUndefined()
+    expect(showSuccessMock).not.toHaveBeenCalled()
+    expect(showErrorMock).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="account-platform-openai"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('leaves a blank password/TOTP name for backend email-based naming', async () => {
     const wrapper = await fillPasswordTotp('')
+    expect(wrapper.get<HTMLInputElement>('#create-account-name').element.required).toBe(false)
+    expect(wrapper.get<HTMLFormElement>('#create-account-form').element.checkValidity()).toBe(true)
     await wrapper.get('#create-account-form').trigger('submit')
     await flushPromises()
 

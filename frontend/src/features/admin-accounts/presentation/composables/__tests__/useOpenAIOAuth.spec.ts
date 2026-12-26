@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const showError = vi.hoisted(() => vi.fn())
 vi.mock('@/core/stores/appStore', () => ({
@@ -12,6 +12,7 @@ vi.mock('vue-i18n', () => ({
     t: (key: string) => {
       const messages: Record<string, string> = {
         'admin.accounts.oauth.openai.failedToExchangeCode': 'OpenAI 授权码兑换失败',
+        'admin.accounts.oauth.openai.proxyChanged': '授权代理已变更，请重新生成授权链接。',
         'admin.accounts.oauth.openai.errors.OPENAI_OAUTH_PROXY_REQUIRED':
           '未设置代理，当前服务器无法直连 OpenAI，导致 OpenAI OAuth 请求失败。请先选择可访问 OpenAI 的代理后重试；如果授权码已失效，请重新生成授权链接。'
       }
@@ -73,16 +74,75 @@ describe('manual OpenAI OAuth lifetime', () => {
 })
 
 describe('SIWC authorization', () => {
+  beforeEach(() => {
+    vi.mocked(generateOpenAIAuthUrl).mockReset()
+    vi.mocked(exchangeOpenAICode).mockReset()
+  })
+
   it('passes the selected protocol and preserves the dynamic credentials', async () => {
-    vi.mocked(generateOpenAIAuthUrl).mockResolvedValueOnce({ auth_url: 'https://auth.openai.com/api/accounts/authorize?state=siwc-state', session_id: 'siwc-session' })
+    vi.mocked(generateOpenAIAuthUrl).mockResolvedValueOnce({ auth_url: 'https://auth.openai.com/api/accounts/authorize?state=siwc-state', session_id: 'siwc-session', registration_id: 'registration-1' })
     const oauth = useOpenAIOAuth()
-    await expect(oauth.generateAuthUrl(7, undefined, 'siwc')).resolves.toBe(true)
-    expect(generateOpenAIAuthUrl).toHaveBeenCalledWith({ proxy_id: 7, flow: 'siwc' })
+    await expect(oauth.generateAuthUrl(7, undefined, 'siwc', 123)).resolves.toBe(true)
+    expect(generateOpenAIAuthUrl).toHaveBeenCalledWith({ proxy_id: 7, flow: 'siwc', account_id: 123 })
+    expect(oauth.registrationId.value).toBe('registration-1')
     const callback = 'http://127.0.0.1:1455/auth/callback?code=code&state=siwc-state&client_id=oaiapp_issued'
-    vi.mocked(exchangeOpenAICode).mockResolvedValueOnce({ access_token: 'at', refresh_token: 'rt', auth_mode: 'siwc', client_id: 'oaiapp_issued', scope: 'chatgpt.tokens.use.direct', device_id: 'device' })
+    vi.mocked(exchangeOpenAICode).mockResolvedValueOnce({ access_token: 'at', refresh_token: 'rt', auth_mode: 'siwc', client_id: 'oaiapp_issued', scope: 'chatgpt.tokens.use.direct', device_id: 'device', siwc_subject: 'subject-1', host_id: 'host-1', earliest_refresh_at: '2026-12-24T20:00:00Z' })
     const token = await oauth.exchangeAuthCode(callback, oauth.sessionId.value, oauth.oauthState.value, 7)
     expect(exchangeOpenAICode).toHaveBeenLastCalledWith({ session_id: 'siwc-session', code: callback, state: 'siwc-state', proxy_id: 7 })
-    expect(oauth.buildCredentials(token!)).toMatchObject({ auth_mode: 'siwc', client_id: 'oaiapp_issued', device_id: 'device', scope: 'chatgpt.tokens.use.direct' })
+    expect(oauth.registrationId.value).toBe('registration-1')
+    expect(oauth.buildCredentials(token!)).toMatchObject({ auth_mode: 'siwc', client_id: 'oaiapp_issued', device_id: 'device', scope: 'chatgpt.tokens.use.direct', siwc_subject: 'subject-1', siwc_host_id: 'host-1', earliest_refresh_at: '2026-12-24T20:00:00Z' })
+  })
+
+  it('reuses a pending registration only for the next SIWC URL request', async () => {
+    vi.mocked(generateOpenAIAuthUrl)
+      .mockResolvedValueOnce({ auth_url: 'https://auth.openai.com/siwc?state=first', session_id: 'first', registration_id: 'registration-retry' })
+      .mockResolvedValueOnce({ auth_url: 'https://auth.openai.com/siwc?state=second', session_id: 'second' })
+    const oauth = useOpenAIOAuth()
+
+    await expect(oauth.generateAuthUrl(undefined, undefined, 'siwc')).resolves.toBe(true)
+    await expect(oauth.generateAuthUrl(undefined, undefined, 'siwc')).resolves.toBe(true)
+
+    expect(generateOpenAIAuthUrl).toHaveBeenNthCalledWith(1, { flow: 'siwc' })
+    expect(generateOpenAIAuthUrl).toHaveBeenNthCalledWith(2, { flow: 'siwc', registration_id: 'registration-retry' })
+    expect(oauth.registrationId.value).toBe('registration-retry')
+  })
+
+  it('keeps the same registration after exchange and URL failures', async () => {
+    vi.mocked(generateOpenAIAuthUrl)
+      .mockResolvedValueOnce({ auth_url: 'https://auth.openai.com/siwc?state=first', session_id: 'first', registration_id: 'registration-stable' })
+      .mockRejectedValueOnce(new Error('temporary URL failure'))
+      .mockResolvedValueOnce({ auth_url: 'https://auth.openai.com/siwc?state=third', session_id: 'third' })
+    vi.mocked(exchangeOpenAICode).mockRejectedValueOnce(new Error('temporary exchange failure'))
+    const oauth = useOpenAIOAuth()
+
+    await expect(oauth.generateAuthUrl(undefined, undefined, 'siwc')).resolves.toBe(true)
+    await expect(oauth.exchangeAuthCode('callback', 'first', 'first-state')).resolves.toBeNull()
+    expect(oauth.registrationId.value).toBe('registration-stable')
+
+    await expect(oauth.generateAuthUrl(undefined, undefined, 'siwc')).resolves.toBe(false)
+    expect(oauth.registrationId.value).toBe('registration-stable')
+    await expect(oauth.generateAuthUrl(undefined, undefined, 'siwc')).resolves.toBe(true)
+
+    expect(generateOpenAIAuthUrl).toHaveBeenNthCalledWith(1, { flow: 'siwc' })
+    expect(generateOpenAIAuthUrl).toHaveBeenNthCalledWith(2, { flow: 'siwc', registration_id: 'registration-stable' })
+    expect(generateOpenAIAuthUrl).toHaveBeenNthCalledWith(3, { flow: 'siwc', registration_id: 'registration-stable' })
+  })
+
+  it('does not restore a registration after reset invalidates a late URL error', async () => {
+    vi.mocked(generateOpenAIAuthUrl)
+      .mockResolvedValueOnce({ auth_url: 'https://auth.openai.com/siwc?state=first', session_id: 'first', registration_id: 'registration-stale' })
+    const oauth = useOpenAIOAuth()
+    await expect(oauth.generateAuthUrl(undefined, undefined, 'siwc')).resolves.toBe(true)
+
+    let rejectLate!: (reason?: unknown) => void
+    vi.mocked(generateOpenAIAuthUrl).mockReturnValueOnce(new Promise((_resolve, reject) => { rejectLate = reject }))
+    const pending = oauth.generateAuthUrl(undefined, undefined, 'siwc')
+    oauth.resetState()
+    rejectLate(new Error('late URL failure'))
+
+    await expect(pending).resolves.toBe(false)
+    expect(oauth.registrationId.value).toBe('')
+    expect(oauth.error.value).toBe('')
   })
 })
 
@@ -130,6 +190,19 @@ describe('useOpenAIOAuth.buildCredentials', () => {
 })
 
 describe('useOpenAIOAuth.exchangeAuthCode', () => {
+  it('rejects exchange when the selected proxy differs from the URL session', async () => {
+    vi.mocked(generateOpenAIAuthUrl).mockResolvedValueOnce({
+      auth_url: 'https://auth.openai.com/?state=state',
+      session_id: 'session-id'
+    })
+    const oauth = useOpenAIOAuth()
+    await expect(oauth.generateAuthUrl(7)).resolves.toBe(true)
+
+    await expect(oauth.exchangeAuthCode('code', 'session-id', 'state', 8)).resolves.toBeNull()
+    expect(exchangeOpenAICode).not.toHaveBeenCalled()
+    expect(oauth.error.value).toBe('授权代理已变更，请重新生成授权链接。')
+  })
+
   it('shows a clear proxy hint when code exchange fails without a proxy', async () => {
     vi.mocked(exchangeOpenAICode).mockRejectedValueOnce({
       status: 502,

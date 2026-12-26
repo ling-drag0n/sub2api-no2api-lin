@@ -51,15 +51,15 @@
     <div>
       <label for="create-account-name" class="input-label">
         {{ t('admin.accounts.accountName') }}
-        <span v-if="!isGrokSSOInputMethod" class="text-red-500">*</span>
+        <span v-if="nameRequired" class="text-red-500">*</span>
       </label>
       <input
         id="create-account-name"
         v-model="form.name"
         type="text"
-        :required="!isGrokSSOInputMethod"
+        :required="nameRequired"
         class="input"
-        :placeholder="t('admin.accounts.enterAccountName')"
+        :placeholder="accountCategory === 'password_totp' ? t('admin.authorizationGuard.importNamePlaceholder') : t('admin.accounts.enterAccountName')"
         data-tour="account-form-name"
       />
     </div>
@@ -512,6 +512,7 @@ const showAuth = computed(() => props.section === 'all' || props.section === 'au
 const showName = computed(() => props.section === 'all' || props.section === 'name')
 const showPlatform = computed(() => props.section === 'all' || props.section === 'platform')
 const showNotes = computed(() => props.section === 'all' || props.section === 'notes')
+const nameRequired = computed(() => !isGrokSSOInputMethod.value && accountCategory.value !== 'password_totp')
 
 const showUpstreamApiKey = ref(false)
 const antigravityModelsExpanded = ref(false)

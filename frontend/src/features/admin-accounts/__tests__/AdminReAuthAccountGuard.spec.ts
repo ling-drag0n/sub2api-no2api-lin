@@ -84,7 +84,7 @@ vi.mock('@/features/admin-authorization-guard/authorizationGuardAccounts', () =>
     value.platform === 'openai' &&
     value.type === 'oauth' &&
     !value.parent_account_id &&
-    !['siwc', 'pat', 'agent_identity'].includes(String(value.credentials?.auth_mode ?? '')),
+    !['pat', 'agent_identity'].includes(String(value.credentials?.auth_mode ?? '')),
   AuthorizationGuardAccountPanel: {
     props: { account: { type: Object, required: true } },
     emits: ['changed', 'completed'],
@@ -203,7 +203,6 @@ describe('AdminReAuthAccountDialog authorization guard mode', () => {
   })
 
   it.each([
-    ['siwc', { credentials: { auth_mode: 'siwc' } }],
     ['PAT', { type: 'pat' }],
     ['agent identity', { credentials: { auth_mode: 'agent_identity' } }],
     ['shadow', { parent_account_id: 3 }],
@@ -212,6 +211,14 @@ describe('AdminReAuthAccountDialog authorization guard mode', () => {
     await render({ ...account, ...patch } as DialogAccount)
     expect(wrapper.find('[data-testid="reauth-mode-external"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="authorization-guard-panel"]').exists()).toBe(false)
+  })
+
+  it('offers external authorization for an existing SIWC account', async () => {
+    const siwcAccount = { ...account, credentials: { auth_mode: 'siwc' } }
+    await render(siwcAccount)
+    expect(wrapper.get('[data-testid="reauth-mode-external"]').attributes('aria-pressed')).toBe('true')
+    expect(wrapper.find('[data-testid="authorization-guard-panel"]').exists()).toBe(true)
+    expect(wrapper.findComponent(AuthorizationGuardAccountPanel).props('account')).toEqual(siwcAccount)
   })
 
   it('forwards panel changed and completed separately', async () => {

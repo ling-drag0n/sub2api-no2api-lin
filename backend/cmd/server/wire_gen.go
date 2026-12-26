@@ -218,7 +218,11 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	openAIOAuthClient := repository.NewOpenAIOAuthClient()
 	v10 := providePrivacyClientFactory()
 	v11 := openai.NewRedisSessionStore(redisClient)
-	openAIOAuthService := openai2.ProvideOpenAIOAuthService(v3, openAIOAuthClient, v10, v11, configConfig)
+	siwcHostIdentity := repository.NewSIWCHostIdentity(configConfig)
+	openAIOAuthService, err := openai2.ProvideOpenAIOAuthService(v3, openAIOAuthClient, v10, v11, configConfig, accountRepository, secretEncryptor, geminiTokenCache, v, siwcHostIdentity)
+	if err != nil {
+		return nil, err
+	}
 	openAITokenProvider := openai2.ProvideOpenAITokenProvider(accountRepository, geminiTokenCache, openAIOAuthService, oAuthRefreshAPI)
 	grokOAuthClient := repository.NewGrokOAuthClient()
 	v12 := xai.NewRedisSessionStore(redisClient)

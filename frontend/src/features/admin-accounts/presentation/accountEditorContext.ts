@@ -277,6 +277,7 @@ export interface CreateAccountFooterContext {
   handleExchangeCode: () => Promise<void>
   isManualInputMethod: ComputedRef<boolean>
   isOAuthFlow: ComputedRef<boolean>
+  isPasswordTotpMode: ComputedRef<boolean>
   isSimpleMode: ComputedRef<boolean>
   proxies: ComputedRef<Proxy[]>
   step: Ref<number>

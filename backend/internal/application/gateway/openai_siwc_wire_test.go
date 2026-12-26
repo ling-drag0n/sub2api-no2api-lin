@@ -164,7 +164,7 @@ func TestSIWCHistoryWireUsesFinalInputIndex(t *testing.T) {
 	c.Request.Header.Set(siwcHistoryHeader, "dedup")
 	req, err := svc.buildUpstreamRequest(context.Background(), c, account, body, "fixture-token", true, "", true)
 	require.NoError(t, err)
-	defer req.Body.Close()
+	defer func() { _ = req.Body.Close() }()
 	wire, err := io.ReadAll(req.Body)
 	require.NoError(t, err)
 	require.Empty(t, req.Header.Get(siwcHistoryHeader))

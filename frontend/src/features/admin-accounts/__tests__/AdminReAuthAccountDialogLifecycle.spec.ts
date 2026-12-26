@@ -83,7 +83,7 @@ vi.mock('@/features/admin-authorization-guard/authorizationGuardAccounts', async
       value.platform === 'openai' &&
       value.type === 'oauth' &&
       !value.parent_account_id &&
-      value.credentials?.auth_mode !== 'siwc',
+      !['pat', 'agent_identity'].includes(String(value.credentials?.auth_mode ?? '')),
     AuthorizationGuardAccountPanel: defineComponent({
       props: { account: { type: Object, required: true } },
       emits: ['changed', 'completed'],

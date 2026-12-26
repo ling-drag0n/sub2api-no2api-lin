@@ -860,7 +860,26 @@ func (s *TokenRefreshService) RefreshWithRetryWithRateGate(
 			if acquireRate != nil {
 				releaseRate, err = acquireRate(attemptCtx)
 			}
-			if err == nil {
+			if err == nil && account.IsOpenAISIWC() {
+				// SIWC rotation is durable by contract. Never fall through to the
+				// generic map persistence path after its journal CAS has committed.
+				durable, ok := refresher.(ports.DurableOAuthRefreshExecutor)
+				if !ok {
+					err = &tokenrefresh.ProviderConfigurationRefreshError{Err: errors.New("SIWC durable refresh executor is not configured")}
+				} else {
+					var durableResult *domain.OAuthRefreshResult
+					durableResult, err = durable.RefreshDurably(attemptCtx, account)
+					if durableResult != nil && durableResult.Account != nil {
+						account = durableResult.Account
+					}
+					if err == nil && (durableResult == nil || durableResult.Account == nil) {
+						err = &tokenrefresh.ProviderConfigurationRefreshError{Err: errors.New("SIWC durable refresh returned no durable account")}
+					}
+					if err == nil && durableResult != nil && durableResult.Account != nil {
+						credentialsPersisted = true
+					}
+				}
+			} else if err == nil {
 				newCredentials, err = refresher.Refresh(attemptCtx, account)
 				if err != nil && attemptedAccount.IsOpenAIOAuth() {
 					account = attemptedAccount
@@ -959,6 +978,14 @@ func (s *TokenRefreshService) RefreshWithRetryWithRateGate(
 		// the provider without mutating account state.
 		if isSharedProviderRefreshError(err) {
 			return &tokenrefresh.ProviderConfigurationRefreshError{Err: err}
+		}
+		if account.IsOpenAISIWC() && infraerrors.Reason(err) == "OPENAI_SIWC_CLIENT_CONFIGURATION_REQUIRED" {
+			return &tokenrefresh.ProviderConfigurationRefreshError{Err: err}
+		}
+		// SIWC permission/plan failures require review. Repeating password/TOTP
+		// authorization cannot repair them and must not enqueue recovery.
+		if account.IsOpenAISIWC() && infraerrors.Reason(err) == "OPENAI_SIWC_PERMISSION_REQUIRED" {
+			return &tokenrefresh.ProviderCycleContainmentRefreshError{Err: err}
 		}
 
 		// 不可重试错误（invalid_grant/invalid_client 等）直接标记 error 状态并返回

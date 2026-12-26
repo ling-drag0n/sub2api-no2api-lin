@@ -52,7 +52,9 @@ func TestSIWCHistoryReductionPreservesCompleteSourceAndCurrentTurn(t *testing.T)
 	different := long[:len(long)-1] + "!"
 	input := siwcReductionFixture(long, long, long, different)
 	input[3] = map[string]any{"type": "custom_tool_call", "name": "read", "input": "file", "call_id": "private_call_1"}
-	input[4].(map[string]any)["type"] = "custom_tool_call_output"
+	item, ok := input[4].(map[string]any)
+	require.True(t, ok)
+	item["type"] = "custom_tool_call_output"
 	input = append(input,
 		map[string]any{"role": "developer", "content": long},
 		map[string]any{"type": "reasoning", "encrypted_content": long},
@@ -102,16 +104,59 @@ func TestSIWCHistoryReductionSkipsProtectedHistory(t *testing.T) {
 		{"no earlier user", func(in []any) []any { return in[1:] }},
 		{"no later user", func(in []any) []any { return in[:4] }},
 		{"steering", func(in []any) []any { return append(in[:3], in[4]) }},
-		{"commentary", func(in []any) []any { in[3].(map[string]any)["phase"] = "commentary"; return in }},
-		{"blank reply", func(in []any) []any { in[3].(map[string]any)["content"] = "  "; return in }},
-		{"empty parts", func(in []any) []any { in[3].(map[string]any)["content"] = []any{}; return in }},
-		{"incomplete", func(in []any) []any { in[3].(map[string]any)["status"] = "incomplete"; return in }},
-		{"unfinished call", func(in []any) []any { in[1].(map[string]any)["status"] = "in_progress"; return in }},
-		{"encrypted arguments", func(in []any) []any { in[1].(map[string]any)["encrypted_function_args"] = "opaque"; return in }},
-		{"encrypted output", func(in []any) []any { in[2].(map[string]any)["encrypted_content"] = "opaque"; return in }},
-		{"extra output metadata", func(in []any) []any { in[2].(map[string]any)["annotations"] = []any{}; return in }},
+		{"commentary", func(in []any) []any {
+			item, ok := in[3].(map[string]any)
+			if ok {
+				item["phase"] = "commentary"
+			}
+			return in
+		}},
+		{"blank reply", func(in []any) []any {
+			if item, ok := in[3].(map[string]any); ok {
+				item["content"] = "  "
+			}
+			return in
+		}},
+		{"empty parts", func(in []any) []any {
+			if item, ok := in[3].(map[string]any); ok {
+				item["content"] = []any{}
+			}
+			return in
+		}},
+		{"incomplete", func(in []any) []any {
+			if item, ok := in[3].(map[string]any); ok {
+				item["status"] = "incomplete"
+			}
+			return in
+		}},
+		{"unfinished call", func(in []any) []any {
+			if item, ok := in[1].(map[string]any); ok {
+				item["status"] = "in_progress"
+			}
+			return in
+		}},
+		{"encrypted arguments", func(in []any) []any {
+			if item, ok := in[1].(map[string]any); ok {
+				item["encrypted_function_args"] = "opaque"
+			}
+			return in
+		}},
+		{"encrypted output", func(in []any) []any {
+			if item, ok := in[2].(map[string]any); ok {
+				item["encrypted_content"] = "opaque"
+			}
+			return in
+		}},
+		{"extra output metadata", func(in []any) []any {
+			if item, ok := in[2].(map[string]any); ok {
+				item["annotations"] = []any{}
+			}
+			return in
+		}},
 		{"referenced result", func(in []any) []any {
-			in[2].(map[string]any)["id"] = "result"
+			if item, ok := in[2].(map[string]any); ok {
+				item["id"] = "result"
+			}
 			return append(in, map[string]any{"type": "item_reference", "id": "result"})
 		}},
 		{"compaction", func(in []any) []any {

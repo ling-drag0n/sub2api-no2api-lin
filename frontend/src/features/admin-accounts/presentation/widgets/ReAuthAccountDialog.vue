@@ -188,6 +188,8 @@ import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/core/stores/appStore'
 import {
   clearAccountError,
+  applyOAuthCredentials,
+  type ApplyOAuthCredentialsPayload,
   updateAccount
 } from '@/features/admin-accounts/data/datasources/adminAccountActions'
 import {
@@ -331,6 +333,7 @@ const resetState = () => {
 }
 
 const handleClose = () => {
+  openaiOAuth.resetState()
   emit('close')
 }
 
@@ -338,7 +341,12 @@ const handleGenerateUrl = async () => {
   if (!props.account) return
 
   if (isOpenAILike.value) {
-    await openaiOAuth.generateAuthUrl(props.account.proxy_id, undefined, isSIWC.value ? 'siwc' : undefined)
+    await openaiOAuth.generateAuthUrl(
+      props.account.proxy_id,
+      undefined,
+      isSIWC.value ? 'siwc' : undefined,
+      isSIWC.value ? props.account.id : undefined
+    )
   } else if (isGemini.value) {
     const creds = (props.account.credentials || {}) as Record<string, unknown>
     const tierId = typeof creds.tier_id === 'string' ? creds.tier_id : undefined
@@ -382,15 +390,21 @@ const handleExchangeCode = async () => {
     const extra = oauthClient.buildExtraInfo(tokenInfo)
 
     try {
-      // Update account with new credentials
-      await updateAccount(props.account.id, {
-        type: 'oauth', // OpenAI OAuth is always 'oauth' type
-        credentials,
-        extra
-      })
-
-      // Clear error status after successful re-authorization
-      await clearAccountError(props.account.id)
+      if (isSIWC.value) {
+        const applyPayload: ApplyOAuthCredentialsPayload = { type: 'oauth', credentials, extra }
+        if (typeof tokenInfo.expected_token_version === 'number') {
+          applyPayload.expected_token_version = tokenInfo.expected_token_version
+        }
+        await applyOAuthCredentials(props.account.id, applyPayload)
+      } else {
+        // Preserve the legacy Codex reauthorization path.
+        await updateAccount(props.account.id, {
+          type: 'oauth',
+          credentials,
+          extra
+        })
+        await clearAccountError(props.account.id)
+      }
 
       appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))
       emit('reauthorized')

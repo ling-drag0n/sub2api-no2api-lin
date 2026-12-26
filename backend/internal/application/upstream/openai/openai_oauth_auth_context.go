@@ -7,6 +7,7 @@ import (
 	"time"
 
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
+	tokenrefresh "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/refresh"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 )
@@ -35,6 +36,22 @@ func (p *OpenAITokenProvider) cachedTokenOwner(ctx context.Context, account *dom
 	}
 	if token == account.GetOpenAIAccessToken() || account.IsOpenAIPersonalAccessToken() || account.IsOpenAIAgentIdentity() {
 		return account, ValidateOpenAIOAuthRequestPrincipal(account, token)
+	}
+	if account.IsOpenAISIWC() {
+		if p.accountRepo == nil {
+			return nil, domain.ErrOAuthRefreshAccountRereadFailed
+		}
+		current, err := p.accountRepo.GetByID(ctx, account.ID)
+		if err != nil {
+			return nil, domain.ErrOAuthRefreshAccountRereadFailed
+		}
+		if err := ValidateOpenAIOAuthRefreshPrincipal(account, current); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(current.GetOpenAIAccessToken()) != strings.TrimSpace(token) {
+			return nil, NewOpenAIOAuthPrincipalChangedError()
+		}
+		return current, nil
 	}
 	expected, actual := openAIExpectedPrincipal(account), openAITokenPrincipal(token)
 	if openAIOAuthPrincipalConflicts(account, expected, actual) {
@@ -93,4 +110,18 @@ func (e openAIRequestRefreshExecutor) Refresh(ctx context.Context, current *doma
 		return nil, err
 	}
 	return e.OAuthRefreshExecutor.Refresh(ctx, current)
+}
+
+func (e openAIRequestRefreshExecutor) RefreshDurably(ctx context.Context, current *domain.Account) (*domain.OAuthRefreshResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := ValidateOpenAIOAuthRefreshPrincipal(e.expected, current); err != nil {
+		return nil, err
+	}
+	durable, ok := e.OAuthRefreshExecutor.(ports.DurableOAuthRefreshExecutor)
+	if !ok {
+		return nil, &tokenrefresh.ProviderConfigurationRefreshError{Err: errors.New("SIWC durable request refresh executor is not configured")}
+	}
+	return durable.RefreshDurably(ctx, current)
 }

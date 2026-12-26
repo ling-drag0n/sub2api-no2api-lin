@@ -111,6 +111,7 @@ var ProviderSet = wire.NewSet(
 	NewClusterHealthChecker,
 	NewDashboardAggregationRepository,
 	NewSettingRepository,
+	NewSIWCHostIdentity,
 	NewOpsRepository,
 	NewOpsRuntimeCache,
 	wire.Bind(new(ops.JobLease), new(*opsRuntimeCache)),

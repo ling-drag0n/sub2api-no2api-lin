@@ -3,8 +3,10 @@ package openai
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -22,8 +24,19 @@ type OpenAIOAuthService struct {
 	sessionStore         *openai.SessionStore
 	proxyRepo            ports.ProxyRepository
 	oauthClient          ports.OpenAIOAuthClient
+	siwcIdentityVerifier openai.SIWCIdentityVerifier
+	siwcAccounts         ports.AccountRepository
+	siwcSecrets          ports.SecretEncryptor
+	siwcTokenCache       ports.GeminiTokenCache
+	siwcRegistration     *siwcRegistrationRuntime
+	siwcHostID           string
 	privacyClientFactory gatewayprotocol.PrivacyClientFactory // 用于调用 chatgpt.com/backend-api（ImpersonateChrome）
 	cfg                  *config.Config
+}
+
+// SetSIWCRefreshStorage installs the durable CAS/encryption boundary before use.
+func (s *OpenAIOAuthService) SetSIWCRefreshStorage(accounts ports.AccountRepository, secrets ports.SecretEncryptor, cache ports.GeminiTokenCache) {
+	s.siwcAccounts, s.siwcSecrets, s.siwcTokenCache = accounts, secrets, cache
 }
 
 const (
@@ -34,10 +47,18 @@ const (
 // NewOpenAIOAuthService creates a new OpenAI OAuth service
 func NewOpenAIOAuthService(proxyRepo ports.ProxyRepository, oauthClient ports.OpenAIOAuthClient) *OpenAIOAuthService {
 	return &OpenAIOAuthService{
-		sessionStore: openai.NewSessionStore(),
-		proxyRepo:    proxyRepo,
-		oauthClient:  oauthClient,
+		sessionStore:         openai.NewSessionStore(),
+		proxyRepo:            proxyRepo,
+		oauthClient:          oauthClient,
+		siwcIdentityVerifier: openai.NewSIWCIdentityVerifier(),
+		siwcHostID:           newSIWCHostID(),
 	}
+}
+
+// SetSIWCIdentityVerifier injects a trusted verifier before requests are served.
+// A nil verifier fails closed; HTTP inputs never select the issuer or JWKS URL.
+func (s *OpenAIOAuthService) SetSIWCIdentityVerifier(verifier openai.SIWCIdentityVerifier) {
+	s.siwcIdentityVerifier = verifier
 }
 
 // SetPrivacyClientFactory 注入 ImpersonateChrome 客户端工厂，
@@ -48,8 +69,9 @@ func (s *OpenAIOAuthService) SetPrivacyClientFactory(factory gatewayprotocol.Pri
 
 // OpenAIAuthURLResult contains the authorization URL and session info
 type OpenAIAuthURLResult struct {
-	AuthURL   string `json:"auth_url"`
-	SessionID string `json:"session_id"`
+	AuthURL        string `json:"auth_url"`
+	SessionID      string `json:"session_id"`
+	RegistrationID string `json:"registration_id,omitempty"`
 }
 
 // GenerateAuthURL generates an OpenAI OAuth authorization URL
@@ -57,16 +79,36 @@ func (s *OpenAIOAuthService) GenerateAuthURL(ctx context.Context, proxyID *int64
 	return s.GenerateAuthURLWithFlow(ctx, proxyID, redirectURI, platform, OpenAIAuthFlowCodex)
 }
 
+// GenerateSIWCAuthURLForAccount starts a SIWC transaction for an account. A
+// first authorization uses dynamic_agent_client; a returning authorization
+// reuses the issued client_id and stable host id already stored on the grant.
+func (s *OpenAIOAuthService) GenerateSIWCAuthURLForAccount(ctx context.Context, proxyID *int64, account *domain.Account) (*OpenAIAuthURLResult, error) {
+	return s.generateAuthURLWithFlow(ctx, proxyID, "", domain.PlatformOpenAI, OpenAIAuthFlowSIWC, account, "")
+}
+
 // GenerateAuthURLWithFlow generates the legacy Codex OAuth URL or the
 // dynamic-agent Sign in with ChatGPT URL and stores the selected protocol in
 // the server-owned session.
 func (s *OpenAIOAuthService) GenerateAuthURLWithFlow(ctx context.Context, proxyID *int64, redirectURI, platform, flow string) (*OpenAIAuthURLResult, error) {
+	return s.generateAuthURLWithFlow(ctx, proxyID, redirectURI, platform, flow, nil, "")
+}
+
+func (s *OpenAIOAuthService) GenerateSIWCAuthURLWithRegistration(ctx context.Context, proxyID *int64, redirectURI string, account *domain.Account, registrationID string) (*OpenAIAuthURLResult, error) {
+	return s.generateAuthURLWithFlow(ctx, proxyID, redirectURI, domain.PlatformOpenAI, OpenAIAuthFlowSIWC, account, registrationID)
+}
+
+func (s *OpenAIOAuthService) generateAuthURLWithFlow(ctx context.Context, proxyID *int64, redirectURI, platform, flow string, account *domain.Account, registrationID string) (*OpenAIAuthURLResult, error) {
 	flow = strings.ToLower(strings.TrimSpace(flow))
 	if flow == "" {
 		flow = OpenAIAuthFlowCodex
 	}
 	if flow != OpenAIAuthFlowCodex && flow != OpenAIAuthFlowSIWC {
 		return nil, infraerrors.New(http.StatusBadRequest, "OPENAI_OAUTH_FLOW_INVALID", "unsupported OpenAI OAuth flow")
+	}
+	if flow == OpenAIAuthFlowSIWC && redirectURI != "" {
+		if err := openai.ValidateSIWCRedirectURI(redirectURI); err != nil {
+			return nil, infraerrors.BadRequest("OPENAI_SIWC_REDIRECT_INVALID", "SIWC redirect_uri must use the registered loopback callback")
+		}
 	}
 	// Generate PKCE values
 	state, err := openai.GenerateState()
@@ -82,14 +124,58 @@ func (s *OpenAIOAuthService) GenerateAuthURLWithFlow(ctx context.Context, proxyI
 	codeChallenge := openai.GenerateCodeChallenge(codeVerifier)
 	nonce := ""
 	deviceID := ""
+	issuedClientID := ""
+	expectedSubject := ""
+	var accountID int64
 	if flow == OpenAIAuthFlowSIWC {
 		nonce, err = openai.GenerateRandomBase64URL()
 		if err != nil {
 			return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_SIWC_NONCE_FAILED", "failed to generate SIWC nonce: %v", err)
 		}
-		deviceID, err = openai.GenerateUUID()
+		if account != nil {
+			if !account.IsOpenAISIWC() || account.IsCredentialShadow() || account.ID <= 0 {
+				return nil, infraerrors.BadRequest("OPENAI_SIWC_ACCOUNT_INVALID", "SIWC returning authorization requires a SIWC account")
+			}
+			accountID = account.ID
+			expectedSubject = strings.TrimSpace(account.GetCredential("siwc_subject"))
+			issuedClientID = strings.TrimSpace(account.GetCredential("client_id"))
+			deviceID = strings.TrimSpace(account.GetCredential("siwc_host_id"))
+			if deviceID == "" {
+				deviceID = strings.TrimSpace(account.GetCredential("device_id"))
+			}
+			if !openai.IsSIWCIssuedClientID(issuedClientID) || deviceID == "" || expectedSubject == "" {
+				return nil, infraerrors.BadRequest("OPENAI_SIWC_REGISTRATION_MISSING", "SIWC returning authorization requires the stored client_id and host id")
+			}
+		} else {
+			if s.siwcRegistration != nil {
+				deviceID, err = s.siwcRegistration.HostID(ctx)
+			} else {
+				deviceID = s.siwcHostID
+			}
+			if err != nil || deviceID == "" {
+				return nil, siwcRefreshError("OPENAI_SIWC_HOST_UNAVAILABLE", "SIWC host identity could not be loaded")
+			}
+		}
+		if registrationID == "" {
+			registrationID, err = openai.GenerateSessionID()
+		}
 		if err != nil {
-			return nil, infraerrors.Newf(http.StatusInternalServerError, "OPENAI_SIWC_DEVICE_FAILED", "failed to generate SIWC device id: %v", err)
+			return nil, siwcRefreshError("OPENAI_SIWC_REGISTRATION_UNAVAILABLE", "SIWC registration could not be started")
+		}
+		if s.siwcRegistration != nil {
+			record, loadErr := s.siwcRegistration.Load(ctx, registrationID)
+			if loadErr != nil && !errors.Is(loadErr, domain.ErrSettingNotFound) {
+				return nil, infraerrors.BadRequest("OPENAI_SIWC_REGISTRATION_INVALID", "SIWC registration could not be loaded")
+			}
+			if record != nil {
+				if (record.AccountID == nil) != (account == nil) || record.AccountID != nil && *record.AccountID != accountID || record.ExpectedSubject != expectedSubject {
+					return nil, infraerrors.BadRequest("OPENAI_SIWC_REGISTRATION_INVALID", "SIWC registration belongs to another account")
+				}
+				if account != nil && (record.IssuedClientID != issuedClientID || record.HostID != deviceID) {
+					return nil, infraerrors.BadRequest("OPENAI_SIWC_REGISTRATION_INVALID", "SIWC registration belongs to a replaced account grant")
+				}
+				deviceID, issuedClientID = record.HostID, record.IssuedClientID
+			}
 		}
 	}
 
@@ -102,6 +188,9 @@ func (s *OpenAIOAuthService) GenerateAuthURLWithFlow(ctx context.Context, proxyI
 	// Get proxy URL if specified
 	var proxyURL string
 	if proxyID != nil {
+		if s.proxyRepo == nil {
+			return nil, infraerrors.BadRequest("OPENAI_OAUTH_PROXY_NOT_FOUND", "proxy not found")
+		}
 		proxy, err := s.proxyRepo.GetByID(ctx, *proxyID)
 		if err != nil {
 			return nil, infraerrors.Newf(http.StatusBadRequest, "OPENAI_OAUTH_PROXY_NOT_FOUND", "proxy not found: %v", err)
@@ -122,19 +211,39 @@ func (s *OpenAIOAuthService) GenerateAuthURLWithFlow(ctx context.Context, proxyI
 	clientID, _ := openai.OAuthClientConfigByPlatform(normalizedPlatform)
 	if flow == OpenAIAuthFlowSIWC {
 		clientID = openai.SIWCDynamicClientID
+		if issuedClientID != "" {
+			clientID = issuedClientID
+		}
+	}
+	hostID := ""
+	if flow == OpenAIAuthFlowSIWC {
+		hostID = strings.TrimSpace(deviceID)
+		if !strings.HasPrefix(hostID, "urn:") && !strings.HasPrefix(hostID, "did:") {
+			hostID = "urn:uuid:" + strings.ToLower(hostID)
+		}
+		if err := openai.ValidateSIWCHostID(hostID); err != nil {
+			return nil, infraerrors.BadRequest("OPENAI_SIWC_HOST_INVALID", "SIWC authorization requires a valid host identity")
+		}
 	}
 
 	// Store session
 	session := &openai.OAuthSession{
-		State:        state,
-		CodeVerifier: codeVerifier,
-		ClientID:     clientID,
-		RedirectURI:  redirectURI,
-		ProxyURL:     proxyURL,
-		CreatedAt:    time.Now(),
-		Flow:         flow,
-		Nonce:        nonce,
-		DeviceID:     deviceID,
+		State:           state,
+		CodeVerifier:    codeVerifier,
+		ClientID:        clientID,
+		RedirectURI:     redirectURI,
+		ProxyURL:        proxyURL,
+		CreatedAt:       time.Now(),
+		Flow:            flow,
+		Nonce:           nonce,
+		DeviceID:        deviceID,
+		HostID:          hostID,
+		AccountID:       accountID,
+		ExpectedSubject: expectedSubject,
+		RegistrationID:  registrationID,
+	}
+	if account != nil {
+		session.AccountTokenVersion = account.GetCredentialAsInt64("_token_version")
 	}
 	if err := s.sessionStore.SetContext(ctx, sessionID, session); err != nil {
 		return nil, infraerrors.Newf(http.StatusServiceUnavailable, "OPENAI_OAUTH_SESSION_STORE_FAILED", "failed to store oauth session: %v", err)
@@ -143,12 +252,30 @@ func (s *OpenAIOAuthService) GenerateAuthURLWithFlow(ctx context.Context, proxyI
 	// Build authorization URL
 	authURL := openai.BuildAuthorizationURLForPlatform(state, codeChallenge, redirectURI, normalizedPlatform)
 	if flow == OpenAIAuthFlowSIWC {
-		authURL = openai.BuildSIWCAuthorizationURL(state, nonce, deviceID, codeChallenge, redirectURI)
+		authURL = openai.BuildSIWCAuthorizationURLForClient(state, nonce, hostID, codeChallenge, redirectURI, clientID)
+		if account != nil {
+			// Returning hints avoid the unified session selector. They never
+			// replace signature/nonce/subject verification of the new ID token.
+			u, err := url.Parse(authURL)
+			if err != nil {
+				return nil, infraerrors.BadRequest("OPENAI_SIWC_SESSION_INVALID", "SIWC authorization URL could not be built")
+			}
+			query := u.Query()
+			if hint := strings.TrimSpace(account.GetCredential("id_token")); hint != "" {
+				query.Set("id_token_hint", hint)
+			}
+			if email := strings.TrimSpace(account.GetCredential("email")); email != "" {
+				query.Set("login_hint", email)
+			}
+			u.RawQuery = query.Encode()
+			authURL = u.String()
+		}
 	}
 
 	return &OpenAIAuthURLResult{
-		AuthURL:   authURL,
-		SessionID: sessionID,
+		AuthURL:        authURL,
+		SessionID:      sessionID,
+		RegistrationID: registrationID,
 	}, nil
 }
 
@@ -164,6 +291,9 @@ type OpenAIExchangeCodeInput struct {
 
 // ExchangeCode exchanges authorization code for tokens
 func (s *OpenAIOAuthService) ExchangeCode(ctx context.Context, input *OpenAIExchangeCodeInput) (*domain.OpenAITokenInfo, error) {
+	if input == nil || strings.TrimSpace(input.SessionID) == "" {
+		return nil, infraerrors.BadRequest("OPENAI_OAUTH_SESSION_NOT_FOUND", "session not found or expired")
+	}
 	// Get session
 	session, ok, err := s.sessionStore.GetContext(ctx, input.SessionID)
 	if err != nil {
@@ -517,6 +647,18 @@ func (s *OpenAIOAuthService) BuildAccountCredentials(tokenInfo *domain.OpenAITok
 		creds[domain.OpenAIAuthModeCredentialKey] = domain.OpenAIAuthModeSIWC
 		creds["scope"] = tokenInfo.Scope
 		creds["device_id"] = tokenInfo.DeviceID
+		if tokenInfo.HostID != "" {
+			creds["siwc_host_id"] = tokenInfo.HostID
+		}
+		if tokenInfo.EarliestRefreshAt != "" {
+			creds["earliest_refresh_at"] = tokenInfo.EarliestRefreshAt
+		}
+		if tokenInfo.SIWCSubject != "" {
+			creds["siwc_subject"] = tokenInfo.SIWCSubject
+		}
+		if tokenInfo.SIWCRegistrationID != "" {
+			creds["siwc_registration_id"] = tokenInfo.SIWCRegistrationID
+		}
 	}
 	if tokenInfo.AuthMode == domain.OpenAIAuthModePersonalAccessToken {
 		creds[domain.OpenAIAuthModeCredentialKey] = domain.OpenAIAuthModePersonalAccessToken

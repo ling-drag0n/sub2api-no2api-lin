@@ -12,6 +12,7 @@ export type AccountOAuthMethod = 'oauth' | 'setup-token'
 export interface AccountAuthUrlResponse {
   auth_url: string
   session_id: string
+  registration_id?: string
 }
 
 export interface AccountOAuthExchangeRequest {
@@ -31,7 +32,9 @@ export interface AccountOAuthTokenInfo {
 export interface OpenAIAuthUrlRequest {
   proxy_id?: number
   redirect_uri?: string
-	flow?: 'codex' | 'siwc'
+  flow?: 'codex' | 'siwc'
+  account_id?: number
+  registration_id?: string
 }
 
 export interface OpenAIExchangeCodeRequest {
@@ -53,6 +56,11 @@ export interface OpenAITokenInfo {
   scope?: string
   auth_mode?: string
   device_id?: string
+  host_id?: string
+  earliest_refresh_at?: string
+  siwc_subject?: string
+  siwc_registration_id?: string
+  expected_token_version?: number
   email?: string
   name?: string
   plan_type?: string

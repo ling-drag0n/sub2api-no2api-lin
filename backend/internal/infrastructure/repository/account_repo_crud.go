@@ -19,6 +19,7 @@ import (
 	openaiupstream "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/openai"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/modelcatalog"
+	infraerrors "github.com/DR-lin-eng/sub2api-no2api/internal/shared/errors"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/logger"
 
 	entsql "entgo.io/ent/dialect/sql"
@@ -467,6 +468,27 @@ func (r *accountRepository) updateLockedAccount(
 	account *domain.Account,
 	settings domain.AccountBillingSettingsUpdate,
 ) (*dbent.Account, error) {
+	if strings.EqualFold(strings.TrimSpace(account.GetCredential("auth_mode")), domain.OpenAIAuthModeSIWC) {
+		// Ordinary admin edits carry a stale in-memory account. Re-read the
+		// locked row before SetCredentials so a completed rotating refresh or
+		// reauthorization remains authoritative.
+		current, err := client.Account.Query().
+			Where(dbaccount.IDEQ(account.ID), dbaccount.DeletedAtIsNil()).
+			ForUpdate().
+			Only(ctx)
+		if err != nil {
+			return nil, err
+		}
+		currentAccount := accountEntityToService(current)
+		if currentAccount.IsOpenAISIWC() {
+			if !account.IsOpenAIOAuth() || account.IsCredentialShadow() {
+				return nil, infraerrors.Conflict("OPENAI_SIWC_ACCOUNT_CHANGED", "SIWC grant cannot be replaced by an ordinary account edit")
+			}
+			account.Credentials = domain.MergeSIWCOrdinaryEditCredentials(current.Credentials, account.Credentials)
+		} else if account.IsOpenAISIWC() {
+			return nil, infraerrors.Conflict("OPENAI_SIWC_ACCOUNT_CHANGED", "SIWC account changed while the account edit was pending")
+		}
+	}
 	explicitRateMultiplier := settings.RateMultiplier
 	if account.IsShadow() {
 		if err := inheritShadowProxy(ctx, client, account); err != nil {

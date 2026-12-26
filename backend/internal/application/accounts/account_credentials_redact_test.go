@@ -88,3 +88,15 @@ func TestIsSensitiveCredentialKey(t *testing.T) {
 	require.False(t, IsSensitiveCredentialKey(""))
 	require.False(t, IsSensitiveCredentialKey("model_mapping"))
 }
+
+func TestSIWCOrdinaryEditPreservesCurrentRefreshOwner(t *testing.T) {
+	journal := map[string]any{"operation_id": "current-operation", "state": "receipt", "receipt": "sealed"}
+	existing := map[string]any{"auth_mode": "siwc", "refresh_token": "current-rt", "_siwc_refresh": journal, "_token_version": int64(42), "_siwc_refresh_revision": "current-revision"}
+	incoming := map[string]any{"auth_mode": "siwc", "base_url": "https://fixture.example/v1", "_siwc_refresh": map[string]any{"state": "stale"}, "_token_version": int64(1)}
+	merged := MergePreservingSensitiveCreds(existing, incoming)
+	require.Equal(t, journal, merged["_siwc_refresh"])
+	require.Equal(t, int64(42), merged["_token_version"])
+	require.Equal(t, "current-revision", merged["_siwc_refresh_revision"])
+	require.Equal(t, "current-rt", merged["refresh_token"])
+	require.True(t, IsSensitiveCredentialKey("_siwc_refresh"))
+}

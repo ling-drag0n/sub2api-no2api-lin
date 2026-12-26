@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"log/slog"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,6 +55,19 @@ func (h *AccountHandler) refreshSingleAccount(ctx context.Context, account *doma
 			// 刷新失败但 access_token 可能仍有效，尝试设置隐私
 			h.adminService.EnsureOpenAIPrivacy(ctx, account)
 			return nil, "", err
+		}
+		if tokenInfo.SIWCDurableAccount != nil {
+			// SIWC refresh owns its journal/CAS persistence. Do not rebuild the
+			// receipt into a second unconditional UpdateAccount: a concurrent
+			// reauthorization between the CAS and this caller must win.
+			updatedAccount := tokenInfo.SIWCDurableAccount
+			if h.tokenCacheInvalidator != nil {
+				if invalidateErr := h.tokenCacheInvalidator.InvalidateToken(ctx, updatedAccount); invalidateErr != nil {
+					log.Printf("[WARN] Failed to invalidate token cache for account %d: %v", updatedAccount.ID, invalidateErr)
+				}
+			}
+			h.adminService.EnsureOpenAIPrivacy(ctx, updatedAccount)
+			return updatedAccount, "", nil
 		}
 
 		newCredentials = h.openaiOAuthService.BuildAccountCredentials(tokenInfo)
@@ -211,9 +225,10 @@ func (h *AccountHandler) Refresh(c *gin.Context) {
 
 // ApplyOAuthCredentialsRequest is the payload for persisting re-authorized OAuth credentials.
 type ApplyOAuthCredentialsRequest struct {
-	Type        string         `json:"type" binding:"required,oneof=oauth setup-token"`
-	Credentials map[string]any `json:"credentials" binding:"required,min=1"`
-	Extra       map[string]any `json:"extra"`
+	Type                 string         `json:"type" binding:"required,oneof=oauth setup-token"`
+	Credentials          map[string]any `json:"credentials" binding:"required,min=1"`
+	Extra                map[string]any `json:"extra"`
+	ExpectedTokenVersion *int64         `json:"expected_token_version"`
 }
 
 // ApplyOAuthCredentials 将"重新授权"得到的新凭据原子落库。
@@ -268,10 +283,23 @@ func (h *AccountHandler) ApplyOAuthCredentials(c *gin.Context) {
 		response.BadRequest(c, err.Error())
 		return
 	}
-	updatedAccount, err := h.adminService.UpdateAccount(ctx, accountID, &appadmin.UpdateAccountInput{
-		Type:        req.Type,
-		Credentials: req.Credentials,
-	})
+	var updatedAccount *domain.Account
+	if existing.IsOpenAISIWC() {
+		if req.ExpectedTokenVersion == nil || req.Type != domain.AccountTypeOAuth {
+			response.ErrorFrom(c, infraerrors.BadRequest("OPENAI_SIWC_VERSION_REQUIRED", "SIWC reauthorization requires the grant version returned by its OAuth session"))
+			return
+		}
+		if h.openaiOAuthService == nil {
+			response.ErrorFrom(c, infraerrors.New(http.StatusServiceUnavailable, "OPENAI_SIWC_UNAVAILABLE", "SIWC OAuth is unavailable"))
+			return
+		}
+		updatedAccount, err = h.openaiOAuthService.ApplySIWCReauthorization(ctx, existing, req.Credentials, *req.ExpectedTokenVersion)
+	} else {
+		updatedAccount, err = h.adminService.UpdateAccount(ctx, accountID, &appadmin.UpdateAccountInput{
+			Type:        req.Type,
+			Credentials: req.Credentials,
+		})
+	}
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return

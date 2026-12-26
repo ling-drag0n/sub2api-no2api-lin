@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-const siwcSearchHint = "Use client tool_search or declare tools explicitly."
+const siwcSearchHint = "Use client tool_search or declare tools explicitly"
 
 // 移植自 DeanZFC/sub2api-custom 9db5762d 的静态工具声明契约。
 // 客户端搜索先由 lowerSIWCClientSearch 降级；此处实体化声明并移除旧搜索标记。
@@ -91,12 +91,19 @@ func normalizeSIWCTools(request map[string]any) (bool, error) {
 		// 且不含引用 ID 或其他元数据的搜索组，保留消息顺序。
 		keptInput, start := input[:0], 0
 		for _, i := range searchOnly {
-			item := input[i].(map[string]any)
-			if len(item["tools"].([]any)) > 0 {
+			item, ok := input[i].(map[string]any)
+			if !ok {
+				return false, &siwcInputError{fmt.Sprintf("input[%d]", i), "invalid_tools", "additional_tools must be an object"}
+			}
+			itemTools, ok := item["tools"].([]any)
+			if !ok {
+				return false, &siwcInputError{fmt.Sprintf("input[%d].tools", i), "invalid_tools", "additional_tools.tools must be an array"}
+			}
+			if len(itemTools) > 0 {
 				continue
 			}
 			for key := range item {
-				if key != "tools" && key != "type" && !(key == "role" && item[key] == "developer") {
+				if key != "tools" && key != "type" && (key != "role" || item[key] != "developer") {
 					return false, &siwcInputError{fmt.Sprintf("input[%d]", i), "invalid_tools", "cannot remove a referenced tool_search group. Start a new session."}
 				}
 			}
@@ -147,8 +154,8 @@ func (s *siwcToolDeclarations) explicit(raw any) (map[string]any, error) {
 	switch tool["type"] {
 	case "tool_search":
 		for key, value := range tool {
-			if key != "type" && !(key == "execution" && value == "server") {
-				return nil, errors.New("uses dynamic discovery. " + siwcSearchHint)
+			if key != "type" && (key != "execution" || value != "server") {
+				return nil, errors.New("uses dynamic discovery: " + siwcSearchHint)
 			}
 		}
 		s.search, s.changed = true, true
@@ -161,7 +168,7 @@ func (s *siwcToolDeclarations) explicit(raw any) (map[string]any, error) {
 			return nil, errors.New("requires a tool name")
 		}
 	default:
-		return nil, errors.New("is unsupported. Use functions, custom tools, namespaces or web search.")
+		return nil, errors.New("is unsupported: use functions, custom tools, namespaces or web search")
 	}
 	if flag, ok := tool["defer_loading"]; ok {
 		if _, ok := flag.(bool); !ok {
@@ -183,7 +190,7 @@ func (s *siwcToolDeclarations) explicit(raw any) (map[string]any, error) {
 	for i, raw := range members {
 		member, _ := raw.(map[string]any)
 		if member["type"] != "function" && member["type"] != "custom" {
-			return nil, fmt.Errorf("namespace[%d] unsupported. Disable tool_search.", i)
+			return nil, fmt.Errorf("namespace[%d] unsupported: disable tool_search", i)
 		}
 		var err error
 		explicit[i], err = s.explicit(member)

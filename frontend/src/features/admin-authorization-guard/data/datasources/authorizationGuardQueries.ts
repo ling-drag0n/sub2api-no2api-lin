@@ -17,6 +17,8 @@ export type AuthorizationGuardJobStage =
   | 'sync'
   | 'done'
 
+export type AuthorizationProfile = 'codex' | 'siwc'
+
 export interface AuthorizationGuardJob {
   id: string
   registration_id: string
@@ -70,6 +72,8 @@ export interface AuthorizationGuardImportEntry {
   name?: string
   account_id?: number | null
   expected_workspace_id?: string
+  /** OAuth authorization path used after the external login completes. */
+  oauth_profile?: AuthorizationProfile
 }
 
 export interface AuthorizationGuardImportRequest {

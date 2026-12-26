@@ -23,6 +23,7 @@
 
 `account_repo_codex_usage.go` 负责后台额度快照的条件写入。换绑时，账号编辑和凭据轮换共用持证主体判断；与实时写入均按母账号、影子账号的顺序加锁。只清除 `CodexUsageExtraKeys` 列出的额度观测，不清除计费和探针状态。
 `account_repo_credentials.go` 的 OAuth 刷新条件冷却按完整凭据、代理及活跃状态做 CAS，并与调度 outbox 同语句提交；不缩短已有冷却。OpenAI 仅作用于凭据 owner，额外在 SQL 中复核全局临时停调开关，避免并发重新授权或关闭策略后被旧刷新结果再次冷却；Grok 保持原有策略。
+`account_repo_crud.go` 对普通 SIWC 账号编辑先锁行并重读 grant-owned credentials，保留最新 token、身份、刷新 journal 和版本；新授权和 token 轮换由专用 CAS 入口提交，普通设置编辑不接管凭据所有权。
 `account_repo_emails.go` 在单次查询中联接账号及未删除的母账号，只取名称和邮箱候选，不加载整份凭据、代理或分组。
 `account_proxy_balance_repo.go` 在只读一致快照中预览局部代理均分，执行按代理、母账号、影子、IPv6 绑定顺序加锁，各类内按 ID 排序。只更新计划实际变更的主账号及其影子，清除出口相关计费/用量快照，同一事务分批写调度 outbox，最后复核全局开关、有效期和候选负载。`account_repo_crud.go` 在创建或更新影子时先锁母账号并继承当前代理，普通编辑不回写未修改的代理。
 `proxy_repo.go` 将计费快照失效与调度刷新分开：代理协议、地址、端口、凭据或状态变化时，只清理实际存在的相关计费/用量快照，但对所有未删除的绑定账号（含 OAuth 和影子）发布调度刷新事件。只改名称不触发刷新。

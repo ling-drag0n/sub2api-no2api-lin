@@ -26,7 +26,7 @@ func (s *TokenRefreshService) SetOpenAIAuthorizationFailureSink(sink ports.OpenA
 
 func (s *TokenRefreshService) handoffOpenAIAuthorizationFailure(ctx context.Context, account *domain.Account, reason string) (bool, error) {
 	if s == nil || account == nil || !account.IsOpenAIOAuth() || account.IsCredentialShadow() ||
-		account.IsOpenAIPersonalAccessToken() || account.IsOpenAIAgentIdentity() || account.IsOpenAISIWC() {
+		account.IsOpenAIPersonalAccessToken() || account.IsOpenAIAgentIdentity() {
 		return false, nil
 	}
 	s.authFailureMu.RLock()

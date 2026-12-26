@@ -955,6 +955,10 @@ export default {
         openai: {
           title: 'OpenAI Account Authorization',
           siwcAuth: 'Sign in with ChatGPT (SIWC)',
+          passwordTotpProfileLabel: 'Authorization profile',
+          codexProfile: 'Codex OAuth',
+          codexProfileDesc: 'Use the standard Codex authorization flow (default).',
+          siwcProfileDesc: 'Sign in with ChatGPT to authorize access to the OpenAI API.',
           siwcCallbackLabel: 'Complete SIWC callback URL',
           siwcDesc: 'Authorize direct access with your ChatGPT account. After signing in, paste the complete callback URL below, including code, state and client_id.',
           siwcCallbackPlaceholder: 'http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=...',
@@ -978,6 +982,7 @@ export default {
           failedToGenerateUrl: 'Failed to generate OpenAI auth URL',
           failedToExchangeCode: 'Failed to exchange OpenAI auth code',
           failedToValidateRT: 'Failed to validate refresh token',
+          proxyChanged: 'The authorization proxy changed; generate a new authorization URL.',
           errors: {
             OPENAI_SIWC_CLIENT_ID_REQUIRED: 'Paste the complete SIWC callback URL, including client_id.',
             OPENAI_SIWC_CALLBACK_INVALID: 'The callback does not match this authorization. Generate a new URL and try again.',

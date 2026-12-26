@@ -46,7 +46,14 @@ func reduceSIWCHistoryForRequest(c *gin.Context, body []byte) []byte {
 	var items []gjson.Result
 	var edits []jsonview.Edit
 	for _, i := range outputs {
-		text := input[i].(map[string]any)["output"].(string)
+		item, ok := input[i].(map[string]any)
+		if !ok {
+			return body
+		}
+		text, ok := item["output"].(string)
+		if !ok {
+			return body
+		}
 		source, ok := first[text]
 		if !ok {
 			first[text] = i

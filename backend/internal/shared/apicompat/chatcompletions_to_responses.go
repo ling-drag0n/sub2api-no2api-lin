@@ -377,20 +377,6 @@ func parseAssistantContent(raw json.RawMessage) (string, error) {
 	return b.String(), nil
 }
 
-// parseChatContent returns the string value of a ChatMessage Content field.
-// Content can be a JSON string or an array of typed parts. Array content is
-// flattened to text by concatenating text parts and ignoring non-text parts.
-func parseChatContent(raw json.RawMessage) (string, error) {
-	parsed, err := parseChatMessageContent(raw)
-	if err != nil {
-		return "", err
-	}
-	if parsed.Text != nil {
-		return *parsed.Text, nil
-	}
-	return flattenChatContentParts(parsed.Parts), nil
-}
-
 func parseChatMessageContent(raw json.RawMessage) (chatMessageContent, error) {
 	if len(raw) == 0 {
 		return chatMessageContent{Text: stringPtr("")}, nil
@@ -468,16 +454,6 @@ func isEmptyBase64DataURI(raw string) bool {
 		return false
 	}
 	return strings.TrimSpace(strings.TrimPrefix(rest, "base64,")) == ""
-}
-
-func flattenChatContentParts(parts []ChatContentPart) string {
-	var textParts []string
-	for _, p := range parts {
-		if p.Type == "text" && p.Text != "" {
-			textParts = append(textParts, p.Text)
-		}
-	}
-	return strings.Join(textParts, "")
 }
 
 func stringPtr(s string) *string {

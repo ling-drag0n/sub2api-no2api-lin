@@ -54,7 +54,8 @@ func TestSIWCStickySessionVetoClearsBindingBeforeReschedule(t *testing.T) {
 		{ID: 7092, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey, Status: domain.StatusActive, Schedulable: true, Concurrency: 1, Priority: 1, GroupIDs: []int64{groupID}, Credentials: map[string]any{"api_key": "sticky-backup"}},
 	}
 	svc := newOpenAICompactionSchedulerTestService(accounts, true)
-	cache := svc.cache.(*schedulerTestGatewayCache)
+	cache, ok := svc.cache.(*schedulerTestGatewayCache)
+	require.True(t, ok)
 	require.NoError(t, svc.BindStickySession(context.Background(), &groupID, "siwc-sticky", accounts[0].ID))
 	ctx := WithSIWCCapabilityRequirements(context.Background(), []byte(`{"model":"gpt-5.4","tools":[{"type":"web_search"}]}`))
 	putSIWCCapabilities(siwcCapabilityKey{accounts[0].ID, "gpt-5.4", "http", siwcCredentialHash(&accounts[0])}, SIWCCapabilityHostedTools)
@@ -112,7 +113,8 @@ func TestSIWCCapabilityForwardLearningChangesNextSelection(t *testing.T) {
 	require.NotContains(t, recorder.Body.String(), "private upstream detail")
 	value, exists := c.Get(siwcCapabilityDispatchKey)
 	require.True(t, exists)
-	dispatch := value.(siwcCapabilityDispatch)
+	dispatch, ok := value.(siwcCapabilityDispatch)
+	require.True(t, ok)
 	mask, exists := getSIWCCapabilities(siwcCapabilityKey{rejected.ID, dispatch.model, "http", dispatch.credHash})
 	require.True(t, exists)
 	require.Equal(t, SIWCCapabilityHostedTools, mask, "the image in the same request must not be blamed")

@@ -385,6 +385,10 @@ HTTP 需提供完整的工具调用及匹配的结果。WebSocket 连接池、�
 重试不再引用旧连接的 `previous_response_id`，也不向客户端重复下发历史工具调用。
 历史缺失、超出缓存上限、必须使用原连接或存在托管工具副作用时，不启用这项恢复。
 
+**SIWC Responses 转发。** 网关在通用 Codex 转换前核对输入的工具调用与引用。
+原生 WS 的增量回执交由当前连接处理，转 HTTP 时复核已合并的历史。
+自动画图桥接对 SIWC 关闭。显式去重条件及拒绝码见 [SIWC 请求适配](OPENAI_SIWC.md#responses-请求与工具历史)。
+
 **HTTP 工具调用兼容（默认关闭）。** 完整管理员在「系统设置 → 网关服务 → 容错与冷却
 → HTTP 工具调用兼容」单独保存。建议先在「用户管理 → 用户操作 → API密钥」核对内部数字
 ID，指定自己的 Key 观察。`GET` / `PUT /api/v1/admin/settings/http-tool-compat`

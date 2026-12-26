@@ -1012,6 +1012,10 @@ export default {
         openai: {
           title: 'OpenAI 账户授权',
           siwcAuth: 'Sign in with ChatGPT（SIWC）',
+          passwordTotpProfileLabel: '授权协议',
+          codexProfile: 'Codex OAuth',
+          codexProfileDesc: '使用标准 Codex 授权流程（默认）。',
+          siwcProfileDesc: '通过 ChatGPT 登录，授权访问 OpenAI API。',
           siwcCallbackLabel: '完整 SIWC 回调地址',
           siwcDesc: '使用 ChatGPT 账号授权直接访问。登录完成后，请在下方粘贴完整回调地址，保留 code、state 和 client_id 参数。',
           siwcCallbackPlaceholder: 'http://127.0.0.1:1455/auth/callback?code=...&state=...&client_id=...',
@@ -1033,6 +1037,7 @@ export default {
           failedToGenerateUrl: '生成 OpenAI 授权链接失败',
           failedToExchangeCode: 'OpenAI 授权码兑换失败',
           failedToValidateRT: '验证 Refresh Token 失败',
+          proxyChanged: '授权代理已变更，请重新生成授权链接。',
           errors: {
             OPENAI_SIWC_CLIENT_ID_REQUIRED: '请粘贴包含 client_id 的完整 SIWC 回调地址。',
             OPENAI_SIWC_CALLBACK_INVALID: '回调与本次授权不匹配，请重新生成链接并授权。',

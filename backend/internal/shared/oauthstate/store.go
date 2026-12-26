@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +18,12 @@ const defaultOperationTimeout = 2 * time.Second
 type localEntry struct {
 	payload   []byte
 	expiresAt time.Time
+}
+
+// PayloadCipher is installed at trusted bootstrap, never selected by callbacks.
+type PayloadCipher interface {
+	Encrypt(string) (string, error)
+	Decrypt(string) (string, error)
 }
 
 // Store keeps OAuth state in Redis when a client is configured and otherwise
@@ -31,6 +38,43 @@ type Store[T any] struct {
 	local    map[string]localEntry
 	stopCh   chan struct{}
 	stopOnce sync.Once
+	cipher   PayloadCipher
+}
+
+// SetPayloadCipher must be called before serving requests. Encrypted stores
+// reject plaintext entries, so stale or injected unsealed transactions fail closed.
+func (s *Store[T]) SetPayloadCipher(cipher PayloadCipher) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cipher = cipher
+}
+
+func (s *Store[T]) payloadCipher() PayloadCipher {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cipher
+}
+
+func (s *Store[T]) decodePayload(sessionID string, payload []byte, value *T) error {
+	if cipher := s.payloadCipher(); cipher != nil {
+		const prefix = "sealed:v1:"
+		if !strings.HasPrefix(string(payload), prefix) {
+			return errors.New("unsealed oauth state rejected")
+		}
+		plain, err := cipher.Decrypt(strings.TrimPrefix(string(payload), prefix))
+		if err != nil {
+			return errors.New("decrypt oauth state failed")
+		}
+		var envelope struct {
+			Key     string          `json:"key"`
+			Payload json.RawMessage `json:"payload"`
+		}
+		if json.Unmarshal([]byte(plain), &envelope) != nil || envelope.Key != s.keyPrefix+sessionID {
+			return errors.New("oauth state encryption binding mismatch")
+		}
+		payload = envelope.Payload
+	}
+	return json.Unmarshal(payload, value)
 }
 
 // New creates an OAuth state store. keyPrefix must be unique per provider so
@@ -71,6 +115,20 @@ func (s *Store[T]) SetContext(ctx context.Context, sessionID string, value *T) e
 	payload, err := json.Marshal(value)
 	if err != nil {
 		return fmt.Errorf("marshal oauth state: %w", err)
+	}
+	if cipher := s.payloadCipher(); cipher != nil {
+		envelope, err := json.Marshal(struct {
+			Key     string          `json:"key"`
+			Payload json.RawMessage `json:"payload"`
+		}{s.keyPrefix + sessionID, payload})
+		if err != nil {
+			return errors.New("encode oauth state failed")
+		}
+		sealed, err := cipher.Encrypt(string(envelope))
+		if err != nil {
+			return errors.New("encrypt oauth state failed")
+		}
+		payload = []byte("sealed:v1:" + sealed)
 	}
 	expiresAt := time.Now().Add(s.ttl)
 	if s.expiresAt != nil {
@@ -139,11 +197,66 @@ func (s *Store[T]) GetContext(ctx context.Context, sessionID string) (*T, bool, 
 	}
 
 	var value T
-	if err := json.Unmarshal(payload, &value); err != nil {
+	if err := s.decodePayload(sessionID, payload, &value); err != nil {
 		return nil, false, fmt.Errorf("unmarshal oauth state: %w", err)
 	}
 	if s.expiresAt != nil && !time.Now().Before(s.expiresAt(&value)) {
 		_ = s.DeleteContext(ctx, sessionID)
+		return nil, false, nil
+	}
+	return &value, true, nil
+}
+
+// TakeContext atomically retrieves and consumes a value. A successful call or
+// a malformed payload both consume the session, so a callback cannot be
+// replayed after the first exchange attempt.
+func (s *Store[T]) TakeContext(ctx context.Context, sessionID string) (*T, bool, error) {
+	if s == nil || sessionID == "" {
+		return nil, false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
+	var payload []byte
+	if s.redisClient != nil {
+		value, err := s.redisClient.GetDel(ctx, s.keyPrefix+sessionID).Bytes()
+		if errors.Is(err, redis.Nil) {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, fmt.Errorf("take oauth state from redis: %w", err)
+		}
+		payload = value
+	} else {
+		// Keep lookup, deletion and the store-level expiry check in one critical
+		// section so concurrent callback handlers have exactly one winner.
+		s.mu.Lock()
+		entry, ok := s.local[sessionID]
+		if !ok {
+			s.mu.Unlock()
+			return nil, false, nil
+		}
+		delete(s.local, sessionID)
+		if !time.Now().Before(entry.expiresAt) {
+			s.mu.Unlock()
+			return nil, false, nil
+		}
+		payload = entry.payload
+		s.mu.Unlock()
+	}
+
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	var value T
+	if err := s.decodePayload(sessionID, payload, &value); err != nil {
+		return nil, false, fmt.Errorf("unmarshal oauth state: %w", err)
+	}
+	if s.expiresAt != nil && !time.Now().Before(s.expiresAt(&value)) {
 		return nil, false, nil
 	}
 	return &value, true, nil

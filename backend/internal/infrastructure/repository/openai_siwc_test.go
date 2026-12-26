@@ -6,6 +6,7 @@ import (
 	"crypto/rsa"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -95,4 +96,14 @@ func TestSIWCRefreshAllowsOmittedScopeAtHTTPBoundary(t *testing.T) {
 	client := &openaiOAuthService{siwcTokenURL: server.URL}
 	_, err := client.RefreshSIWCToken(context.Background(), "rt", "", "oaiapp_issued")
 	require.NoError(t, err)
+}
+
+func TestSIWCRequestContextFailureIsMarkedNotSent(t *testing.T) {
+	client := &openaiOAuthService{siwcTokenURL: "http://127.0.0.1:1/never"}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := client.RefreshSIWCToken(ctx, "rt", "", "oaiapp_issued")
+	var notSent *openai.SIWCRequestNotSentError
+	require.ErrorAs(t, err, &notSent)
+	require.True(t, errors.Is(err, context.Canceled))
 }
