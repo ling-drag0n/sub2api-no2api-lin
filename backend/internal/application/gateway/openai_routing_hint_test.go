@@ -76,6 +76,15 @@ func TestSetOpenAICodexRoutingHintCanonicalizesOfficialServiceTiers(t *testing.T
 		require.Equal(t, "model=gpt-5.6;tier=priority", headers.Get(gatewayprotocol.OpenAICodexRoutingHintHeader))
 		require.Len(t, headers, 1)
 	})
+
+	t.Run("SIWC strips routing hint without synthesizing Codex metadata", func(t *testing.T) {
+		headers := http.Header{gatewayprotocol.OpenAICodexRoutingHintHeader: []string{"model=spoof;tier=priority"}}
+		setOpenAICodexRoutingHint(headers, &domain.Account{
+			Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+			Credentials: map[string]any{"auth_mode": domain.OpenAIAuthModeSIWC},
+		}, "gpt-5.6", "priority")
+		require.Empty(t, headers.Get(gatewayprotocol.OpenAICodexRoutingHintHeader))
+	})
 }
 
 func TestOpenAIOAuthHTTPBuildersSendRoutingHintFromFinalBody(t *testing.T) {

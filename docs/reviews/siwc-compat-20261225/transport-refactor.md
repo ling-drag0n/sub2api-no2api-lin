@@ -238,6 +238,17 @@ PostgreSQL 集成首次因默认 Ryuk reaper 启动失败而未运行用例。�
 
 上述改动均以固定源码和本地 mock 反例为依据；未调用真实账号，不宣称生产成功率或“完美”。
 
+## 第六轮：删除确认冗余的防御代码
+
+本轮只删除了两处能证明不改变协议语义的冗余：
+
+1. `openai_siwc_response.go`：未知 MIME 已经完成一次前缀识别后，不再对同一回放 body 第二次 sniff；明确声明为 `application/json` 的响应仍会做一次 JSON-MIME→SSE 兼容识别。
+2. `restoreSIWCJSONResponseBody`：JSON 已完整读取、恢复并重建 body 后，不再把 `Close()` 的非关键错误当成响应内容失败；读取/解析/大小错误仍然返回。
+
+同时补上一个真实 SIWC 隔离漏点：WS ingress 的下一轮会重新调用 `setOpenAICodexRoutingHint`，该函数现明确跳过 SIWC，只删除残留 hint，不再合成 Codex routing header。
+
+没有删除以下看似“防御”的代码：工具配对、previous-response owner 校验、能力版本保护、WS 写出后提交续接状态、协议 envelope 重键检查。这些都有可达错误或跨账号污染反例，删除会改变成功路径或安全边界。
+
 ### 第五轮冻结验证
 
 | 命令 | 结果 |

@@ -32,6 +32,7 @@ func restoreSIWCHTTPResponse(resp *http.Response, mapping apicompat.ResponsesCli
 		mediaType = strings.TrimSpace(strings.SplitN(resp.Header.Get("Content-Type"), ";", 2)[0])
 	}
 	mediaType = strings.ToLower(mediaType)
+	sniffedUnknownMIME := false
 	if mediaType != "text/event-stream" && mediaType != "application/json" && mediaType != "text/json" && !strings.HasSuffix(mediaType, "+json") {
 		// Some compatible HTTP proxies omit or rewrite Content-Type. SIWC still
 		// needs to restore lowered client tools, so inspect only a small prefix
@@ -43,10 +44,11 @@ func restoreSIWCHTTPResponse(resp *http.Response, mapping apicompat.ResponsesCli
 			return sniffErr
 		}
 		mediaType = sniffedMediaType
+		sniffedUnknownMIME = true
 		resp.Body = sniffedBody
 		resp.Header.Set("Content-Type", mediaType)
 	}
-	if mediaType == "application/json" || mediaType == "text/json" || strings.HasSuffix(mediaType, "+json") {
+	if !sniffedUnknownMIME && (mediaType == "application/json" || mediaType == "text/json" || strings.HasSuffix(mediaType, "+json")) {
 		// SIWC always requests SSE on the HTTP Responses wire, but a compatible
 		// proxy may incorrectly label that body as JSON. Sniff only a bounded
 		// prefix and replay it so ordinary JSON still uses the bounded reader
@@ -143,7 +145,7 @@ func restoreSIWCJSONResponseBody(resp *http.Response, mapping apicompat.Response
 	}
 	source := resp.Body
 	payload, err := io.ReadAll(io.LimitReader(source, limit+1))
-	closeErr := source.Close()
+	_ = source.Close()
 	if err != nil {
 		resp.Body = io.NopCloser(bytes.NewReader(payload))
 		return fmt.Errorf("read SIWC Responses JSON body: %w", err)
@@ -163,9 +165,6 @@ func restoreSIWCJSONResponseBody(resp *http.Response, mapping apicompat.Response
 	resp.Body = io.NopCloser(bytes.NewReader(restored))
 	resp.ContentLength = int64(len(restored))
 	resp.Header.Set("Content-Length", strconv.FormatInt(resp.ContentLength, 10))
-	if closeErr != nil {
-		return fmt.Errorf("close SIWC Responses JSON body: %w", closeErr)
-	}
 	return nil
 }
 
