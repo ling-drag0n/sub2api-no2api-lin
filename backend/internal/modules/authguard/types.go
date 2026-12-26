@@ -68,6 +68,11 @@ type Login struct {
 	Password            string `json:"password"`
 	TOTPSecret          string `json:"totp_secret"`
 	ExpectedWorkspaceID string `json:"expected_workspace_id,omitempty"`
+	OAuthProfile        string `json:"oauth_profile,omitempty"`
+	// SIWCSession is injected by the no2api OAuth owner after decoding the
+	// caller's login payload. It is deliberately excluded from JSON so callers
+	// cannot select an arbitrary authorization transaction or callback target.
+	SIWCSession *SIWCSession `json:"-"`
 }
 
 // AccountDraft deliberately contains no credentials or arbitrary Extra fields.
@@ -221,7 +226,10 @@ type Store interface {
 }
 
 type ExternalResult struct {
-	Credentials map[string]any `json:"credentials"`
+	Credentials  map[string]any `json:"credentials"`
+	OAuthProfile string         `json:"oauth_profile,omitempty"`
+	SessionID    string         `json:"session_id,omitempty"`
+	CallbackURL  string         `json:"callback_url,omitempty"`
 }
 
 // Authorizer uses the external service's existing start/cancel actions.

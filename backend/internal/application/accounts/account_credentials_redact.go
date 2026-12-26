@@ -1,7 +1,10 @@
 package accounts
 
 import (
+	"strings"
+
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 )
 
 // SensitiveCredentialKeys 列出 Account.Credentials JSON map 中绝不允许返回到前端的子键。
@@ -9,6 +12,7 @@ import (
 var SensitiveCredentialKeys = []string{
 	// OAuth
 	"access_token", "refresh_token", "id_token", "agent_private_key",
+	"_siwc_refresh",
 	// API Key 类
 	"api_key", "session_key", "cookie", scheduler.CPAManagementKeyCredentialKey,
 	// 云服务凭据
@@ -49,6 +53,9 @@ func MergePreservingSensitiveCreds(existing, incoming map[string]any) map[string
 		if existingVal, ok := existing[key]; ok {
 			out[key] = existingVal
 		}
+	}
+	if mode, _ := existing["auth_mode"].(string); strings.EqualFold(strings.TrimSpace(mode), domain.OpenAIAuthModeSIWC) {
+		out = domain.MergeSIWCOrdinaryEditCredentials(existing, out)
 	}
 	return out
 }

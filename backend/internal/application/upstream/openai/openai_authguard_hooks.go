@@ -22,7 +22,7 @@ func (s *OpenAIQuotaService) handoffOpenAIAuthorizationFailure(
 ) (bool, error) {
 	if s == nil || account == nil || !account.IsOpenAIOAuth() ||
 		account.IsCredentialShadow() || account.IsOpenAIPersonalAccessToken() ||
-		account.IsOpenAIAgentIdentity() || account.IsOpenAISIWC() {
+		account.IsOpenAIAgentIdentity() {
 		return false, nil
 	}
 	s.authFailureMu.RLock()
@@ -49,7 +49,7 @@ func (p *OpenAITokenProvider) handoffOpenAIAuthorizationFailure(
 ) (bool, error) {
 	if p == nil || account == nil || !account.IsOpenAIOAuth() ||
 		account.IsCredentialShadow() || account.IsOpenAIPersonalAccessToken() ||
-		account.IsOpenAIAgentIdentity() || account.IsOpenAISIWC() {
+		account.IsOpenAIAgentIdentity() {
 		return false, nil
 	}
 	p.authFailureMu.RLock()

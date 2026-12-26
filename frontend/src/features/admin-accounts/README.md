@@ -136,5 +136,5 @@ OpenAI OAuth 的 `OpenAIQuotaResetCell.vue` 按采样时间合并推送、列表
 `AccountsDialogsHost.vue` 保持行操作菜单同步可用。检查抽屉和低频对话框直接按文件异步导入。风控页通过 `modelWhitelistSelector.ts` 使用模型选择器，模型数据与同步操作仍由账号模块持有。
 
 Seedance 厂商入口使用多模态分组和 `media_protocol=ark`。创建与编辑复用 `MultimodalProviderFields.vue`，区域地址和模型目录由 `seedance.ts` 维护。存量中转保持原协议，密钥只在创建或主动替换时提交。连接测试仅读取任务接口，不生成视频。参见[供应商设置与价格](../../../../docs/CUSTOM_MODELS_AND_MEDIA.md#seedance-价格和币种)。
-`CreateAccountPasswordTotpFields.vue` 只负责账密/TOTP 字段与原生校验，`useCreateAccountPasswordTotp.ts` 负责授权守护导入、幂等请求复用和成功回调；创建弹窗继续拥有表单与关闭编排。
+`CreateAccountPasswordTotpFields.vue` 只负责账密/TOTP 字段、Codex/SIWC 协议选择与原生校验；提交中锁定这些输入。`useCreateAccountPasswordTotp.ts` 负责协议状态、离开该模式后的清理、授权守护导入、幂等请求复用和成功回调；创建弹窗继续拥有表单与关闭编排。
 `CreateOpenAIOAuthExtraFields.vue` 承载普通 OAuth 的订阅档位与 Excel BPS 字段，不持有请求或改变创建 payload。

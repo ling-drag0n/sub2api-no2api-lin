@@ -211,7 +211,10 @@ import { ref, computed, onBeforeUnmount, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/core/stores/appStore'
 import { useAuthStore } from '@/features/auth'
-import { applyOAuthCredentials } from '@/features/admin-accounts/data/datasources/adminAccountActions'
+import {
+  applyOAuthCredentials,
+  type ApplyOAuthCredentialsPayload
+} from '@/features/admin-accounts/data/datasources/adminAccountActions'
 import {
   authenticateAccountWithCookie,
   exchangeAccountAuthCode
@@ -411,7 +414,12 @@ const handleGenerateUrl = async () => {
 
   if (isOpenAILike.value) {
     if (!props.show || disposed || !authStore.user?.id || openAIExchangePending.value) return
-    await openaiOAuth.generateAuthUrl(props.account.proxy_id, undefined, isSIWC.value ? 'siwc' : undefined)
+    await openaiOAuth.generateAuthUrl(
+      props.account.proxy_id,
+      undefined,
+      isSIWC.value ? 'siwc' : undefined,
+      isSIWC.value ? props.account.id : undefined
+    )
   } else if (isGemini.value) {
     const creds = (props.account.credentials || {}) as Record<string, unknown>
     const tierId = typeof creds.tier_id === 'string' ? creds.tier_id : undefined
@@ -467,11 +475,15 @@ const handleExchangeCode = async () => {
 
       const credentials = oauthClient.buildCredentials(tokenInfo)
       const extra = oauthClient.buildExtraInfo(tokenInfo)
-      const updatedAccount = await applyOAuthCredentials(accountID, {
+      const applyPayload: ApplyOAuthCredentialsPayload = {
         type: 'oauth',
         credentials,
         extra
-      })
+      }
+      if (wasSIWC && typeof tokenInfo.expected_token_version === 'number') {
+        applyPayload.expected_token_version = tokenInfo.expected_token_version
+      }
+      const updatedAccount = await applyOAuthCredentials(accountID, applyPayload)
       if (!isCurrent()) return
 
       appStore.showSuccess(t('admin.accounts.reAuthorizedSuccess'))

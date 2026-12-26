@@ -56,15 +56,20 @@ const (
 
 // OAuthSession stores OAuth flow state for OpenAI
 type OAuthSession struct {
-	State        string    `json:"state"`
-	CodeVerifier string    `json:"code_verifier"`
-	ClientID     string    `json:"client_id,omitempty"`
-	ProxyURL     string    `json:"proxy_url,omitempty"`
-	RedirectURI  string    `json:"redirect_uri"`
-	CreatedAt    time.Time `json:"created_at"`
-	Flow         string    `json:"flow,omitempty"`
-	Nonce        string    `json:"nonce,omitempty"`
-	DeviceID     string    `json:"device_id,omitempty"`
+	State               string    `json:"state"`
+	CodeVerifier        string    `json:"code_verifier"`
+	ClientID            string    `json:"client_id,omitempty"`
+	ProxyURL            string    `json:"proxy_url,omitempty"`
+	RedirectURI         string    `json:"redirect_uri"`
+	CreatedAt           time.Time `json:"created_at"`
+	Flow                string    `json:"flow,omitempty"`
+	Nonce               string    `json:"nonce,omitempty"`
+	DeviceID            string    `json:"device_id,omitempty"`
+	HostID              string    `json:"host_id,omitempty"`
+	AccountID           int64     `json:"account_id,omitempty"`
+	AccountTokenVersion int64     `json:"account_token_version,omitempty"`
+	ExpectedSubject     string    `json:"expected_subject,omitempty"`
+	RegistrationID      string    `json:"registration_id,omitempty"`
 }
 
 // SessionStore stores OpenAI OAuth flow state in Redis when configured.
@@ -161,13 +166,24 @@ func BuildAuthorizationURL(state, codeChallenge, redirectURI string) string {
 
 // BuildSIWCAuthorizationURL builds the Sign in with ChatGPT authorization URL.
 func BuildSIWCAuthorizationURL(state, nonce, deviceID, codeChallenge, redirectURI string) string {
+	return BuildSIWCAuthorizationURLForClient(state, nonce, "urn:uuid:"+strings.ToLower(strings.TrimSpace(deviceID)), codeChallenge, redirectURI, SIWCDynamicClientID)
+}
+
+// BuildSIWCAuthorizationURLForClient builds either the first-time dynamic-agent
+// registration URL or a returning-client URL. Returning clients must reuse the
+// issued client_id and must not send agent_name_hint again.
+func BuildSIWCAuthorizationURLForClient(state, nonce, hostID, codeChallenge, redirectURI, clientID string) string {
 	if redirectURI == "" {
 		redirectURI = SIWCRedirectURI
 	}
+	clientID = strings.TrimSpace(clientID)
+	if clientID == "" {
+		clientID = SIWCDynamicClientID
+	}
+	hostID = strings.TrimSpace(hostID)
 	params := url.Values{
-		"client_id":             {SIWCDynamicClientID},
-		"agent_name_hint":       {SIWCAgentNameHint},
-		"ext_agent_host_id":     {"urn:uuid:" + strings.ToLower(strings.TrimSpace(deviceID))},
+		"client_id":             {clientID},
+		"ext_agent_host_id":     {hostID},
 		"response_type":         {"code"},
 		"redirect_uri":          {redirectURI},
 		"resource":              {SIWCResource},
@@ -176,6 +192,9 @@ func BuildSIWCAuthorizationURL(state, nonce, deviceID, codeChallenge, redirectUR
 		"code_challenge":        {codeChallenge},
 		"code_challenge_method": {"S256"},
 		"nonce":                 {nonce},
+	}
+	if clientID == SIWCDynamicClientID {
+		params.Set("agent_name_hint", SIWCAgentNameHint)
 	}
 	return fmt.Sprintf("%s?%s", SIWCAuthorizeURL, params.Encode())
 }
@@ -221,12 +240,14 @@ type TokenRequest struct {
 
 // TokenResponse represents the token response from OpenAI OAuth
 type TokenResponse struct {
-	AccessToken  string `json:"access_token"`
-	IDToken      string `json:"id_token"`
-	TokenType    string `json:"token_type"`
-	ExpiresIn    int64  `json:"expires_in"`
-	RefreshToken string `json:"refresh_token,omitempty"`
-	Scope        string `json:"scope,omitempty"`
+	AccessToken       string `json:"access_token"`
+	IDToken           string `json:"id_token"`
+	TokenType         string `json:"token_type"`
+	ExpiresIn         int64  `json:"expires_in"`
+	RefreshToken      string `json:"refresh_token,omitempty"`
+	Scope             string `json:"scope,omitempty"`
+	ScopePresent      bool   `json:"-"`
+	EarliestRefreshAt string `json:"earliest_refresh_at,omitempty"`
 }
 
 // RefreshTokenRequest represents the refresh token request

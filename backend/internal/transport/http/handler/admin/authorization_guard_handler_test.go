@@ -78,6 +78,7 @@ func TestAuthorizationGuardHandlerErrorProjection(t *testing.T) {
 		{authguard.ErrNotFound, 404, "not_found"},
 		{authguard.ErrDisabled, 409, "service_disabled"},
 		{errors.New("service_key_required"), 400, "service_key_required"},
+		{errors.New("invalid_oauth_profile"), 400, "invalid_oauth_profile"},
 		{errors.New("actor_permission_changed"), 403, "actor_permission_changed"},
 		{errors.New("database error containing secret-canary"), 503, "storage_unavailable"},
 	} {

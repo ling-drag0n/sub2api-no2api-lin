@@ -12,6 +12,7 @@ import (
 	appscheduler "github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
 	openaiupstream "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/openai"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	infraerrors "github.com/DR-lin-eng/sub2api-no2api/internal/shared/errors"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openai"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/response"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/transport/http/handler/dto"
@@ -60,9 +61,11 @@ func NewOpenAIOAuthHandler(
 
 // OpenAIGenerateAuthURLRequest represents the request for generating OpenAI auth URL
 type OpenAIGenerateAuthURLRequest struct {
-	ProxyID     *int64 `json:"proxy_id"`
-	RedirectURI string `json:"redirect_uri"`
-	Flow        string `json:"flow"`
+	ProxyID        *int64 `json:"proxy_id"`
+	RedirectURI    string `json:"redirect_uri"`
+	Flow           string `json:"flow"`
+	AccountID      *int64 `json:"account_id"`
+	RegistrationID string `json:"registration_id"`
 }
 
 // GenerateAuthURL generates OpenAI OAuth authorization URL
@@ -74,13 +77,29 @@ func (h *OpenAIOAuthHandler) GenerateAuthURL(c *gin.Context) {
 		return
 	}
 
-	result, err := h.openaiOAuthService.GenerateAuthURLWithFlow(
-		c.Request.Context(),
-		req.ProxyID,
-		req.RedirectURI,
-		oauthPlatformFromPath(c),
-		req.Flow,
-	)
+	var result *openaiupstream.OpenAIAuthURLResult
+	var err error
+	if strings.EqualFold(strings.TrimSpace(req.Flow), openaiupstream.OpenAIAuthFlowSIWC) {
+		var account *domain.Account
+		if req.AccountID != nil {
+			if *req.AccountID <= 0 || h.adminService == nil {
+				response.ErrorFrom(c, infraerrors.BadRequest("OPENAI_SIWC_ACCOUNT_INVALID", "SIWC returning authorization requires an existing account"))
+				return
+			}
+			account, err = h.adminService.GetAccount(c.Request.Context(), *req.AccountID)
+			if err != nil {
+				response.ErrorFrom(c, err)
+				return
+			}
+		}
+		result, err = h.openaiOAuthService.GenerateSIWCAuthURLWithRegistration(c.Request.Context(), req.ProxyID, req.RedirectURI, account, req.RegistrationID)
+	} else {
+		if req.AccountID != nil || req.RegistrationID != "" {
+			response.ErrorFrom(c, infraerrors.BadRequest("OPENAI_OAUTH_FLOW_INVALID", "SIWC registration parameters require the SIWC flow"))
+			return
+		}
+		result, err = h.openaiOAuthService.GenerateAuthURLWithFlow(c.Request.Context(), req.ProxyID, req.RedirectURI, oauthPlatformFromPath(c), req.Flow)
+	}
 	if err != nil {
 		response.ErrorFrom(c, err)
 		return
@@ -234,6 +253,12 @@ func (h *OpenAIOAuthHandler) RefreshAccountToken(c *gin.Context) {
 	}
 
 	// Build new credentials from token info
+	if tokenInfo.SIWCDurableAccount != nil {
+		// SIWC rotation has already been journaled, verified and CAS-persisted.
+		// An unconditional second write could overwrite concurrent reauthorization.
+		response.Success(c, dto.AccountFromService(tokenInfo.SIWCDurableAccount))
+		return
+	}
 	newCredentials := h.openaiOAuthService.BuildAccountCredentials(tokenInfo)
 
 	// Preserve non-token settings from existing credentials

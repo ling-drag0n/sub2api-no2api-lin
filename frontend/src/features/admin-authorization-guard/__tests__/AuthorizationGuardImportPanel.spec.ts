@@ -28,6 +28,7 @@ describe('AuthorizationGuardImportPanel', () => {
     expect(changed.client_request_id).not.toBe(requests[0].client_request_id)
     await wrapper.setProps({ resetKey: 1 })
     expect(wrapper.get<HTMLTextAreaElement>('textarea').element.value).toBe('')
+    expect(wrapper.get<HTMLInputElement>('input[value="codex"]').element.checked).toBe(true)
     expect(wrapper.get<HTMLButtonElement>('button').element.disabled).toBe(true)
     wrapper.unmount()
   })
@@ -55,6 +56,44 @@ describe('AuthorizationGuardImportPanel', () => {
     const request = wrapper.emitted('submit')![0][0] as ReturnType<typeof createAuthorizationGuardImportRequest>
     expect(request.entries[0].name).toBe('Custom OAuth')
     expect(request.options.name).toBe('Custom OAuth')
+    wrapper.unmount()
+  })
+
+  it('submits Codex by default and carries an explicit SIWC profile for the whole batch', async () => {
+    const wrapper = mount(AuthorizationGuardImportPanel)
+    await wrapper.get('textarea').setValue('user@example.com\tpassword\tJBSWY3DPEHPK3PXP')
+    await wrapper.get('button').trigger('click')
+    let request = wrapper.emitted('submit')![0][0] as ReturnType<typeof createAuthorizationGuardImportRequest>
+    expect(request.entries[0].oauth_profile).toBe('codex')
+
+    await wrapper.get('input[value="siwc"]').setValue(true)
+    await wrapper.get('button').trigger('click')
+    request = wrapper.emitted('submit')![1][0] as ReturnType<typeof createAuthorizationGuardImportRequest>
+    expect(request.entries[0].oauth_profile).toBe('siwc')
+    expect(request.client_request_id).not.toBe((wrapper.emitted('submit')![0][0] as typeof request).client_request_id)
+    wrapper.unmount()
+  })
+
+  it('derives the protocol from a bound account instead of sending the new-account selection', async () => {
+    const wrapper = mount(AuthorizationGuardImportPanel)
+    await wrapper.get('textarea').setValue('user@example.com\tpassword\tJBSWY3DPEHPK3PXP')
+    await wrapper.get('input[value="siwc"]').setValue(true)
+    await wrapper.get('#authorization-guard-import-account-id').setValue('42')
+    expect(wrapper.find('input[value="siwc"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('admin.authorizationGuard.boundAccountProfileHint')
+    await wrapper.get('button').trigger('click')
+    const bound = wrapper.emitted('submit')![0][0] as ReturnType<typeof createAuthorizationGuardImportRequest>
+    expect(bound.entries[0].account_id).toBe(42)
+    expect(bound.entries[0]).not.toHaveProperty('oauth_profile')
+
+    await wrapper.get('#authorization-guard-import-account-id').setValue('')
+    expect(wrapper.get<HTMLInputElement>('input[value="siwc"]').element.checked).toBe(true)
+    await wrapper.get('button').trigger('click')
+    const unbound = wrapper.emitted('submit')![1][0] as typeof bound
+    expect(unbound.entries[0].oauth_profile).toBe('siwc')
+    expect(unbound.client_request_id).not.toBe(bound.client_request_id)
+    await wrapper.setProps({ resetKey: 1 })
+    expect(wrapper.get<HTMLInputElement>('input[value="codex"]').element.checked).toBe(true)
     wrapper.unmount()
   })
 

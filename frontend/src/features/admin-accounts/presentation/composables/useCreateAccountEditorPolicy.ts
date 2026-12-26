@@ -284,6 +284,12 @@ export function useCreateAccountEditorPolicy(context: CreateAccountEditorPolicyC
     { immediate: true }
   )
 
+  // OAuth sessions are bound to the proxy used to generate them. Changing the
+  // proxy invalidates an in-flight OpenAI authorization draft.
+  watch(() => form.proxy_id, () => {
+    openaiOAuth.resetState()
+  })
+
   // Gemini AI Studio OAuth availability (requires operator-configured OAuth client)
   watch(
     [accountCategory, () => form.platform],

@@ -239,14 +239,18 @@ export async function importData(
   return data
 }
 
+export interface ApplyOAuthCredentialsPayload {
+  type: 'oauth' | 'setup-token'
+  credentials: Record<string, unknown>
+  extra?: Record<string, unknown>
+  /** Required by the backend for SIWC reauthorization CAS. */
+  expected_token_version?: number
+}
+
 /** Apply refreshed OAuth credentials without replacing persistent account settings. */
 export async function applyOAuthCredentials(
   id: number,
-  payload: {
-    type: 'oauth' | 'setup-token'
-    credentials: Record<string, unknown>
-    extra?: Record<string, unknown>
-  }
+  payload: ApplyOAuthCredentialsPayload
 ): Promise<Account> {
   const { data } = await apiClient.post<Account>(
     `/admin/accounts/${id}/apply-oauth-credentials`,

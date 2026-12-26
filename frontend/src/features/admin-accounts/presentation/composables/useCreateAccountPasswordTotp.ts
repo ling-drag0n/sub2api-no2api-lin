@@ -1,4 +1,4 @@
-import { computed, reactive, watch, type Ref } from 'vue'
+import { computed, onScopeDispose, reactive, ref, watch, type Ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/core/stores/appStore'
 import {
@@ -6,6 +6,7 @@ import {
   importAuthorizationGuard,
   parseAuthorizationGuardImportText,
   type AuthorizationGuardImportRequest,
+  type AuthorizationProfile,
 } from '@/features/admin-authorization-guard/authorizationGuardImport'
 import type { AccountPlatform } from '@/types'
 
@@ -34,13 +35,16 @@ export function useCreateAccountPasswordTotp(options: Options) {
   const { t } = useI18n()
   const appStore = useAppStore()
   const fields = reactive({ email: '', password: '', totpSecret: '', workspace: '' })
+  const oauthProfile = ref<AuthorizationProfile>('codex')
   let pendingRequest: AuthorizationGuardImportRequest | undefined
+  let requestVersion = 0
 
   const isPasswordTotpMode = computed(() =>
     options.form.platform === 'openai' && options.accountCategory.value === 'password_totp',
   )
 
   function clear() {
+    requestVersion++
     fields.email = ''
     fields.password = ''
     fields.totpSecret = ''
@@ -48,12 +52,17 @@ export function useCreateAccountPasswordTotp(options: Options) {
     pendingRequest = undefined
   }
 
-  watch(options.accountCategory, category => {
-    if (category !== 'password_totp') clear()
-  })
-  watch(options.isShown, shown => {
-    if (!shown) clear()
-  })
+  onScopeDispose(clear)
+
+  watch(oauthProfile, () => {
+    pendingRequest = undefined
+  }, { flush: 'sync' })
+  watch([isPasswordTotpMode, options.isShown], ([enabled, shown]) => {
+    if (!enabled || !shown) {
+      oauthProfile.value = 'codex'
+      clear()
+    }
+  }, { flush: 'sync' })
 
   async function submit(): Promise<void> {
     if (options.submitting.value) return
@@ -67,12 +76,14 @@ export function useCreateAccountPasswordTotp(options: Options) {
     }
 
     options.submitting.value = true
+    const version = requestVersion
     try {
       const payload = {
         entries: [{
           email: normalizedEmail,
           password: fields.password,
           totp_secret: parsed.entries[0].totp_secret,
+          oauth_profile: oauthProfile.value,
           name: options.form.name.trim(),
           expected_workspace_id: fields.workspace.trim() || undefined,
         }],
@@ -94,6 +105,7 @@ export function useCreateAccountPasswordTotp(options: Options) {
         : createAuthorizationGuardImportRequest(payload.entries, payload.options)
       pendingRequest = request
       const result = await importAuthorizationGuard(request)
+      if (version !== requestVersion) return
       const item = result.items[0]
       if (!item?.registration || !item.job) {
         const key = `admin.authorizationGuard.reasonCodes.${item?.reason || 'authorization_failed'}`
@@ -103,11 +115,12 @@ export function useCreateAccountPasswordTotp(options: Options) {
       appStore.showSuccess(t('admin.authorizationGuard.importSubmitted'))
       options.onSuccess()
     } catch (error: any) {
+      if (version !== requestVersion) return
       appStore.showError(error?.response?.data?.message || error?.response?.data?.detail || t('admin.authorizationGuard.importFailed'))
     } finally {
       options.submitting.value = false
     }
   }
 
-  return { fields, isPasswordTotpMode, clear, submit }
+  return { fields, isPasswordTotpMode, oauthProfile, clear, submit }
 }

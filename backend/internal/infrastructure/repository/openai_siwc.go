@@ -30,15 +30,15 @@ func (s *openaiOAuthService) RefreshSIWCToken(ctx context.Context, refreshToken,
 
 func (s *openaiOAuthService) requestSIWCToken(ctx context.Context, form url.Values, proxyURL string, requireIDToken bool) (*openai.TokenResponse, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, openai.MarkSIWCRequestNotSent(err)
 	}
 	clientID := strings.TrimSpace(form.Get("client_id"))
 	if clientID == "" || clientID == openai.SIWCDynamicClientID {
-		return nil, infraerrors.BadRequest("OPENAI_SIWC_CLIENT_ID_REQUIRED", "SIWC requires the issued client_id")
+		return nil, openai.MarkSIWCRequestNotSent(infraerrors.BadRequest("OPENAI_SIWC_CLIENT_ID_REQUIRED", "SIWC requires the issued client_id"))
 	}
 	client, err := createOpenAIReqClientForContext(ctx, proxyURL)
 	if err != nil {
-		return nil, infraerrors.New(http.StatusBadGateway, "OPENAI_OAUTH_CLIENT_INIT_FAILED", "create OpenAI OAuth HTTP client failed")
+		return nil, openai.MarkSIWCRequestNotSent(infraerrors.New(http.StatusBadGateway, "OPENAI_OAUTH_CLIENT_INIT_FAILED", "create OpenAI OAuth HTTP client failed"))
 	}
 	endpoint := s.siwcTokenURL
 	if endpoint == "" {
@@ -51,7 +51,7 @@ func (s *openaiOAuthService) requestSIWCToken(ctx context.Context, form url.Valu
 		SetFormDataFromValues(form).SetSuccessResult(&token).Post(endpoint)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return nil, ctxErr
+			return nil, openai.MarkSIWCRequestNotSent(ctxErr)
 		}
 		if shouldReturnOpenAINoProxyHint(ctx, proxyURL, err) {
 			return nil, newOpenAINoProxyHintError(err)

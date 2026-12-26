@@ -2,11 +2,8 @@ package gateway
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"strings"
 	"testing"
-	"time"
 
 	openaiupstream "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/openai"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
@@ -33,16 +30,6 @@ func (s *siwcOAuthClientStub) RefreshSIWCToken(_ context.Context, refreshToken, 
 	return s.token, nil
 }
 
-func siwcTestIDToken(t *testing.T, nonce string) string {
-	t.Helper()
-	payload, err := json.Marshal(map[string]any{
-		"aud": "oaiapp_issued", "nonce": nonce, "email": "siwc@example.com", "exp": time.Now().Add(time.Hour).Unix(),
-		"https://api.openai.com/auth": map[string]any{"chatgpt_account_id": "acct-siwc", "chatgpt_user_id": "user-siwc", "chatgpt_plan_type": "plus"},
-	})
-	require.NoError(t, err)
-	return "e30." + base64.RawURLEncoding.EncodeToString(payload) + ".signature"
-}
-
 func TestSIWCCallbackRejectsInvalidGrantsBeforeUpstream(t *testing.T) {
 	session := &openai.OAuthSession{State: "expected", RedirectURI: openai.SIWCRedirectURI}
 	valid := openai.SIWCRedirectURI + "?code=code&state=expected&client_id=oaiapp_issued"
@@ -66,19 +53,17 @@ func TestSIWCCallbackRejectsInvalidGrantsBeforeUpstream(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestSIWCRefreshRehydratesPrincipalFromRotatedAccessToken(t *testing.T) {
+func TestSIWCRefreshRequiresDurableStorage(t *testing.T) {
 	client := &siwcOAuthClientStub{token: &openai.TokenResponse{
-		AccessToken: siwcTestIDToken(t, "unused-on-refresh"), RefreshToken: "rotated-rt", ExpiresIn: 3600, Scope: openai.SIWCScope,
+		AccessToken: "rotated-access", RefreshToken: "rotated-rt", ExpiresIn: 3600, Scope: openai.SIWCScope,
 	}}
 	svc := openaiupstream.NewOpenAIOAuthService(nil, client)
 	defer svc.Stop()
 	account := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Credentials: map[string]any{
-		"auth_mode": "siwc", "refresh_token": "old-rt", "client_id": "oaiapp_issued", "chatgpt_account_id": "stale-account",
+		"auth_mode": "siwc", "refresh_token": "old-rt", "client_id": "oaiapp_issued",
 	}}
 	info, err := svc.RefreshAccountToken(context.Background(), account)
-	require.NoError(t, err)
-	require.Empty(t, info.IDToken)
-	require.Equal(t, "acct-siwc", info.ChatGPTAccountID)
-	require.Equal(t, "user-siwc", info.ChatGPTUserID)
-	require.Equal(t, "plus", info.PlanType)
+	require.Error(t, err)
+	require.Nil(t, info)
+	require.Contains(t, err.Error(), "OPENAI_SIWC_STORAGE_UNAVAILABLE")
 }

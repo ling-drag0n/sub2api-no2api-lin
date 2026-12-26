@@ -3,10 +3,11 @@ import type {
   AuthorizationGuardImportEntry,
   AuthorizationGuardImportRequest,
   AuthorizationGuardImportResult,
+  AuthorizationProfile,
 } from './data/datasources/authorizationGuardQueries'
 import { importAuthorizationGuard } from './data/datasources/authorizationGuardQueries'
 
-export type { AuthorizationGuardAccountDraft, AuthorizationGuardImportEntry, AuthorizationGuardImportRequest, AuthorizationGuardImportResult }
+export type { AuthorizationGuardAccountDraft, AuthorizationGuardImportEntry, AuthorizationGuardImportRequest, AuthorizationGuardImportResult, AuthorizationProfile }
 export { importAuthorizationGuard }
 
 const TOTP_SECRET_PATTERN = /^[A-Z2-7]+=*$/

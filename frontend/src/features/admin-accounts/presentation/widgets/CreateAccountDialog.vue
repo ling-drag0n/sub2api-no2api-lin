@@ -29,7 +29,12 @@
           >
             <CreateAccountPlatformFields :context="createAccountPlatformContext" section="name" />
             <CreateAccountCredentialFields :context="createAccountCredentialContext" />
-            <CreateAccountPasswordTotpFields :enabled="isPasswordTotpMode" :fields="passwordTotpFields" />
+            <CreateAccountPasswordTotpFields
+              v-model:profile="passwordTotpProfile"
+              :enabled="isPasswordTotpMode"
+              :fields="passwordTotpFields"
+              :submitting="submitting"
+            />
             <CreateAccountPlatformFields :context="createAccountPlatformContext" section="platform" />
             <div
               v-if="isOAuthFlow && form.platform !== 'anthropic' && form.platform !== 'grok'"
@@ -131,7 +136,7 @@
     :cancel-text="t('common.cancel')"
     :danger="true"
     @confirm="handleMixedChannelConfirm"
-    @cancel="handleMixedChannelCancel"
+    @cancel="clearMixedChannelDialog"
   />
 </template>
 
@@ -753,7 +758,7 @@ const passwordTotp = useCreateAccountPasswordTotp({
     handleClose()
   },
 })
-const { fields: passwordTotpFields, isPasswordTotpMode } = passwordTotp
+const { fields: passwordTotpFields, isPasswordTotpMode, oauthProfile: passwordTotpProfile } = passwordTotp
 
 const {
   cnAccountMode, ollamaCloudAccountMode, cnAPIProtocol, cnAdaptiveBaseURLs, openCodeAccountMode,
@@ -1051,10 +1056,6 @@ const handleMixedChannelConfirm = async () => {
   } finally {
     submitting.value = false
   }
-}
-
-const handleMixedChannelCancel = () => {
-  clearMixedChannelDialog()
 }
 
 const applyVertexServiceAccountJson = (value: string) => {
@@ -1483,7 +1484,7 @@ const tabBadges = computed(() => computeAccountFormBadges({
 
 const createAccountFooterContext = {
   canExchangeCode, currentOAuthLoading, form, goBackToBasicInfo, handleClose, handleExchangeCode,
-  isManualInputMethod, isOAuthFlow, isSimpleMode, proxies: availableProxies, step, submitting, t,
+  isManualInputMethod, isOAuthFlow, isPasswordTotpMode, isSimpleMode, proxies: availableProxies, step, submitting, t,
 } satisfies CreateAccountFooterContext
 
 const createAccountStepIndicatorContext = {

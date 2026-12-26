@@ -15,6 +15,12 @@ type OAuthRefreshExecutor interface {
 	CacheKey(account *domain.Account) string
 }
 
+// DurableOAuthRefreshExecutor owns providers whose rotating tokens require an
+// intent/receipt and credential CAS before returning to the generic coordinator.
+type DurableOAuthRefreshExecutor interface {
+	RefreshDurably(context.Context, *domain.Account) (*domain.OAuthRefreshResult, error)
+}
+
 // GrokOAuthRefreshSuccessRepository is the persistence boundary for a
 // provider-issued Grok credential rotation. Implementations must compare the
 // complete credential document and proxy used by the upstream attempt, and

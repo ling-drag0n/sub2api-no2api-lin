@@ -93,7 +93,7 @@ func ValidateDraft(input AccountDraft) error {
 func SupportedAccount(account *domain.Account) bool {
 	return account != nil && account.ID > 0 &&
 		account.IsOpenAIOAuth() && !account.IsCredentialShadow() &&
-		!account.IsOpenAIPersonalAccessToken() && !account.IsOpenAIAgentIdentity() && !account.IsOpenAISIWC()
+		!account.IsOpenAIPersonalAccessToken() && !account.IsOpenAIAgentIdentity()
 }
 
 func encodeJSON(value any) string {
@@ -112,6 +112,7 @@ func Reason(reason string) string {
 		"identity_mismatch", "unsupported_account", "authorization_failed", "upstream_unavailable",
 		"external_busy", "service_not_ready", "service_unavailable", "service_key_invalid",
 		"protocol_mismatch", "result_expired", "result_invalid", "candidate_rejected",
+		"profile_mismatch", "client_mismatch", "host_mismatch",
 		"verification_unavailable", "deadline_exceeded", "settings_changed",
 		"credentials_changed", "actor_permission_changed", "encryption_unavailable", "storage_unavailable",
 		"cache_sync_pending", "account_expired", "inspection_failed", "no_issue":

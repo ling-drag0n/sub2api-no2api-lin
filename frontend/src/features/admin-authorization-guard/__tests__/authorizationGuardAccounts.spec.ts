@@ -9,13 +9,13 @@ vi.mock('../data/datasources/authorizationGuardQueries', () => ({
 const mockedList = vi.mocked(listAuthorizationGuardRegistrations)
 
 describe('authorization guard account helpers', () => {
-  it('only accepts ordinary OpenAI OAuth parent accounts', () => {
+  it('accepts supported OpenAI OAuth parent accounts, including SIWC', () => {
     const base = { id: 1, name: 'account', platform: 'openai', type: 'oauth' }
     expect(isAuthorizationGuardAccount(base)).toBe(true)
+    expect(isAuthorizationGuardAccount({ ...base, credentials: { auth_mode: 'siwc' } })).toBe(true)
     expect(isAuthorizationGuardAccount({ ...base, parent_account_id: 42 })).toBe(false)
     expect(isAuthorizationGuardAccount({ ...base, credentials: { auth_mode: 'personalAccessToken' } })).toBe(false)
     expect(isAuthorizationGuardAccount({ ...base, credentials: { auth_mode: 'agentIdentity' } })).toBe(false)
-    expect(isAuthorizationGuardAccount({ ...base, credentials: { auth_mode: 'siwc' } })).toBe(false)
     expect(isAuthorizationGuardAccount({ ...base, platform: 'anthropic' })).toBe(false)
   })
 

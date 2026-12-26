@@ -631,6 +631,27 @@ func TestImportIsIdempotentPreservesPasswordWhitespaceAndHidesSecrets(t *testing
 	require.NotNil(t, cipher)
 }
 
+func TestImportPersistsExplicitSIWCProfileAndRejectsUnknownProfile(t *testing.T) {
+	service, _, _, _, _ := newTestService(t)
+	request := validImportRequest()
+	request.Entries[0].OAuthProfile = OAuthProfileSIWC
+	results, err := service.Import(context.Background(), 7, request)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	require.Empty(t, results[0].Reason)
+	require.NotNil(t, results[0].Registration)
+
+	var login Login
+	require.NoError(t, service.open("login:"+results[0].Registration.ID, results[0].Registration.LoginCiphertext, &login))
+	require.Equal(t, OAuthProfileSIWC, login.OAuthProfile)
+
+	request = validImportRequest()
+	request.Entries[0].OAuthProfile = "unknown"
+	results, err = service.Import(context.Background(), 7, request)
+	require.Nil(t, results)
+	require.EqualError(t, err, "invalid_oauth_profile")
+}
+
 func TestImportReturnsPerEntryValidationAndWorkspaceErrors(t *testing.T) {
 	service, _, _, accounts, _ := newTestService(t)
 	id := int64(42)

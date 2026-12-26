@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
@@ -112,6 +113,40 @@ func (s *Service) runNext(ctx context.Context) (returnErr error) {
 	if err := s.open("login:"+reg.ID, reg.LoginCiphertext, &login); err != nil {
 		return s.finish(ctx, job, "action_required", "encryption_unavailable")
 	}
+	profile, profileErr := NormalizeOAuthProfile(login.OAuthProfile)
+	if profileErr != nil {
+		return s.finish(ctx, job, "action_required", "protocol_mismatch")
+	}
+	var siwcOwner SIWCSessionOwner
+	var siwcSession *SIWCSession
+	var siwcAccount *domain.Account
+	var siwcProxyID *int64
+	if reg.AccountID != nil {
+		siwcAccount, err = s.accounts.Get(ctx, *reg.AccountID)
+		if err != nil || !SupportedAccount(siwcAccount) {
+			return s.finish(ctx, job, "superseded", "unsupported_account")
+		}
+		profile, profileErr = ResolveOAuthProfile(login, siwcAccount)
+		if profileErr != nil {
+			return s.finish(ctx, job, "action_required", "protocol_mismatch")
+		}
+		login.OAuthProfile = profile
+		// Existing accounts keep their own proxy assignment, including nil.
+		siwcProxyID = siwcAccount.ProxyID
+	} else {
+		siwcProxyID = reg.Draft.ProxyID
+	}
+	if profile == OAuthProfileSIWC {
+		siwcOwner = s.currentSIWCSessionOwner()
+		if siwcOwner == nil {
+			return s.finish(ctx, job, "action_required", "service_not_ready")
+		}
+		siwcSession, err = siwcOwner.StartSIWC(ctx, siwcProxyID, siwcAccount, siwcRegistrationID(reg.ID, siwcAccount))
+		if err != nil || siwcSession == nil {
+			return s.authorizationFailure(ctx, job, cfg, &ExternalError{Reason: "service_unavailable"})
+		}
+		login.SIWCSession = siwcSession
+	}
 	result, err := s.authorize(ctx, job, cfg, key, login)
 	if err != nil {
 		var external *ExternalError
@@ -119,6 +154,18 @@ func (s *Service) runNext(ctx context.Context) (returnErr error) {
 			return s.saveChallenge(ctx, job, cfg, external)
 		}
 		return s.authorizationFailure(ctx, job, cfg, err)
+	}
+	if profile == OAuthProfileSIWC {
+		if result.OAuthProfile != OAuthProfileSIWC || result.SessionID != siwcSession.SessionID ||
+			strings.TrimSpace(result.CallbackURL) == "" {
+			return s.finish(ctx, job, "action_required", "protocol_mismatch")
+		}
+		credentials, exchangeErr := siwcOwner.ExchangeSIWC(ctx, result.SessionID, result.CallbackURL, siwcProxyID)
+		if exchangeErr != nil {
+			return s.authorizationFailure(ctx, job, cfg, exchangeErr)
+		}
+		result.Credentials = credentials
+		result.OAuthProfile = OAuthProfileSIWC
 	}
 	var expected *domain.Account
 	if reg.AccountID != nil {
@@ -144,13 +191,44 @@ func (s *Service) runNext(ctx context.Context) (returnErr error) {
 		return s.finish(ctx, job, "superseded", "credentials_changed")
 	}
 	if err != nil {
-		return err
+		return s.reconcileCommitFailure(ctx, job, err)
 	}
 	// Complete already persisted this checkpoint atomically with the account.
 	// A crash here resumes only cache publication, never another login.
 	job.AccountID, job.Resumed, job.Stage = &committed.AccountID, committed.Resumed, "sync"
 	job.BaselineCiphertext = ""
 	return s.synchronize(ctx, job)
+}
+
+// A commit error can mean rollback or a lost success response. Inspect the
+// durable job before deciding: sync resumes publication only; an uncommitted
+// grant becomes an explicit storage failure, not a twenty-minute running job.
+func (s *Service) reconcileCommitFailure(ctx context.Context, job Job, commitErr error) error {
+	recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	current, err := s.store.GetJob(recoveryCtx, job.ID)
+	if err != nil {
+		return commitErr
+	}
+	if current.Stage == "sync" {
+		return s.synchronize(recoveryCtx, current)
+	}
+	if current.Status == "running" && current.Stage == "authorize" && current.LeaseToken == job.LeaseToken {
+		return s.finish(recoveryCtx, current, "action_required", "storage_unavailable")
+	}
+	return commitErr
+}
+
+// siwcRegistrationID scopes pending first-time and bound-account grants. A
+// first-time grant has no account yet and must be reusable after an unknown
+// code-exchange outcome. Once committed, the account's stored client_id is the
+// source of truth and a separate namespace avoids conflicting with the old
+// nil-account record under the same authguard registration.
+func siwcRegistrationID(registrationID string, account *domain.Account) string {
+	if account == nil {
+		return "authguard:" + registrationID + ":new"
+	}
+	return fmt.Sprintf("authguard:%s:account:%d", registrationID, account.ID)
 }
 
 // 取消可能从另一实例提交；沿用数据库租约检查打断 HTTP，不建立额外消息系统。

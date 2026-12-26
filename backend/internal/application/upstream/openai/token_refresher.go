@@ -8,6 +8,7 @@ import (
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
+	infraerrors "github.com/DR-lin-eng/sub2api-no2api/internal/shared/errors"
 )
 
 // OpenAITokenRefresher 处理 OpenAI OAuth token刷新
@@ -46,12 +47,30 @@ func (r *OpenAITokenRefresher) NeedsRefresh(account *domain.Account, refreshWind
 	if strings.TrimSpace(account.GetOpenAIRefreshToken()) == "" {
 		return false
 	}
+	if account.IsOpenAISIWC() {
+		if earliest := siwcRefreshNotBefore(account); earliest != nil && time.Now().Before(*earliest) {
+			return false
+		}
+	}
 	expiresAt := gatewayprotocol.OpenAIOAuthAccessTokenExpiresAt(account, account.GetOpenAIAccessToken())
 	if expiresAt == nil {
 		return account.IsRateLimited()
 	}
 
 	return time.Until(*expiresAt) <= refreshWindow
+}
+
+// An opaque optional schedule must not permanently freeze an expired grant.
+// Retain its raw value, but fall back to the known access-token expiry when
+// its encoding cannot be interpreted locally.
+func siwcRefreshNotBefore(account *domain.Account) *time.Time {
+	if account.GetCredential("earliest_refresh_at") == "" {
+		return nil
+	}
+	if earliest := account.GetCredentialAsTime("earliest_refresh_at"); earliest != nil {
+		return earliest
+	}
+	return gatewayprotocol.OpenAIOAuthAccessTokenExpiresAt(account, account.GetOpenAIAccessToken())
 }
 
 // Refresh 执行token刷新
@@ -68,4 +87,15 @@ func (r *OpenAITokenRefresher) Refresh(ctx context.Context, account *domain.Acco
 	newCredentials = NormalizeOpenAIPersonalAccessTokenCredentials(account, tokenInfo, newCredentials)
 
 	return newCredentials, nil
+}
+
+func (r *OpenAITokenRefresher) RefreshDurably(ctx context.Context, account *domain.Account) (*domain.OAuthRefreshResult, error) {
+	info, err := r.openaiOAuthService.RefreshAccountToken(ctx, account)
+	if err != nil {
+		return &domain.OAuthRefreshResult{Account: account}, err
+	}
+	if info.SIWCDurableAccount == nil {
+		return nil, infraerrors.New(503, "OPENAI_SIWC_STORAGE_UNAVAILABLE", "SIWC refresh did not produce a durable account")
+	}
+	return &domain.OAuthRefreshResult{Refreshed: true, Account: info.SIWCDurableAccount, NewCredentials: info.SIWCDurableAccount.Credentials}, nil
 }

@@ -16,15 +16,28 @@ func ProvideOpenAIOAuthService(
 	privacyClientFactory gatewayprotocol.PrivacyClientFactory,
 	sessionStore *openai.SessionStore,
 	cfg *config.Config,
-) *OpenAIOAuthService {
-	svc := &OpenAIOAuthService{
-		sessionStore: sessionStore,
-		proxyRepo:    proxyRepo,
-		oauthClient:  oauthClient,
-		cfg:          cfg,
+	accounts ports.AccountRepository,
+	secrets ports.SecretEncryptor,
+	tokenCache ports.GeminiTokenCache,
+	settings ports.SettingRepository,
+	hostIdentity ports.SIWCHostIdentity,
+) (*OpenAIOAuthService, error) {
+	registration, err := NewSIWCRegistrationRuntime(settings, secrets, hostIdentity)
+	if err != nil {
+		return nil, err
 	}
+	sessionStore.SetPayloadCipher(secrets)
+	svc := &OpenAIOAuthService{
+		sessionStore:         sessionStore,
+		proxyRepo:            proxyRepo,
+		oauthClient:          oauthClient,
+		cfg:                  cfg,
+		siwcIdentityVerifier: openai.NewSIWCIdentityVerifier(),
+		siwcRegistration:     registration,
+	}
+	svc.SetSIWCRefreshStorage(accounts, secrets, tokenCache)
 	svc.SetPrivacyClientFactory(privacyClientFactory)
-	return svc
+	return svc, nil
 }
 
 // ProvideOpenAITokenProvider creates OpenAITokenProvider with OAuthRefreshAPI injection

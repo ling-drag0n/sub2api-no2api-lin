@@ -138,7 +138,8 @@ describe('admin account actions', () => {
     await expect(applyOAuthCredentials(7, {
       type: 'oauth',
       credentials: { access_token: 'new-access-token' },
-      extra: { email_address: 'user@example.com' }
+      extra: { email_address: 'user@example.com' },
+      expected_token_version: 42
     })).resolves.toEqual(updatedAccount)
     await expect(clearAccountError(7)).resolves.toEqual(updatedAccount)
 
@@ -150,7 +151,8 @@ describe('admin account actions', () => {
     expect(post).toHaveBeenNthCalledWith(1, '/admin/accounts/7/apply-oauth-credentials', {
       type: 'oauth',
       credentials: { access_token: 'new-access-token' },
-      extra: { email_address: 'user@example.com' }
+      extra: { email_address: 'user@example.com' },
+      expected_token_version: 42
     })
     expect(post).toHaveBeenNthCalledWith(2, '/admin/accounts/7/clear-error')
   })

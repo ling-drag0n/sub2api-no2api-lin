@@ -98,6 +98,34 @@ describe('admin account OAuth actions', () => {
     })
   })
 
+  it('sends SIWC returning-account and pending-registration bindings', async () => {
+    post.mockResolvedValueOnce({
+      data: {
+        auth_url: 'https://auth.openai.com/siwc?state=state-1',
+        session_id: 'session-1',
+        registration_id: 'registration-1'
+      }
+    })
+
+    await expect(generateOpenAIAuthUrl({
+      proxy_id: 9,
+      flow: 'siwc',
+      account_id: 123,
+      registration_id: 'registration-0'
+    })).resolves.toEqual({
+      auth_url: 'https://auth.openai.com/siwc?state=state-1',
+      session_id: 'session-1',
+      registration_id: 'registration-1'
+    })
+
+    expect(post).toHaveBeenCalledWith('/admin/openai/generate-auth-url', {
+      proxy_id: 9,
+      flow: 'siwc',
+      account_id: 123,
+      registration_id: 'registration-0'
+    })
+  })
+
   it('keeps the transitional accounts facade on the same function identities', () => {
     expect(generateAuthUrlFromFacade).toBe(generateAuthUrl)
     expect(exchangeCodeFromFacade).toBe(exchangeCode)

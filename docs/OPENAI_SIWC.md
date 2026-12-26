@@ -2,7 +2,24 @@
 
 管理员在“账号管理 → 创建账号 → OpenAI → OAuth”的授权步骤中选择 **Sign in with ChatGPT（SIWC）**，生成链接后在浏览器登录并授权。浏览器跳转到 `http://127.0.0.1:1455/auth/callback` 后，把地址栏的**完整回调地址**粘贴回管理端，再点击“完成授权”。即使该本地页面无法打开，也可以复制地址栏；不需要在部署服务器上开放 1455 端口。
 
-完整回调包含 `code`、`state` 和已签发的 `client_id`。只粘贴授权码会缺少 SIWC 动态客户端信息，服务端会拒绝兑换。重新授权 SIWC 账号会继续使用相同认证协议。
+首次注册的完整回调包含 `code`、`state` 和已签发的 `client_id`。仅在服务端会话已绑定
+issued client 时，returning 回调才可省略 `client_id`；提供不同值会被拒绝。管理端已有账号
+重授权携带 `account_id` 复用 client/host 并绑定原 subject；新授权失败后通过
+`registration_id` 复用已加密保存的 pending issued client，不重复注册。
+换票成功后管理端仍保留 pending registration，直到创建成功或显式重置；
+切换代理会重置授权会话，避免用另一代理完成旧会话。
+
+## 账密 + 2FA 自动授权
+
+- 在“创建账号 → OpenAI → 账密 + 2FA”或“授权守护”的新账号导入中选择
+  Codex OAuth（默认）或 Sign in with ChatGPT（SIWC）。新账号名称可留空，
+  后端按邮箱生成名称；提交按钮显示“开始授权”，不会先创建空账号。
+- 提交中锁定登录字段和协议；离开该模式或关闭弹窗后清理账密、TOTP 和协议状态，
+  关闭前请求的迟到结果不会关闭新弹窗或显示旧提示。
+- 已有 SIWC 账号支持“外部自动授权”。绑定已有账号时不传 `oauth_profile`，
+  由后端按账号当前凭据确定协议，不把默认 Codex 强加给 SIWC 账号。
+- no2api 创建并持有 OAuth session、换票、保存和刷新 token；`sub-convert`
+  只执行账密/2FA 登录并返回完整 `callback_url`，不兑换或返回 token。
 
 ## 协议与实现位置
 
@@ -18,20 +35,89 @@
 | 请求适配 | HTTP/SSE、非流式收集和 WS 使用对应协议字段；独立 compact 端点不对 SIWC 开放；不压缩请求，不发送 ChatGPT workspace、Codex 模拟与桌面证明头 |
 | 用量与重置 | 管理端 OpenAI 额度卡对 SIWC 账号查询 WHAM 5 小时/7 天等官方窗口、reset credit 数量/过期时间，并调用 reset-credit consume；请求使用 SIWC agent UA、Bearer token 和账号 principal |
 
-`POST /api/v1/admin/openai/generate-auth-url` 新增可选字段 `flow=siwc`，省略时沿用 Codex OAuth。`exchange-code` 和 `create-from-oauth` 支持完整回调 URL 作为 `code`，或显式的 `code`、`state`、`client_id` 字段。接口继续经过管理端鉴权与权限校验。
+`POST /api/v1/admin/openai/generate-auth-url` 支持 `flow=siwc`、SIWC 专用 `account_id` 和 `registration_id`，响应带 `registration_id`；省略 flow 时沿用 Codex OAuth。`exchange-code` 和 `create-from-oauth` 支持完整回调 URL 作为 `code`，或显式的 `code`、`state`、`client_id` 字段。接口继续经过管理端鉴权与权限校验。
 
-服务端会话持有 flow、回调地址、nonce、设备与 PKCE；回调不能更换 token 端点或 redirect URI。兑换时校验 state、回调地址和重复参数，并检查 ID token 的 nonce、token 完整性与 direct scope。凭据刷新沿用现有账号出口、锁和持久化流程。SIWC token 不用于 ChatGPT 后台账号信息和训练隐私设置请求。
+服务端会话持有 flow、回调地址、nonce、设备与 PKCE；回调不能更换 token 端点、redirect
+URI 或代理。SIWC redirect 严格使用 `http://127.0.0.1:PORT/auth/callback`。换票前原子消费
+会话，同一 code 即使结果不明也不重复提交。初次换票校验 ID token 签名、固定 issuer/JWKS、
+issued-client audience、azp、exp/iat、nonce 和 sub，再检查 Token response 的 direct scope。
+`email` 与 `siwc_subject` 只来自验证结果，不从 Codex 专有 claims 推断工作区。
+
+SIWC refresh 已接入全凭据/proxy CAS intent、加密 receipt 和 owner fencing。结果不明时
+保留 intent，不重放旧 refresh token；receipt 可本地恢复。省略 ID token/scope 时保留
+已验证身份和旧 grant，显式空 scope 不视为省略。请求与后台刷新均走 durable executor。
+稳定 host 保存在数据目录 `.siwc-host-id`；pending registration 使用现有 settings 表加密保存。
+returning URL 带 retained `id_token_hint`，新 ID token 仍须验证原 subject。
+可解析的 `earliest_refresh_at` 遵守上游时间；未知格式保留原值，并回退到 access token
+过期时间，不永久冻结刷新。手动重授权从生成链接时捕获 `_token_version`，换票返回
+`expected_token_version`；`apply-oauth-credentials` 用完整凭据和代理 CAS 提交，
+拒绝晚到结果覆盖新 grant。请求、后台、管理端和 CRS 不再对 durable refresh 二次写回。
+普通账号编辑在事务行锁内重读并保留当前 SIWC grant、刷新 journal 和版本，
+名称、模型映射或代理设置不会回滚已经完成的 token 轮换。
+刷新结果保存在服务端加密 receipt 后，ID token 按 receipt 的接收时间验证，
+签名、issuer、audience 和 subject 校验仍完整执行；实时换票继续按当前时间验证。
+只有传输层明确标记为 POST 前失败时，刷新 owner 才 CAS 撤销自己的 intent；
+已发送或结果不明仍不重放旧 refresh token。撤销未确认返回存储待确认错误。
+authguard 已接入 SIWC callback-only owner、候选验证和原子提交；成功重授权清理旧刷新日志。
+authguard 重试复用同一 registration；提交结果不明时先读取 durable job，已进入 sync
+阶段只恢复缓存发布，不重复登录。授权巡检使用 `GET /v1/models`，不发测试推理。
+只有 HTTP 200 且目录中至少有一个有效模型标识时，巡检才返回 `no_issue`。兼容
+`data[].id` 和 `models[].slug/id`。空列表、错误页、截断响应和其他 2xx 返回
+`verification_unavailable`，巡检任务记录为 `inspection_failed`，不会发起重授权。
+目录检查仅验证目录可访问性，无法据此确认某个模型的图片、工具或上下文能力。
+令牌过期且预刷新失败时，巡检核对当前授权和持久化刷新日志。只有同一份授权已明确
+失效才交给重授权流程。429 和 5xx 即使带有失效错误码也保留待确认状态，不重发旧令牌。
+客户端配置、权限/资格、额度和 token 失效分别处理，前几类不循环账密重登。Codex/PAT 刷新路径不变。
+SIWC token 不用于 ChatGPT 后台账号信息和训练隐私设置请求。
 
 SIWC 账号用于直接模型请求。现有图片生成/编辑代码会转发到标准 `/v1/images/generations`、`/v1/images/edits`，
 但官方 SIWC 文档仅列出 Responses 端点，本轮没有验证独立 Images API 的授权支持或真实成功率；该转发路径的存在不代表官方支持。SIWC 不使用普通 OAuth 的
 ChatGPT App conversation、Sentinel 或全局 Codex 中转覆盖。Live、Excel/BPS 与 Spark 影子账号功能不适用于此认证模式；额度查询和 reset credit 是独立的 WHAM 管理路径，不依赖这些功能。
 
-主要源码：
+## Responses 请求与工具历史
 
-- 协议与 token 校验：`backend/internal/shared/openai/oauth.go`、`siwc.go`。
-- 认证编排与刷新见 `backend/internal/application/upstream/openai/openai_oauth_service.go` 和同目录的 `openai_siwc.go`。
+SIWC 账号会跳过 Codex 自动画图桥接。只上传图片不会附带 `image_generation`、
+`tool_choice=auto` 或画图指令。客户端显式声明的画图工具仍受分组权限与账号策略约束，
+能否使用取决于模型和上游资格。远程图片下载失败或尺寸超限需单独排查。
+
+普通及透传 HTTP、旧版 `/responses/compact` 和原生 WebSocket 均执行 SIWC 预检。网关按原始
+`call_id` 配对，区分函数、自定义工具与客户端搜索，保留并行回执、密文和附件。
+只有独立出现的文本、图片、文件内容块会被包装为消息。工具参数对象转为字符串时保留
+JSON 数字原文。未被引用的消息、推理和工具回放 ID 会被清理。
+完整历史中的重复或错配回执、悬空引用会返回 `invalid_request_error`，例如
+`error.param=input[2].call_id`。WS 增量帧可以依赖上一轮，转 HTTP 后会复核合并历史。
+客户端搜索检查回执配对与结果结构，仍使用原生搜索协议。Chat Completions 转给
+Responses 时保留合法的工具 ID，避免 `call_x` 和 `fc_x` 被合并。
+
+### 可选的旧工具输出去重
+
+默认保留工具输出全文。愿意接受历史表示改变的客户端可发送单个请求头
+`X-Sub2API-Tool-History: dedup`。删除此头即可关闭，网关不向上游发送此头。
+普通 HTTP 和透传 Responses 请求、无续接的首个 WS 帧达到 8 MiB 才检查。
+至少 64 KiB 且完全相同的旧纯文本结果只保留第一份原文，后续重复项替换为
+指向第一份结果序号的文字。调用、回执和当前轮内容保留。它不会缩短唯一的超长输出。
+
+超过 16,384 项或候选文本累计超过 32 MiB 时跳过去重。续接、预热、未结束轮次、
+引用、密文、代理消息、附件、结构化工具结果和无法确认结构的历史受到保护。
+只有出现最终答复（`phase=final_answer`，或未给出 phase 且 `status=completed`）
+并收到下一条用户消息后，旧轮次才参与去重。旧版 HTTP `/responses/compact`、
+HTTP Responses Lite 与按 Key 恢复的工具历史不参与去重。
+
+### 上游拒绝
+
+Responses 的 HTTP 错误和首次语义输出前的 SSE 错误按结构化错误码识别。
+`subscription_sharing_user_not_eligible` 映射为 403，
+`subscription_sharing_unsupported_capability` 映射为 400。
+已发出 SSE 保活时写入 `response.failed`。这两类明确拒绝保留错误码，
+不根据用户文本匹配，不触发换号或同账号重试。429 沿用限流处理。
+
+## 主要源码
+
+- 协议与 token 校验：`backend/internal/shared/openai/oauth.go`、`siwc.go`、`siwc_identity.go`。
+- 认证、注册与刷新：`backend/internal/application/upstream/openai/openai_oauth_service.go`、`openai_siwc.go`、`siwc_registration.go`、`siwc_refresh_journal.go`。
+- 重授权 CAS：`backend/internal/application/upstream/openai/siwc_reauthorization.go`；host 文件适配：`backend/internal/infrastructure/repository/siwc_host_identity.go`，通过 `ports.SIWCHostIdentity` 注入。
 - 上游 HTTP 客户端：`backend/internal/infrastructure/repository/openai_siwc.go`。
-- 模型请求适配见 [网关实现索引](../backend/internal/application/gateway/README.md)。
+- 模型请求适配见 `backend/internal/application/gateway/openai_siwc_gateway.go`、`openai_siwc_input.go`、`openai_siwc_history.go`、`openai_siwc_rejection.go` 与 `openai_siwc_probe.go`。
 - 管理端入口：`frontend/src/features/admin-accounts/presentation/widgets/OAuthAuthorizationFlow.vue`、同域 OAuth composable 和 datasource。
 
 ## 请求适配
@@ -62,7 +148,9 @@ ChatGPT App conversation、Sentinel 或全局 Codex 中转覆盖。Live、Excel/
 
 ## 验证边界
 
-相邻 SIWC 测试使用本地 mock token 服务，覆盖授权参数、完整回调、state/nonce、scope、客户端 ID、刷新轮换、旧 OAuth 隔离及 HTTP/WS 请求契约。实际 OpenAI 登录和真实模型调用需要管理员使用自己的账号完成授权后验收；mock 测试不能证明上游账号资格、额度或未来协议兼容性。
+相邻 SIWC 测试使用本地 token/JWKS fixture，覆盖授权参数、完整回调、state/nonce、scope、
+客户端 ID、RS256/OIDC 校验、并发原子消费、持久刷新/恢复、旧 OAuth 隔离及 HTTP/WS
+请求契约。本轮使用本地 fixture，未执行真实账号登录、刷新或模型调用。
 
 本轮传输重构的命令、结果与限制见[验收记录](reviews/siwc-compat-20261225/transport-refactor.md#验证记录)。尚无生产 A/B 或成功率、延迟改善数据；下列历史结果不作为本轮验证结果。
 

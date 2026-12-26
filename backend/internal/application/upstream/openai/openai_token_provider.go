@@ -149,6 +149,12 @@ func (p *OpenAITokenProvider) RefreshAfterUnauthorized(ctx context.Context, acco
 		return err
 	}
 	result, err := p.refreshAPI.RefreshNow(ctx, account, openAIRequestRefreshExecutor{p.executor, expectedAccount})
+	if account.IsOpenAISIWC() && result != nil && result.Account != nil &&
+		ValidateOpenAIOAuthRefreshPrincipal(expectedAccount, result.Account) == nil {
+		// Even a rejected rotation persists its journal before returning an
+		// error. The authguard handoff must CAS against that durable snapshot.
+		*account = *domain.SnapshotOAuthRefreshAccount(result.Account)
+	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}

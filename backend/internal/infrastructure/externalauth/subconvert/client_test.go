@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -24,6 +25,175 @@ func testSettings(endpointURL string, allowPrivate bool) authguard.StoredSetting
 		EndpointURL:  endpointURL,
 		AllowPrivate: allowPrivate,
 	}}
+}
+
+func testSIWCLogin() authguard.Login {
+	redirect := "http://127.0.0.1:1455/auth/callback"
+	query := url.Values{
+		"client_id":             {"dynamic_agent_client"},
+		"agent_name_hint":       {"Sub2API"},
+		"ext_agent_host_id":     {"urn:uuid:423e4567-e89b-42d3-a456-426614174000"},
+		"response_type":         {"code"},
+		"redirect_uri":          {redirect},
+		"resource":              {authguard.SIWCResource},
+		"scope":                 {"openid profile email offline_access resource.invoke " + authguard.SIWCRequiredScope},
+		"state":                 {"state-token-123456"},
+		"nonce":                 {"nonce-token-123456"},
+		"code_challenge":        {"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkno0123456789_-"[:43]},
+		"code_challenge_method": {"S256"},
+	}
+	return authguard.Login{
+		Email:        "user@example.com",
+		Password:     "password",
+		TOTPSecret:   "JBSWY3DPEHPK3PXP",
+		OAuthProfile: authguard.OAuthProfileSIWC,
+		SIWCSession: &authguard.SIWCSession{
+			SessionID:        "session-1",
+			AuthorizationURL: authguard.SIWCAuthorizationURL + "?" + query.Encode(),
+			RedirectURI:      redirect,
+		},
+	}
+}
+
+func TestClientSIWCUsesBoundSessionAndReturnsCallbackOnly(t *testing.T) {
+	login := testSIWCLogin()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request map[string]any
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+		require.Equal(t, "password_2fa", request["auth_mode"])
+		require.Equal(t, "oauth", request["authorization_mode"])
+		require.Equal(t, "siwc", request["oauth_profile"])
+		require.Equal(t, "callback", request["result_mode"])
+		session, ok := request["oauth_session"].(map[string]any)
+		require.True(t, ok)
+		require.Equal(t, login.SIWCSession.SessionID, session["session_id"])
+		require.Equal(t, login.SIWCSession.AuthorizationURL, session["authorization_url"])
+		require.Equal(t, login.SIWCSession.RedirectURI, session["redirect_uri"])
+		require.NotContains(t, request, "verifier")
+		require.NotContains(t, request, "token_endpoint")
+		_, _ = io.WriteString(w, `{"type":"result","payload":{"status":"callback_ready","oauth_profile":"siwc","result_mode":"callback","session_id":"session-1","callback_url":"http://127.0.0.1:1455/auth/callback?code=code-token&state=state-token-123456&client_id=oaiapp_issued"}}`+"\n")
+	}))
+	defer server.Close()
+
+	result, err := NewClient().Authorize(context.Background(), testSettings(server.URL, true), "service-key", login)
+	require.NoError(t, err)
+	require.Equal(t, authguard.OAuthProfileSIWC, result.OAuthProfile)
+	require.Equal(t, "session-1", result.SessionID)
+	require.Equal(t, "http://127.0.0.1:1455/auth/callback?code=code-token&state=state-token-123456&client_id=oaiapp_issued", result.CallbackURL)
+	require.Nil(t, result.Credentials)
+}
+
+func TestClientSIWCRejectsInvalidSessionBeforeNetwork(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+	}))
+	defer server.Close()
+
+	tests := []struct {
+		name   string
+		mutate func(*authguard.Login)
+	}{
+		{"missing session", func(login *authguard.Login) { login.SIWCSession = nil }},
+		{"evil authorization URL", func(login *authguard.Login) {
+			login.SIWCSession.AuthorizationURL = "https://evil.example/api/accounts/authorize"
+		}},
+		{"missing resource", func(login *authguard.Login) {
+			login.SIWCSession.AuthorizationURL = strings.Replace(login.SIWCSession.AuthorizationURL, "resource=https%3A%2F%2Fapi.openai.com%2Fv1&", "", 1)
+		}},
+		{"missing scope", func(login *authguard.Login) {
+			login.SIWCSession.AuthorizationURL = strings.Replace(login.SIWCSession.AuthorizationURL, "scope=openid+profile+email+offline_access+resource.invoke+chatgpt.tokens.use.direct", "scope=openid+profile", 1)
+		}},
+		{"missing state", func(login *authguard.Login) {
+			login.SIWCSession.AuthorizationURL = strings.Replace(login.SIWCSession.AuthorizationURL, "&state=state-token-123456", "", 1)
+		}},
+		{"missing nonce", func(login *authguard.Login) {
+			login.SIWCSession.AuthorizationURL = strings.Replace(login.SIWCSession.AuthorizationURL, "&nonce=nonce-token-123456", "", 1)
+		}},
+		{"missing PKCE", func(login *authguard.Login) {
+			login.SIWCSession.AuthorizationURL = strings.Replace(login.SIWCSession.AuthorizationURL, "&code_challenge=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijkno0123", "", 1)
+		}},
+		{"duplicate state", func(login *authguard.Login) {
+			login.SIWCSession.AuthorizationURL += "&state=other"
+		}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			login := testSIWCLogin()
+			test.mutate(&login)
+			_, err := NewClient().Authorize(context.Background(), testSettings(server.URL, true), "key", login)
+			require.ErrorIs(t, err, errResponseInvalid)
+		})
+	}
+	require.Zero(t, calls.Load())
+}
+
+func TestClientSIWCRejectsMismatchedCallbackWithoutFetchingIt(t *testing.T) {
+	login := testSIWCLogin()
+	var externalCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		externalCalls.Add(1)
+		_, _ = io.WriteString(w, `{"type":"result","payload":{"status":"callback_ready","oauth_profile":"siwc","result_mode":"callback","session_id":"session-other","callback_url":"http://127.0.0.1:1455/auth/callback?code=code-token&state=wrong"}}`+"\n")
+	}))
+	defer server.Close()
+
+	_, err := NewClient().Authorize(context.Background(), testSettings(server.URL, true), "key", login)
+	require.ErrorIs(t, err, errResponseInvalid)
+	require.Equal(t, int32(1), externalCalls.Load())
+}
+
+func TestClientSIWCDoesNotAcceptCompletedTokens(t *testing.T) {
+	login := testSIWCLogin()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"type":"result","payload":{"status":"completed","oauth_profile":"siwc","result_mode":"callback","session_id":"session-1","credential":{"type":"siwc","access_token":"at","refresh_token":"rt","id_token":"id"}}}`+"\n")
+	}))
+	defer server.Close()
+	_, err := NewClient().Authorize(context.Background(), testSettings(server.URL, true), "key", login)
+	require.ErrorIs(t, err, errResponseInvalid)
+}
+
+func TestClientSIWCRejectsTokenFieldsInsideCallbackEnvelope(t *testing.T) {
+	for _, field := range []string{"access_token", "refresh_token", "id_token", "codex", "web_session"} {
+		t.Run(field, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, `{"type":"result","payload":{"status":"callback_ready","oauth_profile":"siwc","result_mode":"callback","session_id":"session-1","callback_url":"http://127.0.0.1:1455/auth/callback?code=code-token&state=state-token-123456&client_id=oaiapp_issued","nested":{"`+field+`":"secret"}}}`+"\n")
+			}))
+			defer server.Close()
+			_, err := NewClient().Authorize(context.Background(), testSettings(server.URL, true), "key", testSIWCLogin())
+			require.ErrorIs(t, err, errResponseInvalid)
+		})
+	}
+}
+
+func TestClientSIWCRequiresCallbackEnvelopeFields(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		payload string
+	}{
+		{"missing callback", `{"type":"result","payload":{"status":"callback_ready","oauth_profile":"siwc","result_mode":"callback","session_id":"session-1"}}`},
+		{"missing profile", `{"type":"result","payload":{"status":"callback_ready","result_mode":"callback","session_id":"session-1","callback_url":"http://127.0.0.1:1455/auth/callback?code=code-token&state=state-token"}}`},
+		{"missing result mode", `{"type":"result","payload":{"status":"callback_ready","oauth_profile":"siwc","session_id":"session-1","callback_url":"http://127.0.0.1:1455/auth/callback?code=code-token&state=state-token"}}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, test.payload+"\n")
+			}))
+			defer server.Close()
+			_, err := NewClient().Authorize(context.Background(), testSettings(server.URL, true), "key", testSIWCLogin())
+			require.ErrorIs(t, err, errResponseInvalid)
+		})
+	}
+}
+
+func TestClientSIWCSensitiveJSONCannotInjectSession(t *testing.T) {
+	var login authguard.Login
+	require.NoError(t, json.Unmarshal([]byte(`{"oauth_profile":"siwc","siwc_session":{"session_id":"forged","authorization_url":"https://evil.example","redirect_uri":"http://127.0.0.1:1/callback"}}`), &login))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("request must be rejected before network")
+	}))
+	defer server.Close()
+	_, err := NewClient().Authorize(context.Background(), testSettings(server.URL, true), "key", login)
+	require.ErrorIs(t, err, errResponseInvalid)
 }
 
 func TestClientAuthorizesThroughNativeReloginNDJSON(t *testing.T) {
@@ -45,6 +215,9 @@ func TestClientAuthorizesThroughNativeReloginNDJSON(t *testing.T) {
 		require.Equal(t, "password", request["password"])
 		require.Equal(t, "JBSWY3DPEHPK3PXP", request["mfa_secret"])
 		require.Equal(t, "workspace-1", request["account_id"])
+		require.NotContains(t, request, "oauth_profile")
+		require.NotContains(t, request, "result_mode")
+		require.NotContains(t, request, "oauth_session")
 
 		w.Header().Set("Content-Type", "application/x-ndjson")
 		_, _ = io.WriteString(w, `{"type":"progress","stage":"login"}`+"\n")
@@ -86,6 +259,8 @@ func TestClientMapsChallengeAndRetryableErrors(t *testing.T) {
 	}{
 		{"challenge", `{"type":"result","payload":{"status":"challenge_required"}}`, "additional_verification", false},
 		{"security verification", `{"type":"result","payload":{"status":"failed","error":{"code":"security_challenge_required","retryable":true}}}`, "additional_verification", false},
+		{"interaction required", `{"type":"result","payload":{"status":"failed","error":{"code":"interaction_required","retryable":true}}}`, "additional_verification", false},
+		{"SIWC interaction required", `{"type":"result","payload":{"status":"failed","error":{"code":"SIWC_INTERACTION_REQUIRED","retryable":true}}}`, "additional_verification", false},
 		{"busy", `{"type":"result","payload":{"status":"failed","error":{"code":"external_busy","retryable":true}}}`, "external_busy", true},
 		{"terminal relogin failure is retryable", `{"type":"result","payload":{"status":"failed","error":{"code":"relogin_failed"}}}`, "authorization_failed", true},
 		{"native relogin failure flag", `{"type":"result","payload":{"status":"failed","error":{"code":"relogin_failed","retryable":false}}}`, "authorization_failed", true},
@@ -111,6 +286,26 @@ func TestClientMapsChallengeAndRetryableErrors(t *testing.T) {
 			require.ErrorAs(t, err, &classified)
 			require.Equal(t, test.wantReason, classified.Reason)
 			require.Equal(t, test.retryable, classified.Retryable)
+		})
+	}
+}
+
+func TestClientMapsInteractionRequiredHTTPError(t *testing.T) {
+	for _, code := range []string{"interaction_required", "SIWC_INTERACTION_REQUIRED"} {
+		t.Run(code, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{"code": code, "retryable": true},
+				})
+			}))
+			defer server.Close()
+
+			_, err := NewClient().Authorize(context.Background(), testSettings(server.URL, true), "key", authguard.Login{})
+			var classified *authguard.ExternalError
+			require.ErrorAs(t, err, &classified)
+			require.Equal(t, "additional_verification", classified.Reason)
+			require.False(t, classified.Retryable)
 		})
 	}
 }

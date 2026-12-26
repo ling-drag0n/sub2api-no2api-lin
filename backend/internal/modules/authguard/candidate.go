@@ -32,6 +32,20 @@ type accessClaims struct {
 // candidate 按普通 OAuth 导入规则检查可信外部服务返回的凭据及身份。
 // 它不验证 JWT 签名，也不以业务出口是否暂时可用作为保存新凭据的条件。
 func candidate(login Login, expected *domain.Account, result ExternalResult) (*domain.Account, error) {
+	profile, err := ResolveOAuthProfile(login, expected)
+	if err != nil {
+		return nil, fmt.Errorf("result_invalid")
+	}
+	if result.OAuthProfile != "" && result.OAuthProfile != profile {
+		return nil, fmt.Errorf("profile_mismatch")
+	}
+	if profile == OAuthProfileSIWC {
+		return candidateSIWC(login, expected, result)
+	}
+	return candidateCodex(login, expected, result)
+}
+
+func candidateCodex(login Login, expected *domain.Account, result ExternalResult) (*domain.Account, error) {
 	access, ok := result.Credentials["access_token"].(string)
 	refresh, refreshOK := result.Credentials["refresh_token"].(string)
 	if !ok || !refreshOK || access == "" || refresh == "" || len(access) > 128*1024 || len(refresh) > 32*1024 {

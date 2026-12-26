@@ -268,6 +268,13 @@ func (api *OAuthRefreshAPI) RefreshIfNeeded(
 	}
 
 	// 4. 执行平台特定刷新逻辑
+	if freshAccount.IsOpenAISIWC() {
+		durable, ok := executor.(ports.DurableOAuthRefreshExecutor)
+		if !ok {
+			return nil, &ProviderConfigurationRefreshError{Err: errors.New("SIWC durable refresh executor is not configured")}
+		}
+		return durable.RefreshDurably(ctx, freshAccount)
+	}
 	attemptedAccount := domain.SnapshotOAuthRefreshAccount(freshAccount)
 	newCredentials, refreshErr := executor.Refresh(ctx, freshAccount)
 	if refreshErr == nil && HasOpenAIRefreshCredentials(attemptedAccount, newCredentials) {

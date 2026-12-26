@@ -43,7 +43,7 @@ func IsPermanentOAuthRefreshError(err error) bool {
 	msg := strings.ToLower(err.Error())
 	for _, needle := range []string{
 		"invalid_grant", "invalid_refresh_token", "token_expired",
-		"app_session_terminated", "refresh_token_reused", "refresh_token_invalidated",
+		"app_session_terminated", "refresh_token_reused", "refresh_token_invalidated", "refresh_token_expired",
 		"token_revoked", "token_invalidated",
 		"invalid_client", "unauthorized_client", "access_denied", "missing_project_id",
 		"no refresh token available", "grok_oauth_entitlement_denied", "entitlement_denied",
@@ -101,7 +101,7 @@ func openAIAuthErrorCode(status int, body []byte) string {
 	code = strings.ToLower(code)
 	switch code {
 	case "invalid_grant", "invalid_client", "unauthorized_client", "invalid_refresh_token", "token_expired",
-		"refresh_token_reused", "refresh_token_invalidated", "app_session_terminated", "access_denied",
+		"refresh_token_reused", "refresh_token_invalidated", "refresh_token_expired", "app_session_terminated", "access_denied",
 		"invalid_scope", "token_revoked", "token_invalidated", "deactivated_workspace", "account_deactivated",
 		"account_disabled", "organization_deactivated", "rate_limit_exceeded", "insufficient_quota",
 		"usage_limit_reached", "temporarily_unavailable", "server_error", "invalid_request":

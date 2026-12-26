@@ -418,8 +418,8 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 			}
 			// 🔄 Refresh OAuth token after creation
 			if targetType == domain.AccountTypeOAuth {
-				if refreshedCreds := s.refreshOAuthToken(ctx, account); refreshedCreds != nil {
-					_ = tokenrefresh.PersistAccountCredentials(ctx, s.accountRepo, account, refreshedCreds)
+				if refreshed := s.refreshOAuthToken(ctx, account); refreshed != nil && !refreshed.persisted {
+					_ = tokenrefresh.PersistAccountCredentials(ctx, s.accountRepo, account, refreshed.credentials)
 				}
 			}
 			item.Action = "created"
@@ -458,8 +458,8 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 
 		// 🔄 Refresh OAuth token after update
 		if targetType == domain.AccountTypeOAuth {
-			if refreshedCreds := s.refreshOAuthToken(ctx, existing); refreshedCreds != nil {
-				_ = tokenrefresh.PersistAccountCredentials(ctx, s.accountRepo, existing, refreshedCreds)
+			if refreshed := s.refreshOAuthToken(ctx, existing); refreshed != nil && !refreshed.persisted {
+				_ = tokenrefresh.PersistAccountCredentials(ctx, s.accountRepo, existing, refreshed.credentials)
 			}
 		}
 
@@ -702,8 +702,8 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 				continue
 			}
 			// 🔄 Refresh OAuth token after creation
-			if refreshedCreds := s.refreshOAuthToken(ctx, account); refreshedCreds != nil {
-				_ = tokenrefresh.PersistAccountCredentials(ctx, s.accountRepo, account, refreshedCreds)
+			if refreshed := s.refreshOAuthToken(ctx, account); refreshed != nil && !refreshed.persisted {
+				_ = tokenrefresh.PersistAccountCredentials(ctx, s.accountRepo, account, refreshed.credentials)
 			}
 			appaccounts.ScheduleNewAccountProbe(ctx, s.qualityQueue, account)
 			if s.quotaRefreshScheduler != nil && account.IsActive() {
@@ -734,8 +734,8 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 		}
 
 		// 🔄 Refresh OAuth token after update
-		if refreshedCreds := s.refreshOAuthToken(ctx, existing); refreshedCreds != nil {
-			_ = tokenrefresh.PersistAccountCredentials(ctx, s.accountRepo, existing, refreshedCreds)
+		if refreshed := s.refreshOAuthToken(ctx, existing); refreshed != nil && !refreshed.persisted {
+			_ = tokenrefresh.PersistAccountCredentials(ctx, s.accountRepo, existing, refreshed.credentials)
 		}
 
 		// 母账号 proxy 经 CRS 改动后同步到其 spark 影子,避免影子保留旧 proxy 出现出站漂移(外审第8轮)。
@@ -986,8 +986,8 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 				result.Items = append(result.Items, item)
 				continue
 			}
-			if refreshedCreds := s.refreshOAuthToken(ctx, account); refreshedCreds != nil {
-				_ = tokenrefresh.PersistAccountCredentials(ctx, s.accountRepo, account, refreshedCreds)
+			if refreshed := s.refreshOAuthToken(ctx, account); refreshed != nil && !refreshed.persisted {
+				_ = tokenrefresh.PersistAccountCredentials(ctx, s.accountRepo, account, refreshed.credentials)
 			}
 			appaccounts.ScheduleNewAccountProbe(ctx, s.qualityQueue, account)
 			item.Action = "created"
@@ -1023,8 +1023,8 @@ func (s *CRSSyncService) SyncFromCRS(ctx context.Context, input SyncFromCRSInput
 			continue
 		}
 
-		if refreshedCreds := s.refreshOAuthToken(ctx, existing); refreshedCreds != nil {
-			_ = tokenrefresh.PersistAccountCredentials(ctx, s.accountRepo, existing, refreshedCreds)
+		if refreshed := s.refreshOAuthToken(ctx, existing); refreshed != nil && !refreshed.persisted {
+			_ = tokenrefresh.PersistAccountCredentials(ctx, s.accountRepo, existing, refreshed.credentials)
 		}
 
 		item.Action = "updated"
@@ -1453,8 +1453,16 @@ func crsExportAccounts(ctx context.Context, client *http.Client, baseURL, adminT
 
 // refreshOAuthToken attempts to refresh OAuth token for a synced account
 // Returns updated credentials or nil if refresh failed/not applicable
-func (s *CRSSyncService) refreshOAuthToken(ctx context.Context, account *domain.Account) map[string]any {
+type refreshedOAuthToken struct {
+	credentials map[string]any
+	persisted   bool
+}
+
+func (s *CRSSyncService) refreshOAuthToken(ctx context.Context, account *domain.Account) *refreshedOAuthToken {
 	if account.Type != domain.AccountTypeOAuth {
+		return nil
+	}
+	if account.IsOpenAISIWC() && account.ID <= 0 {
 		return nil
 	}
 
@@ -1495,6 +1503,12 @@ func (s *CRSSyncService) refreshOAuthToken(ctx context.Context, account *domain.
 		if refreshErr != nil {
 			err = refreshErr
 		} else {
+			if tokenInfo.SIWCDurableAccount != nil {
+				// The SIWC service already committed the journal/CAS result. The
+				// caller must not rebuild it into a second unconditional save.
+				*account = *domain.SnapshotOAuthRefreshAccount(tokenInfo.SIWCDurableAccount)
+				return &refreshedOAuthToken{persisted: true}
+			}
 			newCredentials = s.openaiOAuthService.BuildAccountCredentials(tokenInfo)
 			// Preserve non-token settings from existing credentials
 			for k, v := range account.Credentials {
@@ -1528,7 +1542,7 @@ func (s *CRSSyncService) refreshOAuthToken(ctx context.Context, account *domain.
 		return nil
 	}
 
-	return newCredentials
+	return &refreshedOAuthToken{credentials: newCredentials}
 }
 
 // buildSelectedSet converts a slice of selected CRS account IDs to a set for O(1) lookup.

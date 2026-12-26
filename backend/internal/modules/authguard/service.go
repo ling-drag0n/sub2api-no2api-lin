@@ -20,6 +20,7 @@ type Service struct {
 	authorizer Authorizer
 	accounts   Accounts
 	secrets    ports.SecretEncryptor
+	siwcOwner  SIWCSessionOwner
 	stableKey  bool
 	mu         sync.Mutex
 	cancel     context.CancelFunc
@@ -29,6 +30,26 @@ type Service struct {
 
 func NewService(store Store, authorizer Authorizer, accounts Accounts, secrets ports.SecretEncryptor, stableKey bool) *Service {
 	return &Service{store: store, authorizer: authorizer, accounts: accounts, secrets: secrets, stableKey: stableKey, running: make(chan struct{}, 5)}
+}
+
+func (s *Service) currentSIWCSessionOwner() SIWCSessionOwner {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.siwcOwner
+}
+
+// SetSIWCSessionOwner installs the no2api-owned SIWC transaction boundary.
+// It is optional for legacy Codex-only deployments.
+func (s *Service) SetSIWCSessionOwner(owner SIWCSessionOwner) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.siwcOwner = owner
+	s.mu.Unlock()
 }
 
 func (s *Service) Settings(ctx context.Context) (Settings, error) {
@@ -122,6 +143,13 @@ func (s *Service) Import(ctx context.Context, actorID int64, input ImportRequest
 	if _, err := uuid.Parse(input.ClientRequestID); err != nil || len(input.Entries) == 0 || len(input.Entries) > 100 {
 		return nil, fmt.Errorf("invalid_import")
 	}
+	// oauth_profile selects a protocol, so reject an unknown value before any
+	// registration is created. Empty values retain the legacy Codex default.
+	for _, entry := range input.Entries {
+		if _, err := NormalizeOAuthProfile(entry.OAuthProfile); err != nil {
+			return nil, fmt.Errorf("invalid_oauth_profile")
+		}
+	}
 	if err := s.accounts.AuthorizeActor(ctx, actorID); err != nil {
 		return nil, err
 	}
@@ -154,6 +182,10 @@ func (s *Service) importOne(ctx context.Context, actorID int64, cfg StoredSettin
 	if err != nil {
 		return Registration{}, Job{}, err
 	}
+	profile, err := NormalizeOAuthProfile(login.OAuthProfile)
+	if err != nil {
+		return Registration{}, Job{}, err
+	}
 	draft := batch.Options
 	draft.Name = strings.TrimSpace(input.Name)
 	if draft.Name == "" {
@@ -177,6 +209,11 @@ func (s *Service) importOne(ctx context.Context, actorID int64, cfg StoredSettin
 		if err != nil || !SupportedAccount(expected) {
 			return Registration{}, Job{}, fmt.Errorf("unsupported_account")
 		}
+		profile, err = ResolveOAuthProfile(login, expected)
+		if err != nil {
+			return Registration{}, Job{}, fmt.Errorf("profile_mismatch")
+		}
+		login.OAuthProfile = profile
 		workspace := expected.GetCredential("chatgpt_account_id")
 		if login.ExpectedWorkspaceID != "" && workspace != "" && workspace != login.ExpectedWorkspaceID {
 			return Registration{}, Job{}, fmt.Errorf("workspace_mismatch")
@@ -415,7 +452,7 @@ func importReason(err error) string {
 	}
 	switch err.Error() {
 	case "invalid_email", "invalid_password", "invalid_totp_secret", "invalid_workspace",
-		"invalid_account_options", "invalid_account_groups", "account_expired", "workspace_mismatch", "unsupported_account":
+		"invalid_account_options", "invalid_account_groups", "account_expired", "workspace_mismatch", "unsupported_account", "profile_mismatch":
 		return err.Error()
 	default:
 		return "storage_unavailable"

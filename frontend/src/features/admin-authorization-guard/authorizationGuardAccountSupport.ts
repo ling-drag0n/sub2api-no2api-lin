@@ -26,7 +26,10 @@ export function isAuthorizationGuardAccount(account: AuthorizationGuardAccount |
   if (!account || account.id <= 0 || account.parent_account_id != null) return false
   if (account.platform !== 'openai' || account.type !== 'oauth') return false
   const authMode = credentialString(account, 'auth_mode', 'openai_auth_mode').toLowerCase()
-  return !['personalaccesstoken', 'personal_access_token', 'agentidentity', 'siwc'].includes(authMode)
+  // SIWC is a supported OpenAI OAuth profile. For an existing bound account,
+  // the backend derives and locks the profile from the account credentials;
+  // the external panel must not silently hide this reauthorization path.
+  return !['personalaccesstoken', 'personal_access_token', 'agentidentity'].includes(authMode)
 }
 
 export async function listAuthorizationGuardAccounts(
