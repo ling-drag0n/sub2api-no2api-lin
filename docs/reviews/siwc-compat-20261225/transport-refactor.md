@@ -260,3 +260,16 @@ PostgreSQL 集成首次因默认 Ryuk reaper 启动失败而未运行用例。�
 | `tools/check-docs.sh`、`backend/scripts/check-source-layout.sh`、`git diff --check` | 通过 |
 
 全包回归中曾捕获并修正一处非 SIWC API-key WS 元数据回归：Codex projection 的 SIWC 排除不能改变 API-key 原有的 metadata staging；修正后完整网关包再次通过。未运行 race、PostgreSQL 集成、真实模型 A/B，未部署、未推送。
+
+## 第七轮：闭合上游支持族漏项
+
+用户反馈的上游错误明确列出 `compaction_trigger` 和 timing items。复核发现本仓
+请求白名单和能力扫描漏掉了这两个真实 input item 类型，导致它们要么在本地被
+提前拒绝，要么被能力层误标为 `UnsupportedInput`。本轮在
+`openai_siwc_input.go`、`openai_siwc_capability.go` 和诊断类型表同步加入
+`compaction_trigger`、`timing`；不放行 MCP、local shell 或泛化 `tool_call`。
+
+新增回归覆盖 HTTP/WS compaction trigger、timing item 的最终 wire 保留，以及
+既有不支持 item 的发送前拒绝。`GOMAXPROCS=2 go test -tags=unit -p 1
+./internal/application/gateway -count=1 -timeout=240s` 通过（185.863 秒）。
+这闭合了该错误文本对应的确定性协议缺口，但未替代真实 SIWC 账号的成功率 A/B。
