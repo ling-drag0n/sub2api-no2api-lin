@@ -17,6 +17,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/maputil"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/nilcontract"
+	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -28,6 +29,10 @@ const (
 	openAILockJitterRatio     = 0.2
 	openAILockWarnThresholdMs = 250
 )
+
+func shouldLogOpenAITokenCacheGetError(err error) bool {
+	return err != nil && !errors.Is(err, redis.Nil)
+}
 
 type openAITokenRuntimeMetricsStore struct {
 	refreshRequests    atomic.Int64
@@ -262,7 +267,7 @@ func (p *OpenAITokenProvider) GetAccessToken(ctx context.Context, account *domai
 				return token, nil
 			}
 			account = owner
-		} else if err != nil {
+		} else if shouldLogOpenAITokenCacheGetError(err) {
 			slog.Warn("openai_token_cache_get_failed", "account_id", account.ID, "error", err)
 		}
 	}

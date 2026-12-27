@@ -68,6 +68,9 @@ func (s *Service) inspectOne(ctx context.Context, cfg StoredSettings) {
 		return
 	}
 	if err := s.inspectRegistration(ctx, reg); err != nil && !errors.Is(err, ErrConflict) {
+		if errors.Is(err, ErrSuperseded) {
+			return
+		}
 		slog.Warn("authorization_guard.inspection_failed", "registration_id", reg.ID)
 	}
 }
@@ -80,14 +83,33 @@ func (s *Service) inspectRegistration(ctx context.Context, reg Registration) err
 		reason = "actor_permission_changed"
 	} else if reg.AccountID != nil {
 		account, err := s.accounts.Get(ctx, *reg.AccountID)
-		if err != nil || !SupportedAccount(account) {
+		if err != nil && !errors.Is(err, ErrNotFound) {
+			reason = "inspection_failed"
+			operationErr = err
+		} else if errors.Is(err, ErrNotFound) || !SupportedAccount(account) {
 			reason = "unsupported_account"
-			operationErr = ErrSuperseded
+			if reg.Enabled {
+				// An account that disappeared or changed type cannot recover through
+				// this registration. Disable it once so the scheduler does not claim
+				// the same stale row on every inspection interval.
+				reg.Enabled = false
+				reg.Revision++
+				updated, disableErr := s.store.UpdateRegistration(ctx, reg, reg.Revision-1)
+				if disableErr != nil {
+					operationErr = disableErr
+				} else {
+					// RecordInspection must use the new revision after the terminal
+					// disable, otherwise the repository correctly rejects the stale
+					// observation update as a conflict.
+					reg = updated
+				}
+			}
 		} else {
 			observed, inspectedReason, inspectErr := s.accounts.Inspect(ctx, account)
 			reason = inspectedReason
 			if inspectErr != nil {
 				reason = "inspection_failed"
+				operationErr = inspectErr
 			} else if _, err := s.HandleAuthorizationFailure(ctx, observed, reason); err != nil {
 				reason = "inspection_failed"
 				operationErr = err

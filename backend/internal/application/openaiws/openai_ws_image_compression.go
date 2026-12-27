@@ -248,7 +248,13 @@ func collectOpenAIWSImageSpans(value gjson.Result, payload []byte, spans *[]open
 	typ := strings.TrimSpace(value.Get("type").String())
 	if typ == "input_image" || typ == "image_url" {
 		imageURL := value.Get("image_url")
+		if strings.EqualFold(strings.TrimSpace(value.Get("detail").String()), "original") {
+			return
+		}
 		if imageURL.IsObject() {
+			if strings.EqualFold(strings.TrimSpace(imageURL.Get("detail").String()), "original") {
+				return
+			}
 			imageURL = imageURL.Get("url")
 		}
 		if imageURL.Type == gjson.String {

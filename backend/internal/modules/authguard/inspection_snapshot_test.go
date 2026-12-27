@@ -144,3 +144,24 @@ func TestInspectNowRecordsHandoffFailure(t *testing.T) {
 	require.ErrorIs(t, service.InspectNow(context.Background(), reg.ID), handoffErr)
 	require.Equal(t, "inspection_failed", outcome.recordedReason)
 }
+
+func TestPeriodicInspectionDisablesMissingAccountWithoutWarningError(t *testing.T) {
+	service, store, _, accounts, _ := newTestService(t)
+	reg, _ := importExisting(t, service, accounts, validImportRequest())
+	require.NotNil(t, reg.AccountID)
+
+	accounts.mu.Lock()
+	delete(accounts.accounts, *reg.AccountID)
+	accounts.mu.Unlock()
+
+	outcome := &inspectionOutcomeStore{fakeStore: store, registration: reg}
+	service.store = outcome
+
+	service.inspectOne(context.Background(), store.settings)
+
+	require.Equal(t, "unsupported_account", outcome.recordedReason)
+	updated, err := store.GetRegistration(context.Background(), reg.ID)
+	require.NoError(t, err)
+	require.False(t, updated.Enabled)
+	require.Equal(t, reg.Revision+1, updated.Revision)
+}

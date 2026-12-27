@@ -99,6 +99,30 @@ func TestOpenAIRequestIntegrityTreatsEquivalentInputShapesAsEqual(t *testing.T) 
 	require.Empty(t, differences)
 }
 
+func TestOpenAIRequestIntegrityTreatsSystemDeveloperPromotionAsEqual(t *testing.T) {
+	original := []byte(`{"input":[{"role":"system","content":"follow policy"},{"role":"user","content":"hello"}]}`)
+	forwarded := []byte(`{"input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"follow policy"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}],"instructions":"follow policy"}`)
+	differences, err := openAIRequestIntegrityDifferences(original, forwarded)
+	require.NoError(t, err)
+	require.Empty(t, differences)
+}
+
+func TestOpenAIRequestIntegrityIgnoresIDsOnRoleMessages(t *testing.T) {
+	original := []byte(`{"input":[{"role":"user","id":"msg_old","content":"hello"}]}`)
+	forwarded := []byte(`{"input":[{"type":"message","role":"user","id":"msg_new","content":[{"type":"input_text","text":"hello"}]}]}`)
+	differences, err := openAIRequestIntegrityDifferences(original, forwarded)
+	require.NoError(t, err)
+	require.Empty(t, differences)
+}
+
+func TestOpenAIRequestIntegrityKeepsIndependentDeveloperText(t *testing.T) {
+	original := []byte(`{"instructions":"policy and more","input":[{"role":"developer","content":"policy"}]}`)
+	forwarded := []byte(`{"instructions":"policy and more","input":[]}`)
+	differences, err := openAIRequestIntegrityDifferences(original, forwarded)
+	require.NoError(t, err)
+	require.Equal(t, []string{"input"}, differences)
+}
+
 func TestOpenAIRequestIntegrityReportsProtectedFieldNamesOnly(t *testing.T) {
 	original := []byte(`{"input":[{"type":"message","role":"user","content":"hello"}],"tools":[{"type":"function","name":"lookup"}],"previous_response_id":"resp_1"}`)
 	forwarded := []byte(`{"input":[{"type":"message","role":"user","content":"hello"}],"tools":[],"previous_response_id":"resp_2"}`)

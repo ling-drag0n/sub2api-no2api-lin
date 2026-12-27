@@ -85,6 +85,7 @@ func canonicalizeOpenAIIntegrityBody(body map[string]any) {
 		}}
 	}
 	extractSystemMessagesFromInput(body, true)
+	promoteOpenAIIntegrityDeveloperMessages(body)
 	if reasoning, ok := body["reasoning"].(map[string]any); ok {
 		if reasoning["effort"] == "minimal" {
 			reasoning["effort"] = "none"
@@ -107,10 +108,107 @@ func canonicalizeOpenAIIntegrityBody(body map[string]any) {
 	canonicalizeOpenAIIntegrityValue(body)
 }
 
+// promoteOpenAIIntegrityDeveloperMessages puts text-only developer messages in
+// the same canonical instructions slot used by the Codex transform. The
+// transform may represent one caller instruction as either an input developer
+// item or top-level instructions; comparing those wire shapes directly creates
+// a false integrity warning. Non-text items stay in input so image/tool
+// semantics remain protected.
+func promoteOpenAIIntegrityDeveloperMessages(body map[string]any) {
+	input, ok := body["input"].([]any)
+	if !ok || len(input) == 0 {
+		return
+	}
+	existing, ok := body["instructions"].(string)
+	if !ok || strings.TrimSpace(existing) == "" {
+		return
+	}
+	filtered := make([]any, 0, len(input))
+	modified := false
+	for _, raw := range input {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			filtered = append(filtered, raw)
+			continue
+		}
+		role, _ := item["role"].(string)
+		if strings.EqualFold(strings.TrimSpace(role), "developer") {
+			if text, textOnly := openAIIntegrityTextOnlyContent(item["content"]); textOnly && strings.TrimSpace(text) != "" {
+				// Only collapse a developer item when the same text is already
+				// present in top-level instructions. A standalone developer
+				// message remains protected input.
+				if openAIIntegrityDeveloperInstructionMatches(existing, text) {
+					modified = true
+					continue
+				}
+			}
+		}
+		filtered = append(filtered, raw)
+	}
+	if !modified {
+		return
+	}
+	body["input"] = filtered
+}
+
+func openAIIntegrityDeveloperInstructionMatches(instructions, developerText string) bool {
+	instructions = strings.TrimSpace(instructions)
+	developerText = strings.TrimSpace(developerText)
+	if instructions == "" || developerText == "" {
+		return false
+	}
+	if instructions == developerText {
+		return true
+	}
+	// extractSystemMessagesFromInput prepends promoted text with exactly two
+	// newlines. Match only that canonical prefix; a substring elsewhere may be
+	// an independent developer instruction and must remain protected.
+	return strings.HasPrefix(instructions, developerText+"\n\n")
+}
+
+func openAIIntegrityTextOnlyContent(content any) (string, bool) {
+	switch value := content.(type) {
+	case string:
+		return value, true
+	case []any:
+		if len(value) == 0 {
+			return "", false
+		}
+		var texts []string
+		for _, raw := range value {
+			part, ok := raw.(map[string]any)
+			if !ok {
+				return "", false
+			}
+			typeName, _ := part["type"].(string)
+			switch typeName {
+			case "text", "input_text", "output_text":
+				if text, ok := part["text"].(string); ok {
+					texts = append(texts, text)
+				} else {
+					return "", false
+				}
+			default:
+				return "", false
+			}
+		}
+		return strings.Join(texts, ""), true
+	default:
+		return "", false
+	}
+}
+
 func canonicalizeOpenAIIntegrityValue(value any) {
 	switch typed := value.(type) {
 	case map[string]any:
 		itemType, _ := typed["type"].(string)
+		role, _ := typed["role"].(string)
+		if itemType == "" && strings.TrimSpace(role) != "" {
+			// Responses compatibility may add the explicit message type to a
+			// role-shaped input item. Keep the observation representation stable.
+			typed["type"] = "message"
+			itemType = "message"
+		}
 		if itemType == "message" || itemType == "reasoning" || itemType == "compaction_summary" {
 			delete(typed, "id")
 		}

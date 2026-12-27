@@ -185,6 +185,34 @@ func (r *openAIWSResponseRelay) handleErrorEvent(message []byte) error {
 	}
 	fallbackReason, canFallback := openaiws.ClassifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
 	statusCode := openaiws.OpenAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
+	// Keep deterministic request/input errors on the request that caused them.
+	// The HTTP/SSE path already uses the shared terminal classifier; WS must do
+	// the same or Ops will misattribute a provider 400 as a provider 502. The
+	// two recovery-shaped errors stay on the reconnect path below because they
+	// have an explicit, replay-safe recovery contract.
+	if fallbackReason != "invalid_encrypted_content" && fallbackReason != "previous_response_not_found" &&
+		isOpenAIStreamDeterministicClientError(message, errMsg) {
+		code, _, clientMessage := r.service.markClientTerminal(r.c, r.account, message, errMsg)
+		if _, marked := ops.GetOpsStreamError(r.c); !marked {
+			ops.MarkOpsStreamErrorValue(r.c, ops.OpsStreamError{
+				ErrType:        gatewayprotocol.OpenAIUpstreamClientErrorFallbackType,
+				Code:           code,
+				Message:        clientMessage,
+				IntendedStatus: http.StatusBadRequest,
+				RequestScoped:  true,
+				NonStream:      !r.stream,
+			})
+		}
+		r.lease.MarkBroken()
+		if r.stream && !r.clientDisconnected {
+			ops.MarkResponseCommitted(r.c)
+			r.flushBufferedStreamEvents("client_error_event", false)
+			r.emitStreamMessage(message, true)
+		} else if !r.stream {
+			_ = r.service.writeTerminalClientError(nil, r.c, r.account, message, clientMessage)
+		}
+		return fmt.Errorf("openai ws client request error: %s", clientMessage)
+	}
 	if !r.account.IsOpenAISIWC() && r.account.IsCodexPrewarmContinuationEnabled() && !r.wroteDownstream && fallbackReason != "upgrade_required" && fallbackReason != "ws_unsupported" &&
 		fallbackReason != "ws_connection_limit_reached" && fallbackReason != "previous_response_not_found" &&
 		fallbackReason != "invalid_encrypted_content" {

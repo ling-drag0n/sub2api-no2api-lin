@@ -43,6 +43,18 @@ func TestPrepareOpenAIWSImagePayloadPreservesAlphaWhenConfigured(t *testing.T) {
 	require.Equal(t, body, prepared)
 }
 
+func TestPrepareOpenAIWSImagePayloadPreservesOriginalDetail(t *testing.T) {
+	imageURL := openAIWSCompressionPNG(t, 1024, 1024, false)
+	body := []byte(`{"input":[
+{"type":"input_image","detail":"original","image_url":"` + imageURL + `"},
+{"type":"input_image","image_url":{"detail":"original","url":"` + imageURL + `"}}
+]}`)
+	cfg := openAIWSCompressionConfig()
+	prepared, result := PrepareOpenAIWSImagePayload(body, cfg, true, 0)
+	require.False(t, result.Changed)
+	require.Equal(t, body, prepared)
+}
+
 func TestPrepareOpenAIWSImagePayloadHandlesStringifiedToolOutput(t *testing.T) {
 	imageURL := openAIWSCompressionPNG(t, 512, 512, false)
 	nested := `[{"type":"input_image","image_url":"` + imageURL + `"}]`
