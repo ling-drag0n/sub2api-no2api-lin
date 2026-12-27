@@ -167,6 +167,12 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 	if eventType == "" || eventType == "error" || eventType == "response.failed" {
 		siwcRejection = siwcEventRejection(f.account, eventType, dataBytes)
 	}
+	if siwcRejection != nil && siwcRejection.capabilityMismatch() &&
+		!openAISemanticOutputStarted(f.c, f.clientOutputStarted) {
+		learnSIWCCapabilityEvidence(f.c, f.account, siwcRejection.evidence)
+		f.earlyErr = siwcCapabilityFailover(f.c, siwcRejection)
+		return
+	}
 	if siwcRejection == nil && !f.clientOutputStarted && (eventType == "error" || eventType == "") &&
 		!openAIStreamClientOutputStarted(f.c, false) && openAIHTTPToolResultRetry(f.c, f.account, dataBytes) {
 		f.earlyErr = f.service.toolResultFailover(f.ctx, f.c, f.account, f.upstreamHeaders, dataBytes, f.mappedModel)

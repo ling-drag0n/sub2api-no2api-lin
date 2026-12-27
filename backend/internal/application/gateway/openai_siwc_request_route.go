@@ -24,6 +24,15 @@ type siwcRequestRoute struct {
 	requiresAgentPlaintextMode bool
 }
 
+// siwcRequestProfile is the immutable request-level view shared by account
+// selection and capability veto checks. Keeping the route and capability mask
+// together prevents the two callers from scanning the same request body with
+// different results.
+type siwcRequestProfile struct {
+	route siwcRequestRoute
+	mask  SIWCCapabilityMask
+}
+
 type siwcRequestRouteContextKey struct{}
 
 func siwcRequestRouteFromContext(ctx context.Context) (siwcRequestRoute, bool) {
@@ -34,17 +43,34 @@ func siwcRequestRouteFromContext(ctx context.Context) (siwcRequestRoute, bool) {
 	return route, ok
 }
 
-// classifySIWCRequestRoute runs the outbound SIWC planner only for request
-// shapes that need tool/input-specific interpretation. Ordinary text and
-// function requests stay on the bounded capability scan hot path.
+// inspectSIWCRequestProfile runs request classification and capability
+// extraction as one operation. The common native path scans the body once;
+// planner-dependent input errors may inspect the normalized plan once more.
+func inspectSIWCRequestProfile(body []byte) siwcRequestProfile {
+	mask := ExtractSIWCCapabilities(body)
+	return siwcRequestProfile{
+		route: classifySIWCRequestRouteWithMask(body, mask),
+		mask:  mask,
+	}
+}
+
+// classifySIWCRequestRoute is kept as a small compatibility wrapper for
+// callers/tests that only need the route classification.
 func classifySIWCRequestRoute(body []byte) siwcRequestRoute {
+	return inspectSIWCRequestProfile(body).route
+}
+
+// classifySIWCRequestRouteWithMask runs the outbound SIWC planner only for
+// request shapes that need tool/input-specific interpretation. Ordinary text
+// and function requests stay on the bounded capability scan hot path.
+func classifySIWCRequestRouteWithMask(body []byte, capabilities SIWCCapabilityMask) siwcRequestRoute {
 	if len(body) == 0 || !gjson.ValidBytes(body) || !gjson.ParseBytes(body).IsObject() {
 		return siwcRequestRoute{class: siwcRequestRouteInvalid}
 	}
 	if siwcRouteHasMalformedEnvelope(body) {
 		return siwcRequestRoute{class: siwcRequestRouteInvalid}
 	}
-	if !siwcRouteNeedsPlanning(body) {
+	if !siwcRouteNeedsPlanning(body, capabilities) {
 		return siwcRequestRoute{class: siwcRequestRouteNative}
 	}
 
@@ -116,13 +142,13 @@ func siwcRouteHasMalformedEnvelope(body []byte) bool {
 	return false
 }
 
-func siwcRouteNeedsPlanning(body []byte) bool {
+func siwcRouteNeedsPlanning(body []byte, capabilities SIWCCapabilityMask) bool {
 	for _, field := range []string{"background", "conversation", "prompt"} {
 		if gjson.GetBytes(body, field).Exists() {
 			return true
 		}
 	}
-	if ExtractSIWCCapabilities(body)&SIWCCapabilityUnsupportedInput != 0 {
+	if capabilities&SIWCCapabilityUnsupportedInput != 0 {
 		return true
 	}
 	tools := gjson.GetBytes(body, "tools")

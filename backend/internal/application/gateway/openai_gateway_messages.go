@@ -867,6 +867,13 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
 		payload := []byte(failedFrame)
 		gatewayprotocol.MarkOpenAIUpstreamSafetyEvent(c, 200, payload, requestID)
+		if rejection := classifySIWCRejection(account, http.StatusOK, payload); rejection != nil {
+			if failover := siwcCapabilityFailover(c, rejection); failover != nil && !acc.HasContent() {
+				learnSIWCCapabilityEvidence(c, account, rejection.evidence)
+				return nil, failover
+			}
+			return nil, rejection.writeHTTP(c, http.StatusOK)
+		}
 		if hit, code, msg := detectOpenAICyberPolicy(payload); hit {
 			MarkOpsCyberPolicy(c, CyberPolicyMark{
 				Code:            code,
