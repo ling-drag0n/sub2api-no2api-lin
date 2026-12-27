@@ -11,6 +11,7 @@
 | 组合账号归属与跨平台池 | `composite_model_ownership.go`、`composite_pool_accounts.go`、`composite_pool_channel.go` |
 | 无可用账号诊断与恢复提示 | `gateway_model_availability.go`、`model_availability_diagnosis_cache.go`、`model_availability_recovery.go` |
 | 转发阶段 | `openai_gateway_forward*.go`、`gateway_forward*.go` |
+| HTTP 流式 WS 加速 | `openai_http_ws_acceleration.go` 决定普通 OAuth 的独立账号 opt-in，复用现有 WSv2 转发与结算；创建、编辑和批量编辑由管理端写入 `openai_oauth_ws_sse_acceleration` |
 | OpenAI Responses 自动透传 | `openai_gateway_passthrough.go` 持有请求编排；`openai_gateway_passthrough_request.go` 构建上游请求；`openai_gateway_passthrough_stream.go`、`_stream_support.go`、`_stream_errors.go` 分别处理流转发、事件状态与失败映射；`_nonstream.go`、`_errors.go`、`_headers.go` 处理聚合响应、错误响应和头部策略 |
 | SIWC 直接授权 | `openai_siwc_contract.go` 编排请求，`openai_siwc_input.go`、`_agent.go` 与 `_tools.go` 处理输入和工具声明，`openai_siwc_search*.go` 与 `_response.go` 处理客户端搜索转换及回程，`_gateway.go`、`_history.go`、`_diagnostics.go` 和 `_rejection.go` 分别处理出站、可选去重、形状统计与明确拒绝。见 [SIWC 请求适配](../../../../docs/OPENAI_SIWC.md)及[重构记录](../../../../docs/reviews/siwc-compat-20261225/transport-refactor.md)。 |
 | HTTP/SSE 单次尝试 | `openai_gateway_forward_http.go`、`openai_gateway_stream*.go` |
@@ -27,6 +28,10 @@
 | 账号运行态删除 | `openai_account_runtime_block_fastpath.go` |
 
 [openaiws](../openaiws/README.md) 管理连接池、租约和连接读写生命周期；网关拥有请求重放、身份、准入和逐轮结算。单次 SSE 提交状态、WS 会话状态和逐轮用量保持各自生命周期，状态字段不对其他应用包开放。
+
+HTTP 流式 WS 加速与账号 WS ingress mode 独立。全局 `enabled`、`oauth_enabled`、`responses_websockets_v2` 必须启用，账号并发为正且未设置全局/账号 `force_http`；仅普通 OAuth 的可独立执行流式 Responses 进入加速，客户端仍收 SSE。非流式、续接、工具、Compact、Messages、Lite 和自动透传保留原路径；实际出站载荷在准备后再次核对，避免后加的托管工具进入此路径。已有 Codex 预热续发启用时仍由该功能选择协议，不叠加加速策略。
+
+加速仅在未提交 `response.create` 的握手故障时回退 HTTP，401/403/429 不用 HTTP 绕过。握手 401 允许原有的一次刷新后重握手；已发送后的读写失败、错误事件和首输出超时不在同账号或另一个账号重放。回程、用量解析和计费复用原 WS owner，不另建连接池或结算通道。真实 `Forward` 回归在 `openai_http_ws_acceleration_flow_test.go`，资格矩阵在 `openai_http_ws_acceleration_test.go`。
 
 调度快照、默认 OpenAI 选择器、并发和限流由 [scheduler](../scheduler/README.md) 管理。网关通过消费方接口使用相同的快照、缓存、设置和计费对象；可选接口在构造边界规范化 nil，保留原指针存在性判断。`gatewaySettings` 保留设置服务原有 nil receiver 默认值。
 

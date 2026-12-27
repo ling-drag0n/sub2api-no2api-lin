@@ -11,6 +11,8 @@ const {
   importAuthorizationGuardMock,
   showErrorMock,
   showSuccessMock,
+  generateOpenAIAuthUrlMock,
+  exchangeOpenAICodeMock,
 } = vi.hoisted(() => ({
   createAccountMock: vi.fn(),
   previewUpstreamGroupMock: vi.fn(),
@@ -20,6 +22,8 @@ const {
   importAuthorizationGuardMock: vi.fn(),
   showErrorMock: vi.fn(),
   showSuccessMock: vi.fn(),
+  generateOpenAIAuthUrlMock: vi.fn(),
+  exchangeOpenAICodeMock: vi.fn(),
 }))
 
 vi.mock('@/core/stores/appStore', () => ({
@@ -62,6 +66,12 @@ vi.mock('@/features/admin-accounts/data/datasources/adminAccountQueries', () => 
   getAntigravityDefaultModelMapping: vi.fn().mockResolvedValue([]),
 }))
 
+vi.mock('@/features/admin-accounts/data/datasources/adminAccountOAuthActions', async importOriginal => ({
+  ...await importOriginal<typeof import('@/features/admin-accounts/data/datasources/adminAccountOAuthActions')>(),
+  generateOpenAIAuthUrl: generateOpenAIAuthUrlMock,
+  exchangeOpenAICode: exchangeOpenAICodeMock,
+}))
+
 vi.mock('vue-i18n', async () => {
   const actual = await vi.importActual<typeof import('vue-i18n')>('vue-i18n')
   return {
@@ -87,8 +97,8 @@ const OAuthAuthorizationFlowStub = defineComponent({
     showCodexPatOption: Boolean,
     initialInputMethod: String,
   },
-  data: () => ({ inputMethod: 'manual' }),
-  emits: ['import-codex-session', 'import-codex-pat'],
+  data: () => ({ inputMethod: 'manual', authCode: '', oauthState: '' }),
+  emits: ['generate-url', 'import-codex-session', 'import-codex-pat'],
   template: `
     <div>
       <button data-testid="import-codex-session" @click="$emit('import-codex-session', 'session-json')">session</button>
@@ -200,6 +210,15 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
       warnings: [],
     })
     createOpenAICodexPATMock.mockReset().mockResolvedValue({})
+    generateOpenAIAuthUrlMock.mockReset().mockResolvedValue({
+      auth_url: 'https://auth.openai.com/oauth/authorize?state=test-state',
+      session_id: 'test-session',
+    })
+    exchangeOpenAICodeMock.mockReset().mockResolvedValue({
+      access_token: 'siwc-token',
+      auth_mode: 'siwc',
+      email: 'siwc@example.com',
+    })
   })
 
   async function fillPasswordTotp(name = 'External OAuth') {
@@ -516,6 +535,86 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     await disabledWrapper.get('[data-testid="import-codex-session"]').trigger('click')
     await flushPromises()
     expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra).not.toHaveProperty('enable_tls_fingerprint')
+  })
+
+  async function openAcceleratedOAuthStep() {
+    const wrapper = mountModal()
+    await wrapper.get('[data-testid="account-platform-openai"]').trigger('click')
+    await selectButtonByText(wrapper, 'OAuth')
+    await wrapper.get('[data-tour="account-tab-openai"]').trigger('click')
+    await wrapper.get('[data-testid="create-openai-http-ws-sse-acceleration"]').trigger('click')
+    await wrapper.get('#create-account-name').setValue('Accelerated OAuth')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    return wrapper
+  }
+
+  it('preserves HTTP WS acceleration for normal OAuth session imports', async () => {
+    const wrapper = await openAcceleratedOAuthStep()
+    const flow = wrapper.getComponent(OAuthAuthorizationFlowStub)
+    flow.vm.inputMethod = 'codex_session'
+    const content = JSON.stringify({ auth_mode: 'oauth', access_token: 'oauth-token' })
+    flow.vm.$emit('import-codex-session', content)
+    await flushPromises()
+
+    expect(importCodexSessionMock).toHaveBeenCalledTimes(1)
+    expect(importCodexSessionMock.mock.calls[0][0]).toMatchObject({
+      content,
+      extra: { openai_oauth_ws_sse_acceleration: true },
+    })
+    wrapper.unmount()
+  })
+
+  it('does not persist HTTP WS acceleration for Agent Identity imports', async () => {
+    const wrapper = await openAcceleratedOAuthStep()
+    const flow = wrapper.getComponent(OAuthAuthorizationFlowStub)
+    flow.vm.inputMethod = 'agent_identity'
+    const content = JSON.stringify({ authMode: 'agentIdentity', agentIdentity: { agentRuntimeId: 'runtime' } })
+    flow.vm.$emit('import-codex-session', content)
+    await flushPromises()
+
+    expect(importCodexSessionMock).toHaveBeenCalledTimes(1)
+    expect(importCodexSessionMock.mock.calls[0][0].content).toBe(content)
+    expect(importCodexSessionMock.mock.calls[0][0].extra ?? {}).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
+    wrapper.unmount()
+  })
+
+  it('does not persist HTTP WS acceleration for Codex PAT imports', async () => {
+    const wrapper = await openAcceleratedOAuthStep()
+    const flow = wrapper.getComponent(OAuthAuthorizationFlowStub)
+    flow.vm.inputMethod = 'codex_pat'
+    flow.vm.$emit('import-codex-pat', 'pat-token')
+    await flushPromises()
+
+    expect(createOpenAICodexPATMock).toHaveBeenCalledTimes(1)
+    expect(createOpenAICodexPATMock.mock.calls[0][0].access_token).toBe('pat-token')
+    expect(createOpenAICodexPATMock.mock.calls[0][0].extra ?? {}).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
+    wrapper.unmount()
+  })
+
+  it('does not persist HTTP WS acceleration after the SIWC authorization-code flow', async () => {
+    const wrapper = await openAcceleratedOAuthStep()
+    const flow = wrapper.getComponent(OAuthAuthorizationFlowStub)
+    flow.vm.inputMethod = 'siwc'
+    flow.vm.$emit('generate-url')
+    await flushPromises()
+    flow.vm.authCode = 'siwc-code'
+    flow.vm.oauthState = 'test-state'
+    await flushPromises()
+    const completeButton = wrapper.findAll('button').find(button =>
+      button.text() === 'admin.accounts.oauth.completeAuth',
+    )
+    expect(completeButton).toBeDefined()
+    await completeButton!.trigger('click')
+    await flushPromises()
+
+    expect(generateOpenAIAuthUrlMock).toHaveBeenCalledWith({ flow: 'siwc' })
+    expect(exchangeOpenAICodeMock).toHaveBeenCalledWith({
+      session_id: 'test-session', code: 'siwc-code', state: 'test-state',
+    })
+    expect(createAccountMock).toHaveBeenCalledTimes(1)
+    expect(createAccountMock.mock.calls[0][0].credentials.auth_mode).toBe('siwc')
+    expect(createAccountMock.mock.calls[0][0].extra ?? {}).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
+    wrapper.unmount()
   })
 
   it.each([false, true])('creates API key video relay only on opt-in (%s)', async enabled => {

@@ -161,6 +161,11 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
     )
     return [...modes]
   })
+  const selectedHasShadowAccounts = computed(() =>
+    options.accounts.value.some(account =>
+      options.isSelected(account.id) && account.parent_account_id != null,
+    ),
+  )
 
   const clearSelection = () => {
     cancelSelectAll()
@@ -422,7 +427,8 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
     const selectedPlatforms = Array.from(new Set(rows.map(account => account.platform)))
     const selectedTypes = Array.from(new Set(rows.map(account => account.type)))
     const selectedAuthModes = Array.from(new Set(rows.map(accountAuthMode)))
-    return { selectedPlatforms, selectedTypes, selectedAuthModes }
+    const selectedHasShadowAccounts = rows.some(account => account.parent_account_id != null)
+    return { selectedPlatforms, selectedTypes, selectedAuthModes, selectedHasShadowAccounts }
   }
 
   const loadSelectedAccounts = async (accountIDs: number[]): Promise<Account[]> => {
@@ -460,13 +466,14 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
         : await loadSelectedAccounts(accountIDs)
       if (rows.length !== accountIDs.length) throw new Error('selected account list result is incomplete')
       if (accountIDs.length !== options.selIds.value.length || accountIDs.some(id => !options.selectedSet.value.has(id))) return
-      const { selectedPlatforms, selectedTypes, selectedAuthModes } = collectSelectionMetadata(rows)
+      const { selectedPlatforms, selectedTypes, selectedAuthModes, selectedHasShadowAccounts } = collectSelectionMetadata(rows)
       options.bulkEditTarget.value = {
         mode: 'selected',
         accountIds: accountIDs,
         selectedPlatforms,
         selectedTypes,
-        selectedAuthModes
+        selectedAuthModes,
+        selectedHasShadowAccounts
       }
       options.showBulkEdit.value = true
     } catch (error: any) {
@@ -479,14 +486,15 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
     try {
       const filters = buildBulkEditFilterSnapshot()
       const rows = await loadFilteredAccounts(filters)
-      const { selectedPlatforms, selectedTypes, selectedAuthModes } = collectSelectionMetadata(rows)
+      const { selectedPlatforms, selectedTypes, selectedAuthModes, selectedHasShadowAccounts } = collectSelectionMetadata(rows)
       options.bulkEditTarget.value = {
         mode: 'filtered',
         filters,
         previewCount: rows.length,
         selectedPlatforms,
         selectedTypes,
-        selectedAuthModes
+        selectedAuthModes,
+        selectedHasShadowAccounts
       }
       options.showBulkEdit.value = true
     } catch (error: any) {
@@ -575,6 +583,7 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
     selPlatforms,
     selTypes,
     selAuthModes,
+    selectedHasShadowAccounts,
     selectingAllResults,
     pageSelected,
     allResultsSelected,

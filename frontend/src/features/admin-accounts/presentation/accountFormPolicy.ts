@@ -1,4 +1,4 @@
-import type { OpenAIEndpointCapability } from '@/types'
+import type { Account, OpenAIEndpointCapability } from '@/types'
 
 export interface ModelMapping {
   from: string
@@ -31,6 +31,14 @@ export function isOpenAIPersonalAccessTokenCredentials(credentials?: Record<stri
     .trim()
     .toLowerCase()
   return authMode === 'personalaccesstoken' || authMode === 'personal_access_token'
+}
+
+export function isOpenAIWSSSEAccelerationEligible(account: Pick<Account, 'platform' | 'type' | 'parent_account_id' | 'credentials'>): boolean {
+  if (account.platform !== 'openai' || account.type !== 'oauth' || account.parent_account_id != null) return false
+  const authMode = String(account.credentials?.auth_mode ?? account.credentials?.openai_auth_mode ?? '')
+    .trim()
+    .toLowerCase()
+  return !['siwc', 'agentidentity', 'agent_identity', 'personalaccesstoken', 'personal_access_token'].includes(authMode)
 }
 
 export function readCodexWebSearchEnabled(credentials?: Record<string, unknown>): boolean {

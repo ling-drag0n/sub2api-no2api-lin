@@ -33,7 +33,7 @@ func TestResolveOpenAIWSDecisionForHTTPAcceleration(t *testing.T) {
 		config.GatewayOpenAIWSConfig{Enabled: true, OAuthEnabled: true, ResponsesWebsocketsV2: true},
 	)
 	require.Equal(t, domain.OpenAIUpstreamTransportResponsesWebsocketV2, got.Transport)
-	require.Equal(t, "http_sse_acceleration_ws_v2_mode_ctx_pool", got.Reason)
+	require.Equal(t, openAIHTTPWSSSEAccelerationReason, got.Reason)
 }
 
 func TestCanFallbackOpenAIHTTPWSSSEAccelerationOnlyForDialFailures(t *testing.T) {
@@ -44,6 +44,7 @@ func TestCanFallbackOpenAIHTTPWSSSEAccelerationOnlyForDialFailures(t *testing.T)
 	}{
 		{name: "upgrade required", err: &openaiws.OpenAIWSDialError{StatusCode: http.StatusUpgradeRequired, Err: errors.New("upgrade required")}, want: true},
 		{name: "gateway failure", err: &openaiws.OpenAIWSDialError{StatusCode: http.StatusBadGateway, Err: errors.New("bad gateway")}, want: true},
+		{name: "server failure", err: &openaiws.OpenAIWSDialError{StatusCode: http.StatusInternalServerError, Err: errors.New("server failure")}, want: true},
 		{name: "unauthorized", err: &openaiws.OpenAIWSDialError{StatusCode: http.StatusUnauthorized, Err: errors.New("unauthorized")}, want: false},
 		{name: "rate limited", err: &openaiws.OpenAIWSDialError{StatusCode: http.StatusTooManyRequests, Err: errors.New("rate limited")}, want: false},
 		{name: "write failure", err: openaiws.WrapOpenAIWSFallback("write_request", errors.New("write failed")), want: false},
@@ -86,7 +87,7 @@ func TestResolveOpenAIWSDecisionForHTTPAccelerationKeepsHTTPBoundaries(t *testin
 				require.Equal(t, domain.OpenAIUpstreamTransportResponsesWebsocketV2, got.Transport)
 			} else {
 				require.Equal(t, domain.OpenAIUpstreamTransportHTTPSSE, got.Transport)
-				require.NotEqual(t, "http_sse_acceleration_ws_v2_mode_ctx_pool", got.Reason)
+				require.NotEqual(t, openAIHTTPWSSSEAccelerationReason, got.Reason)
 			}
 		})
 	}
@@ -131,4 +132,37 @@ func TestResolveOpenAIWSDecisionForHTTPAccelerationIsIndependentOfAccountWSMode(
 			}
 		})
 	}
+}
+
+func TestResolveOpenAIWSDecisionForHTTPAccelerationRequiresPositiveConcurrency(t *testing.T) {
+	account := &domain.Account{
+		Platform:    domain.PlatformOpenAI,
+		Type:        domain.AccountTypeOAuth,
+		Concurrency: 0,
+		Extra:       map[string]any{domain.OpenAIWSSSEAccelerationExtraKey: true},
+	}
+	got := resolveOpenAIWSDecisionForHTTPAcceleration(
+		nil, account, []byte(`{"input":"hello","stream":true}`), false,
+		OpenAIClientTransportHTTP,
+		domain.OpenAIWSProtocolDecision{Transport: domain.OpenAIUpstreamTransportHTTPSSE, Reason: "account_mode_off"},
+		config.GatewayOpenAIWSConfig{Enabled: true, OAuthEnabled: true, ResponsesWebsocketsV2: true},
+	)
+	require.Equal(t, domain.OpenAIUpstreamTransportHTTPSSE, got.Transport)
+}
+
+func TestResolveOpenAIWSDecisionForHTTPAccelerationKeepsToolTurnsOnHTTP(t *testing.T) {
+	account := &domain.Account{
+		Platform:    domain.PlatformOpenAI,
+		Type:        domain.AccountTypeOAuth,
+		Concurrency: 1,
+		Extra:       map[string]any{domain.OpenAIWSSSEAccelerationExtraKey: true},
+	}
+	got := resolveOpenAIWSDecisionForHTTPAcceleration(
+		nil, account,
+		[]byte(`{"input":"hello","stream":true,"tools":[{"type":"function","name":"lookup"}]}`),
+		false, OpenAIClientTransportHTTP,
+		domain.OpenAIWSProtocolDecision{Transport: domain.OpenAIUpstreamTransportHTTPSSE, Reason: "account_mode_off"},
+		config.GatewayOpenAIWSConfig{Enabled: true, OAuthEnabled: true, ResponsesWebsocketsV2: true},
+	)
+	require.Equal(t, domain.OpenAIUpstreamTransportHTTPSSE, got.Transport)
 }

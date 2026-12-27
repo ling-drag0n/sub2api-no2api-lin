@@ -118,7 +118,7 @@
 
     <!-- HTTP stream WS acceleration (OAuth only) -->
     <div
-      v-if="account?.platform === 'openai' && account?.type === 'oauth' && !isOpenAIPersonalAccessTokenAccount && !isSparkShadow && account?.credentials?.auth_mode !== 'siwc' && account?.credentials?.auth_mode !== 'agentIdentity'"
+      v-if="account && isOpenAIWSSSEAccelerationEligible(account)"
       class="flex items-center justify-between gap-4 border-t border-gray-100 pt-4 dark:border-dark-700"
     >
       <div class="min-w-0 flex-1">
@@ -463,6 +463,7 @@ import type {
   EditAccountPolicyContext,
 } from '../../accountEditorContext'
 import { isCustomOpenAIBaseUrl } from '../../openAIServiceTierBilling'
+import { isOpenAIWSSSEAccelerationEligible } from '../../accountFormPolicy'
 
 const props = defineProps<{
   context: EditAccountAdvancedContext

@@ -710,6 +710,7 @@ interface Props {
   selectedPlatforms: AccountPlatform[]
   selectedTypes: AccountType[]
   selectedAuthModes?: string[]
+  selectedHasShadowAccounts?: boolean
   target?: {
     mode: 'selected' | 'filtered'
     filters?: Record<string, unknown>
@@ -717,6 +718,7 @@ interface Props {
     selectedPlatforms?: AccountPlatform[]
     selectedTypes?: AccountType[]
     selectedAuthModes?: string[]
+    selectedHasShadowAccounts?: boolean
   }
   proxies: ProxyConfig[]
   groups: AdminGroup[]
@@ -737,6 +739,9 @@ const targetPreviewCount = computed(() => props.target?.previewCount ?? props.ac
 const targetSelectedPlatforms = computed(() => props.target?.selectedPlatforms ?? props.selectedPlatforms)
 const targetSelectedTypes = computed(() => props.target?.selectedTypes ?? props.selectedTypes)
 const targetSelectedAuthModes = computed(() => props.target?.selectedAuthModes ?? props.selectedAuthModes ?? [])
+const targetSelectedHasShadowAccounts = computed(() =>
+  props.target?.selectedHasShadowAccounts ?? props.selectedHasShadowAccounts ?? false,
+)
 // Grok 快捷端点仅在所选账号全部为 grok 平台时展示（其他平台不显示）
 const allTargetsGrok = computed(
   () =>
@@ -773,6 +778,7 @@ const allOpenAIOAuthOnly = computed(() => {
 })
 
 const allOpenAIWSSSEAccelerationEligible = computed(() => {
+  if (targetSelectedHasShadowAccounts.value) return false
   if (!allOpenAIOAuthOnly.value || targetSelectedAuthModes.value.length === 0) {
     return allOpenAIOAuthOnly.value
   }

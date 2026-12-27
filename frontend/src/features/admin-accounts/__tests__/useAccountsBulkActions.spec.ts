@@ -31,6 +31,7 @@ function setup() {
   const selection = useTableSelection({ rows: accounts, getId: account => account.id })
   const openActionConfirm = vi.fn()
   const showError = vi.fn()
+  const bulkEditTarget = ref(null)
   const actions = scope.run(() => useAccountsBulkActions({
     accounts,
     params: { platform: 'openai', status: 'active' },
@@ -43,7 +44,7 @@ function setup() {
     selectCurrentPage: selection.selectVisible,
     showBulkEdit: ref(false),
     showProxyBalance: ref(false),
-    bulkEditTarget: ref(null),
+    bulkEditTarget,
     showImportData: ref(false),
     showExportDataDialog: ref(false),
     includeProxyOnExport: ref(false),
@@ -57,7 +58,7 @@ function setup() {
     showWarning: vi.fn(),
     t: (key: string) => key
   }))!
-  return { actions, accounts, selection, pagination, openActionConfirm, showError, scope }
+  return { actions, accounts, selection, pagination, openActionConfirm, showError, bulkEditTarget, scope }
 }
 
 describe('account selection across pages', () => {
@@ -82,6 +83,47 @@ describe('account selection across pages', () => {
     selection.select(99)
     actions.selectOnlyPage()
     expect(selection.selectedIds.value).toEqual([100, 101])
+  })
+
+  it('freezes shadow-account metadata for a selected bulk edit without altering auth modes', async () => {
+    const { actions, accounts, selection, bulkEditTarget } = setup()
+    accounts.value = [
+      { ...rows(1)[0], credentials: { auth_mode: 'codex' } },
+      { ...rows(2)[0], credentials: { auth_mode: 'codex' }, parent_account_id: 1 },
+    ]
+    selection.setSelectedIds([1, 2])
+
+    expect(actions.selAuthModes.value).toEqual(['codex'])
+    expect(actions.selectedHasShadowAccounts.value).toBe(true)
+    await actions.openBulkEditSelected()
+
+    expect(bulkEditTarget.value).toMatchObject({
+      mode: 'selected',
+      accountIds: [1, 2],
+      selectedAuthModes: ['codex'],
+      selectedHasShadowAccounts: true,
+    })
+    accounts.value = rows(1, 2)
+    expect(actions.selectedHasShadowAccounts.value).toBe(false)
+    expect(bulkEditTarget.value).toHaveProperty('selectedHasShadowAccounts', true)
+  })
+
+  it('freezes shadow-account metadata loaded for a filtered bulk edit', async () => {
+    const { actions, bulkEditTarget } = setup()
+    list.mockResolvedValueOnce({
+      items: [{ ...rows(3)[0], parent_account_id: 1 }],
+      total: 1,
+      pages: 1,
+    })
+
+    await actions.openBulkEditFiltered()
+
+    expect(bulkEditTarget.value).toMatchObject({
+      mode: 'filtered',
+      previewCount: 1,
+      selectedAuthModes: [''],
+      selectedHasShadowAccounts: true,
+    })
   })
 
   it('aborts full-result selection on drag and ignores a late response', async () => {

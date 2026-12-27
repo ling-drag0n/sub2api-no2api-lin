@@ -10,6 +10,7 @@ export type AccountBulkEditTarget =
       selectedPlatforms: AccountPlatform[]
       selectedTypes: AccountType[]
       selectedAuthModes: string[]
+      selectedHasShadowAccounts: boolean
     }
   | {
       mode: 'filtered'
@@ -30,6 +31,7 @@ export type AccountBulkEditTarget =
       selectedPlatforms: AccountPlatform[]
       selectedTypes: AccountType[]
       selectedAuthModes: string[]
+      selectedHasShadowAccounts: boolean
     }
 
 export interface AccountActionConfirmOptions {

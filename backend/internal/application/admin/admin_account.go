@@ -716,6 +716,11 @@ func BuildAccountForCreate(input *CreateAccountInput, accountExtra map[string]an
 		Status:      domain.StatusActive,
 		Schedulable: true,
 	}
+	// Imports determine the credential type per entry. Keep the opt-in only on
+	// accounts that can actually use the HTTP-to-WS path.
+	if !account.IsOpenAIWSSSEAccelerationEnabled() {
+		delete(account.Extra, domain.OpenAIWSSSEAccelerationExtraKey)
+	}
 	if err := validateMediaAccount(account); err != nil {
 		return nil, err
 	}
@@ -1142,6 +1147,9 @@ func (s *adminServiceImpl) UpdateAccount(ctx context.Context, id int64, input *U
 		}
 		appaccounts.ComputeQuotaResetAt(account.Extra)
 		appaccounts.NormalizeFixedQuotaWindows(account.Extra)
+	}
+	if !account.IsOpenAIWSSSEAccelerationEnabled() {
+		delete(account.Extra, domain.OpenAIWSSSEAccelerationExtraKey)
 	}
 	if account.Platform == domain.PlatformOpenAI && account.Extra != nil {
 		_, explicitTierSetting := input.Extra[domain.OpenAIIgnoreDefaultServiceTierDowngradeExtraKey]

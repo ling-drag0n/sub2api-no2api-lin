@@ -47,10 +47,10 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesWS(ctx context.Context, c *
 	httpWSSSEAcceleration := isOpenAIHTTPWSSSEAccelerationDecision(wsDecision)
 	maxAttempts := appsettings.OpenAIWSReconnectRetryLimit + 1
 	if httpWSSSEAcceleration {
-		// The HTTP client body is replayable, but once response.create has been
-		// written to an upstream socket its execution is ambiguous. Do not retry
-		// the accelerated request; only a pre-write dial failure may fall back.
-		maxAttempts = 1
+		// Allow one additional attempt only after an explicit OAuth refresh during
+		// the pre-submit handshake. A response.create already written to the
+		// upstream socket must never be replayed.
+		maxAttempts = 2
 	}
 	wsAttempts := 0
 	var wsResult *domain.OpenAIForwardResult
@@ -168,7 +168,7 @@ wsRetryLoop:
 			wsLastFailureReason,
 			&agentTaskRecoveryTried,
 			fingerprintIDs,
-			!wsAuthRecoveryTried,
+			!wsAuthRecoveryTried && !httpWSSSEAcceleration,
 		)
 		if wsErr == nil || (wsResult != nil && wsResult.ClientDisconnect) {
 			break
@@ -200,6 +200,11 @@ wsRetryLoop:
 				*token = refreshedToken
 				continue
 			}
+		}
+		if httpWSSSEAcceleration {
+			// Only the handshake refresh above may retry. All other errors may
+			// follow a submitted response.create, including errors with no output.
+			break
 		}
 		var wsFailoverErr *domain.UpstreamFailoverError
 		if errors.As(wsErr, &wsFailoverErr) && (wsFailoverErr.SafeToFailoverAfterWrite || !wsFailoverErr.ShouldRetryNextAccount() || isOpenAIOAuthPrincipalChangedError(wsErr)) {
@@ -357,13 +362,20 @@ wsRetryLoop:
 			p.view = NewOpenAIRequestView(p.body)
 			return nil, nil, true
 		}
-		if canReplayThroughHTTP {
-			if _, retryable := classifyOpenAIWSReconnectReason(wsErr); retryable {
-				return nil, s.newOpenAIWSReconnectFailoverError(c, account, wsErr), false
-			}
-		}
+		// Explicit auth handshake rejections are still pre-submit and can use
+		// the normal account cooling/failover contract without HTTP fallback.
 		if authFailover := s.newOpenAIWSDialAuthFailover(ctx, account, upstreamModel, wsErr); authFailover != nil {
 			return nil, authFailover, false
+		}
+		// First-output timeouts can already carry the shared failover contract.
+		// Preserve its diagnostics, but explicitly stop the outer handler from
+		// replaying an ambiguous response.create on the same or another account.
+		var failoverErr *domain.UpstreamFailoverError
+		if errors.As(wsErr, &failoverErr) {
+			stopped := *failoverErr
+			stopped.NextAccountAction = domain.NextAccountStop
+			stopped.RetryableOnSameAccount = false
+			return nil, &stopped, false
 		}
 		s.writeOpenAIWSFallbackErrorResponse(c, account, wsErr)
 		return nil, wsErr, false

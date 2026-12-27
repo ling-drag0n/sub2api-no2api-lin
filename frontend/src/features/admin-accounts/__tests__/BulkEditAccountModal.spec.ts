@@ -531,6 +531,28 @@ describe('BulkEditAccountModal', () => {
         selectedAuthModes: ['siwc']
       })
       expect(siwcWrapper.find('#bulk-edit-openai-http-ws-sse-acceleration-enabled').exists()).toBe(false)
+
+      const shadowWrapper = mountModal({
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth'],
+        selectedHasShadowAccounts: true
+      })
+      expect(shadowWrapper.find('#bulk-edit-openai-http-ws-sse-acceleration-enabled').exists()).toBe(false)
+
+      const filteredShadowWrapper = mountModal({
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth'],
+        selectedHasShadowAccounts: false,
+        target: {
+          mode: 'filtered',
+          previewCount: 1,
+          selectedPlatforms: ['openai'],
+          selectedTypes: ['oauth'],
+          selectedAuthModes: ['codex'],
+          selectedHasShadowAccounts: true,
+        },
+      })
+      expect(filteredShadowWrapper.find('#bulk-edit-openai-http-ws-sse-acceleration-enabled').exists()).toBe(false)
     })
 
     it('未勾选 HTTP 流式 WS 加速更新时不提交该字段', async () => {

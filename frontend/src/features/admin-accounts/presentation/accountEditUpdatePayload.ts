@@ -31,6 +31,7 @@ import {
 import {
   normalizePoolModeRetryCount,
   parsePoolModeRetryStatusCodes,
+  isOpenAIWSSSEAccelerationEligible,
 } from './accountFormPolicy'
 import type {
   EditAccountAdvancedContext,
@@ -920,7 +921,7 @@ function applyOpenAIExtra(
         context.openaiAPIKeyResponsesWebSocketV2Mode.value,
       )
   }
-  if (account.type === 'oauth' && context.openaiOAuthWSSSEAccelerationEnabled.value) {
+  if (isOpenAIWSSSEAccelerationEligible(account) && context.openaiOAuthWSSSEAccelerationEnabled.value) {
     extra.openai_oauth_ws_sse_acceleration = true
   } else {
     delete extra.openai_oauth_ws_sse_acceleration

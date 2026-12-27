@@ -12,6 +12,15 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+const openAIHTTPWSSSEAccelerationReason = "http_sse_acceleration"
+
+func (s *OpenAIGatewayService) openAIHTTPWSSSEAccelerationConfig() config.GatewayOpenAIWSConfig {
+	if s == nil || s.cfg == nil {
+		return config.GatewayOpenAIWSConfig{}
+	}
+	return s.cfg.Gateway.OpenAIWS
+}
+
 // resolveOpenAIWSDecisionForHTTPAcceleration keeps the client-facing protocol
 // unchanged while allowing a narrowly defined first HTTP streaming turn to use
 // the existing Responses WSv2 relay. HTTP acceleration is a separate axis from
@@ -35,7 +44,7 @@ func resolveOpenAIWSDecisionForHTTPAcceleration(
 	}
 	return domain.OpenAIWSProtocolDecision{
 		Transport: domain.OpenAIUpstreamTransportResponsesWebsocketV2,
-		Reason:    "http_sse_acceleration_" + normalizeHTTPAccelerationReason(decision.Reason),
+		Reason:    openAIHTTPWSSSEAccelerationReason,
 	}
 }
 
@@ -46,7 +55,7 @@ func httpStreamWSAccelerationEligible(
 	compact bool,
 	wsCfg config.GatewayOpenAIWSConfig,
 ) bool {
-	if account == nil || !account.IsOpenAIWSSSEAccelerationEnabled() || account.IsOpenAIWSForceHTTPEnabled() || account.IsOpenAIPassthroughEnabled() {
+	if account == nil || account.Concurrency <= 0 || !account.IsOpenAIWSSSEAccelerationEnabled() || account.IsOpenAIWSForceHTTPEnabled() || account.IsOpenAIPassthroughEnabled() {
 		return false
 	}
 	if wsCfg.ForceHTTP || !wsCfg.Enabled || !wsCfg.OAuthEnabled || !wsCfg.ResponsesWebsocketsV2 {
@@ -71,11 +80,25 @@ func httpStreamWSAccelerationEligible(
 	if gjson.GetBytes(body, "previous_response_id").Exists() {
 		return false
 	}
+	// HTTP tool history is owned by the HTTP/SSE path. The WS relay cannot
+	// publish a complete tool snapshot for a later function_call_output turn,
+	// so keep tool-bearing requests on the original HTTP path.
+	if tools := gjson.GetBytes(body, "tools"); tools.Exists() && (!tools.IsArray() || len(tools.Array()) > 0) {
+		return false
+	}
+	if input := gjson.GetBytes(body, "input"); input.IsArray() {
+		for _, item := range input.Array() {
+			typeName := strings.ToLower(strings.TrimSpace(item.Get("type").String()))
+			if typeName == "additional_tools" && item.Get("tools").IsArray() && len(item.Get("tools").Array()) > 0 {
+				return false
+			}
+		}
+	}
 	return openaiws.OpenAIWSHTTPReplaySafeBody(body)
 }
 
 func isOpenAIHTTPWSSSEAccelerationDecision(decision domain.OpenAIWSProtocolDecision) bool {
-	return strings.HasPrefix(strings.TrimSpace(decision.Reason), "http_sse_acceleration_")
+	return decision.Reason == openAIHTTPWSSSEAccelerationReason
 }
 
 // HTTP→WS acceleration may fall back only when the upstream connection never
@@ -87,26 +110,9 @@ func canFallbackOpenAIHTTPWSSSEAcceleration(err error) bool {
 		return false
 	}
 	switch dialErr.StatusCode {
-	case 0, 400, 404, 405, 426, 502, 503, 504:
+	case 0, 400, 404, 405, 426, 500, 502, 503, 504:
 		return true
 	default:
 		return false
 	}
-}
-
-func normalizeHTTPAccelerationReason(reason string) string {
-	reason = strings.TrimSpace(strings.ToLower(reason))
-	if reason == "" {
-		return "ws_v2"
-	}
-	var b strings.Builder
-	for _, r := range reason {
-		switch {
-		case r >= 'a' && r <= 'z', r >= '0' && r <= '9':
-			b.WriteRune(r)
-		default:
-			b.WriteByte('_')
-		}
-	}
-	return strings.Trim(b.String(), "_")
 }
