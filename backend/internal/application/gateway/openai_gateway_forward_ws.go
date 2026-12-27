@@ -44,7 +44,14 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesWS(ctx context.Context, c *
 		reqStream,
 		hasPreviousResponseID,
 	)
+	httpWSSSEAcceleration := isOpenAIHTTPWSSSEAccelerationDecision(wsDecision)
 	maxAttempts := appsettings.OpenAIWSReconnectRetryLimit + 1
+	if httpWSSSEAcceleration {
+		// The HTTP client body is replayable, but once response.create has been
+		// written to an upstream socket its execution is ambiguous. Do not retry
+		// the accelerated request; only a pre-write dial failure may fall back.
+		maxAttempts = 1
+	}
 	wsAttempts := 0
 	var wsResult *domain.OpenAIForwardResult
 	var wsErr error
@@ -343,6 +350,24 @@ wsRetryLoop:
 	// semantic output and must not prevent a replay-safe WS-to-HTTP fallback.
 	canReplayThroughHTTP := !openAIStreamClientOutputStarted(c, false)
 
+	if httpWSSSEAcceleration {
+		if canReplayThroughHTTP && canFallbackOpenAIHTTPWSSSEAcceleration(wsErr) {
+			s.markOpenAIWSHTTPRecovery(c, account, p.body, "http_ws_acceleration_handshake_http")
+			p.decoded = nil
+			p.view = NewOpenAIRequestView(p.body)
+			return nil, nil, true
+		}
+		if canReplayThroughHTTP {
+			if _, retryable := classifyOpenAIWSReconnectReason(wsErr); retryable {
+				return nil, s.newOpenAIWSReconnectFailoverError(c, account, wsErr), false
+			}
+		}
+		if authFailover := s.newOpenAIWSDialAuthFailover(ctx, account, upstreamModel, wsErr); authFailover != nil {
+			return nil, authFailover, false
+		}
+		s.writeOpenAIWSFallbackErrorResponse(c, account, wsErr)
+		return nil, wsErr, false
+	}
 	if canReplayThroughHTTP && !codexContinuationRecoveryForbidden(c) && s.prepareOpenAIWSHTTPFallback(ctx, c, account, wsErr, p.body, canonicalTransportBody) {
 		// Discard prewarm mutations; HTTP must replay the immutable full body.
 		p.decoded = nil

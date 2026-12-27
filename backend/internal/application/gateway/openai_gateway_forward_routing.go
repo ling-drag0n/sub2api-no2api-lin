@@ -71,7 +71,14 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 	codexContinuationEnabled := !account.IsOpenAISIWC() && account.IsCodexPrewarmContinuationEnabled()
 	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
 	if !codexContinuationEnabled {
-		wsDecision = resolveOpenAIWSDecisionByClientTransport(wsDecision, GetOpenAIClientTransport(c))
+		wsDecision = resolveOpenAIWSDecisionForHTTPAcceleration(
+			c,
+			account,
+			body,
+			compactPath,
+			GetOpenAIClientTransport(c),
+			wsDecision,
+		)
 	}
 	if wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 && s.isOpenAIWSFallbackCooling(account.ID) {
 		wsDecision = openaiws.OpenAIWSHTTPDecision("ws_fallback_cooling")

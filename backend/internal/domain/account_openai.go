@@ -21,6 +21,11 @@ const OpenAIIgnoreDefaultServiceTierDowngradeExtraKey = "openai_ignore_default_s
 // continuation request is still forwarded upstream.
 const CodexPrewarmContinuationExtraKey = "codex_prewarm_continuation_enabled"
 
+// OpenAIWSSSEAccelerationExtraKey enables HTTP Responses streaming requests
+// to use the account's upstream WSv2 pool while preserving the client-facing
+// SSE protocol. It is limited to ordinary OpenAI OAuth accounts.
+const OpenAIWSSSEAccelerationExtraKey = "openai_oauth_ws_sse_acceleration"
+
 // ExcelBPSEnabledExtraKey enables the account-scoped Excel/Basispoints bridge.
 // The bridge is deliberately limited to ordinary OpenAI OAuth accounts; API
 // keys, shadow accounts, PATs and agent-identity credentials keep the normal
@@ -147,6 +152,16 @@ func (a *Account) IsCodexPrewarmContinuationEnabled() bool {
 		return false
 	}
 	enabled, ok := a.Extra[CodexPrewarmContinuationExtraKey].(bool)
+	return ok && enabled
+}
+
+// IsOpenAIWSSSEAccelerationEnabled reports whether this account explicitly
+// opts into HTTP Responses streaming over the upstream WSv2 pool.
+func (a *Account) IsOpenAIWSSSEAccelerationEnabled() bool {
+	if a == nil || !a.IsOpenAIOAuth() || a.IsOpenAISIWC() || a.IsShadow() || a.IsOpenAIAgentIdentity() || a.IsOpenAIPersonalAccessToken() || a.Extra == nil {
+		return false
+	}
+	enabled, ok := a.Extra[OpenAIWSSSEAccelerationExtraKey].(bool)
 	return ok && enabled
 }
 

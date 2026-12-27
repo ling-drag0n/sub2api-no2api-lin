@@ -324,3 +324,35 @@ func TestAccount_OpenAIWSExtraFlags(t *testing.T) {
 	}
 	require.False(t, nonOpenAI.IsOpenAIWSAllowStoreRecoveryEnabled())
 }
+
+func TestAccount_IsOpenAIWSSSEAccelerationEnabled(t *testing.T) {
+	tests := []struct {
+		name    string
+		account *Account
+		want    bool
+	}{
+		{
+			name: "ordinary oauth opt in",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+				Extra: map[string]any{OpenAIWSSSEAccelerationExtraKey: true}},
+			want: true,
+		},
+		{
+			name: "disabled by default",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+				Extra: map[string]any{}},
+			want: false,
+		},
+		{
+			name: "api key excluded",
+			account: &Account{Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+				Extra: map[string]any{OpenAIWSSSEAccelerationExtraKey: true}},
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, tt.account.IsOpenAIWSSSEAccelerationEnabled())
+		})
+	}
+}

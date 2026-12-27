@@ -116,6 +116,24 @@
       </div>
     </div>
 
+    <!-- HTTP stream WS acceleration (OAuth only) -->
+    <div
+      v-if="form.platform === 'openai' && form.type === 'oauth'"
+      class="flex items-center justify-between gap-4 border-t border-gray-100 pt-4 dark:border-dark-700"
+    >
+      <div class="min-w-0 flex-1">
+        <label class="input-label mb-0">{{ t('admin.accounts.openai.httpWSSSEAcceleration') }}</label>
+        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+          {{ t('admin.accounts.openai.httpWSSSEAccelerationDesc') }}
+        </p>
+      </div>
+      <Toggle
+        v-model="openaiOAuthWSSSEAccelerationEnabled"
+        data-testid="create-openai-http-ws-sse-acceleration"
+        :aria-label="t('admin.accounts.openai.httpWSSSEAcceleration')"
+      />
+    </div>
+
     <!-- OpenAI Auto Passthrough -->
     <div
       v-if="form.platform === 'openai'"
@@ -402,7 +420,7 @@ const {
   openAIForceImageAPIEnabled, openAILongContextBillingEnabled, openAIResponsesMode,
   openAIResponsesModeOptions, openAITextGenerationCapabilityEnabled, openAIWSModeConcurrencyHintKey,
   openAIWSModeOptions, openaiPassthroughEnabled, openaiPassthroughModelFilterEnabled,
-  openaiFlattenNamespacesEnabled, openaiResponsesWebSocketV2Mode, removeOpenAICompactModelMapping,
+  openaiFlattenNamespacesEnabled, openaiOAuthWSSSEAccelerationEnabled, openaiResponsesWebSocketV2Mode, removeOpenAICompactModelMapping,
   t, tlsFingerprintEnabled, tlsFingerprintProfileId, tlsFingerprintProfiles,
   toggleOpenAIEndpointCapability, toggleOpenAILongContextBilling,
 } = props.context

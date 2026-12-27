@@ -85,6 +85,7 @@ function syncOpenAIFields(
   state.openAICompactModelMappings.value = []
   state.openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   state.openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
+  state.openaiOAuthWSSSEAccelerationEnabled.value = false
   state.codexFingerprintMode.value = 'off'
   state.codexPrewarmContinuationEnabled.value = false
   state.codexCLIOnlyEnabled.value = false
@@ -138,6 +139,7 @@ function syncOpenAIFields(
     fallbackEnabledKeys: ['responses_websockets_v2_enabled', 'openai_ws_enabled'],
     defaultMode: OPENAI_WS_MODE_OFF,
   })
+  state.openaiOAuthWSSSEAccelerationEnabled.value = newAccount.type === 'oauth' && extra?.openai_oauth_ws_sse_acceleration === true
   state.openaiAPIKeyResponsesWebSocketV2Mode.value = resolveOpenAIWSModeFromExtra(extra, {
     modeKey: 'openai_apikey_responses_websockets_v2_mode',
     enabledKey: 'openai_apikey_responses_websockets_v2_enabled',
