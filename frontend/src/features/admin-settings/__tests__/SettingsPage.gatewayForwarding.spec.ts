@@ -20,13 +20,13 @@ describe("admin SettingsView gateway forwarding controls", () => {
     await openGatewayTab(wrapper);
 
     const toggle = wrapper.get('[data-testid="openai-ws-mode-router-v2-toggle"]');
-    expect((toggle.element as HTMLInputElement).checked).toBe(false);
-    await toggle.setValue(true);
+    expect((toggle.element as HTMLInputElement).checked).toBe(true);
+    await toggle.setValue(false);
     await wrapper.find("form").trigger("submit.prevent");
     await flushPromises();
 
     const payload = updateSettings.mock.calls.at(-1)?.[0] as Record<string, unknown>;
-    expect(payload.openai_ws_mode_router_v2_enabled).toBe(true);
+    expect(payload.openai_ws_mode_router_v2_enabled).toBe(false);
   });
   it("saves the global OpenAI OAuth relay from gateway settings", async () => {
     const wrapper = mountView();
