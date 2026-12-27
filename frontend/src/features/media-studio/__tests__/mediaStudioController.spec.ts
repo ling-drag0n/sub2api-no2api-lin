@@ -562,6 +562,46 @@ describe('media studio controller', () => {
     expect(controller.conversation.value.messages.at(-1)?.status).toBe('completed')
   })
 
+  it('preserves long Unicode prompts and checks the current video model before submission', async () => {
+    const submitVideo = vi.fn().mockResolvedValue({ id: 'job', status: 'failed', raw: {} })
+    const controller = useMediaStudioController({
+      getConfig: vi.fn().mockResolvedValue(config),
+      createSession: vi.fn().mockResolvedValue(session()),
+      listModels: vi.fn().mockResolvedValue({ object: 'list', data: [
+        { id: 'movie', limits: { max_prompt_chars: 15000 } },
+        { id: 'no-refs', limits: { allow_upload: false, max_prompt_chars: 4 } },
+      ] }),
+      submitVideo,
+    })
+    await controller.loadMediaGroups()
+    await controller.selectMode('video')
+    await settle()
+    const text = '🌄'.repeat(15000)
+    controller.model.value = 'movie'
+    controller.prompt.value = text + '风'
+    expect(controller.canSubmit.value).toBe(false)
+    await controller.submitPrompt()
+    expect(controller.prompt.value).toBe(text + '风')
+    expect(submitVideo).not.toHaveBeenCalled()
+    controller.prompt.value = text
+    expect(controller.canSubmit.value).toBe(true)
+    await controller.submitPrompt()
+    expect(submitVideo.mock.calls[0][1].prompt).toBe(text)
+    controller.model.value = 'no-refs'
+    controller.prompt.value = 'sky'
+    controller.updateReferenceAttachments([{
+      id: 'img', kind: 'image', name: 'test.png', status: 'ready', mimeType: 'image/png', size: 8,
+      url: 'data:image/png;base64,iVBORw0KGgo=', previewUrl: '', error: '',
+    }])
+    await settle()
+    expect(controller.canSubmit.value).toBe(false)
+    await controller.submitPrompt()
+    expect(submitVideo).toHaveBeenCalledTimes(1)
+    expect(controller.referenceAttachments.value).toHaveLength(1)
+    controller.updateReferenceAttachments([])
+    expect(controller.canSubmit.value).toBe(true)
+  })
+
   it('retries a failed video task with its original reference attachments', async () => {
     const submitVideo = vi.fn()
       .mockRejectedValueOnce(new Error('temporary video failure'))
@@ -812,6 +852,39 @@ describe('media studio controller', () => {
 
     expect(controller.estimatedCost.value).toBeNull()
     expect(controller.estimateError.value).toContain('video price is not configured')
+  })
+
+  it('blocks submission for a confirmed missing price and recovers after pricing is configured', async () => {
+    const submitImage = vi.fn()
+    const controller = useMediaStudioController({
+      storage: localStorage, getConfig: vi.fn().mockResolvedValue(config),
+      createSession: vi.fn().mockResolvedValue(session()),
+      listModels: vi.fn().mockResolvedValue({ object: 'list', data: [{ id: 'gpt-image-2' }] }), submitImage,
+    })
+    await controller.loadMediaGroups()
+    controller.prompt.value = 'a cat'
+    estimateMediaStudioCostMock.mockRejectedValueOnce({ code: 'IMAGE_PRICE_NOT_CONFIGURED', message: 'pricing unavailable' })
+    await controller.refreshCostEstimate()
+    expect(controller.estimateError.value).toBe('image price is not configured')
+    expect(controller.canSubmit.value).toBe(false)
+    await controller.submitPrompt()
+    expect(submitImage).not.toHaveBeenCalled()
+    await controller.refreshCostEstimate()
+    expect(controller.estimateError.value).toBe('')
+    expect(controller.canSubmit.value).toBe(true)
+  })
+
+  it('allows token-priced requests when only advance cost estimation is unavailable', async () => {
+    const controller = useMediaStudioController({
+      storage: localStorage, getConfig: vi.fn().mockResolvedValue(config),
+      createSession: vi.fn().mockResolvedValue(session()),
+      listModels: vi.fn().mockResolvedValue({ object: 'list', data: [{ id: 'gpt-image-2' }] }),
+    })
+    await controller.loadMediaGroups()
+    controller.prompt.value = 'a cat'
+    estimateMediaStudioCostMock.mockRejectedValueOnce({ code: 'MEDIA_STUDIO_COST_ESTIMATE_UNAVAILABLE', message: 'estimate unavailable' })
+    await controller.refreshCostEstimate()
+    expect(controller.canSubmit.value).toBe(true)
   })
 
   it('persists configuration without prompt input', async () => {

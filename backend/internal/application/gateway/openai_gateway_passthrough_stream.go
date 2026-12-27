@@ -62,7 +62,14 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 	}
 
-	w := c.Writer
+	maxClientLine := 0
+	if s.cfg != nil {
+		maxClientLine = s.cfg.Gateway.MaxLineSize
+	}
+	clientMessages := newOpenAIResponsesSSEMessageWriter(c.Writer, maxClientLine)
+	clientMessages.preserveLineWrites = true
+	defer func() { _ = clientMessages.Finish() }()
+	var w http.ResponseWriter = clientMessages
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		return nil, errors.New("streaming not supported")
@@ -202,7 +209,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		lastDownstreamWriteAt = time.Now()
 		flushPending = false
 	}
-	defer flushPendingOutput()
+	defer func() { _ = clientMessages.Finish(); flushPendingOutput() }()
 	writePendingLines := func() bool {
 		applyAttemptResponseHeaders()
 		if preOutputStage != nil {
@@ -737,6 +744,10 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			upstreamRequestID,
 			err,
 		)
+		if finishErr := clientMessages.Finish(); finishErr != nil {
+			clientDisconnected = true
+			return resultWithUsage(), fmt.Errorf("stream read error: %w", err)
+		}
 		writeOpenAIResponsesStreamReadFailure(c, err)
 		return resultWithUsage(), fmt.Errorf("stream read error: %w", err)
 	}
@@ -755,6 +766,10 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 		commitPendingOutputProgress()
 		s.recordOpenAIProxyStreamDisconnect(account, errors.New("stream ended before terminal event"), upstreamRequestID, startTime)
+		if finishErr := clientMessages.Finish(); finishErr != nil {
+			clientDisconnected = true
+			return resultWithUsage(), fmt.Errorf("stream usage incomplete after disconnect: %w", finishErr)
+		}
 		writeOpenAIResponsesStreamReadFailure(c, ErrOpenAIUpstreamStreamTruncated)
 		return resultWithUsage(), errors.New("stream usage incomplete: missing terminal event")
 	}

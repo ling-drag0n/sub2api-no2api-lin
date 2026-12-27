@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"testing"
 
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -69,8 +71,8 @@ func TestNormalizeReasoningEffortMappings(t *testing.T) {
 		_, err = NormalizeReasoningEffortMappings(domain.PlatformAnthropic, []domain.ReasoningEffortMapping{{From: "minimal", To: "low"}})
 		require.Error(t, err)
 
-		_, err = NormalizeReasoningEffortMappings(domain.PlatformOpenAI, []domain.ReasoningEffortMapping{{From: "none", To: "low"}})
-		require.ErrorContains(t, err, "empty or unknown")
+		_, err = NormalizeReasoningEffortMappings(domain.PlatformOpenAI, []domain.ReasoningEffortMapping{{From: "none", To: "deny"}})
+		require.NoError(t, err)
 
 		_, err = NormalizeReasoningEffortMappings(domain.PlatformOpenAI, []domain.ReasoningEffortMapping{{From: "ultra", To: "high"}})
 		require.ErrorContains(t, err, "empty or unknown")
@@ -230,6 +232,8 @@ func TestForwardedReasoningEffortFromConfigurationUpdates(t *testing.T) {
 		{"back to xhigh", astra, `[{"type":"configuration_update","reasoning":{"effort":"max"}},{"type":"configuration\u005fupdate","reasoning":{"effort":"xhigh"}},{"type":"configuration_update","text":{"verbosity":"low"}}]`, "xhigh"},
 		{"legacy max", "gpt-5.5", `[{"type":"configuration_update","reasoning":{"effort":"max"}}]`, "xhigh"},
 		{"persistent is recorded explicitly", astra, `[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]`, "persistent"},
+		{"non-astra ignores disabled", "gpt-6.2-astra", `[{"type":"configuration_update","reasoning":{"effort":"disabled"}}]`, "low"},
+		{"newer low supersedes persistent", astra, `[{"type":"configuration_update","reasoning":{"experimental":{"persistent":{}}}},{"type":"configuration_update","reasoning":{"effort":"low"}}]`, "low"},
 		{"ignore nested update", astra, `[{"role":"user","content":[{"type":"configuration_update","reasoning":{"effort":"max"}}]}]`, "low"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -240,6 +244,7 @@ func TestForwardedReasoningEffortFromConfigurationUpdates(t *testing.T) {
 
 				extractOpenAIReasoningEffortFromBody(body, tc.model),
 				extractOpenAIReasoningEffort(parsed, tc.model),
+				gatewayprotocol.ExtractCCReasoningEffortFromBody(body), gatewayprotocol.ExtractResponsesReasoningEffortFromBody(body),
 			} {
 				if tc.want == "" {
 					require.Nil(t, got)

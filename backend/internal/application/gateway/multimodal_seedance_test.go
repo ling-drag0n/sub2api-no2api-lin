@@ -4,6 +4,7 @@ package gateway
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,10 +13,14 @@ import (
 	"time"
 
 	appbilling "github.com/DR-lin-eng/sub2api-no2api/internal/application/billing"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/catalog"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/routing"
 	grokupstream "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/grok"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/mediaprotocol"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/modelcatalog"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/testutil"
 	"github.com/gin-gonic/gin"
 	gocache "github.com/patrickmn/go-cache"
 	"github.com/stretchr/testify/require"
@@ -33,7 +38,7 @@ func TestSeedanceModelDiscovery(t *testing.T) {
 	require.ElementsMatch(t, volc.SeedanceModelDefaults(), models(volc))
 	require.NotContains(t, models(volc), "dreamina-seedance-2-0-260128")
 	require.Len(t, models(volc, bytePlus, volc), 12)
-	require.Nil(t, models(relay, bytePlus))
+	require.ElementsMatch(t, bytePlus.SeedanceModelDefaults(), models(relay, bytePlus))
 	volc.Credentials["model_mapping"] = map[string]any{"public-seedance": "ep-example"}
 	require.Equal(t, []string{"public-seedance"}, models(volc))
 	require.True(t, volc.SupportsOpenAIEndpointCapability(domain.OpenAIEndpointCapabilityArkVideoGeneration))
@@ -216,4 +221,118 @@ func TestSeedanceAdminPricePrecedence(t *testing.T) {
 	group.CompileModelPricingIndex()
 	_, err := svc.CalculateOpenAIVideoCost(t.Context(), model, key, result, 1)
 	require.Error(t, err, "incomplete admin pricing must not silently fall back")
+}
+
+func TestMultimodalCatalogUsesSnapshotsAndMappedOutputCapabilities(t *testing.T) {
+	account := domain.Account{Platform: domain.PlatformMultimodal, Type: domain.AccountTypeAPIKey,
+		Extra: map[string]any{modelcatalog.ExtraKey: &modelcatalog.Snapshot{Version: 1, Source: domain.PlatformMultimodal,
+			Models: map[string]modelcatalog.Descriptor{
+				"opaque image": {"output_modalities": json.RawMessage(`["image"]`)},
+				"opaque-video": {"output_modalities": json.RawMessage(`["video"]`)},
+			}}}}
+	svc := &GatewayService{}
+	require.Equal(t, []string{"opaque image", "opaque-video"}, svc.deriveAvailableModels([]domain.Account{account}, domain.PlatformMultimodal))
+	account.Credentials = map[string]any{"model_mapping": map[string]any{"standard-image": "opaque image"}}
+	require.Equal(t, []string{"standard-image"}, MultimodalAccountModelIDs(&account))
+	sources := multimodalVideoSources([]domain.Account{account})
+	modes, declared := sources.OutputModalities("standard-image")
+	require.True(t, declared)
+	require.Equal(t, []string{"image"}, modes)
+	modes[0] = "wrong"
+	modes, _ = sources.OutputModalities("standard-image")
+	require.Equal(t, []string{"image"}, modes)
+	require.Empty(t, svc.deriveAvailableModels([]domain.Account{{Platform: domain.PlatformMultimodal}}, domain.PlatformMultimodal))
+}
+
+func TestThirdPartyVideoCatalogKeepsProtocolLimitsWithoutSnapshot(t *testing.T) {
+	account := domain.Account{Platform: domain.PlatformMultimodal, Type: domain.AccountTypeAPIKey,
+		Credentials: map[string]any{"media_protocol": "third_party_video", "model_mapping": map[string]any{
+			"Seedream-5.0-pro2k": "provider-image", "nano-banana-3": "provider-task", "opaque": "opaque",
+		}}}
+	sources := multimodalVideoSources([]domain.Account{account})
+	for _, name := range []string{"Seedream-5.0-pro2k", "nano-banana-3", "opaque"} {
+		modes, declared := sources.OutputModalities(name)
+		require.True(t, declared)
+		require.Equal(t, []string{"video"}, modes)
+	}
+	account.Extra = map[string]any{modelcatalog.ExtraKey: &modelcatalog.Snapshot{Version: 1, Source: domain.PlatformMultimodal,
+		Models: map[string]modelcatalog.Descriptor{"provider-image": {"output_modalities": json.RawMessage(`["image"]`)}}}}
+	sources = multimodalVideoSources([]domain.Account{account})
+	modes, declared := sources.OutputModalities("Seedream-5.0-pro2k")
+	require.True(t, declared)
+	require.Empty(t, modes)
+}
+
+func TestThirdPartyVideoSharedInputRules(t *testing.T) {
+	a, b := fixtureVideoProvider(), fixtureVideoProvider()
+	a.Credentials["model_mapping"] = map[string]any{"movie": "vendor/movie-2img-15s-720p"}
+	b.Credentials["model_mapping"] = map[string]any{"movie": "other"}
+	b.Extra = map[string]any{modelcatalog.ExtraKey: &modelcatalog.Snapshot{
+		Version: 1, Source: domain.PlatformMultimodal, Models: map[string]modelcatalog.Descriptor{
+			"other": {"input_modalities": json.RawMessage(`["text","image/png"]`)},
+		},
+	}}
+	for _, accounts := range [][]domain.Account{{*a, *b}, {*b, *a}} {
+		rules, ok := multimodalVideoSources(accounts).StudioRules("movie")
+		require.True(t, ok)
+		require.Equal(t, 2, rules.MinImages)
+		require.Equal(t, 15, rules.MaxSeconds)
+		require.Equal(t, "720p", rules.Resolution)
+		require.Zero(t, rules.MaxVideos)
+		require.Zero(t, rules.MaxAudios)
+	}
+	_, err := ThirdPartyVideoAccountRules(b, "movie").PricedInput([]byte("{\"model\":\"movie\",\"videos\":[\"https://cdn.example/v.mp4\"]}"))
+	require.ErrorContains(t, err, "does not accept reference videos")
+}
+
+func TestChannelVideoRulesMatchCompositePublicModel(t *testing.T) {
+	group := &domain.Group{ID: 42, Platform: domain.PlatformComposite}
+	key := &domain.APIKey{GroupID: &group.ID, Group: group}
+	fixture := testutil.NewChannelFixture()
+	fixture.GroupPlatform[group.ID] = group.Platform
+	fixture.ChannelByGroupID[group.ID] = &domain.Channel{ID: 8, Status: domain.StatusActive, FeaturesConfig: map[string]any{
+		catalog.VideoRulesKey: map[string]any{
+			domain.PlatformMultimodal: map[string]any{
+				"Movie 2":  map[string]any{"limits": map[string]any{"allow_upload": false}},
+				"internal": map[string]any{"limits": map[string]any{"allow_upload": true}},
+			},
+			domain.PlatformGrok: map[string]any{
+				"Movie 2": map[string]any{"limits": map[string]any{"allow_upload": true}},
+			},
+		},
+	}}
+	svc := &OpenAIGatewayService{channelService: newTestChannelServiceFromFixture(fixture)}
+	ctx := routing.WithCompositeRouteDecision(t.Context(), routing.CompositeRouteDecision{
+		Matched: true, PublicModel: "Movie 2", UpstreamModel: "internal", TargetPlatform: domain.PlatformMultimodal,
+	})
+	limits, err := svc.VideoInputLimits(ctx, key, "internal", domain.PlatformGrok)
+	require.NoError(t, err)
+	body := []byte(`{"model":"internal","images":["https://cdn.example/1.png"]}`)
+	require.ErrorContains(t, catalog.ValidateVideoInput(limits, body, ""), "does not allow")
+	for _, pair := range [][2]string{{"internal", domain.PlatformMultimodal}, {"Movie 2", domain.PlatformGrok}} {
+		limits, err = svc.VideoInputLimits(t.Context(), key, pair[0], pair[1])
+		require.NoError(t, err)
+		require.Equal(t, true, limits["allow_upload"])
+		require.NoError(t, catalog.ValidateVideoInput(limits, body, ""))
+	}
+}
+
+func TestStudioVideoTargetsShareAccountLookup(t *testing.T) {
+	repo := &videoBridgeTestAccountRepo{accounts: []domain.Account{
+		{Platform: domain.PlatformMultimodal, Type: domain.AccountTypeAPIKey, GroupIDs: []int64{42}, Status: domain.StatusActive, Schedulable: true,
+			Credentials: map[string]any{"model_mapping": map[string]any{"movie": "provider", "both": "other", "clip-*": "wildcard"}}},
+		{Platform: domain.PlatformGrok, Type: domain.AccountTypeAPIKey, GroupIDs: []int64{42}, Status: domain.StatusActive, Schedulable: true,
+			Credentials: map[string]any{"model_mapping": map[string]any{"clip-1": "grok", "both": "grok"}}},
+	}}
+	svc := &GatewayService{accountRepo: repo, compositeResolver: routing.NewCompositeRouteResolver(nil)}
+	_, err := svc.StudioVideoTargets(t.Context(), 42, nil)
+	require.NoError(t, err)
+	require.Zero(t, repo.listCandidatesCalls)
+	targets, err := svc.StudioVideoTargets(t.Context(), 42, []string{"movie", "clip-1", "clip-2", "both"})
+	require.NoError(t, err)
+	require.Equal(t, 1, repo.listCandidatesCalls)
+	require.Equal(t, domain.PlatformMultimodal, targets["movie"])
+	require.Equal(t, domain.PlatformGrok, targets["clip-1"])
+	require.Equal(t, domain.PlatformMultimodal, targets["clip-2"])
+	require.Empty(t, targets["both"])
 }

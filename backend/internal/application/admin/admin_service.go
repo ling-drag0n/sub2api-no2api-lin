@@ -253,6 +253,7 @@ type CreateGroupInput struct {
 	ModelPricing               []domain.ChannelModelPricing
 	// 图片生成权限与计费配置
 	AllowImageGeneration         bool
+	IsImageGenerationGroup       bool
 	OpenAIForceImageTool         bool
 	AllowBatchImageGeneration    bool
 	ImageCountBilling            bool
@@ -332,6 +333,7 @@ type UpdateGroupInput struct {
 	ModelPricing               *[]domain.ChannelModelPricing
 	// 图片生成权限与计费配置
 	AllowImageGeneration         *bool
+	IsImageGenerationGroup       *bool
 	OpenAIForceImageTool         *bool
 	AllowBatchImageGeneration    *bool
 	ImageCountBilling            *bool

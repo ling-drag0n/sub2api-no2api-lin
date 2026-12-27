@@ -113,16 +113,18 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 	if normalizedBody, normalized := NormalizeGLMOpenAIReasoningEffort(chatBody, upstreamModel); normalized {
 		chatBody = normalizedBody
 	}
-	if account.Platform == domain.PlatformOpenAI {
-		policyBody, changed, policyErr := ApplyOpenAIReasoningEffortPolicyFromContext(ctx, chatBody)
+	if account.Platform == domain.PlatformOpenAI || account.IsCNProvider() {
+		policyBody, changed, policyErr := convertedMessagesEffort(ctx, c, account, chatBody, upstreamModel)
 		if policyErr != nil {
 			if IsReasoningEffortPolicyDenied(policyErr) {
 				ops.MarkOpsClientBusinessLimited(c, domain.OpsClientBusinessLimitedReasonLocalPolicyDenied)
 				writeAnthropicError(c, http.StatusForbidden, "forbidden_error", policyErr.Error())
+			} else {
+				writeAnthropicError(c, 400, "invalid_request_error", policyErr.Error())
 			}
 			return nil, policyErr
 		}
-		if changed {
+		if changed || account.IsCNProvider() {
 			chatBody = policyBody
 			if effectiveEffort := strings.TrimSpace(gjson.GetBytes(chatBody, "reasoning_effort").String()); effectiveEffort != "" {
 				reasoningEffort = &effectiveEffort
@@ -204,6 +206,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 	c.JSON(http.StatusOK, anthropicResp)
 
 	return &domain.OpenAIForwardResult{
+		ImageCountUnmeasured:          true,
 		UpstreamResponseModel:         gatewayprotocol.ObservedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: gatewayprotocol.ObservedUpstreamResponseModelConflict(c),
 
@@ -240,12 +243,6 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	// 与 responses 兄弟不同：客户端断开后仍继续做事件转换（喂 anthropicState），
 	// 仅跳过写出，保证 finalize 阶段的 usage 汇总不受断开影响。
 	emitChunk := func(chunk *apicompat.ChatCompletionsChunk) {
-		for _, choice := range chunk.Choices {
-			if choice.FinishReason != nil && *choice.FinishReason == "content_filter" {
-				gatewayprotocol.MarkOpsOpenAISafety(c, gatewayprotocol.OpenAISafetyMark{UpstreamStatus: 200, Code: "content_filter", Category: "openai_safety:content_filter", UpstreamRequestID: requestID, Message: "Response filtered by upstream content_filter"})
-				break
-			}
-		}
 		// The tier can arrive before the usage-only chunk.
 		if tier := gatewayprotocol.NormalizeOpenAIServiceTier(chunk.ServiceTier); tier != nil {
 			observedTier = tier
@@ -271,7 +268,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		}
 	}
 
-	scan := s.scanCCStream(c.Request.Context(), resp, "openai messages chat fallback", requestID, startTime, account, upstreamModel, emitChunk)
+	scan := s.scanCCStream(c, resp, "openai messages chat fallback", requestID, startTime, account, upstreamModel, emitChunk)
 	if scan.Usage.ServiceTier == nil {
 		scan.Usage.ServiceTier = observedTier
 	}
@@ -281,6 +278,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		markOpenAICyberPolicyEvent(c, scan.PolicyPayload, http.StatusOK, &scan.Usage)
 		policyErr, _ := writeOpenAIUpstreamPolicyErrorForEndpoint(c, http.StatusOK, scan.PolicyPayload)
 		return &domain.OpenAIForwardResult{
+			ImageCountUnmeasured:          true,
 			UpstreamResponseModel:         gatewayprotocol.ObservedUpstreamResponseModel(c),
 			UpstreamResponseModelConflict: gatewayprotocol.ObservedUpstreamResponseModelConflict(c),
 
@@ -295,6 +293,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 		// masks the truncation, and surface the error to flag usage incomplete
 		// (mirrors forwardResponsesViaRawChatCompletions).
 		return &domain.OpenAIForwardResult{
+			ImageCountUnmeasured:          true,
 			UpstreamResponseModel:         gatewayprotocol.ObservedUpstreamResponseModel(c),
 			UpstreamResponseModelConflict: gatewayprotocol.ObservedUpstreamResponseModelConflict(c),
 
@@ -333,6 +332,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	}
 
 	return &domain.OpenAIForwardResult{
+		ImageCountUnmeasured:          true,
 		UpstreamResponseModel:         gatewayprotocol.ObservedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: gatewayprotocol.ObservedUpstreamResponseModelConflict(c),
 

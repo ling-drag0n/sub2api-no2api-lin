@@ -45,13 +45,14 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 		}
 		return nil, failoverErr
 	}
-	markBufferedSafety(c, body, resp.Header.Get("x-request-id"))
+	looksSSE := bodyHasSSEFraming(body)
+	markBufferedSafety(c, body, resp.Header.Get("x-request-id"), looksSSE)
 	observer := gatewayprotocol.UpstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = gatewayprotocol.BeginUpstreamResponseModelObservation(c)
 	}
 	observeOpenAITimingBody(c, body)
-	if bodyHasSSEFraming(body) {
+	if looksSSE {
 		ObserveOpenAISSEBody(observer, string(body))
 	} else {
 		observer.ObserveOpenAI(body, strings.TrimSpace(gjson.GetBytes(body, "type").String()))
@@ -61,7 +62,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 	// Some upstreams (e.g. other sub2api instances) may return SSE even when
 	// stream=false was requested. Without this conversion the client would
 	// receive raw SSE text or a terminal event with empty output.
-	if isEventStreamResponse(resp.Header) || bodyHasSSEFraming(body) {
+	if isEventStreamResponse(resp.Header) || looksSSE {
 		return s.handlePassthroughSSEToJSONWithAccount(resp, c, body, originalModel, mappedModel, account)
 	}
 	if failurePayload, failure := extractOpenAIJSONFailureEnvelope(body); failure {
@@ -113,6 +114,7 @@ func (s *OpenAIGatewayService) handleNonStreamingResponsePassthrough(
 		return nil, fmt.Errorf("restore OpenAI passthrough namespace response: %w", err)
 	}
 	body = restoreOpenAIResponsesInstructionsEchoInResponse(c, body)
+	body = filterOpenAIWhitespaceMessagesJSON(body)
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		c.Data(resp.StatusCode, contentType, body)
 	}
@@ -143,7 +145,9 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSONWithAccount(
 		if denied := openAIEventWorkspaceIPFailure(account, failurePayload, resp.Header); denied != nil {
 			return nil, denied
 		}
-		markOpenAICyberPolicyEvent(c, failurePayload, http.StatusOK, s.parseSSEUsageFromBody(bodyText))
+		if !markOpenAICyberPolicyEvent(c, failurePayload, http.StatusOK, s.parseSSEUsageFromBody(bodyText)) {
+			markClaudeStreamFailure(c, account, "response.failed", failurePayload, originalModel, mappedModel)
+		}
 		if policyErr, handled := writeOpenAIUpstreamPolicyError(c, resp.StatusCode, failurePayload); handled {
 			return nil, policyErr
 		}
@@ -191,6 +195,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSONWithAccount(
 		}
 		observeHTTPToolBufferedSSE(c, finalResponse, bodyText, hasFinalOutput)
 		finalResponse = supplementCompactionItemFromSSE(c, finalResponse, bodyText)
+		gatewayprotocol.MarkOpenAIUpstreamSafetyEvent(c, http.StatusOK, finalResponse, resp.Header.Get("x-request-id"))
 		body = finalResponse
 		if originalModel != "" && mappedModel != "" && originalModel != mappedModel {
 			body = s.replaceModelInResponseBody(body, mappedModel, originalModel)
@@ -230,6 +235,7 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSONWithAccount(
 			contentType = "text/event-stream"
 		}
 	}
+	body = filterOpenAIWhitespaceMessagesJSON(body)
 	if !writeOpenAICompactSSEBridge(c, resp.StatusCode, body) {
 		if ok {
 			c.Writer.Header().Set("Content-Type", contentType)

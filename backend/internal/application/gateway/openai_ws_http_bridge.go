@@ -487,7 +487,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 		if upstreamMsg == "" {
 			upstreamMsg = http.StatusText(resp.StatusCode)
 		}
-		shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(resp.StatusCode, upstreamMsg, respBody)
+		shouldFailover := !safety && s.shouldFailoverOpenAIUpstreamResponse(resp.StatusCode, upstreamMsg, respBody)
 		if account.Platform == domain.PlatformGrok {
 			shouldFailover = s.shouldFailoverGrokUpstreamError(resp.StatusCode, respBody)
 			s.handleGrokAccountUpstreamError(modelCtx, account, resp.StatusCode, resp.Header, respBody)
@@ -497,7 +497,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 		} else if shouldFailover && (turn == 1 || resp.StatusCode == http.StatusTooManyRequests || gatewayprotocol.IsOpenAIUpstreamCapacityShedEvent(respBody)) {
 			return nil, s.handleFailoverErrorResponsePassthrough(ctx, resp, c, account, body, respBody)
 		}
-		if account.Platform != domain.PlatformGrok && (shouldFailover || gatewayprotocol.ShouldCooldownOpenAITransientUpstreamError(resp.StatusCode, respBody)) {
+		if !safety && account.Platform != domain.PlatformGrok && (shouldFailover || gatewayprotocol.ShouldCooldownOpenAITransientUpstreamError(resp.StatusCode, respBody)) {
 			canonicalModel := canonicalOpenAIAccountSchedulingModel(account, originalModel)
 			s.handleOpenAIAccountUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, canonicalModel)
 		}
@@ -532,6 +532,13 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 	upstreamTerminalEvent := ""
 	sawDone := false
 	wroteDownstream := false
+	writeProjectedMessage, finishMessageProjection := projectOpenAIResponsesMessageWriter(writeClientMessage)
+	writeClientMessage = writeProjectedMessage
+	defer func() {
+		if wroteDownstream {
+			_ = finishMessageProjection()
+		}
+	}()
 	pendingClientMessages := make([][]byte, 0, 4)
 	pendingClientMessageBytes := int64(0)
 	capacityFailoverSuppressedLogged := false
@@ -677,7 +684,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 		if openaiws.OpenAIWSEventShouldParseUsage(eventType) {
 			openaiws.ParseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)
 		}
-		if eventType == "response.incomplete" {
+		if eventType == "response.incomplete" || gatewayprotocol.IsOpenAIRefusalStreamEvent(eventType, upstreamMessage) {
 			gatewayprotocol.MarkOpenAIUpstreamSafetyEvent(c, 200, upstreamMessage, "")
 		}
 		if eventType == "error" || eventType == "response.failed" {

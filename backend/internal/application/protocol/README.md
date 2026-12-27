@@ -2,7 +2,7 @@
 
 跨上游复用的请求/响应转换、Body 引用、字段解析、错误映射与 SSE 行泵。这里不持有业务服务或分布式调度器。ParsedRequest 的 raw range 跟随当前 Body；SSE 泵持有单次尝试的通道、取消和读取时间，调用方通过 Events/Stop/LastReadAt 观察和结束同一泵。
 
-`upstream_response_limit.go` 用 `shared/httpbody` 限制解压后的非流式读取，计数接口保留各自的错误信封。SSE 行读取和流式文件下载使用专用限制。
+`upstream_response_limit.go` 用 `shared/httpbody` 限制解压后的非流式读取，计数接口保留各自的错误信封。SSE 行读取和流式文件下载使用专用限制。`StartSSELinePump` 和协议转换器会过滤上游在事件之间发送的无字段空行，保留真实 SSE 事件的边界空行和注释心跳。原始读取时间仍用于流空闲超时判断。
 
 `gemini_compat_thinking.go` 共用 Gemini 模型分档、预算和后缀规则。原生请求可用 `ApplyGeminiThinkingEffort` 传入最终模型和档位，不需要构造 Claude 请求，也不请求思考正文。
 

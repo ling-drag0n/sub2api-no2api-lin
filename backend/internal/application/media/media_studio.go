@@ -15,6 +15,7 @@ import (
 	approuting "github.com/DR-lin-eng/sub2api-no2api/internal/application/routing"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/mediaprotocol"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/modelcatalog"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	infraerrors "github.com/DR-lin-eng/sub2api-no2api/internal/shared/errors"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/nilcontract"
@@ -366,6 +367,10 @@ func (s *MediaStudioService) ListModels(
 		return nil, ErrMediaStudioGroupUnavailable
 	}
 
+	channelLimits, err := s.studioChannelVideoLimits(ctx, selected, selected.Models)
+	if err != nil {
+		return nil, fmt.Errorf("load channel video rules: %w", err)
+	}
 	models := make([]MediaStudioModel, 0, len(selected.Models))
 	for _, model := range selected.Models {
 		item := MediaStudioModel{ID: model}
@@ -392,11 +397,17 @@ func (s *MediaStudioService) ListModels(
 				item.Limits = limits
 			}
 		}
+		if mediaType == "video" {
+			item.Limits = appcatalog.IntersectVideoLimits(item.Limits, channelLimits[model])
+			videoRules = appcatalog.ApplyVideoDuration(item.Limits, videoRules)
+		}
 		if thirdParty && mediaType == "video" {
 			if _, exclusive := selected.videoSources.Rules(model); exclusive {
 				item.OwnedBy = gatewaycore.ThirdPartyVideoSource
 			}
 			item.Limits = thirdPartyVideoLimits(item.Limits, videoRules)
+		} else if mediaType == "video" && item.MaxVideoSeconds > 0 {
+			item.Limits = arkVideoLimits(item.Limits, selected.seedanceModels[model])
 		}
 		models = append(models, item)
 	}
@@ -470,6 +481,19 @@ func (s *MediaStudioService) EstimateCost(
 
 	switch mediaType {
 	case "video":
+		channelLimits, err := s.studioChannelVideoLimits(ctx, selected, []string{model})
+		if err != nil {
+			return nil, err
+		}
+		limits := channelLimits[model]
+		if s.customModelCapabilities != nil {
+			global, _, err := s.customModelCapabilities.ResolveMediaLimits(ctx, model)
+			if err != nil {
+				return nil, err
+			}
+			limits = appcatalog.IntersectVideoLimits(global, limits)
+		}
+		videoRules = appcatalog.ApplyVideoDuration(limits, videoRules)
 		resolution := domain.NormalizeVideoBillingResolutionOrDefault(req.Resolution)
 		tierBilling := s.gatewayService.MultimodalVideoRequestTierBilling(ctx, apiKey, model)
 		if tierBilling {
@@ -495,6 +519,9 @@ func (s *MediaStudioService) EstimateCost(
 			if err != nil {
 				return nil, ErrMediaStudioGroupRouteInvalid.WithCause(err)
 			}
+		}
+		if err := appcatalog.ValidateVideoEstimate(limits, durationSeconds, resolution, req.HasVideoInput); err != nil {
+			return nil, err
 		}
 		cost, err := s.gatewayService.CalculateOpenAIVideoCost(ctx, model, apiKey, &domain.OpenAIForwardResult{
 			SeedanceModel: seedance, VideoHasInput: req.HasVideoInput, ThirdPartyVideo: thirdPartyVideo,
@@ -807,8 +834,21 @@ func (s *MediaStudioService) classifyGroupModels(
 			}
 			continue
 		}
+		if modes, declared := sources.OutputModalities(model); declared {
+			for _, mode := range modes {
+				switch mode {
+				case "image", "video", "audio":
+					byModality[mode] = append(byModality[mode], model)
+				case "text":
+					if mediaStudioPlatformSupportsChat(group.Platform) {
+						byModality["chat"] = append(byModality["chat"], model)
+					}
+				}
+			}
+			continue
+		}
 
-		if _, thirdParty := sources.Rules(model); thirdParty || native[model] != "" || isBuiltInMediaStudioVideoModel(model) {
+		if native[model] != "" || isBuiltInMediaStudioVideoModel(model) {
 			if mediaStudioPlatformSupportsVideo(group.Platform) {
 				byModality["video"] = append(byModality["video"], model)
 			}
@@ -817,6 +857,22 @@ func (s *MediaStudioService) classifyGroupModels(
 		if isBuiltInMediaStudioImageModel(model) {
 			if mediaStudioPlatformSupportsImage(group.Platform) {
 				byModality["image"] = append(byModality["image"], model)
+			}
+			continue
+		}
+		if group.IsImageGenerationGroup() {
+			if len(modelcatalog.KnownFallback(model)) > 0 {
+				if mediaStudioPlatformSupportsChat(group.Platform) {
+					byModality["chat"] = append(byModality["chat"], model)
+				}
+				continue
+			}
+			byModality["image"] = append(byModality["image"], model)
+			continue
+		}
+		if _, thirdParty := sources.Rules(model); thirdParty {
+			if mediaStudioPlatformSupportsVideo(group.Platform) {
+				byModality["video"] = append(byModality["video"], model)
 			}
 			continue
 		}
@@ -947,6 +1003,7 @@ type MediaAPIKeys interface {
 
 // MediaGateway is the capability consumed by MediaStudioService.
 type MediaGateway interface {
+	VideoRulesForGroup(context.Context, int64) (appcatalog.ChannelVideoRules, error)
 	CalculateOpenAIImageCost(ctx context.Context, billingModel string, apiKey *domain.APIKey, result *domain.OpenAIForwardResult, multiplier float64) (*appbilling.CostBreakdown, error)
 	CalculateOpenAIVideoCost(ctx context.Context, billingModel string, apiKey *domain.APIKey, result *domain.OpenAIForwardResult, multiplier float64) (*appbilling.CostBreakdown, error)
 	DefaultRateMultiplier() float64

@@ -416,7 +416,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 		// 5. Forward request
 		sticky.Admit(c.Request.Context(), selection)
-		writerSizeBeforeForward := c.Writer.Size()
+		writerSizeBeforeForward := gatewaycore.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		forwardBody := body
 		if attemptChannelMapping.Mapped {
 			forwardBody = h.gatewayService.ReplaceModelInBody(body, attemptChannelMapping.MappedModel)
@@ -435,6 +435,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		} else if changed {
 			forwardBody = policyBody
 		}
+		attemptCtx = bindAttemptEffort(attemptCtx, c, schedulingKey, account, body, false)
 		var result *domain.ForwardResult
 		setActualUpstreamEndpoint(c, "")
 		if (routing.CompositePoolActive(selectionCtx) || fallbackSelected) && compositePoolAccountDelegatesResponsesToOpenAI(account) {
@@ -448,6 +449,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			}
 			delegatedResult, err = h.openAIGatewayService.Forward(attemptCtx, c, account, forwardBody)
 			result = adaptOpenAIForwardResultToForwardResult(delegatedResult)
+			clearAttemptSafety(c, err)
 			h.recordDelegatedCyberPolicyIfMarked(attemptCtx, c, apiKey, account, subscription, reqModel, body, err != nil && delegatedResult == nil, billingChannelMapping)
 		} else if account.Platform == domain.PlatformGemini {
 			if h.geminiCompatService == nil {
@@ -473,6 +475,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 
 		if !delegatedForward {
+			clearAttemptSafety(c, err)
 			result = h.recordGatewaySafety(c, apiKey, account, subscription, reqModel, body, billingChannelMapping, result, err, reqStream)
 		}
 		nonStreamDrain.noteForward(account, result, err)
@@ -535,7 +538,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 					return
 				}
 				// Can't failover if streaming content already sent
-				if c.Writer.Size() != writerSizeBeforeForward {
+				if c.Writer.Written() {
+					streamStarted = true
+				}
+				if !openAIForwardMayFailover(c, writerSizeBeforeForward, failoverErr) {
 					h.handleResponsesFailoverExhausted(c, failoverErr, true)
 					return
 				}
@@ -580,6 +586,10 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 
 // responsesErrorResponse writes an error in OpenAI Responses API format.
 func (h *GatewayHandler) responsesErrorResponse(c *gin.Context, status int, code, message string) {
+	if gatewayprotocol.SSEStarted(c) {
+		h.handleStreamingAwareError(c, status, code, message, true)
+		return
+	}
 	markOpsLocalBusinessLimited429(c, status)
 	c.JSON(status, gin.H{
 		"error": gin.H{

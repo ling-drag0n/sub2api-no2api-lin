@@ -182,7 +182,7 @@ func GroupFromServiceAdmin(g *domain.Group) *AdminGroup {
 		MCPXMLInject:                g.MCPXMLInject,
 		DefaultMappedModel:          g.DefaultMappedModel,
 		MessagesDispatchModelConfig: g.MessagesDispatchModelConfig,
-		ModelsListConfig:            domain.GroupModelsListConfig{Enabled: g.ModelsListConfig.Enabled, Models: g.ModelsListConfig.Models},
+		ModelsListConfig:            domain.GroupModelsListConfig{Enabled: g.ModelsListConfig.Enabled, Models: g.ModelsListConfig.Models, ImageGenerationGroup: g.ModelsListConfig.ImageGenerationGroup},
 		CodexModelsManifestConfig:   g.ModelsListConfig.Manifest.Clone(),
 		ModelAllowlist:              g.ModelAllowlist,
 		SupportedModelScopes:        g.SupportedModelScopes,
@@ -218,6 +218,7 @@ func groupFromServiceBase(g *domain.Group) Group {
 		LongContextPricingEnabled:       g.LongContextPricingEnabled,
 		DeepSeekPeakPricingEnabled:      g.DeepSeekPeakPricingEnabled,
 		AllowImageGeneration:            g.AllowImageGeneration,
+		IsImageGenerationGroup:          g.IsImageGenerationGroup(),
 		OpenAIForceImageTool:            g.OpenAIForceImageTool,
 		AllowBatchImageGeneration:       g.AllowBatchImageGeneration,
 		ImageCountBilling:               g.ImageCountBilling,
@@ -1013,7 +1014,7 @@ func upstreamReasoningEffort(l *domain.UsageLog) *string {
 	if l.RequestedReasoningEffort == nil || strings.TrimSpace(*l.RequestedReasoningEffort) == "" {
 		return nil
 	}
-	if l.ReasoningEffort != nil && strings.EqualFold(strings.TrimSpace(*l.ReasoningEffort), strings.TrimSpace(*l.RequestedReasoningEffort)) {
+	if l.ReasoningEffort != nil && domain.ReasoningEffortsEqual(*l.ReasoningEffort, *l.RequestedReasoningEffort) {
 		return nil
 	}
 	if l.ReasoningEffort == nil {

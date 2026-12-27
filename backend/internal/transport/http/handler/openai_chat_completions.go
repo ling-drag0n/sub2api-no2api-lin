@@ -315,6 +315,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		} else if changed {
 			forwardBody = policyBody
 		}
+		attemptCtx = bindAttemptEffort(attemptCtx, c, apiKey, account, body, false)
 		writerSizeBeforeForward := gatewaycore.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		result, err := func() (*domain.OpenAIForwardResult, error) {
 			defer func() {
@@ -325,6 +326,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 			return h.gatewayService.ForwardAsChatCompletions(attemptCtx, c, account, forwardBody, promptCacheKey, "")
 		}()
 		cyberBlockKeyChat, cyberPayloadHash := "", ""
+		clearAttemptSafety(c, err)
 		if gatewaycore.GetOpsCyberPolicy(c) != nil {
 			updateMarkedOpenAIUsage(c, result)
 			cyberBlockKeyChat = gatewaycore.CyberSessionBlockKey(apiKey.ID, c, body)

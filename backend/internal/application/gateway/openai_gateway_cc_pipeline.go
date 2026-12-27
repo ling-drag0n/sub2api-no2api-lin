@@ -300,7 +300,7 @@ type ccStreamScanState struct {
 // emit 回调做各自的协议转换与写出。读错误按既有约定过滤 context 取消类噪声后
 // 记入 Warn 日志。
 func (s *OpenAIGatewayService) scanCCStream(
-	ctx context.Context,
+	c *gin.Context,
 	resp *http.Response,
 	logPrefix string,
 	requestID string,
@@ -309,6 +309,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 	model string,
 	emit func(*apicompat.ChatCompletionsChunk),
 ) ccStreamScanState {
+	ctx := c.Request.Context()
 	var st ccStreamScanState
 
 	streamReader, watchdog := guardChatStreamReads(resp.Body, s.cfg)
@@ -341,6 +342,7 @@ func (s *OpenAIGatewayService) scanCCStream(
 			return st
 		}
 
+		gatewayprotocol.MarkChatStreamSafety(c, payload, requestID)
 		var chunk apicompat.ChatCompletionsChunk
 		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
 			logger.L().Warn(logPrefix+": failed to parse chat stream chunk",

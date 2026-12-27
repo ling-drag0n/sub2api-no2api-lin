@@ -69,6 +69,10 @@ func openAIStreamControlOnlyOutputCommitted(c *gin.Context) bool {
 }
 
 func recordOpenAIStreamKeepaliveBytes(c *gin.Context, written int) {
+	RecordOpenAIStreamKeepaliveBytes(c, written)
+}
+
+func RecordOpenAIStreamKeepaliveBytes(c *gin.Context, written int) {
 	if c == nil || written <= 0 {
 		return
 	}
@@ -215,8 +219,12 @@ func openAIStreamStructureDataHasSemanticOutput(data, eventType string) bool {
 		}
 		switch itemType {
 		case "message":
-			return openAIStreamJSONValueHasSemanticValue(item.Get("content")) ||
-				openAIStreamJSONValueHasSemanticValue(item.Get("text"))
+			if strings.TrimSpace(item.Get("role").String()) == "assistant" &&
+				((eventType == "response.output_item.added" && openAIWhitespaceAssistantMessage(item, false)) ||
+					(eventType == "response.output_item.done" && openAIWhitespaceAssistantMessage(item, true))) {
+				return false
+			}
+			return true
 		case "reasoning":
 			return openAIStreamJSONValueHasSemanticValue(item.Get("summary")) ||
 				openAIStreamJSONValueHasSemanticValue(item.Get("encrypted_content")) ||

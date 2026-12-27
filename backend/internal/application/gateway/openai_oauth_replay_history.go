@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"fmt"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
@@ -51,6 +52,9 @@ func normalizeOAuthReplay(c *gin.Context, body []byte, account *domain.Account, 
 // rejected as array_above_max_length (maximum zero). Keep the item, summary,
 // encrypted_content and IDs, and leave message/tool content byte-exact.
 func stripOpenAIOAuthReasoningContent(body []byte) ([]byte, bool, error) {
+	if !bytes.Contains(body, []byte("reasoning")) && !bytes.Contains(body, []byte("\\u00")) {
+		return body, false, nil
+	}
 	input := jsonview.ParseRaw(body).Get("input")
 	needsStrip := func(item gjson.Result) bool {
 		if !item.IsObject() || item.Get("type").String() != "reasoning" {
@@ -96,4 +100,8 @@ func stripOpenAIOAuthReasoningContent(body []byte) ([]byte, bool, error) {
 		return body, false, fmt.Errorf("strip OAuth reasoning content: %w", stripErr)
 	}
 	return replaceOpenAIRawInput(body, input, items), true, nil
+}
+
+func officialResponsesKey(a *domain.Account) bool {
+	return a != nil && a.IsOpenAIApiKey() && !a.IsMultiProtocolAPIKey() && !domain.ShouldForwardOpenAIResponsesViaRawChatCompletions(a) && isOfficialOpenAIModelsBaseURL(a.GetOpenAIBaseURL())
 }

@@ -199,6 +199,9 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 		if c.restoreResponseModel != nil {
 			payload = c.restoreResponseModel(payload)
 		}
+		return c.messageProjection.Accept(openAIResponsesDeliveryEvent{data: payload}, func(ev openAIResponsesDeliveryEvent) error {
+			return c.conn.Write(ctx, msgType, ev.data)
+		})
 	}
 	write := func(message []byte) error { return c.conn.Write(ctx, msgType, message) }
 	if msgType == coderws.MessageText && c.siwcSearch != nil {
@@ -254,7 +257,7 @@ func preparePassthroughFirstFrame(c *gin.Context, account *domain.Account, first
 		}
 		firstClientMessage = liteFirstMessage
 	}
-	if account.IsOpenAIOAuth() {
+	if account.IsOpenAIOAuth() || officialResponsesKey(account) {
 		responsesLite := isOpenAIResponsesLiteHeader(c.GetHeader(gatewayprotocol.ResponsesLiteHeader)) || isOpenAIResponsesLiteWebSocketPayload(firstClientMessage)
 		replayMessage, _, replayErr := normalizeOAuthReplay(c, firstClientMessage, account, false, responsesLite, true)
 		if replayErr != nil {

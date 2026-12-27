@@ -545,7 +545,12 @@ const handleExchangeCode = async () => {
     })
     if (!tokenInfo) return
 
-    const credentials = antigravityOAuth.buildCredentials(tokenInfo)
+    const credentials = {
+      ...antigravityOAuth.buildCredentials(tokenInfo),
+      project_id: tokenInfo.project_id ?? '',
+      email: tokenInfo.email ?? '',
+      plan_type: tokenInfo.plan_type ?? ''
+    }
 
     try {
       const updatedAccount = await applyOAuthCredentials(props.account.id, {

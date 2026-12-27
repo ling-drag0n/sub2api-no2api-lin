@@ -31,6 +31,16 @@ func (r *openAIWSResponseRelay) flushStreamWriter(force bool) {
 }
 
 func (r *openAIWSResponseRelay) emitStreamMessage(message []byte, forceFlush bool) {
+	_ = r.messageProjection.Accept(openAIResponsesDeliveryEvent{data: message}, func(ev openAIResponsesDeliveryEvent) error {
+		r.emitStreamMessageRaw(ev.data, false)
+		return nil
+	})
+	if forceFlush {
+		r.flushStreamWriter(true)
+	}
+}
+
+func (r *openAIWSResponseRelay) emitStreamMessageRaw(message []byte, forceFlush bool) {
 	if r.clientDisconnected {
 		return
 	}
@@ -223,6 +233,7 @@ func (r *openAIWSResponseRelay) finish(reqBody map[string]any) (*domain.OpenAIFo
 			finalResponse = restored
 		}
 
+		finalResponse = filterOpenAIWhitespaceMessagesJSON(finalResponse)
 		r.c.Data(http.StatusOK, "application/json", finalResponse)
 		observeSIWCSuccessfulTerminal(r.c, finalResponse, false)
 	} else {

@@ -140,6 +140,13 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	if err != nil {
 		return nil, fmt.Errorf("marshal chat completions fallback request: %w", err)
 	}
+	if account.IsCNProvider() {
+		normalized, capErr := finalCNEffort(ctx, c, account, chatBody, upstreamModel, false, writeOpenAIResponsesFallbackError)
+		if capErr != nil {
+			return nil, capErr
+		}
+		chatBody = normalized
+	}
 	chatBody = stripDeepSeekUnsupportedChatResponseFormat(account, chatBody)
 	chatBody, err = s.ApplyOpenAIFastPolicyToBody(ctx, account, upstreamModel, chatBody)
 	if err != nil {
@@ -276,6 +283,7 @@ func (s *OpenAIGatewayService) bufferCompatCompactAsResponses(
 	}
 
 	return &domain.OpenAIForwardResult{
+		ImageCountUnmeasured:          true,
 		UpstreamResponseModel:         gatewayprotocol.ObservedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: gatewayprotocol.ObservedUpstreamResponseModelConflict(c),
 
@@ -318,6 +326,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 	c.JSON(http.StatusOK, responsesResp)
 
 	return &domain.OpenAIForwardResult{
+		ImageCountUnmeasured:          true,
 		UpstreamResponseModel:         gatewayprotocol.ObservedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: gatewayprotocol.ObservedUpstreamResponseModelConflict(c),
 
@@ -383,13 +392,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		c.Writer.Flush()
 	}
 
-	scan := s.scanCCStream(c.Request.Context(), resp, "openai responses chat fallback", requestID, startTime, account, upstreamModel, func(chunk *apicompat.ChatCompletionsChunk) {
-		for _, choice := range chunk.Choices {
-			if choice.FinishReason != nil && *choice.FinishReason == "content_filter" {
-				gatewayprotocol.MarkOpsOpenAISafety(c, gatewayprotocol.OpenAISafetyMark{UpstreamStatus: 200, Code: "content_filter", Category: "openai_safety:content_filter", UpstreamRequestID: requestID, Message: "Response filtered by upstream content_filter"})
-				break
-			}
-		}
+	scan := s.scanCCStream(c, resp, "openai responses chat fallback", requestID, startTime, account, upstreamModel, func(chunk *apicompat.ChatCompletionsChunk) {
 		writeEvents(apicompat.ChatCompletionsChunkToResponsesEvents(chunk, state))
 	})
 
@@ -397,6 +400,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		markOpenAICyberPolicyEvent(c, scan.PolicyPayload, http.StatusOK, &scan.Usage)
 		policyErr, _ := writeOpenAIUpstreamPolicyErrorForEndpoint(c, http.StatusOK, scan.PolicyPayload)
 		return &domain.OpenAIForwardResult{
+			ImageCountUnmeasured:          true,
 			UpstreamResponseModel:         gatewayprotocol.ObservedUpstreamResponseModel(c),
 			UpstreamResponseModelConflict: gatewayprotocol.ObservedUpstreamResponseModelConflict(c),
 
@@ -408,6 +412,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 
 	if scan.Err != nil {
 		return &domain.OpenAIForwardResult{
+			ImageCountUnmeasured:          true,
 			UpstreamResponseModel:         gatewayprotocol.ObservedUpstreamResponseModel(c),
 			UpstreamResponseModelConflict: gatewayprotocol.ObservedUpstreamResponseModelConflict(c),
 
@@ -425,6 +430,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	}
 	if err := state.ValidateToolCallArguments(); err != nil {
 		return &domain.OpenAIForwardResult{
+			ImageCountUnmeasured:          true,
 			UpstreamResponseModel:         gatewayprotocol.ObservedUpstreamResponseModel(c),
 			UpstreamResponseModelConflict: gatewayprotocol.ObservedUpstreamResponseModelConflict(c),
 
@@ -456,6 +462,7 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 	}
 
 	return &domain.OpenAIForwardResult{
+		ImageCountUnmeasured:          true,
 		UpstreamResponseModel:         gatewayprotocol.ObservedUpstreamResponseModel(c),
 		UpstreamResponseModelConflict: gatewayprotocol.ObservedUpstreamResponseModelConflict(c),
 

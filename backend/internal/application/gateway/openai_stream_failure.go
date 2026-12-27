@@ -178,7 +178,10 @@ func (s *OpenAIGatewayService) handleOpenAIResponseFailedBeforeOutput(
 		s.recordOpenAIStreamUpstreamError(c, account, passthrough, upstreamRequestID, "http_error", payload, message)
 		return nil, false // The streaming caller forwards the terminal event.
 	}
-	if compactErr := s.newOpenAICompactFallbackSignal(c, payload, message); compactErr != nil {
+	if GetOpsCyberPolicy(c) != nil {
+		return nil, false
+	}
+	if compactErr := s.newOpenAICompactFallbackSignal(c, payload, message); compactErr != nil && (account == nil || !account.IsGrok()) {
 		return compactErr, true
 	}
 	if openAIHTTPToolResultRetry(c, account, payload) {

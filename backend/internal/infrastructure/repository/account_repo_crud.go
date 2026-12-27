@@ -669,6 +669,7 @@ func lockAndMergeAccountProbeExtra(
 		&identityUnchanged,
 		&ollamaGroupIdentityUnchanged,
 		&ollamaProxyIdentityUnchanged,
+		&modelCatalogIdentityUnchanged,
 		&currentEnabled,
 		&currentRateSyncEnabled,
 		&currentGroupSyncEnabled,
@@ -757,7 +758,7 @@ func lockAndMergeAccountProbeExtra(
 		}
 	}
 	delete(extra, modelcatalog.ExtraKey)
-	if identityUnchanged {
+	if modelCatalogIdentityUnchanged {
 		if value, ok, err := decodeAccountExtraJSON(currentModelMetadata); err != nil {
 			return nil, err
 		} else if ok {

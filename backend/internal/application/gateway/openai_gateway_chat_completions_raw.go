@@ -150,6 +150,16 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(ctx cont
 		upstreamBody = cleanedBody
 	}
 
+	if account.IsCNProvider() {
+		normalized, capErr := finalCNEffort(ctx, c, account, upstreamBody, upstreamModel, false, writeChatCompletionsError)
+		if capErr != nil {
+			return nil, capErr
+		}
+		upstreamBody = normalized
+		if effective := extractOpenAIReasoningEffortFromBody(upstreamBody, upstreamModel); effective != nil {
+			reasoningEffort = effective
+		}
+	}
 	// 4. Apply OpenAI fast policy on the CC body
 	updatedBody, policyErr := s.ApplyOpenAIFastPolicyToBody(ctx, account, upstreamModel, upstreamBody)
 	if policyErr != nil {
@@ -362,6 +372,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
 	var terminal openAIRawStreamTerminalState
 	var policyFailure error
+	upstreamBlankLineFilter := gatewayprotocol.NewSSENoopBlankLineFilter()
 
 	flushPendingLines := func(logMessage string) bool {
 		if clientDisconnected || len(pendingLines) == 0 {
@@ -416,10 +427,11 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 
 	for scanner.Scan() {
 		line := scanner.Text()
+		if !upstreamBlankLineFilter.KeepString(line) {
+			continue
+		}
 		if payload, ok := gatewayprotocol.ExtractOpenAISSEDataLine(line); ok && strings.TrimSpace(payload) != "[DONE]" {
-			if strings.Contains(payload, "content_filter") || strings.Contains(payload, `"error"`) {
-				gatewayprotocol.MarkOpenAIUpstreamSafetyEvent(c, 200, []byte(payload), resp.Header.Get("x-request-id"))
-			}
+			gatewayprotocol.MarkChatStreamSafety(c, payload, requestID)
 			normalized := normalizeOllamaReasoningResponse(account, upstreamModel, []byte(payload))
 			if string(normalized) != payload {
 				line = line[:len(line)-len(payload)] + string(normalized)
@@ -469,6 +481,7 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 
 	resultWithUsage := func() *domain.OpenAIForwardResult {
 		return &domain.OpenAIForwardResult{
+			ImageCountUnmeasured:          true,
 			ResponseHeaders:               resp.Header,
 			RequestID:                     requestID,
 			Usage:                         usage,
@@ -638,6 +651,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	_, _ = c.Writer.Write(s.replaceModelInResponseBody(respBody, upstreamModel, originalModel))
 
 	return &domain.OpenAIForwardResult{
+		ImageCountUnmeasured:          true,
 		ResponseHeaders:               resp.Header,
 		RequestID:                     requestID,
 		Usage:                         usage,

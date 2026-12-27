@@ -42,6 +42,11 @@ import { buildModelMappingObject } from './composables/useModelWhitelist'
 import type { useQuotaNotifyState } from './composables/useQuotaNotifyState'
 import { isUpstreamBillingProbeEligible } from './upstreamBillingProbeEligibility'
 import { isCustomOpenAIBaseUrl } from './openAIServiceTierBilling'
+import {
+  resolveNonNegativeNumberInput,
+  resolveOptionalPositiveIntInput,
+  resolvePositiveIntInput,
+} from '@/core/utils/numberInput'
 
 type UpdatePayload = Record<string, unknown>
 
@@ -1201,8 +1206,11 @@ export function buildEditAccountUpdatePayload(
   applyProxyUpdateIntent(payload, account, context)
   if (context.form.expires_at === null) payload.expires_at = 0
   const loadFactor = context.form.load_factor
-  if (loadFactor == null || Number.isNaN(loadFactor) || loadFactor <= 0) {
+  const normalizedLoadFactor = resolveOptionalPositiveIntInput(loadFactor)
+  if (normalizedLoadFactor == null) {
     payload.load_factor = 0
+  } else {
+    payload.load_factor = normalizedLoadFactor
   }
   payload.auto_pause_on_expired = context.autoPauseOnExpired.value
   if (isUpstreamBillingProbeEligible(account.platform, account.type)) {

@@ -205,6 +205,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	// 因此使用 atomic.Pointer[string] 在 filter（runClientToUpstream
 	// goroutine）和 OnTurnComplete / final result（runUpstreamToClient
 	// goroutine）之间同步当前 turn 的 usage metadata。
+	firstRequestedReasoningEffort = resolvedWSRequestedEffort(originalFirstMessage, capturedSessionModel, firstRequestedReasoningEffort)
 	usageMeta.initFromFirstFrame(firstClientMessage, capturedSessionModel, firstRequestedReasoningEffort)
 	promptCacheKey := strings.TrimSpace(gjson.GetBytes(firstClientMessage, "prompt_cache_key").String())
 
@@ -396,11 +397,13 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	// identify the admitted turn whose AfterTurn callback is still pending.
 	activeHookTurn := atomic.Int32{}
 	activeHookTurn.Store(1)
+	var turnImages wsTurnImages
 	turnHookGate := &openAIWSPassthroughTurnHookGate{}
 	finishHookTurn := func(turnNo int, result *domain.OpenAIForwardResult, turnErr error) {
 		if turnNo <= 0 || !activeHookTurn.CompareAndSwap(int32(turnNo), 0) {
 			return
 		}
+		turnImages.take(result)
 		if hooks != nil && hooks.AfterTurn != nil {
 			hooks.AfterTurn(turnNo, result, turnErr)
 		}
@@ -411,6 +414,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		if turnNo <= 0 {
 			return
 		}
+		turnImages.take(result)
 		if hooks != nil && hooks.AfterTurn != nil {
 			hooks.AfterTurn(int(turnNo), result, turnErr)
 		}
@@ -508,6 +512,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				s.notifyOpenAIUsageActivity(account)
 			}
 			var frameRequestedReasoningEffort *string
+			var frameReasoningPolicyInput []byte
 			if isResponseCreate {
 				// Route a repeated composite alias before model-scoped policies run,
 				// matching the first frame the handler already rewrote.
@@ -523,7 +528,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					}
 					payload = litePayload
 				}
-				if account.IsOpenAIOAuth() {
+				if account.IsOpenAIOAuth() || officialResponsesKey(account) {
 					responsesLite := isOpenAIResponsesLiteHeader(c.GetHeader(gatewayprotocol.ResponsesLiteHeader)) || isOpenAIResponsesLiteWebSocketPayload(payload)
 					replayPayload, _, replayErr := normalizeOAuthReplay(c, payload, account, false, responsesLite, true)
 					if replayErr != nil {
@@ -531,6 +536,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					}
 					payload = replayPayload
 				}
+				frameReasoningPolicyInput = payload
 				next, requestedEffort, policyErr := applyOpenAIWSReasoningEffortPolicy(payload, hooks)
 				if policyErr != nil {
 					return payload, nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, policyErr.Error(), policyErr)
@@ -666,6 +672,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					return payload, nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", policyErr)
 				}
 				responseTurnState.Store(nil)
+				frameRequestedReasoningEffort = resolvedWSRequestedEffort(frameReasoningPolicyInput, model, frameRequestedReasoningEffort)
 				usageMeta.updateFromResponseCreate(out, model, requestModelForThisFrame, frameRequestedReasoningEffort)
 				if account.IsOpenAI() {
 					toolHistory.begin(clientPayload, requestModelForThisFrame)
@@ -866,7 +873,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 						responseTurnState.Store(&captured)
 					}
 				}
-				if eventType == "response.incomplete" {
+				if eventType == "response.incomplete" || gatewayprotocol.IsOpenAIRefusalStreamEvent(eventType, payload) {
 					gatewayprotocol.MarkOpenAIUpstreamSafetyEvent(c, 200, payload, "")
 				}
 				if eventType == "error" || eventType == "response.failed" {

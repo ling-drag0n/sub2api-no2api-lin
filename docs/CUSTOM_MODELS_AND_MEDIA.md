@@ -20,6 +20,50 @@
 
 `custom_model_config_enabled` 是运行时总开关。关闭时保留管理端配置，但网关运行时不使用它。管理端的 `runtime=1` 查询只返回当前启用的运行时配置，供媒体能力缓存按需加载。后端运行时缓存约 5 秒刷新；前端能力判定缓存 60 秒并合并并发刷新请求，保存或删除后应主动失效。
 
+全局自定义模型的 `media_limits` 继续支持上传开关、素材类别、分类数量与文件大小、生成时长。需要为不同供应商的同名视频模型配置不同要求时，请使用渠道规则。
+
+## 渠道视频模型规则
+
+进入 **渠道管理 → 编辑渠道 → 模型与映射 → 视频模型规则**。切换到具体平台，点击 **读取分组模型** 选择候选，或点击 **新增规则** 手填完整公开模型名。也可以从已有映射和定价中选择。即使多个模型共用价格，也可以逐个配置。保存渠道后生效。规则不会增加可用模型或改动价格。
+
+规则存放在渠道已有的 `features_config.video_model_rules` 中，按平台和客户端请求的完整模型名匹配，忽略大小写，保留内部空格，不支持通配。组合分组使用目标平台和改写前的公开名。下例允许 `movie` 接收 1 至 2 张图片，`movie fast` 只接受文字。
+
+```json
+{
+  "video_model_rules": {
+    "multimodal": {
+      "movie": {
+        "limits": {
+          "reference_source": "url",
+          "file_types": ["image"],
+          "min_files": {"image": 1},
+          "max_files": {"image": 2},
+          "mime_types": {"image": ["image/png", "image/jpeg"]},
+          "max_prompt_chars": 15000,
+          "duration": {"min": 4, "max": 15},
+          "resolutions": ["720p"],
+          "aspect_ratios": ["16:9", "9:16"]
+        },
+        "note": "请使用一至两张可公开访问的 PNG 或 JPEG 图片。",
+        "show_note": true
+      },
+      "movie fast": {
+        "limits": {"allow_upload": false},
+        "note": "仅供管理员记录供应商变更"
+      }
+    }
+  }
+}
+```
+
+- 每个字段均可省略。只写备注时，素材和时长沿用原有规则。备注最多 1000 个字符，默认仅管理员可见。勾选公开展示后，媒体工坊会在输入区展示这条备注。复制规则保留备注内容，并将展示开关重置为关闭。
+- `allow_upload: false` 会禁用全部参考素材，包括链接。取消勾选某一类或将其最大数量设为 0 可单独禁用。空的 `file_types` 禁用全部类别。可设置 `max_total_files` 限制三类总数。每次最多 50 张图片、10 段视频和 10 段音频，合计最多 70 个，提示词最多 18,000 个 Unicode 字符。
+- `reference_source` 省略时跟随协议，`url` 只接受公网链接，`inline` 只接受内嵌数据或协议支持的本地文件。内嵌素材按解码后的大小检查，`max_file_size_mb` 按类别指定单文件上限，最多 20 MiB，`max_total_file_size_mb` 最多 32 MiB。网关还检查声明的 MIME 和文件头。外部链接按数量和可识别的路径后缀检查，本站不会主动下载，实际格式、大小、时长和编码由供应商验证。
+- 时长的上下限同时填写，设为相同值可固定时长。支持长视频的通用第三方型号可在渠道明确配置后扩展到 45 秒。方舟原生、已识别的 Seedance 和明确标注时长的型号仍受协议和版本限制。
+- 渠道规则独立于 `custom_model_config_enabled`。同时启用全局模型限制时取更严格的范围。媒体工坊按可用范围展示并复查历史草稿。网关在创建任务时重新校验，已受理任务继续按原预留结算，查询和下载不要求重新提交素材。
+
+渠道 API 更新省略 `video_model_rules` 会保留已有规则。显式提交该字段时应传入完整的平台和模型集合，传 `{}` 会清空该渠道的全部视频规则。配置复用现有 JSONB，无需迁移。启用前请先升级全部网关节点，旧程序无法执行新规则。
+
 ## 媒体工坊
 
 用户页面为 `/media-studio`，由 `media_studio_enabled` 控制。用户端先读取媒体配置和模型列表，再创建会话；图片可以同步返回或转入异步任务，视频提交任务后轮询状态并通过 API Key 读取受保护内容。批量图片是独立页面 `/batch-image`，当前未内嵌在媒体工坊中，详见 [批量图片](BATCH_IMAGE_MVP.md)。
@@ -46,6 +90,20 @@
 
 开启「多轮上下文」时，最近 20 条对话消息中的附件可能再次发给所选模型并产生用量。单次请求的附件文字最多 20 万个字符，图片和 PDF 共用 80 MiB 预算，优先保留本轮和最近的完整附件。关闭多轮上下文可只发送本轮内容。已发送的 PDF 和提取文字按用户缓存在当前浏览器的 IndexedDB 中，随用户消息或会话删除。清理浏览器缓存后，重新生成可能需要再次添加文件。
 
+## 动态多模态目录与生图分组
+
+创建普通多模态中转或第三方视频账号后，浏览器通过已保存账号的同步接口保存完整能力快照。同步失败保留账号并显示重试提示。第三方视频驱动仅开放视频任务，模型名称不会额外启用图片控件；上游明确未声明视频输出的模型不向该模式提供。图片和视频缺价时，媒体工坊显示对应模型规格的配置提示并暂停提交，仅预估不可用的 Token 计费路径仍允许调用。
+
+普通多模态中转的模型来自账号公开映射或最近一次成功同步的上游目录。新建分组、账号选择器、媒体工坊和 `/v1/models` 复用这些来源。目录尚未同步时显示空列表。Ark 账号使用已选地区的专用预设，实际可用型号仍由账号权限决定。
+
+在账号模型限制中点击“同步上游支持的模型”。普通中转保留目录中的各类模型，第三方视频模式只保留明确输出视频和未声明输出类型的模型。同步支持中文、名称内部空格、字符串与对象混合数组。`supported_endpoint_types` 中的 `image-generation` 与 `openai-video` 分别投影为图片和视频能力，已有 `output_modalities` 优先。媒体工坊按明确能力分类，同一模型支持多个输出时可在相应模式中出现。第三方视频账号只开放其视频协议。
+
+同步响应的 `recommended_mappings` 提供“标准请求名 → 上游原始 ID”的推荐。在白名单编辑器查看后点击“应用推荐映射”，再保存账号。示例为 `Seedream-5.0-pro2 → 破甲图片-Seedream-5.0-pro2k`。推荐会去除可识别模型族之前的供应商前缀，保留 fast、分辨率、时长等型号差异。多个上游 ID 对应同一推荐名时需要手动选择，已有同名映射继续优先。应用后实际转发使用完整上游名称。
+
+分组创建和编辑页提供“标记为生图分组”。管理 API 字段为 `is_image_generation_group`，缺省关闭，独立保存在现有 `models_list_config` JSONB 的 `image_generation_group` 状态中。标记保留平台字段、生成权限和定价配置，媒体工坊先使用自定义能力、上游输出声明及已知模型族，再把剩余未知模型归为图片。关闭后恢复原分类。复制分组会复制该状态。启用前应升级全部提供媒体工坊和分组管理的服务节点。
+
+迁移 `393_multimodal_catalog_mapping_identity.sql` 保留仅调整多模态 `model_mapping` 时的能力快照，兼容旧节点的普通 JSONB 写入。更换密钥、地址、媒体协议、平台、账号类型或代理仍会清除旧目录。原有迁移文件保持原校验值。
+
 ## 第三方视频供应商
 
 在 **账号管理 → 添加账号 → 多模态** 中将 **媒体供应商** 设为 **第三方视频供应商**。填入供应商的 Base URL 和 API Key，在模型限制中点击 **同步上游支持的模型**。也可在编辑账号时更换来源。默认仍为兼容中转，原有方舟账号保留原协议。
@@ -55,7 +113,7 @@
 3. 媒体工坊自动将该账号映射的模型归到视频，即使别名不含厂商名。混用多种上游且需要限定来源时，可在启用自定义模型配置后，给公开模型选择「视频」和「第三方视频供应商」。视频任务使用账号自带的协议转换，无需配置请求模板。
 4. 参考图、视频、音频使用公网 HTTP(S) 直链，媒体工坊提供链接输入框。请勿填写需要登录的链接。链接随提示词发送，历史记录保存在当前用户的浏览器。本站不会替用户上传本地文件到公开存储。需要图片或视频直链时，可通过输入框旁的[推荐图床 file.sang.pub](https://file.sang.pub/) 手动上传允许公开的文件，详见[图生视频图解](../docs-site/guide/studio.md#links)。
 
-**同名模型优先使用分组和渠道对公开名的显式定价。** 没有显式价格时，先检查映射目标，再检查公开模型名，精确匹配内置的 `doubao-seedance-*` 或 `dreamina-seedance-*` 型号才会用方舟价。例如把 `movie` 映射到 `doubao-seedance-2-6-261215`，与直接使用该型号按相同规则计价。名称只包含 `seedance` 不会触发默认价格。分辨率未指定且型号没有固定档位时，同名型号默认用 `720p`。按次计费仍须提供档位。
+**同名模型优先使用分组和渠道对公开名的显式定价。** 没有显式价格时，先检查映射目标，再检查公开模型名，匹配内置的 `doubao-seedance-*`、`dreamina-seedance-*` 型号，或解析出受支持的第三方 Seedance 别名后使用内置价。例如把 `movie` 映射到 `doubao-seedance-2-6-261215`，与直接使用该型号按相同规则计价。例如 `seedance-2.0-15s → yb-seedance-2.0-15s` 使用 `doubao-seedance-2-0-260128` 的计费价表，出站请求仍发送完整的 `yb-` 模型名。别名支持点号版本 2.0、2.5、2.6，Fast、Mini、Flash 只匹配已收录的对应版本，并保留供应商时长和参考素材约束。未知版本、未知变体、相互冲突的规格及当前第三方驱动尚不支持的 4K 别名不会自动套价。名称只包含 `seedance` 不会触发默认价格。分辨率未指定且型号没有固定档位时，同名型号默认用 `720p`。按次计费仍须提供档位。
 
 任务继续走供应商的 `/v1/videos`，参考素材使用公网链接，取片经过本站反代。按 token 计费的余额任务会读取完成响应的 `usage.completion_tokens`，按创建时的价格结算。供应商不报告有效用量时扣除冻结额，确认失败时释放冻结。若供应商按秒或按次收费，建议为公开模型配置对应价格。
 
@@ -70,7 +128,7 @@
 }
 ```
 
-时长和分辨率按映射后的模型规则在冻结前确定。独立的 `-Ns` 标记限定最大秒数，网关发送 `seconds="1"` 并将实际值放入 `mySeconds`。同时带 `gz` 时固定生成 N 秒，也按 N 秒计价。无时长标记时直接发送字符串秒数。此来源最多 30 秒，实际可用范围受模型限制。独立的 `Nimg` 要求至少 N 张图片，`nv` 会拒绝视频参考。模型名带分辨率档位时，调用方填写的档位须一致。网关不会透传 `resolution`，无档位后缀时根据计价档位、画幅及指定的 `size` 确认尺寸。
+[渠道视频模型规则](#渠道视频模型规则)中可以选用 Seedance、HappyWAN、WAN、Kling、Muse 和超分等预设。预设只填入当前草稿，需核实供应商规格后保存。网关还会检查账号同步的 `input_modalities` 和映射目标中的独立标记。`-Ns` 限制最大秒数，同时带 `gz` 时固定为 N 秒。`Nimg` 要求至少 N 张图片，`nv` 禁止参考视频。分辨率须与型号标记一致。出站请求发送实际 `seconds`、`resolution` 和 `aspect_ratio`，不发送像素 `size` 或占位秒数。
 
 任务提交和查询方式见[视频接口示例](MEDIA_API.md#第三方视频供应商)。成片只通过原 Key 认证的内容端点交付，支持单段 Range 和最多 256 MiB 的视频。下载器复用生图公网地址策略，逐跳校验并固定 DNS 解析结果。默认只接受 HTTPS，HTTP 需显式开启 `security.url_allowlist.allow_insecure_http`。账号私网上游例外不会放宽下载地址限制。供应商任务接口可使用账号级请求头覆盖，下载请求不会携带这些请求头、Cookie 或 API Key。
 
@@ -162,16 +220,20 @@ Responses 编辑图片的 `input_image.image_url` 和 `input_image_mask.image_ur
 
 ## 事实源与验证
 
-- 前端 owner：[custom-model-config](../frontend/src/features/custom-model-config/README.md) 与 [media-studio](../frontend/src/features/media-studio/README.md)。
+- 前端入口见[渠道管理](../frontend/src/features/admin-channels/README.md)、[自定义模型](../frontend/src/features/custom-model-config/README.md)和[媒体工坊](../frontend/src/features/media-studio/README.md)。
 - 后端入口：`backend/internal/transport/http/handler/admin/custom_model_config_handler.go`、`media_studio_handler.go` 与对应 application service。
 - 异步图片接口：[异步图片任务](ASYNC_IMAGE_TASKS.md)；通用模型、账号和计费链路：[关键请求链路](REQUEST_LIFECYCLES.md)。
 
 从仓库根目录执行：
 
 ```sh
-cd backend && go test ./internal/application/service -run 'TestCustomModel|TestMediaStudio'
-cd backend && go test ./internal/transport/http/handler/admin -run 'TestCustomModel'
-cd frontend && pnpm exec vitest run src/features/custom-model-config src/features/media-studio
+(cd backend && go test -tags=unit ./internal/application/catalog ./internal/application/media ./internal/application/gateway ./internal/application/routing ./internal/transport/http/server/routes -run 'CustomModel|MediaStudio|Video|Channel')
+(cd backend && go test -tags=unit ./internal/transport/http/handler/admin -run 'TestCustomModel|TestChannel')
+(cd frontend && pnpm exec vitest run src/features/admin-channels src/features/custom-model-config src/features/media-studio)
 ```
 
 新增能力、模板字段或媒体模式时，同时更新 DTO、管理端设置、用户模型列表、错误处理、计费和流式/异步测试。
+
+### 第三方视频请求格式
+
+供应商的[接口文档](https://clmm-mall.top/doc/index.html#sec-2-1)要求每次提交包含 `resolution`，以及以 `seconds` 表示的实际时长。本站在准入完成后发送已定价的分辨率和秒数，出站不会用像素 `size` 替代分辨率，也不根据模型名自动发送 `seconds=1` 占位。兼容客户端传入的 `size` 与 `mySeconds` 会先校验并归一化。缺少任务号的提交响应会报告失败，不创建无任务号的轮询。

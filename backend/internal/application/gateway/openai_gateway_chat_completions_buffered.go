@@ -15,7 +15,6 @@ import (
 	grokupstream "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/grok"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
-	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/jsonx"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/responseheaders"
 
 	"github.com/gin-gonic/gin"
@@ -37,9 +36,10 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 
 	// The typed compatibility response omits the upstream error status.
 	var failedFrame string
-	finalResponse, usage, acc, err := s.readOpenAICompatBufferedTerminalForAccount(account, resp, "openai chat_completions buffered", requestID, &failedFrame, c)
+	var images compatImages
+	finalResponse, usage, acc, err := s.readCompatTerminalImages(account, resp, "openai chat_completions buffered", requestID, &failedFrame, &images, c)
 	if err != nil {
-		return nil, s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, err)
+		return nil, s.newOpenAICompatBufferedReadFailoverError(c, account, resp, requestID, err, upstreamModel)
 	}
 
 	if finalResponse == nil {
@@ -76,13 +76,14 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 			return resultWithUsage(), rejection.writeHTTP(c, http.StatusOK)
 		}
 		markOpenAICyberPolicyEvent(c, payload, http.StatusOK, &usage)
+		safeguard := markCompatSafeguard(c, account, payload, &usage, originalModel, billingModel, upstreamModel)
 		if policyErr, handled := writeOpenAIUpstreamPolicyErrorForEndpoint(c, http.StatusOK, payload); handled {
 			return nil, policyErr
 		}
 
 		message := openAICompatFailedResponseMessage(finalResponse)
-		accountBlocked := s.applyCompatStreamTerminalAccountError(c, account, payload, upstreamModel)
-		if openAIResponseFailureShouldFailover(payload, message) {
+		accountBlocked := !safeguard && s.applyCompatStreamTerminalAccountError(c, account, payload, upstreamModel)
+		if !safeguard && openAIResponseFailureShouldFailover(payload, message) {
 			return nil, s.compatStreamFailover(c, account, requestID, payload, message, resp.Header, accountBlocked)
 		}
 		// response.failed 到达在 HTTP 200 SSE 流上，无真实 HTTP 错误码；统一走语义
@@ -117,6 +118,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	// When the terminal event has an empty output array, reconstruct from
 	// accumulated delta events so the client receives the full content.
 	acc.SupplementResponseOutput(finalResponse)
+	gatewayprotocol.MarkOpenAIResponsesStructRefusal(c, finalResponse, requestID)
 
 	chatResp := apicompat.ResponsesToChatCompletions(finalResponse, originalModel)
 
@@ -138,7 +140,7 @@ func (s *OpenAIGatewayService) newOpenAICompatBufferedReadFailoverError(
 	account *domain.Account,
 	resp *http.Response,
 	requestID string,
-	err error,
+	err error, upstreamModel string,
 ) error {
 	var readErr *openAICompatBufferedReadError
 	if !errors.As(err, &readErr) || readErr == nil || errors.Is(readErr.cause, bufio.ErrTooLong) {
@@ -151,27 +153,9 @@ func (s *OpenAIGatewayService) newOpenAICompatBufferedReadFailoverError(
 	if !shouldClassifyOpenAIUpstreamStreamReadError(readErr.cause, requestContext) {
 		return err
 	}
-	classifiedErr := newOpenAIUpstreamStreamReadError(readErr.cause)
-	code, message, ok := OpenAIUpstreamStreamReadErrorDetails(classifiedErr)
-	if !ok {
-		return err
-	}
-	payload, _ := jsonx.Marshal(gin.H{
-		"error": gin.H{
-			"type":    "upstream_error",
-			"code":    code,
-			"message": message,
-		},
-	})
-	var responseHeaders http.Header
+	var headers http.Header
 	if resp != nil {
-		responseHeaders = resp.Header
+		headers = resp.Header
 	}
-	failoverErr := s.newOpenAIStreamFailoverError(c, account, false, requestID, payload, message, responseHeaders)
-	// Keep the stable code in the replay envelope so exhausted failover and
-	// error-passthrough rules can still distinguish transport interruptions.
-	failoverErr.ResponseBody = payload
-	failoverErr.StreamReadErrorCode = code
-	failoverErr.ClientMessage = message
-	return failoverErr
+	return s.newOpenAIStreamReadFailoverError(c, account, headers, requestID, readErr.cause, upstreamModel)
 }

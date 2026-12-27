@@ -179,7 +179,7 @@ export function useMediaStudioController(options: MediaStudioControllerOptions =
   const count = ref(normalizeCount(persisted.count || 1))
   const resolution = ref<MediaStudioVideoResolution>(normalizeResolution(persisted.resolution))
   const videoAspectRatio = ref<MediaStudioVideoAspectRatio>(normalizeVideoAspectRatio(persisted.videoAspectRatio))
-  const duration = ref(normalizeDuration(persisted.duration || DEFAULT_VIDEO_DURATION, { min: 1, max: 30 }))
+  const duration = ref(normalizeDuration(persisted.duration || DEFAULT_VIDEO_DURATION, { min: 1, max: 45 }))
   const imageAttachments = ref<MediaStudioImageAttachment[]>([])
 
   const videoObjectURLs = new Set<string>()
@@ -255,9 +255,19 @@ export function useMediaStudioController(options: MediaStudioControllerOptions =
 
   // 3. 异步任务轮询与刷新恢复
   watch([routing.activeModelLimits, resolution], ([limits]) => {
-    if (selectedModeId.value === 'video' && limits.fixedResolution) resolution.value = limits.fixedResolution
+    if (selectedModeId.value !== 'video') return
+    if (limits.unsupportedResolution) return
+    if (limits.fixedResolution) resolution.value = limits.fixedResolution
+    else if (limits.providerResolutions?.length && !limits.providerResolutions.includes(resolution.value)) {
+      resolution.value = limits.providerResolutions.includes('720p') ? '720p' : limits.providerResolutions[0]
+    }
   })
 
+  watch([routing.activeModelLimits, videoAspectRatio], ([limits, ratio]) => {
+    if (selectedModeId.value === 'video' && limits.aspectRatios?.length && !limits.aspectRatios.includes(ratio)) {
+      videoAspectRatio.value = limits.aspectRatios[0]
+    }
+  })
   const jobsModule = useMediaStudioJobs({
     conversation: sessionsModule.conversation,
     ownerID,
@@ -299,7 +309,31 @@ export function useMediaStudioController(options: MediaStudioControllerOptions =
     attachments.imageInputFiles.delete(messageId)
   }
 
-  // 5. 多模态提交（流式对话 / 并发图片 / 异步视频）、参数复用与重试
+  // 5. 费用预估（图片 / 视频）
+  const { priceNotConfigured, estimatedCost, estimatedCurrency, estimateLoading, estimateError, refreshCostEstimate } = useMediaStudioCostEstimate(() => {
+    const mode = selectedModeId.value
+    if (!ownerID || !routing.selectedGroup.value || !model.value || (mode !== 'image' && mode !== 'video')) return null
+    const request: MediaStudioCostEstimateRequest = { media_type: mode, group_id: selectedGroupId.value, model: model.value }
+    if (mode === 'video') {
+      request.resolution = resolution.value
+      request.duration = duration.value
+      if (attachments.referenceAttachments.value.some(item => item.kind === 'video' && item.status === 'ready')) {
+        request.has_video_input = true
+      }
+    } else {
+      request.size = size.value
+      request.count = routing.imageOutputSupported.value && imageOutput.value.output_format === 'svg'
+        ? 1
+        : normalizeCount(count.value)
+      if (routing.imageOutputSupported.value) {
+        request.output_format = imageOutput.value.output_format
+        request.frame_count = imageOutput.value.frame_count
+      }
+    }
+    return request
+  }, data.estimateCost)
+
+  // 6. 多模态提交、参数复用与重试
   const submission = useMediaStudioSubmission({
     ownerID,
     selectedModeId,
@@ -338,6 +372,7 @@ export function useMediaStudioController(options: MediaStudioControllerOptions =
     imageInputFiles: attachments.imageInputFiles,
     conversation: sessionsModule.conversation,
     submitError,
+    priceNotConfigured,
     isDisposed,
     selectMode: routing.selectMode,
     selectModelTarget: routing.selectModelTarget,
@@ -365,35 +400,11 @@ export function useMediaStudioController(options: MediaStudioControllerOptions =
   }
 
   watch([routing.activeModelOption, resolution, selectedModeId], ([option, tier, mode]) => {
-    if (mode !== 'video' || !option) return
+    if (mode !== 'video' || !option || routing.activeModelLimits.value.providerResolutions?.length) return
     if (option.videoResolutions?.length ? !option.videoResolutions.includes(tier) : tier === '4k') {
       resolution.value = '720p'
     }
   })
-
-  // 6. 费用预估（图片 / 视频）
-  const { estimatedCost, estimatedCurrency, estimateLoading, estimateError, refreshCostEstimate } = useMediaStudioCostEstimate(() => {
-    const mode = selectedModeId.value
-    if (!ownerID || !routing.selectedGroup.value || !model.value || (mode !== 'image' && mode !== 'video')) return null
-    const request: MediaStudioCostEstimateRequest = { media_type: mode, group_id: selectedGroupId.value, model: model.value }
-    if (mode === 'video') {
-      request.resolution = resolution.value
-      request.duration = duration.value
-      if (attachments.referenceAttachments.value.some(item => item.kind === 'video' && item.status === 'ready')) {
-        request.has_video_input = true
-      }
-    } else {
-      request.size = size.value
-      request.count = routing.imageOutputSupported.value && imageOutput.value.output_format === 'svg'
-        ? 1
-        : normalizeCount(count.value)
-      if (routing.imageOutputSupported.value) {
-        request.output_format = imageOutput.value.output_format
-        request.frame_count = imageOutput.value.frame_count
-      }
-    }
-    return request
-  }, data.estimateCost)
 
   function addCustomImageAspectRatio(value: string) {
     const normalized = normalizeCustomImageAspectRatio(value)

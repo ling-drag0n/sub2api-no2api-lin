@@ -48,6 +48,22 @@ export default {
 
     // Channel Management
     channels: {
+      videoRules: {
+        title: '视频模型规则', add: '新增规则', newRule: '未填写模型名', copy: '复制规则',
+        load: '读取分组模型', loadFailed: '部分分组的模型读取失败，仍可手动输入。', choose: '从当前平台选择模型', configure: '配置所选模型',
+        hint: '每个公开模型名独立生效，留空沿用已有设置。规则不会添加模型或更改价格。保存渠道后生效。',
+        model: '公开模型名', modelHint: '完整模型名，支持中文和空格', template: '可选预设', templateHint: '选择后替换当前参数，保留备注',
+        allow: '允许参考素材', source: '素材来源', auto: '跟随供应商协议', url: '仅公网链接', inline: '仅本地文件或内嵌数据',
+        image: '参考图片', video: '参考视频', audio: '参考音频', min: '最少数量', max: '最多数量', default: '沿用默认',
+        size: '单文件上限（MiB）', formats: '允许的格式', total: '素材总数上限', totalMB: '内嵌素材总量（MiB）',
+        fileHint: '数量填 0 或取消勾选即可禁用该类素材。最多 50 张图、10 段视频、10 段音频。链接计入数量，远端文件的实际格式和大小由上游检查。',
+        from: '最短时长（秒）', to: '最长时长（秒）', prompt: '提示词字符上限',
+        resolutions: '可用分辨率（不选则沿用协议）', ratios: '可用画幅（不选则沿用协议）',
+        note: '模型备注', noteHint: '例如仅接受首尾帧。默认仅管理员可见，最多 1000 字。', show: '在媒体工坊向用户展示此备注',
+        invalid: '请检查视频模型规则中标红的项目。', modelError: '请填写完整模型名，不含通配符，最多 256 字节。',
+        duplicate: '此模型已配置规则，请编辑原条目。', bounds: '请检查各项上限，最少数量不能超过分类或总数上限。',
+        durationError: '请同时填写最短和最长时长，范围 1–45 秒。两者相同表示固定时长。',
+      },
       wizard: {
         configureLater: '稍后配置',
         groupSearch: '搜索分组名称或编号',
@@ -391,8 +407,8 @@ export default {
       autoBan: '自动封禁用户',
       autoBanHint: '命中次数达到阈值后将禁用用户账号、刷新认证缓存并发送封禁通知邮件。',
       autoBanDisabledHint: '自动封禁已关闭，以下封禁策略配置当前不会生效。',
-      cyberPolicyExcludeBan: 'cyber_policy / Safeguard 不计入封号次数',
-      cyberPolicyExcludeBanHint: '开启后，上游 cyber_policy 与 Claude Safeguard 拦截不再计入自动封号的违规次数：当次不判定封号，历史累计亦排除。风控日志与通知邮件照常。',
+      cyberPolicyExcludeBan: '上游安全拒绝不计入封禁次数',
+      cyberPolicyExcludeBanHint: '开启后，网络安全策略、Claude Safeguard 和其他上游文字拒绝仍记录并按设置通知，本次和历史记录都不计入自动封禁。生图拒绝始终只留证。',
       violationNotCounted: '未计入封号',
       banThreshold: '封禁触发次数',
       violationWindowHours: '累计窗口（小时）',

@@ -16,7 +16,14 @@ import (
 
 // ThirdPartyVideo is the account protocol for asynchronous /v1/videos APIs.
 const ThirdPartyVideo = "third_party_video"
-const ThirdPartyVideoMaxSeconds = 30
+const (
+	ThirdPartyVideoMaxSeconds = 45
+	MaxVideoImages            = 50
+	MaxVideoClips             = 10
+	MaxVideoAudio             = 10
+	MaxVideoReferences        = MaxVideoImages + MaxVideoClips + MaxVideoAudio
+	MaxVideoPromptChars       = 18000
+)
 
 var videoReferenceFields = [][]string{
 	{"reference_image_urls", "images", "image", "reference_images", "image_urls", "first_frame"},
@@ -64,6 +71,7 @@ type ThirdPartyVideoRules struct {
 	MinImages        int
 	NoVideo          bool
 	Resolution       string
+	VideoReferenceLimits
 }
 
 func ParseThirdPartyVideoRules(model string) ThirdPartyVideoRules {
@@ -73,61 +81,61 @@ func ParseThirdPartyVideoRules(model string) ThirdPartyVideoRules {
 // ThirdPartyVideoModelRules keeps the provider's wire constraints on the
 // mapped ID. A recognized target takes precedence over the public price name.
 func ThirdPartyVideoModelRules(public, model string) ThirdPartyVideoRules {
-	rules := ThirdPartyVideoRules{SeedanceModel: ThirdPartySeedancePriceModel(public, model)}
-	lower := strings.ToLower(model)
-	if last := strings.LastIndexByte(lower, '/'); last != -1 {
-		lower = lower[last+1:]
+	lower := strings.ToLower(strings.TrimSpace(model))
+	lower = lower[strings.LastIndexByte(lower, '/')+1:]
+	rules := ThirdPartyVideoRules{
+		SeedanceModel: ThirdPartySeedancePriceModel(public, model),
+		VideoReferenceLimits: VideoReferenceLimits{
+			MaxImages: MaxVideoImages, MaxVideos: MaxVideoClips, MaxAudios: MaxVideoAudio,
+			MaxReferences: MaxVideoReferences, MaxPromptChars: MaxVideoPromptChars,
+		},
+		MinSeconds: 1, MaxSeconds: 30,
 	}
-	for _, part := range strings.FieldsFunc(lower, func(r rune) bool {
-		return r == '-' || unicode.IsSpace(r)
-	}) {
+	rules.applyVideoProfile(lower)
+
+	var seconds int
+	for _, part := range strings.FieldsFunc(lower, func(r rune) bool { return r == '-' || r == '_' || unicode.IsSpace(r) }) {
 		switch part {
 		case "gz":
 			rules.Fixed = true
 		case "nv":
-			rules.NoVideo = true
+			rules.MaxVideos = 0
 		case "480p", "720p", "1080p":
 			rules.Resolution = part
 		default:
 			if n, ok := positiveToken(part, "s"); ok {
-				rules.MaxSeconds = n
+				seconds = n
 			} else if n, ok := positiveToken(part, "img"); ok {
 				rules.MinImages = n
 			}
 		}
 	}
-	rules.Fixed = rules.Fixed && rules.MaxSeconds > 0
-	rules.HasDurationToken = rules.MaxSeconds > 0
-	rules.MinSeconds = 1
-	limit := ThirdPartyVideoMaxSeconds
-	switch {
-	case SeedanceVersion(strings.TrimSpace(model)) != "":
-		rules.MinSeconds, limit = 4, SeedanceMaxSeconds(strings.TrimSpace(model))
-	case strings.Contains(lower, "seedance"):
-		rules.MinSeconds = 4
-		if !strings.Contains(lower, "seedance2.5") && !strings.Contains(lower, "seedance-2.5") && !strings.Contains(lower, "seedance-2-5") {
-			limit = 15
+	rules.HasDurationToken = seconds > 0
+	rules.Fixed = rules.Fixed && rules.HasDurationToken
+	if rules.HasDurationToken {
+		rules.MaxSeconds = min(rules.MaxSeconds, seconds)
+		if rules.Fixed {
+			// A fixed duration outside the supported range leaves no valid
+			// interval. Never silently price such a model at a shorter length.
+			rules.MinSeconds = max(rules.MinSeconds, seconds)
 		}
-	case strings.Contains(lower, "hailuo"):
-		rules.MinSeconds, limit = 5, 15
 	}
-	if !rules.HasDurationToken {
-		rules.MaxSeconds = limit
-	} else if !rules.Fixed {
-		rules.MaxSeconds = min(rules.MaxSeconds, limit)
-	} else {
-		rules.MinSeconds = rules.MaxSeconds
-	}
+	rules.NoVideo = rules.MaxVideos == 0
+	rules.MaxReferences = min(rules.MaxReferences, rules.MaxImages+rules.MaxVideos+rules.MaxAudios)
 	return rules
 }
 
-// Only an exact known release may supply a default rate. A channel name or
-// free-form provider suffix containing "seedance" is not a price identifier.
+// Known releases and validated provider aliases share the built-in price
+// matrix. Unknown versions and modifiers remain unpriced. The mapped model
+// takes precedence over the public request name without changing transport.
 func ThirdPartySeedancePriceModel(public, mapped string) string {
 	for _, id := range []string{mapped, public} {
-		id = strings.TrimSpace(id)
+		id = strings.ToLower(strings.TrimSpace(id))
 		if SeedanceVersion(id) != "" {
 			return id
+		}
+		if canonical := thirdPartySeedanceAlias(id); canonical != "" {
+			return canonical
 		}
 	}
 	return ""
@@ -143,6 +151,14 @@ func positiveToken(token, suffix string) (int, bool) {
 }
 
 func (thirdPartyVideo) Encode(op Operation, fields map[string]any) ([]byte, error) {
+	return encodeThirdPartyVideo(op, fields, false)
+}
+
+func EncodeLongVideo(fields map[string]any) ([]byte, error) {
+	return encodeThirdPartyVideo(VideoGenerate, fields, true)
+}
+
+func encodeThirdPartyVideo(op Operation, fields map[string]any, extended bool) ([]byte, error) {
 	if op != VideoGenerate {
 		return nil, unsupported(string(op))
 	}
@@ -151,6 +167,7 @@ func (thirdPartyVideo) Encode(op Operation, fields map[string]any) ([]byte, erro
 	if strings.TrimSpace(model) == "" || strings.TrimSpace(prompt) == "" {
 		return nil, unsupported("prompt and model are required")
 	}
+	rules := ParseThirdPartyVideoRules(model)
 	for name := range fields {
 		switch name {
 		case "model", "prompt", "aspect_ratio", "resolution", "duration", "size", "quality",
@@ -166,7 +183,6 @@ func (thirdPartyVideo) Encode(op Operation, fields map[string]any) ([]byte, erro
 		}
 	}
 
-	rules := ParseThirdPartyVideoRules(model)
 	duration, err := strconv.Atoi(fmt.Sprint(fields["duration"]))
 	if err != nil || duration <= 0 {
 		return nil, unsupported("duration must be a positive integer")
@@ -174,13 +190,15 @@ func (thirdPartyVideo) Encode(op Operation, fields map[string]any) ([]byte, erro
 	if rules.Fixed && duration != rules.MaxSeconds {
 		return nil, unsupported(fmt.Sprintf("this model requires a duration of %d seconds", rules.MaxSeconds))
 	}
+	if extended && duration > 30 && rules.CanExtendDuration() {
+		// Admission checked the channel's explicit duration range. The
+		// encoder only verifies the transport's absolute upper bound.
+		rules.MaxSeconds = ThirdPartyVideoMaxSeconds
+	}
 	if _, _, err := rules.Settings(duration, ""); err != nil {
 		return nil, err
 	}
 	out := map[string]any{"model": model, "prompt": prompt, "seconds": strconv.Itoa(duration)}
-	if rules.HasDurationToken {
-		out["seconds"], out["mySeconds"] = "1", strconv.Itoa(duration)
-	}
 	if err := encodeThirdPartyVideoSize(out, fields, rules); err != nil {
 		return nil, err
 	}
@@ -199,26 +217,26 @@ func (thirdPartyVideo) Encode(op Operation, fields map[string]any) ([]byte, erro
 		}
 		out["client_request_id"] = strings.TrimSpace(value)
 	}
-	for _, aliases := range videoReferenceFields {
+	var counts [3]int
+	for i, aliases := range videoReferenceFields {
 		refs, err := thirdPartyVideoReferences(fields, aliases)
 		if err != nil {
 			return nil, err
 		}
-		if aliases[0] == "reference_image_urls" && len(refs) < rules.MinImages {
-			return nil, unsupported(fmt.Sprintf("this model requires at least %d reference images", rules.MinImages))
-		}
-		if aliases[0] == "reference_videos" && rules.NoVideo && len(refs) != 0 {
-			return nil, unsupported("this model does not accept reference videos")
-		}
+		counts[i] = len(refs)
 		if len(refs) > 0 {
 			out[aliases[0]] = refs
 		}
 	}
+	if err := rules.checkReferences(utf8.RuneCountInString(prompt), counts); err != nil {
+		return nil, err
+	}
 	return json.Marshal(out)
 }
 
-// The provider takes a pixel size or a tier in the model name. Do not forward
-// the gateway's resolution field or let size override the priced tier.
+// The documented provider contract requires a resolution tier on every
+// submission. Client pixel sizes are validated against that priced tier and
+// aspect ratio, then omitted from the upstream request.
 func encodeThirdPartyVideoSize(out, fields map[string]any, rules ThirdPartyVideoRules) error {
 	aspect := "16:9"
 	if raw, exists := fields["aspect_ratio"]; exists {
@@ -230,9 +248,19 @@ func encodeThirdPartyVideoSize(out, fields map[string]any, rules ThirdPartyVideo
 		return unsupported("aspect_ratio must be a pair of positive integers")
 	}
 	out["aspect_ratio"] = aspect
-	tier, _ := fields["resolution"].(string)
-	if rules.Resolution != "" && tier != rules.Resolution {
-		return unsupported("resolution must match the model's " + rules.Resolution + " tier")
+	rawTier, _ := fields["resolution"].(string)
+	if strings.TrimSpace(rawTier) == "" {
+		rawTier = rules.Resolution
+		if rawTier == "" {
+			rawTier = "480p"
+			if rules.SeedanceModel != "" {
+				rawTier = "720p"
+			}
+		}
+	}
+	tier, valid := ClassifyVideoResolution(rawTier)
+	if !valid || (rules.Resolution != "" && tier != rules.Resolution) {
+		return unsupported("resolution must match the model's supported billing tier")
 	}
 	if fields["size"] != nil {
 		size, _ := fields["size"].(string)
@@ -240,14 +268,8 @@ func encodeThirdPartyVideoSize(out, fields map[string]any, rules ThirdPartyVideo
 		if !valid || strconv.Itoa(min(w, h))+"p" != tier || max(w, h) > 3*min(w, h) || w*height != h*width {
 			return unsupported("size must match resolution and aspect_ratio")
 		}
-		out["size"] = size
-	} else if rules.Resolution == "" && tier != "" && tier != "480p" {
-		short, ok := positiveToken(tier, "p")
-		if !ok || (tier != "720p" && tier != "1080p") || max(width, height) > 3*min(width, height) || short*max(width, height)%min(width, height) != 0 {
-			return unsupported("unsupported resolution and aspect_ratio combination")
-		}
-		out["size"] = fmt.Sprintf("%dx%d", short*width/min(width, height), short*height/min(width, height))
 	}
+	out["resolution"] = tier
 	return nil
 }
 
@@ -264,14 +286,31 @@ func thirdPartyVideoReferences(fields map[string]any, aliases []string) ([]strin
 		if fields[key] == nil {
 			continue
 		}
-		values, ok := fields[key].([]any)
+		rawValue := fields[key]
+		if typed, ok := rawValue.([]string); ok {
+			if len(typed) > MaxVideoImages {
+				return nil, unsupported("too many references")
+			}
+			values := make([]any, len(typed))
+			for i, v := range typed {
+				values[i] = v
+			}
+			rawValue = values
+		}
+		values, ok := rawValue.([]any)
 		if !ok {
-			values = []any{fields[key]}
+			values = []any{rawValue}
+		}
+		if len(values) > MaxVideoImages-len(refs) {
+			return nil, unsupported("too many " + aliases[0])
 		}
 		for _, value := range values {
 			raw, _ := value.(string)
 			if obj, ok := value.(map[string]any); ok {
 				raw, _ = obj["url"].(string)
+			}
+			if len(raw) > 16384 {
+				return nil, unsupported(key + " URL is too long")
 			}
 			ref, err := urlvalidator.ValidatePublicHTTPURL(raw, true)
 			if err != nil || strings.ContainsAny(ref, "#\\") {
