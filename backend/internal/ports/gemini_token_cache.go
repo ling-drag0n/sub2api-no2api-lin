@@ -2,8 +2,13 @@ package ports
 
 import (
 	"context"
+	"errors"
 	"time"
 )
+
+// ErrTokenCacheMiss indicates a normal cache miss. Infrastructure adapters
+// translate provider-specific miss errors to this port-level sentinel.
+var ErrTokenCacheMiss = errors.New("token cache miss")
 
 // GeminiTokenCache stores short-lived access tokens and coordinates refresh to avoid stampedes.
 type GeminiTokenCache interface {
