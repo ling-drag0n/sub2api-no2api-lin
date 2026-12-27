@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
 	"github.com/stretchr/testify/require"
@@ -334,7 +335,7 @@ func TestSIWCToolSearchForwardRoundTripWithJSONMIME(t *testing.T) {
 	require.Contains(t, recorder.Body.String(), `"type":"tool_search_call"`)
 }
 
-func TestSIWCToolSearchForwardPreservesTerminalFailureCode(t *testing.T) {
+func TestSIWCToolSearchForwardUsesCapabilityFailover(t *testing.T) {
 	svc, account, upstream := siwcForwardFixture(false)
 	c, recorder := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
 	upstream.Resp = &http.Response{
@@ -348,9 +349,11 @@ func TestSIWCToolSearchForwardPreservesTerminalFailureCode(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.4","stream":true,"input":"find the git tools","tools":[{"type":"tool_search","execution":"client"}]}`)
 
 	_, err := svc.Forward(context.Background(), c, account, body)
-	require.Error(t, err)
-	require.Contains(t, recorder.Body.String(), "subscription_sharing_unsupported_capability")
-	require.NotContains(t, recorder.Body.String()+err.Error(), "private upstream detail")
+	var failover *domain.UpstreamFailoverError
+	require.ErrorAs(t, err, &failover)
+	require.Equal(t, domain.GatewayFailureScopeRequest, failover.Scope)
+	require.Empty(t, recorder.Body.String())
+	require.NotContains(t, err.Error(), "private upstream detail")
 }
 
 type siwcResponseErrorReadCloser struct {

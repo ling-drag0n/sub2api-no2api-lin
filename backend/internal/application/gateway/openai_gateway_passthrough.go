@@ -494,6 +494,10 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthroughOnce(
 		}
 		if complete {
 			if rejection := classifySIWCRejection(account, resp.StatusCode, probeBody); rejection != nil {
+				if failover := siwcCapabilityFailover(c, rejection); failover != nil {
+					learnSIWCCapabilityEvidence(c, account, rejection.evidence)
+					return nil, failover
+				}
 				return nil, rejection.writeHTTP(c, resp.StatusCode)
 			}
 		}

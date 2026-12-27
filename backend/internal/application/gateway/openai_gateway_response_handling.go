@@ -195,6 +195,10 @@ func (s *OpenAIGatewayService) handleSSEToJSONWithCompact(
 			return nil, policyErr
 		}
 		if rejection := classifySIWCRejection(account, http.StatusOK, failurePayload); rejection != nil {
+			if failover := siwcCapabilityFailover(c, rejection); failover != nil && !openAIResponseFailureHasSemanticOutput(bodyText, failurePayload) {
+				learnSIWCCapabilityEvidence(c, account, rejection.evidence)
+				return nil, failover
+			}
 			return nil, rejection.writeHTTP(c, http.StatusOK)
 		}
 		failedMessage := extractOpenAISSEErrorMessage(failurePayload)

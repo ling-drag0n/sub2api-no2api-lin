@@ -13,8 +13,9 @@ import (
 )
 
 const (
-	openAISIWCPermissionCode = "subscription_sharing_user_not_eligible"
-	openAISIWCCapabilityCode = "subscription_sharing_unsupported_capability"
+	openAISIWCPermissionCode                                 = "subscription_sharing_user_not_eligible"
+	openAISIWCCapabilityCode                                 = "subscription_sharing_unsupported_capability"
+	siwcCapabilityMismatchReason domain.GatewayFailureReason = "openai_siwc_capability_mismatch"
 )
 
 type siwcRejection struct {
@@ -25,6 +26,39 @@ type siwcRejection struct {
 }
 
 func (e *siwcRejection) Error() string { return "SIWC upstream rejection: " + e.code }
+
+func (e *siwcRejection) capabilityMismatch() bool {
+	return e != nil && (e.code == openAISIWCCapabilityCode || e.code == "codex_unsupported_capability")
+}
+
+// failoverError is limited to the provider's structured capability rejection.
+// It skips only this account for the current request and does not alter the
+// account health or cooldown state.
+func (e *siwcRejection) failoverError() *domain.UpstreamFailoverError {
+	if !e.capabilityMismatch() {
+		return nil
+	}
+	body, _ := json.Marshal(gin.H{
+		"error": gin.H{"code": e.code, "message": e.message},
+	})
+	return &domain.UpstreamFailoverError{
+		StatusCode:        e.status,
+		ResponseBody:      body,
+		Scope:             domain.GatewayFailureScopeRequest,
+		Reason:            siwcCapabilityMismatchReason,
+		NextAccountAction: domain.NextAccountRetry,
+		ClientStatusCode:  e.status,
+		ClientMessage:     e.message,
+	}
+}
+
+func siwcCapabilityFailover(c *gin.Context, e *siwcRejection) *domain.UpstreamFailoverError {
+	failover := e.failoverError()
+	if failover != nil && c != nil {
+		c.Set(ops.OpsUpstreamErrorDetailKey, "")
+	}
+	return failover
+}
 
 // ranxi 的资格拒绝和 kiss 的能力拒绝只读取已知错误字段。流内错误
 // 可以没有 HTTP 状态，显式状态优先。普通 delta 和自由文本不参与判断。
@@ -43,46 +77,101 @@ func classifySIWCRejection(account *domain.Account, status int, body []byte) *si
 	} else if !gjson.ValidBytes(body) {
 		return nil
 	}
-	if status == 0 || status == http.StatusForbidden || status == http.StatusBadGateway {
-		for _, path := range []string{"error.code", "error.type", "error.upstream_error.code", "error.upstream_error.type", "response.error.code", "response.error.type", "code"} {
-			if gjson.GetBytes(body, path).Str == openAISIWCPermissionCode {
-				return &siwcRejection{http.StatusForbidden, openAISIWCPermissionCode, "Subscription sharing is unavailable for this account.", account, 0}
-			}
+	code := firstSIWCJSONCode(body)
+	if (status == 0 || status == http.StatusForbidden || status == http.StatusBadGateway) && code == openAISIWCPermissionCode {
+		return &siwcRejection{
+			status: http.StatusForbidden, code: openAISIWCPermissionCode,
+			message: "Subscription sharing is unavailable for this account.", account: account,
 		}
 	}
-	if status == 0 || status == http.StatusBadRequest {
-		for _, path := range []string{"error.code", "response.error.code", "detail.code", "code"} {
-			code := strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, path).Str))
-			if code == openAISIWCCapabilityCode || code == "codex_unsupported_capability" {
-				evidence := inferSIWCCapabilityEvidence(body)
-				return &siwcRejection{http.StatusBadRequest, code, "This account does not support the requested capability.", account, evidence}
-			}
+	if (status == 0 || status == http.StatusBadRequest) &&
+		(code == openAISIWCCapabilityCode || code == "codex_unsupported_capability") {
+		return &siwcRejection{
+			status: http.StatusBadRequest, code: code,
+			message: "This account does not support the requested capability.", account: account,
+			evidence: inferSIWCCapabilityEvidence(body),
 		}
 	}
 	return nil
 }
 
+// firstSIWCJSONCode reads only provider-defined machine-code fields. Free-form
+// messages are deliberately excluded so an arbitrary upstream error cannot be
+// mistaken for a SIWC permission or capability rejection.
+func firstSIWCJSONCode(body []byte) string {
+	for _, path := range []string{
+		"error.code", "error.upstream_error.code", "response.error.code",
+		"detail.code", "code", "error.type", "error.upstream_error.type",
+		"response.error.type",
+	} {
+		if value := gjson.GetBytes(body, path); value.Type == gjson.String {
+			if code := strings.ToLower(strings.TrimSpace(value.Str)); code != "" {
+				switch code {
+				case openAISIWCPermissionCode, openAISIWCCapabilityCode, "codex_unsupported_capability":
+					return code
+				}
+			}
+		}
+	}
+	return ""
+}
+
 func inferSIWCCapabilityEvidence(body []byte) SIWCCapabilityMask {
 	param := strings.ToLower(strings.TrimSpace(firstSIWCJSONField(body, "error.param", "response.error.param", "detail.param", "param")))
 	message := strings.ToLower(strings.TrimSpace(firstSIWCJSONField(body, "error.message", "response.error.message", "detail.message", "message")))
+
+	// A provider parameter is stronger evidence than a human-readable message,
+	// but contradictory markers remain unknown rather than being guessed.
+	var paramEvidence SIWCCapabilityMask
+	switch param {
+	case "max_tool_calls":
+		paramEvidence = SIWCCapabilityMaxToolCalls
+	case "item_reference":
+		paramEvidence = SIWCCapabilityItemReference
+	case "tools":
+		paramEvidence = SIWCCapabilityHostedTools
+	case "input":
+		if strings.Contains(message, "agent_message") || strings.Contains(message, "configuration_update") || strings.Contains(message, "unsupported input") {
+			paramEvidence = SIWCCapabilityUnsupportedInput
+		}
+	}
+
+	// Message matching is only used after the provider has already supplied a
+	// known SIWC capability code. Require one unambiguous capability marker.
+	markers := []struct {
+		mask SIWCCapabilityMask
+		text string
+	}{
+		{SIWCCapabilityMaxToolCalls, "max_tool_calls"},
+		{SIWCCapabilityItemReference, "item_reference"},
+		{SIWCCapabilityHostedTools, "hosted tool"},
+		{SIWCCapabilityHostedTools, "unsupported tool"},
+		{SIWCCapabilityHostedTools, "tool_search"},
+		{SIWCCapabilityHostedTools, "image_generation"},
+		{SIWCCapabilityHostedTools, "code_interpreter"},
+		{SIWCCapabilityUnsupportedInput, "agent_message"},
+		{SIWCCapabilityUnsupportedInput, "configuration_update"},
+		{SIWCCapabilityUnsupportedInput, "unsupported input"},
+		{SIWCCapabilityMultimodal, "input_image"},
+		{SIWCCapabilityMultimodal, "input_file"},
+		{SIWCCapabilityMultimodal, "image input"},
+		{SIWCCapabilityMultimodal, "file input"},
+		{SIWCCapabilityMultimodal, "multimodal"},
+	}
 	var evidence SIWCCapabilityMask
-	if param == "max_tool_calls" || strings.Contains(message, "max_tool_calls") {
-		evidence |= SIWCCapabilityMaxToolCalls
+	for _, marker := range markers {
+		if strings.Contains(message, marker.text) {
+			if evidence != 0 && evidence != marker.mask {
+				return 0 // 多种归因同时出现，不猜其中一项。
+			}
+			evidence = marker.mask
+		}
 	}
-	if param == "item_reference" || strings.Contains(message, "item_reference") {
-		evidence |= SIWCCapabilityItemReference
+	if paramEvidence != 0 && evidence != 0 && paramEvidence != evidence {
+		return 0
 	}
-	if param == "tools" || strings.Contains(message, "hosted tool") || strings.Contains(message, "unsupported tool") || strings.Contains(message, "tool_search") || strings.Contains(message, "image_generation") || strings.Contains(message, "code_interpreter") {
-		evidence |= SIWCCapabilityHostedTools
-	}
-	if param == "input" && (strings.Contains(message, "agent_message") || strings.Contains(message, "configuration_update") || strings.Contains(message, "unsupported input")) {
-		evidence |= SIWCCapabilityUnsupportedInput
-	}
-	if strings.Contains(message, "input_image") || strings.Contains(message, "input_file") || strings.Contains(message, "image input") || strings.Contains(message, "file input") || strings.Contains(message, "multimodal") {
-		evidence |= SIWCCapabilityMultimodal
-	}
-	if evidence&(evidence-1) != 0 {
-		return 0 // 多种归因同时出现，不猜其中一项。
+	if paramEvidence != 0 {
+		return paramEvidence
 	}
 	return evidence
 }

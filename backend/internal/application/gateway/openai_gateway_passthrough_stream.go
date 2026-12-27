@@ -369,6 +369,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			if rawEventType == "" || rawEventType == "error" || rawEventType == "response.failed" {
 				siwcRejection = siwcEventRejection(account, rawEventType, dataBytes)
 			}
+			if siwcRejection != nil && siwcRejection.capabilityMismatch() &&
+				!openAISemanticOutputStarted(c, clientOutputStarted) {
+				learnSIWCCapabilityEvidence(c, account, siwcRejection.evidence)
+				return resultWithUsage(), siwcCapabilityFailover(c, siwcRejection)
+			}
 			if siwcRejection == nil && !clientOutputStarted && (rawEventType == "error" || rawEventType == "") &&
 				!openAIStreamClientOutputStarted(c, false) && openAIHTTPToolResultRetry(c, account, dataBytes) {
 				return resultWithUsage(), s.toolResultFailover(ctx, c, account, resp.Header, dataBytes, mappedModel)

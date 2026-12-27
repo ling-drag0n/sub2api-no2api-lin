@@ -108,7 +108,10 @@ func TestSIWCCapabilityForwardLearningChangesNextSelection(t *testing.T) {
 	c, recorder := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
 	_, err := forward.Forward(context.Background(), c, rejected, []byte(request))
 	require.Error(t, err)
-	require.Equal(t, http.StatusBadRequest, recorder.Code)
+	var failover *domain.UpstreamFailoverError
+	require.ErrorAs(t, err, &failover)
+	require.Equal(t, domain.GatewayFailureScopeRequest, failover.Scope)
+	require.Empty(t, recorder.Body.String())
 	require.Len(t, upstream.Requests, 1, "the failed turn is never replayed to learn capabilities")
 	require.NotContains(t, recorder.Body.String(), "private upstream detail")
 	value, exists := c.Get(siwcCapabilityDispatchKey)

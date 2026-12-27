@@ -53,6 +53,10 @@ func (s *OpenAIGatewayService) handleOpenAINonStreamingFailureEnvelope(
 		return policyErr
 	}
 	if rejection := classifySIWCRejection(account, resp.StatusCode, failurePayload); rejection != nil {
+		if failover := siwcCapabilityFailover(c, rejection); failover != nil && !openAIJSONFailureHasSemanticOutput(body) {
+			learnSIWCCapabilityEvidence(c, account, rejection.evidence)
+			return failover
+		}
 		return rejection.writeHTTP(c, resp.StatusCode)
 	}
 	message := extractOpenAISSEErrorMessage(failurePayload)

@@ -128,6 +128,20 @@ func openAIStreamClientOutputStarted(c *gin.Context, localStarted bool) bool {
 	return OpenAICompactKeepaliveAdjustedWrittenSize(c) >= 0
 }
 
+// openAISemanticOutputStarted intentionally ignores transport/control bytes.
+// It is the replay boundary used by protocol-specific failover decisions.
+func openAISemanticOutputStarted(c *gin.Context, localStarted bool) bool {
+	if localStarted || c == nil {
+		return localStarted
+	}
+	value, ok := c.Get(openAIStreamSemanticOutputBytesKey)
+	if !ok {
+		return false
+	}
+	bytes, _ := value.(int)
+	return bytes > 0
+}
+
 func openAIStreamEventIsPreambleTrimmed(eventType string) bool {
 	switch eventType {
 	case "response.created", "response.queued", "response.in_progress", "response.metadata", "codex.rate_limits", "codex.response.metadata", openAIStreamKeepaliveEventType:

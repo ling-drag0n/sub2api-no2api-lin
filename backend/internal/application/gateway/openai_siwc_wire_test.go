@@ -20,7 +20,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func TestSIWCWireErrorsDoNotFailOverOrReplay(t *testing.T) {
+func TestSIWCWireErrorsUseScopedCapabilityFailover(t *testing.T) {
 	for _, tt := range []struct {
 		status, want int
 		code         string
@@ -40,18 +40,25 @@ func TestSIWCWireErrorsDoNotFailOverOrReplay(t *testing.T) {
 				_, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.4","input":"hello","stream":true}`))
 				require.Error(t, err)
 				var failover *domain.UpstreamFailoverError
-				require.False(t, errors.As(err, &failover))
+				if tt.code == openAISIWCCapabilityCode {
+					require.True(t, errors.As(err, &failover))
+					require.Equal(t, domain.GatewayFailureScopeRequest, failover.Scope)
+					require.Equal(t, domain.NextAccountRetry, failover.NextAccountAction)
+					require.Empty(t, recorder.Body.String())
+				} else {
+					require.False(t, errors.As(err, &failover))
+					require.Equal(t, tt.want, recorder.Code)
+					require.Equal(t, tt.code, gjson.GetBytes(recorder.Body.Bytes(), "error.code").Str)
+				}
 				require.Len(t, upstream.Requests, 1)
 				require.Empty(t, c.GetString(ops.OpsUpstreamErrorDetailKey))
-				require.Equal(t, tt.want, recorder.Code)
-				require.Equal(t, tt.code, gjson.GetBytes(recorder.Body.Bytes(), "error.code").Str)
 				require.NotContains(t, recorder.Body.String()+err.Error(), "private_value")
 			})
 		}
 	}
 }
 
-func TestSIWCErrorBeforeOutputKeepsCodeWithoutRetry(t *testing.T) {
+func TestSIWCErrorBeforeOutputUsesScopedFailover(t *testing.T) {
 	for _, passthrough := range []bool{false, true} {
 		for _, stream := range []bool{false, true} {
 			for _, event := range []string{"response.failed", "error"} {
@@ -66,9 +73,10 @@ func TestSIWCErrorBeforeOutputKeepsCodeWithoutRetry(t *testing.T) {
 					_, err := svc.Forward(context.Background(), c, account, []byte(fmt.Sprintf(`{"model":"gpt-5.4","input":"hello","stream":%v}`, stream)))
 					require.Error(t, err)
 					var failover *domain.UpstreamFailoverError
-					require.False(t, errors.As(err, &failover))
+					require.True(t, errors.As(err, &failover))
+					require.Equal(t, domain.GatewayFailureScopeRequest, failover.Scope)
+					require.Empty(t, recorder.Body.String())
 					require.Len(t, upstream.Requests, 1)
-					require.Contains(t, recorder.Body.String(), openAISIWCCapabilityCode)
 					require.NotContains(t, recorder.Body.String()+err.Error(), "private_value")
 				})
 			}
@@ -101,10 +109,10 @@ func TestSIWCFailureWithoutEventTypeIsClassifiedBeforeToolRetry(t *testing.T) {
 	upstream.Resp.Body = io.NopCloser(strings.NewReader(
 		"data: {\"status\":\"failed\",\"error\":{\"code\":\"subscription_sharing_unsupported_capability\",\"message\":\"private_value\"}}\n\n"))
 	_, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.4","stream":true,"input":"hello"}`))
-	var rejection *siwcRejection
-	require.ErrorAs(t, err, &rejection)
-	require.Equal(t, http.StatusBadRequest, recorder.Code)
-	require.Contains(t, recorder.Body.String(), openAISIWCCapabilityCode)
+	var failover *domain.UpstreamFailoverError
+	require.ErrorAs(t, err, &failover)
+	require.Equal(t, domain.GatewayFailureScopeRequest, failover.Scope)
+	require.Empty(t, recorder.Body.String())
 	require.NotContains(t, recorder.Body.String()+err.Error(), "private_value")
 	require.Len(t, upstream.Requests, 1)
 }
@@ -284,15 +292,15 @@ func TestSIWCChatRejections(t *testing.T) {
 			}
 			body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","stream":%v,"messages":[{"role":"user","content":"test"}]}`, stream))
 			result, err := svc.ForwardAsChatCompletions(t.Context(), c, account, body, "", "")
-			var rejection *siwcRejection
-			require.ErrorAs(t, err, &rejection)
-			if status == 200 {
-				require.NotNil(t, result)
-				require.Equal(t, 11, result.Usage.InputTokens)
+			var failover *domain.UpstreamFailoverError
+			require.ErrorAsf(t, err, &failover, "status=%d stream=%v", status, stream)
+			require.Equal(t, domain.GatewayFailureScopeRequest, failover.Scope)
+			if result != nil {
+				require.False(t, result.ClientOutputStarted)
 			}
+			require.Empty(t, rec.Body.String())
 			require.Len(t, upstream.Requests, 1)
-			require.NotContains(t, rec.Body.String()+err.Error(), "private_value")
-			require.Contains(t, rec.Body.String(), openAISIWCCapabilityCode)
+			require.NotContains(t, err.Error(), "private_value")
 		}
 	}
 }
@@ -336,16 +344,14 @@ func TestSIWCWSHTTPBridgeRejectsStreamErrorOnce(t *testing.T) {
 	var events [][]byte
 	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "fixture-token", frame, len(frame), "gpt-5.4", "", "", "", "", 1,
 		func(b []byte) error { events = append(events, b); return nil })
-	var rejection *siwcRejection
-	require.ErrorAs(t, err, &rejection)
+	var failover *domain.UpstreamFailoverError
+	require.ErrorAs(t, err, &failover)
+	require.Equal(t, domain.GatewayFailureScopeRequest, failover.Scope)
 	require.NotNil(t, result)
 	require.Equal(t, 11, result.Usage.InputTokens)
 	require.Equal(t, "response.failed", result.UpstreamTerminalEvent)
 	require.Empty(t, result.ResponseID)
 	require.Len(t, upstream.Requests, 1)
-	require.Len(t, events, 1)
-	require.Equal(t, "response.failed", gjson.GetBytes(events[0], "type").Str)
-	require.Equal(t, "resp_test", gjson.GetBytes(events[0], "response.id").Str)
-	require.Equal(t, openAISIWCCapabilityCode, gjson.GetBytes(events[0], "response.error.code").Str)
-	require.NotContains(t, string(events[0])+err.Error(), "private_value")
+	require.Empty(t, events)
+	require.NotContains(t, err.Error(), "private_value")
 }

@@ -456,6 +456,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		respBody, upstreamMsg, completeErrorBody = s.readOpenAIUpstreamErrorWithCompleteness(resp)
 		if completeErrorBody {
 			if rejection := classifySIWCRejection(account, resp.StatusCode, respBody); rejection != nil {
+				if failover := siwcCapabilityFailover(c, rejection); failover != nil {
+					learnSIWCCapabilityEvidence(c, account, rejection.evidence)
+					_ = resp.Body.Close()
+					return nil, failover
+				}
 				_ = resp.Body.Close()
 				return nil, rejection.writeHTTP(c, resp.StatusCode)
 			}
@@ -665,6 +670,7 @@ func (s *OpenAIGatewayService) HandleChatStreamingResponse(
 		}
 	}()
 	clientOutputStarted := false
+	semanticOutputStarted := false
 	pendingSSE := make([]string, 0, 4)
 	pendingSSEBytes := 0
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
@@ -788,6 +794,9 @@ func (s *OpenAIGatewayService) HandleChatStreamingResponse(
 		}
 
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type) || event.Type == "error"
+		if openAIStreamDataStartsClientOutput(payload, event.Type) {
+			semanticOutputStarted = true
+		}
 		observeSIWCSuccessfulTerminal(c, []byte(payload), true)
 		if isTerminalEvent {
 			if event.Usage != nil {
@@ -802,6 +811,11 @@ func (s *OpenAIGatewayService) HandleChatStreamingResponse(
 		if event.Type == "response.failed" || event.Type == "error" {
 			payloadBytes := []byte(payload)
 			if rejection := classifySIWCRejection(account, http.StatusOK, payloadBytes); rejection != nil {
+				if failover := siwcCapabilityFailover(c, rejection); failover != nil && !semanticOutputStarted {
+					learnSIWCCapabilityEvidence(c, account, rejection.evidence)
+					streamFailoverErr = failover
+					return true
+				}
 				streamNonFailoverErr = rejection
 				if !clientDisconnected {
 					_ = rejection.writeHTTP(c, http.StatusOK)
