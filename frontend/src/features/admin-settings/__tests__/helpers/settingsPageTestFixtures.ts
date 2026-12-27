@@ -251,7 +251,7 @@ export const baseSettingsResponse = {
   table_page_size_options: [10, 20, 50, 100],
   backend_mode_enabled: false,
   stream_mode_performance_enabled: false,
-  openai_ws_mode_router_v2_enabled: false,
+  openai_ws_mode_router_v2_enabled: true,
   image_independent_scheduling_enabled: false,
   openai_images_legacy_enabled: false,
   openai_request_timezone_enabled: true,

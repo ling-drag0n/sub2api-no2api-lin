@@ -93,6 +93,7 @@ interface SharedOpenAIOptionsContext {
   openAITextGenerationCapabilityEnabled: ComputedRef<boolean>
   openAIWSModeConcurrencyHintKey: ComputedRef<string>
   openAIWSModeOptions: ComputedRef<Array<SelectOption<OpenAIWSMode>>>
+  openaiOAuthWSSSEAccelerationEnabled: Ref<boolean>
   openaiPassthroughEnabled: Ref<boolean>
   openaiPassthroughModelFilterEnabled: Ref<boolean>
   openAISiwcAgentPlaintextCompatEnabled?: Ref<boolean>

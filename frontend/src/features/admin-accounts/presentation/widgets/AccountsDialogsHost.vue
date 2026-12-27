@@ -116,6 +116,7 @@
     :selected-platforms="bulkActions.selPlatforms.value"
     :selected-types="bulkActions.selTypes.value"
     :selected-auth-modes="bulkActions.selAuthModes.value"
+    :selected-has-shadow-accounts="bulkActions.selectedHasShadowAccounts.value"
     :target="dialogs.bulkEditTarget.value ?? undefined"
     :proxies="proxies"
     :groups="groups"

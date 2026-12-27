@@ -350,7 +350,7 @@ export function createSettingsForm(localText: LocalText): SettingsForm {
     openai_advanced_scheduler_weight_previous_response: "",
     openai_advanced_scheduler_weight_session_sticky: "",
     stream_mode_performance_enabled: false,
-    openai_ws_mode_router_v2_enabled: false,
+    openai_ws_mode_router_v2_enabled: true,
     openai_request_timezone_enabled: true,
     image_independent_scheduling_enabled: false,
     openai_images_legacy_enabled: false,

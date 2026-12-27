@@ -31,6 +31,7 @@ import {
 import {
   normalizePoolModeRetryCount,
   parsePoolModeRetryStatusCodes,
+  isOpenAIWSSSEAccelerationEligible,
 } from './accountFormPolicy'
 import type {
   EditAccountAdvancedContext,
@@ -179,6 +180,7 @@ export interface EditAccountUpdatePayloadContext extends EditorFields {
   }
   openaiAPIKeyResponsesWebSocketV2Mode: Ref<OpenAIWSMode>
   openaiOAuthResponsesWebSocketV2Mode: Ref<OpenAIWSMode>
+  openaiOAuthWSSSEAccelerationEnabled: Ref<boolean>
   t: ReturnType<typeof useI18n>['t']
   writeQuotaNotifyToExtra: ReturnType<typeof useQuotaNotifyState>['writeToExtra']
 }
@@ -918,6 +920,11 @@ function applyOpenAIExtra(
       isOpenAIWSModeEnabled(
         context.openaiAPIKeyResponsesWebSocketV2Mode.value,
       )
+  }
+  if (isOpenAIWSSSEAccelerationEligible(account) && context.openaiOAuthWSSSEAccelerationEnabled.value) {
+    extra.openai_oauth_ws_sse_acceleration = true
+  } else {
+    delete extra.openai_oauth_ws_sse_acceleration
   }
   delete extra.responses_websockets_v2_enabled
   delete extra.openai_ws_enabled

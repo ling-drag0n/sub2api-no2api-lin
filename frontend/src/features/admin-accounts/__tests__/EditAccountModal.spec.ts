@@ -450,6 +450,56 @@ describe('EditAccountModal', () => {
     expect(mountModal(buildAccount()).find('[data-testid="edit-siwc-agent-plaintext-compat"]').exists()).toBe(false)
     expect(mountModal(buildOpenAIPATAccount()).find('[data-testid="edit-siwc-agent-plaintext-compat"]').exists()).toBe(false)
   })
+
+  it('rehydrates and persists HTTP streaming WS acceleration for OAuth accounts', async () => {
+    const account = {
+      ...buildAccount(),
+      type: 'oauth',
+      credentials: { auth_mode: 'oauth', access_token: 'token' },
+      extra: { openai_oauth_ws_sse_acceleration: true },
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[data-testid="edit-openai-http-ws-sse-acceleration"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await toggle.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalled())
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
+
+    await wrapper.setProps({ account: { ...account, extra: {} } })
+    const resetToggle = wrapper.get('[data-testid="edit-openai-http-ws-sse-acceleration"]')
+    expect(resetToggle.attributes('aria-checked')).toBe('false')
+    await resetToggle.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(2))
+    expect(updateAccountMock.mock.calls.at(-1)?.[1]?.extra?.openai_oauth_ws_sse_acceleration).toBe(true)
+  })
+
+  it('only renders HTTP streaming WS acceleration for OpenAI OAuth accounts', () => {
+    expect(mountModal(buildAccount()).find('[data-testid="edit-openai-http-ws-sse-acceleration"]').exists()).toBe(false)
+    expect(mountModal(buildOpenAIPATAccount()).find('[data-testid="edit-openai-http-ws-sse-acceleration"]').exists()).toBe(false)
+  })
+
+  it.each(['siwc', 'agentIdentity', 'personalAccessToken'])(
+    'clears stale HTTP WS acceleration when editing %s accounts', async authMode => {
+      const account = {
+        ...buildAccount(),
+        type: 'oauth',
+        credentials: { auth_mode: authMode, access_token: 'token' },
+        extra: { openai_oauth_ws_sse_acceleration: true },
+      }
+      updateAccountMock.mockReset().mockResolvedValue(account)
+      const wrapper = mountModal(account)
+      expect(wrapper.find('[data-testid="edit-openai-http-ws-sse-acceleration"]').exists()).toBe(false)
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalled())
+      expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
+      wrapper.unmount()
+    },
+  )
   beforeEach(() => {
     authIsSimpleMode.value = true
   })

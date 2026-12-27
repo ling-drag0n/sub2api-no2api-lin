@@ -114,9 +114,9 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 		firstOutputTimeout = a.service.openAIFirstOutputTimeoutWithContext(a.ctx, reasoningEffort)
 	}
 	payloadStrategy, removedKeys := "full", []string(nil)
-	// A resend after a closed prewarm continuation is the first full request the
-	// upstream sees, so it keeps optional fields such as include.
-	if !openaiws.OpenAIWSCodexPrewarmContinuationAbandoned(a.ctx) {
+	// A resend after a closed prewarm continuation or an acceleration handshake
+	// refresh is the first full request upstream sees. Keep fields such as include.
+	if !isOpenAIHTTPWSSSEAccelerationDecision(a.decision) && !openaiws.OpenAIWSCodexPrewarmContinuationAbandoned(a.ctx) {
 		payloadStrategy, removedKeys = openaiws.ApplyOpenAIWSRetryPayloadStrategy(payload, attempt)
 	}
 	previousResponseID := openaiws.OpenAIWSPayloadString(payload, "previous_response_id")

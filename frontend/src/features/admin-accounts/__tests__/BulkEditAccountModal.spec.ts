@@ -2,6 +2,7 @@ import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import BulkEditAccountModal from '@/features/admin-accounts/presentation/widgets/BulkEditAccountDialog.vue'
 import ModelWhitelistSelector from '@/features/admin-accounts/presentation/widgets/ModelWhitelistSelector.vue'
+import { buildBulkAccountUpdatePayload } from '@/features/admin-accounts/presentation/accountBulkUpdatePayload'
 import {
   bulkUpdate,
   checkMixedChannelRisk
@@ -486,6 +487,98 @@ describe('BulkEditAccountModal', () => {
         openai_oauth_responses_websockets_v2_mode: 'http_bridge',
         openai_oauth_responses_websockets_v2_enabled: true
       }
+      })
+    })
+
+    it('OpenAI OAuth 批量载荷应支持 HTTP 流式 WS 加速的开启和关闭', () => {
+      const base = {
+        enableOpenAIWSSSEAcceleration: true,
+        openAIWSSSEAccelerationEnabled: true,
+        excelBpsMode: 'unchanged',
+        userMsgQueueMode: null,
+      } as any
+      expect(buildBulkAccountUpdatePayload(base)).toEqual({
+        extra: { openai_oauth_ws_sse_acceleration: true },
+      })
+      expect(buildBulkAccountUpdatePayload({
+        ...base,
+        openAIWSSSEAccelerationEnabled: false,
+      })).toEqual({
+        extra: { openai_oauth_ws_sse_acceleration: false },
+      })
+    })
+
+    it('HTTP 流式 WS 加速在混合、API Key、setup-token 选择中不展示且不修改', async () => {
+      const mixedWrapper = mountModal({
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth', 'apikey']
+      })
+      expect(mixedWrapper.find('#bulk-edit-openai-http-ws-sse-acceleration-enabled').exists()).toBe(false)
+
+      const setupTokenWrapper = mountModal({
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['setup-token']
+      })
+      expect(setupTokenWrapper.find('#bulk-edit-openai-http-ws-sse-acceleration-enabled').exists()).toBe(false)
+
+      await mixedWrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(bulkUpdate).not.toHaveBeenCalled()
+
+      const siwcWrapper = mountModal({
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth'],
+        selectedAuthModes: ['siwc']
+      })
+      expect(siwcWrapper.find('#bulk-edit-openai-http-ws-sse-acceleration-enabled').exists()).toBe(false)
+
+      const shadowWrapper = mountModal({
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth'],
+        selectedHasShadowAccounts: true
+      })
+      expect(shadowWrapper.find('#bulk-edit-openai-http-ws-sse-acceleration-enabled').exists()).toBe(false)
+
+      const filteredShadowWrapper = mountModal({
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth'],
+        selectedHasShadowAccounts: false,
+        target: {
+          mode: 'filtered',
+          previewCount: 1,
+          selectedPlatforms: ['openai'],
+          selectedTypes: ['oauth'],
+          selectedAuthModes: ['codex'],
+          selectedHasShadowAccounts: true,
+        },
+      })
+      expect(filteredShadowWrapper.find('#bulk-edit-openai-http-ws-sse-acceleration-enabled').exists()).toBe(false)
+    })
+
+    it('未勾选 HTTP 流式 WS 加速更新时不提交该字段', async () => {
+      const wrapper = mountModal({
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth']
+      })
+
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+      expect(bulkUpdate).not.toHaveBeenCalled()
+    })
+
+    it('仅勾选 HTTP 流式 WS 加速时可以提交开启值', async () => {
+      const wrapper = mountModal({
+        selectedPlatforms: ['openai'],
+        selectedTypes: ['oauth']
+      })
+
+      await wrapper.get('#bulk-edit-openai-http-ws-sse-acceleration-enabled').setValue(true)
+      await wrapper.get('#bulk-edit-openai-http-ws-sse-acceleration').find('input').setValue(true)
+      await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+      await flushPromises()
+
+      expect(bulkUpdate).toHaveBeenCalledWith([1, 2], {
+        extra: { openai_oauth_ws_sse_acceleration: true }
       })
     })
 
