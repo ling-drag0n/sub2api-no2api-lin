@@ -604,7 +604,7 @@ func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 	// capability veto. Keep the response binding intact so a later request can
 	// retry after the cache expires or credentials change; callers will continue
 	// with normal load balancing when this owner is vetoed.
-	if siwcCapabilityVetoed(ctx, account, requestedModel, requireCompact) {
+	if !siwcAccountAllowedByRequestRoute(ctx, account) || siwcCapabilityVetoed(ctx, account, requestedModel, requireCompact) {
 		return 0, nil, "", nil
 	}
 	return accountID, account, responseID, store

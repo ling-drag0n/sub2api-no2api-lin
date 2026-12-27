@@ -146,6 +146,9 @@ func (s *GatewayService) withGatewaySchedulerCandidateFilter(ctx context.Context
 		if !s.isGatewayAccountProfitEligible(requestCtx, account) {
 			return false
 		}
+		if !siwcAccountAllowedByRequestRoute(requestCtx, account) {
+			return false
+		}
 		if !s.isAccountAllowedForPlatform(ctx, account, platform, useMixed) {
 			return false
 		}
@@ -212,7 +215,7 @@ func (s *GatewayService) isAccountAllowedForPlatform(ctx context.Context, accoun
 }
 
 func (s *GatewayService) isAccountSchedulableForSelection(ctx context.Context, account *domain.Account) bool {
-	if account == nil {
+	if account == nil || !siwcAccountAllowedByRequestRoute(ctx, account) {
 		return false
 	}
 	return account.IsSchedulableWithContext(ctx)

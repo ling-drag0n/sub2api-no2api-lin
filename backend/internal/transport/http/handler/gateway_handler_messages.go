@@ -200,6 +200,7 @@ func (h *GatewayHandler) parseMessagesRequest(c *gin.Context, apiKey *domain.API
 
 	setOpsRequestContext(c, reqModel, reqStream)
 	c.Request = c.Request.WithContext(h.gatewayService.WithImageScheduling(c.Request.Context(), reqModel))
+	c.Request = c.Request.WithContext(gatewaycore.WithSIWCCapabilityRequirements(c.Request.Context(), body))
 	setOpsEndpointContext(c, "", int16(domain.RequestTypeFromLegacy(reqStream, false)))
 	pricingCtx, pricingAt := appscheduler.WithGatewayTokenRequestPricing(c.Request.Context())
 	c.Request = c.Request.WithContext(pricingCtx)
