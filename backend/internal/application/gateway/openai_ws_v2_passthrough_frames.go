@@ -20,6 +20,7 @@ import (
 type openAIWSClientFrameConn struct {
 	siwcSearch           *siwcWSSearchState
 	siwcContext          *gin.Context
+	messageProjection    openAIResponsesMessageProjection
 	conn                 *coderws.Conn
 	account              *domain.Account
 	controlCtx           context.Context

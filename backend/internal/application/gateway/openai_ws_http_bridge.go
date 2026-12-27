@@ -479,6 +479,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			}
 		}
 		markOpenAICyberPolicyEvent(c, respBody, resp.StatusCode, nil)
+		safety := GetOpsCyberPolicy(c) != nil || gatewayprotocol.GetOpsOpenAISafety(c) != nil
 		if resp.StatusCode >= 500 && openAIToolResultRetryAllowed(c, account) && openAIToolResultTransientFailure(respBody) &&
 			openAICompleteToolResultRequest(body) {
 			return nil, s.toolResultFailover(ctx, c, account, resp.Header, respBody, originalModel)

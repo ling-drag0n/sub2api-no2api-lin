@@ -35,7 +35,7 @@ vi.mock('@/core/stores/appStore', () => ({
     showError: showErrorMock,
     showInfo: vi.fn(),
     showSuccess: showSuccessMock,
-    showWarning: vi.fn(),
+    showWarning: showWarningMock,
   }),
 }))
 

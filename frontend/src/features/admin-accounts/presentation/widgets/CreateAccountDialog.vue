@@ -155,7 +155,6 @@ import {
 } from '@/features/admin-accounts/presentation/composables/useModelWhitelist'
 import { useAuthStore } from '@/features/auth'
 import { createAccountNumbers } from '../accountNumberFields'
-import type { NumericInputValue } from '@/core/utils/numberInput'
 import {
   checkMixedChannelRisk,
   createAccount,
@@ -897,7 +896,6 @@ const withAntigravityConfirmFlag = (payload: CreateAccountRequest): CreateAccoun
   delete cloned.confirm_mixed_channel_risk
   return cloned
 }
-
 const ensureAntigravityMixedChannelConfirmed = async (onConfirm: () => Promise<void>): Promise<boolean> => {
   if (!needsMixedChannelCheck(form.platform)) {
     return true
@@ -968,7 +966,6 @@ const submitCreateAccount = async (payload: CreateAccountRequest) => {
     submitting.value = false
   }
 }
-
 // Methods
 const handleClose = () => {
   antigravityMixedChannelConfirmed.value = false
@@ -989,7 +986,6 @@ const autoPause7dThreshold = ref<number | null>(null)
 const excelBpsEnabled = ref(false)
 const planType = ref('')
 const planTypeOptions = computed(() => buildPlanTypeOptions(planType.value, t('admin.accounts.openai.planTypeClear')))
-
 const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknown> | undefined =>
   buildCreateOpenAIExtra({
     form, videoReadMode, codexImageToolMode, tlsFingerprintEnabled, tlsFingerprintProfileId, autoPause5hDisabled, autoPause7dDisabled, autoPause5hThreshold, autoPause7dThreshold, excelBpsEnabled,
@@ -1007,7 +1003,6 @@ const applyUpstreamRequestIdHeaderExtra = (
   if (!trimmed) return base
   return { ...(base || {}), [UPSTREAM_REQUEST_ID_HEADER_EXTRA_KEY]: trimmed }
 }
-
 const buildOpenAICodexImportExtra = (): Record<string, unknown> | undefined => {
   const base = buildOpenAIExtra()
   const extra = base ? { ...base } : undefined
@@ -1021,7 +1016,6 @@ const buildOpenAICodexImportExtra = (): Record<string, unknown> | undefined => {
   const merged = applyUpstreamRequestIdHeaderExtra(extra && Object.keys(extra).length > 0 ? extra : undefined)
   return merged && Object.keys(merged).length > 0 ? merged : undefined
 }
-
 const buildAnthropicExtra = (base?: Record<string, unknown>): Record<string, unknown> | undefined =>
   buildAPIKeySearchExtra(base, form.platform, accountCategory.value, webSearchEmulationMode.value,
     anthropicPassthroughEnabled.value, anthropicAPIKeyAuthScheme.value)
@@ -1067,7 +1061,6 @@ const handleMixedChannelConfirm = async () => {
     submitting.value = false
   }
 }
-
 const applyVertexServiceAccountJson = (value: string) => {
   const raw = value.trim()
   if (!raw) {
@@ -1093,9 +1086,7 @@ const applyVertexServiceAccountJson = (value: string) => {
     return false
   }
 }
-
 const parseVertexServiceAccountJson = () => applyVertexServiceAccountJson(vertexServiceAccountJson.value)
-
 const handleVertexServiceAccountFile = async (event: Event) => {
   const input = event.target as HTMLInputElement
   const file = input.files?.[0]
@@ -1106,14 +1097,12 @@ const handleVertexServiceAccountFile = async (event: Event) => {
     input.value = ''
   }
 }
-
 const handleVertexServiceAccountDrop = async (event: DragEvent) => {
   vertexServiceAccountDragActive.value = false
   const file = event.dataTransfer?.files?.[0]
   if (!file) return
   applyVertexServiceAccountJson(await file.text())
 }
-
 const handleSubmit = async () => {
   if (!isValidUpstreamRequestIDHeader(upstreamRequestIdHeader.value)) {
     appStore.showError(t('admin.accounts.upstreamRequestIdHeader.invalid'))

@@ -43,9 +43,7 @@ import type { useQuotaNotifyState } from './composables/useQuotaNotifyState'
 import { isUpstreamBillingProbeEligible } from './upstreamBillingProbeEligibility'
 import { isCustomOpenAIBaseUrl } from './openAIServiceTierBilling'
 import {
-  resolveNonNegativeNumberInput,
   resolveOptionalPositiveIntInput,
-  resolvePositiveIntInput,
 } from '@/core/utils/numberInput'
 
 type UpdatePayload = Record<string, unknown>
