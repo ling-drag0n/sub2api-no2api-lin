@@ -241,15 +241,11 @@ func prepareSIWCInputWithOptions(body []byte, continuation bool, options siwcReq
 	return replaceOpenAIRawInput(body, input, items), nil
 }
 
-// normalizeSIWCInputItemsForWire is the final, context-free item contract
+// normalizeSIWCInputItemsForWireWithOptions is the final, context-free item contract
 // check used by passthrough/replay encoders. Those paths may not have the
 // earlier request plan or tool-history owner map, so they must not re-run
 // continuation pairing here. They still need the same item and content
 // normalization; otherwise an unsupported item can reach SIWC directly.
-func normalizeSIWCInputItemsForWire(body []byte) ([]byte, *siwcInputError) {
-	return normalizeSIWCInputItemsForWireWithOptions(body, siwcRequestOptions{})
-}
-
 func normalizeSIWCInputItemsForWireWithOptions(body []byte, options siwcRequestOptions) ([]byte, *siwcInputError) {
 	input := jsonview.ParseRaw(body).Get("input")
 	if !input.IsArray() && !input.IsObject() {
@@ -345,12 +341,8 @@ func siwcInputItemTypeAllowed(kind string) bool {
 	}
 }
 
-// 对应 DeanZFC normalizeSIWCInput/normalizeSIWCContent；仅改写需要归一的字段，
+// normalizeSIWCInputItemWithOptions 对应 DeanZFC normalizeSIWCInput/normalizeSIWCContent；仅改写需要归一的字段，
 // 原生 reasoning、compaction 和服务端工具历史不按消息内容误判。
-func normalizeSIWCInputItem(item gjson.Result, kind string, index int) (string, *siwcInputError) {
-	return normalizeSIWCInputItemWithOptions(item, kind, index, siwcRequestOptions{})
-}
-
 func normalizeSIWCInputItemWithOptions(item gjson.Result, kind string, index int, options siwcRequestOptions) (string, *siwcInputError) {
 	param := fmt.Sprintf("input[%d]", index)
 	raw, field, assistant := item.Raw, "", false
