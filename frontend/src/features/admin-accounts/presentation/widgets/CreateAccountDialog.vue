@@ -980,26 +980,16 @@ const excelBpsEnabled = ref(false)
 const planType = ref('')
 const planTypeOptions = computed(() => buildPlanTypeOptions(planType.value, t('admin.accounts.openai.planTypeClear')))
 
-const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknown> | undefined => {
-  const extra = buildCreateOpenAIExtra({
+const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknown> | undefined =>
+  buildCreateOpenAIExtra({
     form, videoReadMode, codexImageToolMode, tlsFingerprintEnabled, tlsFingerprintProfileId, autoPause5hDisabled, autoPause7dDisabled, autoPause5hThreshold, autoPause7dThreshold, excelBpsEnabled,
     openAIImageSizeTiers, accountCategory, openaiOAuthResponsesWebSocketV2Mode,
-    openaiOAuthWSSSEAccelerationEnabled, openaiAPIKeyResponsesWebSocketV2Mode, openaiPassthroughEnabled, openaiPassthroughModelFilterEnabled, openaiFlattenNamespacesEnabled,
+    openaiOAuthWSSSEAccelerationEnabled, openaiOAuthInputMethod: oauthFlowRef.value?.inputMethod, openaiAPIKeyResponsesWebSocketV2Mode, openaiPassthroughEnabled, openaiPassthroughModelFilterEnabled, openaiFlattenNamespacesEnabled,
     codexPrewarmContinuationEnabled, codexFingerprintMode, customBaseUrlEnabled, apiKeyBaseUrl, openAIIgnoreDefaultServiceTierDowngradeEnabled,
     customBaseUrl, codexThinkingTagNormalizationEnabled, openAILongContextBillingEnabled,
     codexCLIOnlyEnabled, codexRequestCompressionEnabled, codexCLIOnlyAppServerEnabled, openAICompactMode,
     openAITextGenerationCapabilityEnabled, openAIResponsesMode, openAIForceImageAPIEnabled,
   }, base)
-  // OAuth 输入方式在授权步骤才确定。SIWC、Agent Identity 和 PAT 不支持
-  // HTTP→WS 加速，创建/导入时统一清理，避免保存一个运行时永远不会生效的开关。
-  const inputMethod = oauthFlowRef.value?.inputMethod
-  if (form.type === 'oauth' &&
-    (inputMethod === 'siwc' || inputMethod === 'agent_identity' || inputMethod === 'codex_pat')) {
-    if (extra) delete extra.openai_oauth_ws_sse_acceleration
-  }
-  return extra
-}
-
 const applyUpstreamRequestIdHeaderExtra = (
   base?: Record<string, unknown>
 ): Record<string, unknown> | undefined => {
