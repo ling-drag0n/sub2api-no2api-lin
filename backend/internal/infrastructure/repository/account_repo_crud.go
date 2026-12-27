@@ -619,6 +619,10 @@ func lockAndMergeAccountProbeExtra(
 				false
 			),
 			$5::bigint IS NULL OR COALESCE(proxy_id, 0) = $5,
+			platform = $2 AND type = $3 AND ($5::bigint IS NULL OR COALESCE(proxy_id, 0) = $5)
+			AND CASE WHEN platform = 'multimodal'
+				THEN (credentials - 'model_mapping') = ($4::jsonb - 'model_mapping')
+				ELSE credentials = $4::jsonb END,
 			extra -> 'upstream_billing_probe_enabled',
 			extra -> 'upstream_billing_rate_sync_enabled',
 			extra -> 'upstream_billing_group_sync_enabled',
@@ -646,23 +650,24 @@ func lockAndMergeAccountProbeExtra(
 	`
 
 	var (
-		identityUnchanged            bool
-		ollamaGroupIdentityUnchanged bool
-		ollamaProxyIdentityUnchanged bool
-		currentEnabled               []byte
-		currentRateSyncEnabled       []byte
-		currentGroupSyncEnabled      []byte
-		currentSnapshot              []byte
-		currentOllamaSession         []byte
-		currentOllamaAutoRefresh     []byte
-		currentOllamaSnapshot        []byte
-		currentModelMetadata         []byte
-		currentLocationOffset        []byte
-		currentLenovoAttribution     []byte
-		currentAutoResetState        []byte
-		currentSchedulable           bool
-		codexOwnerChanged            bool
-		currentManagedExtra          []byte
+		identityUnchanged             bool
+		ollamaGroupIdentityUnchanged  bool
+		ollamaProxyIdentityUnchanged  bool
+		modelCatalogIdentityUnchanged bool
+		currentEnabled                []byte
+		currentRateSyncEnabled        []byte
+		currentGroupSyncEnabled       []byte
+		currentSnapshot               []byte
+		currentOllamaSession          []byte
+		currentOllamaAutoRefresh      []byte
+		currentOllamaSnapshot         []byte
+		currentModelMetadata          []byte
+		currentLocationOffset         []byte
+		currentLenovoAttribution      []byte
+		currentAutoResetState         []byte
+		currentSchedulable            bool
+		codexOwnerChanged             bool
+		currentManagedExtra           []byte
 	)
 	err = scanSingleRow(ctx, client, query,
 		[]any{account.ID, account.Platform, account.Type, string(credentials), settings.ProxyID, codexUsageKeys, account.ParentAccountID},

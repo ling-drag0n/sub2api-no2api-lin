@@ -155,7 +155,6 @@ func (f *proxyAutoAssignmentIntegrationFixture) bulkEventCount(t *testing.T) int
 func TestProxyHealthThresholdDeactivatesAndMigrates(t *testing.T) {
 	f := newProxyAutoAssignmentIntegrationFixture(t)
 	f.disableExistingProxies(t)
-	previousAccountCount := f.countAccounts(t)
 	failedProxyID := f.createProxy(t, "failed")
 	healthyProxyID := f.createProxy(t, "healthy")
 	failedAccountIDs := []int64{
