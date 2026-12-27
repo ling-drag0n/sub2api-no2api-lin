@@ -146,7 +146,7 @@ func siwcAgentMessageContentWithOptions(item gjson.Result, options siwcRequestOp
 		}
 	}
 	text = builder.String()
-	if !(visibleText || media || (options.agentPlaintextCompat && convertedEncrypted)) {
+	if !visibleText && !media && (!options.agentPlaintextCompat || !convertedEncrypted) {
 		return "", nil, false
 	}
 	if !media && !opaque {
