@@ -16,7 +16,7 @@ import (
 // 检查母账号凭据可用性；该检查未内置于本函数，以避免注入 DB 依赖。
 func IsOpenAICompatibleAccountEligibleForRequest(ctx context.Context, account *domain.Account, platform string, requestedModel string, requireCompact bool, requiredCapability domain.OpenAIEndpointCapability) bool {
 	platform = appscheduler.NormalizeOpenAICompatiblePlatform(platform)
-	if account == nil || !codexContinuationSchedulingMatches(ctx, account) || !routing.CompositeSchedulingPlatformMatchesAccount(ctx, account, platform) || !account.IsOpenAICompatible() || !account.IsSchedulableForModelWithContext(ctx, requestedModel) {
+	if account == nil || !siwcAccountAllowedByRequestRoute(ctx, account) || !codexContinuationSchedulingMatches(ctx, account) || !routing.CompositeSchedulingPlatformMatchesAccount(ctx, account, platform) || !account.IsOpenAICompatible() || !account.IsSchedulableForModelWithContext(ctx, requestedModel) {
 		return false
 	}
 	if appscheduler.ShouldAutoPauseOllamaAccountByQuota(ctx, account) {

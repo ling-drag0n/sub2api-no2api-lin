@@ -81,6 +81,7 @@ func WithSIWCCapabilityRequirements(ctx context.Context, body []byte) context.Co
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	ctx = context.WithValue(ctx, siwcRequestRouteContextKey{}, classifySIWCRequestRoute(body))
 	return context.WithValue(ctx, siwcCapabilityContextKey{}, siwcCapabilityRequest{
 		// The request owns this immutable body for the duration of scheduling;
 		// avoid a second full-size allocation before normalization.

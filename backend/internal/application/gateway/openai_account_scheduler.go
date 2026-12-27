@@ -74,7 +74,7 @@ func (s *OpenAIGatewayService) SelectAccountWithScheduler(
 // candidate selection or they can repeatedly route known-incompatible turns
 // to one account.
 func (s *OpenAIGatewayService) IsOpenAISIWCCapabilityVetoed(ctx context.Context, account *domain.Account, requestedModel string, requireCompact bool) bool {
-	return siwcCapabilityVetoed(ctx, account, requestedModel, requireCompact)
+	return !siwcAccountAllowedByRequestRoute(ctx, account) || siwcCapabilityVetoed(ctx, account, requestedModel, requireCompact)
 }
 
 // SelectAccountWithSchedulerForCapability 按能力要求调度账号。
@@ -343,7 +343,7 @@ func (s *OpenAIGatewayService) selectLegacyAccountByPreviousResponse(
 	if accountID <= 0 || account == nil || store == nil {
 		return nil, false, nil
 	}
-	if siwcCapabilityVetoed(ctx, account, requestedModel, requireCompact) {
+	if !siwcAccountAllowedByRequestRoute(ctx, account) || siwcCapabilityVetoed(ctx, account, requestedModel, requireCompact) {
 		return nil, false, nil
 	}
 	if vetoed, _ := appscheduler.OpenAIImageSizeVetoReason(appscheduler.WithOpenAIImageSizeStickyAccount(ctx, accountID), account); vetoed {

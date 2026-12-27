@@ -129,6 +129,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 
 	setOpsRequestContext(c, reqModel, reqStream)
 	c.Request = c.Request.WithContext(h.gatewayService.WithImageScheduling(c.Request.Context(), reqModel))
+	c.Request = c.Request.WithContext(gatewaycore.WithSIWCCapabilityRequirements(c.Request.Context(), body))
 	if openai_compat.ShouldRejectGPT56ResponsesExplicitCache(reqModel, body) {
 		h.responsesInvalidRequestParamErrorResponse(
 			c,
