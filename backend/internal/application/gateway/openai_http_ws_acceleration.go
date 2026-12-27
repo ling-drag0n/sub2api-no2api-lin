@@ -7,13 +7,16 @@ import (
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
 
 // resolveOpenAIWSDecisionForHTTPAcceleration keeps the client-facing protocol
 // unchanged while allowing a narrowly defined first HTTP streaming turn to use
-// the existing Responses WSv2 relay. Requests outside the replay-safe boundary
+// the existing Responses WSv2 relay. HTTP acceleration is a separate axis from
+// account WS mode: the global WS capability and this account opt-in are the
+// only WS capability gates here. Requests outside the replay-safe boundary
 // remain on the original HTTP/SSE path.
 func resolveOpenAIWSDecisionForHTTPAcceleration(
 	c *gin.Context,
@@ -22,11 +25,12 @@ func resolveOpenAIWSDecisionForHTTPAcceleration(
 	compact bool,
 	clientTransport OpenAIClientTransport,
 	decision domain.OpenAIWSProtocolDecision,
+	wsCfg config.GatewayOpenAIWSConfig,
 ) domain.OpenAIWSProtocolDecision {
 	if clientTransport != OpenAIClientTransportHTTP {
 		return decision
 	}
-	if !httpStreamWSAccelerationEligible(c, account, body, compact, decision) {
+	if !httpStreamWSAccelerationEligible(c, account, body, compact, wsCfg) {
 		return resolveOpenAIWSDecisionByClientTransport(decision, clientTransport)
 	}
 	return domain.OpenAIWSProtocolDecision{
@@ -40,16 +44,15 @@ func httpStreamWSAccelerationEligible(
 	account *domain.Account,
 	body []byte,
 	compact bool,
-	decision domain.OpenAIWSProtocolDecision,
+	wsCfg config.GatewayOpenAIWSConfig,
 ) bool {
-	if account == nil || !account.IsOpenAIWSSSEAccelerationEnabled() || account.IsOpenAIPassthroughEnabled() {
+	if account == nil || !account.IsOpenAIWSSSEAccelerationEnabled() || account.IsOpenAIWSForceHTTPEnabled() || account.IsOpenAIPassthroughEnabled() {
 		return false
 	}
-	if compact || decision.Transport != domain.OpenAIUpstreamTransportResponsesWebsocketV2 {
+	if wsCfg.ForceHTTP || !wsCfg.Enabled || !wsCfg.OAuthEnabled || !wsCfg.ResponsesWebsocketsV2 {
 		return false
 	}
-	if strings.HasSuffix(strings.TrimSpace(decision.Reason), "_passthrough") ||
-		strings.HasSuffix(strings.TrimSpace(decision.Reason), "_http_bridge") {
+	if compact {
 		return false
 	}
 	if c != nil && isOpenAIResponsesLiteHeader(c.GetHeader(gatewayprotocol.ResponsesLiteHeader)) {

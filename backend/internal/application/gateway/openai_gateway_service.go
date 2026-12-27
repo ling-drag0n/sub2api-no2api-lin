@@ -341,6 +341,13 @@ type OpenAIGatewayService struct {
 	codexContextWindowIDs         sync.Map // key: account ID, value: account-scoped UUID
 }
 
+func (s *OpenAIGatewayService) openAIHTTPWSSSEAccelerationConfig() config.GatewayOpenAIWSConfig {
+	if s == nil || s.cfg == nil {
+		return config.GatewayOpenAIWSConfig{}
+	}
+	return s.cfg.Gateway.OpenAIWS
+}
+
 // SetDistillationCounter wires the shared Redis-backed request counter used by
 // distillation groups. It is intentionally a setter so existing test and
 // embedding constructors remain source-compatible.

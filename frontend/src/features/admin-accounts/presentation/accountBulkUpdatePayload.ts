@@ -70,6 +70,8 @@ export interface BulkAccountUpdatePayloadState {
   openaiOAuthResponsesWebSocketV2Mode: OpenAIWSMode
   enableOpenAIAPIKeyWSMode: boolean
   openaiAPIKeyResponsesWebSocketV2Mode: OpenAIWSMode
+  enableOpenAIWSSSEAcceleration: boolean
+  openAIWSSSEAccelerationEnabled: boolean
   enableCodexPrewarmContinuation: boolean
   codexPrewarmContinuationEnabled: boolean
   enableCodexFingerprintMode: boolean
@@ -250,6 +252,9 @@ export function buildBulkAccountUpdatePayload(
     extra.openai_apikey_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(
       state.openaiAPIKeyResponsesWebSocketV2Mode,
     )
+  }
+  if (state.enableOpenAIWSSSEAcceleration) {
+    ensureExtra().openai_oauth_ws_sse_acceleration = state.openAIWSSSEAccelerationEnabled
   }
   if (state.enableCodexPrewarmContinuation) {
     ensureExtra().codex_prewarm_continuation_enabled =

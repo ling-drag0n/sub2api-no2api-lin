@@ -78,6 +78,7 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 			compactPath,
 			GetOpenAIClientTransport(c),
 			wsDecision,
+			s.openAIHTTPWSSSEAccelerationConfig(),
 		)
 	}
 	if wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 && s.isOpenAIWSFallbackCooling(account.ID) {

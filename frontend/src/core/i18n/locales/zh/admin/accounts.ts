@@ -645,7 +645,8 @@ export default {
         wsModePassthroughHint: 'passthrough 模式不使用 WS 连接池。',
         httpWSSSEAcceleration: 'HTTP 流式 WS 加速',
         httpWSSSEAccelerationDesc:
-          '仅对 OpenAI OAuth 生效。需同时启用 WS mode（建议 ctx_pool）；客户端仍使用 HTTP 并接收 SSE，内部复用上游 WebSocket。仅限流式首轮请求，不适用于续接或工具调用。',
+          '仅对 OpenAI OAuth 生效。需开启全局 OpenAI WS 能力和此账号开关；与账号 WS mode 相互独立。客户端仍使用 HTTP 并接收 SSE，内部复用上游 WebSocket。仅限流式首轮请求，不适用于续接或工具调用。',
+        httpWSSSEAccelerationEnabled: '启用 HTTP 流式 WS 加速',
         oauthResponsesWebsocketsV2: 'OAuth WebSocket Mode',
         oauthResponsesWebsocketsV2Desc:
           '仅对 OpenAI OAuth 生效。开启后该账号才允许使用 OpenAI WebSocket Mode 协议。',

@@ -148,6 +148,42 @@
         v-model:siwc-enabled="openAISiwcAgentPlaintextCompatEnabled"
       />
 
+      <div v-if="allOpenAIWSSSEAccelerationEligible" class="border-t border-gray-200 pt-4 dark:border-dark-600">
+        <div class="mb-3 flex items-center justify-between gap-4">
+          <div class="flex-1">
+            <label
+              id="bulk-edit-openai-http-ws-sse-acceleration-label"
+              class="input-label mb-0"
+              for="bulk-edit-openai-http-ws-sse-acceleration-enabled"
+            >
+              {{ t('admin.accounts.openai.httpWSSSEAcceleration') }}
+            </label>
+            <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+              {{ t('admin.accounts.openai.httpWSSSEAccelerationDesc') }}
+            </p>
+          </div>
+          <input
+            v-model="enableOpenAIWSSSEAcceleration"
+            id="bulk-edit-openai-http-ws-sse-acceleration-enabled"
+            type="checkbox"
+            aria-controls="bulk-edit-openai-http-ws-sse-acceleration"
+            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+          />
+        </div>
+        <label
+          id="bulk-edit-openai-http-ws-sse-acceleration"
+          :class="['flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200', !enableOpenAIWSSSEAcceleration && 'pointer-events-none opacity-50']"
+        >
+          <input
+            v-model="openAIWSSSEAccelerationEnabled"
+            type="checkbox"
+            :disabled="!enableOpenAIWSSSEAcceleration"
+            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+          />
+          {{ t('admin.accounts.openai.httpWSSSEAccelerationEnabled') }}
+        </label>
+      </div>
+
       <BulkEditCodexOptions
         v-if="allOpenAIOAuthOnly"
         v-model:enable-fingerprint="enableCodexFingerprintMode"
@@ -736,6 +772,19 @@ const allOpenAIOAuthOnly = computed(() => {
   )
 })
 
+const allOpenAIWSSSEAccelerationEligible = computed(() => {
+  if (!allOpenAIOAuthOnly.value || targetSelectedAuthModes.value.length === 0) {
+    return allOpenAIOAuthOnly.value
+  }
+  return targetSelectedAuthModes.value.every(mode => {
+    const normalized = mode.trim().toLowerCase()
+    return normalized !== 'siwc' &&
+      normalized !== 'agentidentity' &&
+      normalized !== 'personalaccesstoken' &&
+      normalized !== 'personal_access_token'
+  })
+})
+
 const allOpenAISiwcOAuth = computed(() => {
   return (
     targetSelectedPlatforms.value.length === 1 &&
@@ -843,6 +892,7 @@ const enableOpenAIEndpointCapabilities = ref(false)
 const enableOpenAIResponsesMode = ref(false)
 const enableOpenAIWSMode = ref(false)
 const enableOpenAIAPIKeyWSMode = ref(false)
+const enableOpenAIWSSSEAcceleration = ref(false)
 const enableCodexFingerprintMode = ref(false)
 const enableCodexPrewarmContinuation = ref(false)
 const enableCodexThinkingTagNormalization = ref(false)
@@ -893,6 +943,7 @@ const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>(['chat_comple
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
+const openAIWSSSEAccelerationEnabled = ref(false)
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 const codexPrewarmContinuationEnabled = ref(false)
 const codexThinkingTagNormalizationEnabled = ref(false)
@@ -1135,6 +1186,8 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     openaiOAuthResponsesWebSocketV2Mode: openaiOAuthResponsesWebSocketV2Mode.value,
     enableOpenAIAPIKeyWSMode: enableOpenAIAPIKeyWSMode.value,
     openaiAPIKeyResponsesWebSocketV2Mode: openaiAPIKeyResponsesWebSocketV2Mode.value,
+    enableOpenAIWSSSEAcceleration: enableOpenAIWSSSEAcceleration.value && allOpenAIWSSSEAccelerationEligible.value,
+    openAIWSSSEAccelerationEnabled: openAIWSSSEAccelerationEnabled.value,
     enableCodexFingerprintMode: enableCodexFingerprintMode.value,
     codexFingerprintMode: codexFingerprintMode.value,
     enableCodexPrewarmContinuation: enableCodexPrewarmContinuation.value,
@@ -1243,6 +1296,7 @@ const handleSubmit = async () => {
     enableGroups.value ||
     enableOpenAIWSMode.value ||
     enableOpenAIAPIKeyWSMode.value ||
+    enableOpenAIWSSSEAcceleration.value ||
     enableCodexFingerprintMode.value ||
     enableCodexPrewarmContinuation.value ||
     enableCodexThinkingTagNormalization.value ||
@@ -1421,6 +1475,7 @@ watch(
       enableOpenAIResponsesMode.value = false
       enableOpenAIWSMode.value = false
       enableOpenAIAPIKeyWSMode.value = false
+      enableOpenAIWSSSEAcceleration.value = false
       enableCodexFingerprintMode.value = false
       enableCodexPrewarmContinuation.value = false
       enableCodexThinkingTagNormalization.value = false
@@ -1462,6 +1517,7 @@ watch(
       groupIds.value = []
       openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
+      openAIWSSSEAccelerationEnabled.value = false
       codexFingerprintMode.value = 'off'
       codexPrewarmContinuationEnabled.value = false
       codexThinkingTagNormalizationEnabled.value = false
