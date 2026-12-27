@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
-	"github.com/redis/go-redis/v9"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
 )
@@ -35,7 +35,7 @@ func (s *GeminiTokenCacheSuite) TestDeleteAccessToken() {
 	require.NoError(s.T(), s.cache.DeleteAccessToken(s.ctx, cacheKey))
 
 	_, err = s.cache.GetAccessToken(s.ctx, cacheKey)
-	require.True(s.T(), errors.Is(err, redis.Nil), "expected redis.Nil after delete")
+	require.True(s.T(), errors.Is(err, ports.ErrTokenCacheMiss), "expected token cache miss after delete")
 }
 
 func (s *GeminiTokenCacheSuite) TestDeleteAccessToken_MissingKey() {
