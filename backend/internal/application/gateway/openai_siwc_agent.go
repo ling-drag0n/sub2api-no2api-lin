@@ -22,7 +22,7 @@ func siwcHasAgentMessage(body []byte) bool {
 	return found
 }
 
-// siwcAgentMessageContent converts one Codex multi-agent item into a message
+// siwcAgentMessageContentWithOptions converts one Codex multi-agent item into a message
 // projection. SIWC does not expose the native agent_message item to the
 // subscription-sharing input contract, so visible text and media are lowered
 // to a normal user message. encrypted_content is an opaque Codex payload; it
@@ -32,10 +32,6 @@ func siwcHasAgentMessage(body []byte) bool {
 //
 // The returned parts are already normalized for a user message. When parts is
 // nil, text contains the complete textual content and can remain a JSON string.
-func siwcAgentMessageContent(item gjson.Result) (text string, parts []string, ok bool) {
-	return siwcAgentMessageContentWithOptions(item, siwcRequestOptions{})
-}
-
 func siwcAgentMessageContentWithOptions(item gjson.Result, options siwcRequestOptions) (text string, parts []string, ok bool) {
 	if !item.IsObject() || !siwcAgentMessageFieldsValid(item) {
 		return "", nil, false
@@ -150,7 +146,7 @@ func siwcAgentMessageContentWithOptions(item gjson.Result, options siwcRequestOp
 		}
 	}
 	text = builder.String()
-	if !visibleText && !media && !(options.agentPlaintextCompat && convertedEncrypted) {
+	if !(visibleText || media || (options.agentPlaintextCompat && convertedEncrypted)) {
 		return "", nil, false
 	}
 	if !media && !opaque {
