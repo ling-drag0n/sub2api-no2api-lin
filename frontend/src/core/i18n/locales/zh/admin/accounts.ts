@@ -615,6 +615,9 @@ export default {
         passthroughModelFilterDesc: '使用账号白名单或映射的来源模型名筛选候选账号，透传请求的模型名保持不变。空列表不限制，默认关闭。',
         oauthPassthroughDesc:
           '开启后，该 OpenAI 账号将自动透传请求与响应，仅替换认证并保留计费/并发/审计及必要安全过滤；如遇兼容性问题可随时关闭回滚。',
+        siwcAgentPlaintextCompat: 'SIWC 子代理明文兼容模式',
+        siwcAgentPlaintextCompatDesc:
+          '仅在确认自定义兼容服务将 encrypted_content 作为明文时开启。原生 SIWC 建议关闭。',
         excelBpsEnabled: 'Excel / Basispoints 桥接',
         excelBpsEnabledDesc:
           '将此 OpenAI OAuth 账号切换到 Excel / Basispoints Responses 兼容层。个人访问令牌、Agent Identity 和影子账号不会进入该桥接。',

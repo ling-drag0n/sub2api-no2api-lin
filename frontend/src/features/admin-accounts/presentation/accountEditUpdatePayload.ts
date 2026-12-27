@@ -122,6 +122,7 @@ type EditorFields =
     | 'openaiFlattenNamespacesEnabled'
     | 'openaiPassthroughEnabled'
     | 'openaiPassthroughModelFilterEnabled'
+    | 'openAISiwcAgentPlaintextCompatEnabled'
     | 'upstreamBillingAutoProbeEnabled'
     | 'upstreamBillingRateSyncEnabled'
     | 'upstreamBillingGroupSyncEnabled'
@@ -946,6 +947,11 @@ function applyOpenAIExtra(
     extra.openai_passthrough_model_filter = true
   } else {
     delete extra.openai_passthrough_model_filter
+  }
+  if (account.type === 'oauth' && account.credentials?.auth_mode === 'siwc' && context.openAISiwcAgentPlaintextCompatEnabled?.value === true) {
+    extra.openai_siwc_agent_plaintext_compat = true
+  } else {
+    delete extra.openai_siwc_agent_plaintext_compat
   }
   if (account.type === 'oauth' && context.openaiFlattenNamespacesEnabled.value) {
     extra.openai_responses_flatten_namespaces = true

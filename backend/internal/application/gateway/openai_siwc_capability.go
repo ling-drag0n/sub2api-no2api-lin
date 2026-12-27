@@ -103,7 +103,7 @@ func WithSIWCCapabilityTransport(ctx context.Context, transport string) context.
 // canonicalSIWCCapabilityBody uses the same request plan as the SIWC outbound
 // path. Scheduling must inspect the request that will actually be sent, not
 // fields removed or rewritten by the plan.
-func canonicalSIWCCapabilityBody(body []byte, transport string) []byte {
+func canonicalSIWCCapabilityBody(body []byte, transport string, accounts ...*domain.Account) []byte {
 	planTransport := siwcTransportHTTP
 	switch canonicalSIWCTransport(transport) {
 	case "ws":
@@ -113,7 +113,11 @@ func canonicalSIWCCapabilityBody(body []byte, transport string) []byte {
 	}
 	continuation := planTransport == siwcTransportWebSocket &&
 		openAIResponseIDPattern.MatchString(gjson.GetBytes(body, "previous_response_id").Str)
-	plan, err := prepareSIWCRequestPlan(body, planTransport, continuation, nil)
+	options := siwcRequestOptions{}
+	if len(accounts) > 0 {
+		options = siwcRequestOptionsForAccount(accounts[0])
+	}
+	plan, err := prepareSIWCRequestPlanWithOptions(body, planTransport, continuation, nil, options)
 	if err != nil {
 		return body
 	}
@@ -203,7 +207,7 @@ func siwcCapabilityVetoed(ctx context.Context, account *domain.Account, requeste
 	}
 	requestedMask := req.mask
 	if len(req.body) > 0 {
-		requestedMask = ExtractSIWCCapabilities(canonicalSIWCCapabilityBody(req.body, req.transport))
+		requestedMask = ExtractSIWCCapabilities(canonicalSIWCCapabilityBody(req.body, req.transport, account))
 	}
 	if requestedMask == 0 {
 		return false

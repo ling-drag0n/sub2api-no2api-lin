@@ -38,10 +38,12 @@ func prepareSIWCWSInput(account *domain.Account, body []byte, mayInferPrevious b
 	continuation := openAIResponseIDPattern.MatchString(previous.Str) || (mayInferPrevious && previous.String() == "")
 	var plan *siwcRequestPlan
 	var err error
+	options := siwcRequestOptionsForAccount(account)
 	if len(history) > 0 && history[0] != nil {
+		history[0].options = options
 		plan, err = history[0].prepare(body, mayInferPrevious)
 	} else {
-		plan, err = prepareSIWCRequestPlan(body, siwcTransportWebSocket, continuation, nil)
+		plan, err = prepareSIWCRequestPlanWithOptions(body, siwcTransportWebSocket, continuation, nil, options)
 	}
 	if err != nil {
 		return body, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, err.Error(), err)
@@ -105,6 +107,10 @@ func checkSIWCToolItem(owners httpToolIDOwners, consumed map[string]bool, item g
 // 在 Codex 的通用转换前处理直接授权的完整历史。保留引用目标及未知扩展，
 // 只移除无需回查的回放 ID。复用原始 JSON，避免工具参数经过 float64。
 func prepareSIWCInput(body []byte, continuation bool) ([]byte, *siwcInputError) {
+	return prepareSIWCInputWithOptions(body, continuation, siwcRequestOptions{})
+}
+
+func prepareSIWCInputWithOptions(body []byte, continuation bool, options siwcRequestOptions) ([]byte, *siwcInputError) {
 	root := jsonview.ParseRaw(body)
 	input := root.Get("input")
 	if hasDuplicateJSONObjectKeys(root) {
@@ -158,7 +164,7 @@ func prepareSIWCInput(body []byte, continuation bool) ([]byte, *siwcInputError) 
 			problem = &siwcInputError{fmt.Sprintf("input[%d].type", i), code, hint}
 			return false
 		}
-		raw, issue := normalizeSIWCInputItem(item, kind, i)
+		raw, issue := normalizeSIWCInputItemWithOptions(item, kind, i, options)
 		if issue != nil {
 			problem = issue
 			return false
@@ -242,6 +248,10 @@ func prepareSIWCInput(body []byte, continuation bool) ([]byte, *siwcInputError) 
 // continuation pairing here. They still need the same item and content
 // normalization; otherwise an unsupported item can reach SIWC directly.
 func normalizeSIWCInputItemsForWire(body []byte) ([]byte, *siwcInputError) {
+	return normalizeSIWCInputItemsForWireWithOptions(body, siwcRequestOptions{})
+}
+
+func normalizeSIWCInputItemsForWireWithOptions(body []byte, options siwcRequestOptions) ([]byte, *siwcInputError) {
 	input := jsonview.ParseRaw(body).Get("input")
 	if !input.IsArray() && !input.IsObject() {
 		return body, nil
@@ -269,7 +279,7 @@ func normalizeSIWCInputItemsForWire(body []byte) ([]byte, *siwcInputError) {
 			problem = &siwcInputError{fmt.Sprintf("input[%d].type", index), "unsupported_input", "this input item type is not supported by SIWC"}
 			return false
 		}
-		raw, issue := normalizeSIWCInputItem(item, kind, index)
+		raw, issue := normalizeSIWCInputItemWithOptions(item, kind, index, options)
 		if issue != nil {
 			problem = issue
 			return false
@@ -289,6 +299,10 @@ func normalizeSIWCInputItemsForWire(body []byte) ([]byte, *siwcInputError) {
 // frames without touching their `item` object, which lets an unsupported item
 // bypass the request-plan path entirely.
 func normalizeSIWCWSConversationItem(payload []byte) ([]byte, *siwcInputError) {
+	return normalizeSIWCWSConversationItemWithOptions(payload, siwcRequestOptions{})
+}
+
+func normalizeSIWCWSConversationItemWithOptions(payload []byte, options siwcRequestOptions) ([]byte, *siwcInputError) {
 	if strings.TrimSpace(gjson.GetBytes(payload, "type").String()) != "conversation.item.create" {
 		return payload, nil
 	}
@@ -304,7 +318,7 @@ func normalizeSIWCWSConversationItem(payload []byte) ([]byte, *siwcInputError) {
 		}
 	}
 	wrapper := []byte(`{"input":[` + item.Raw + `]}`)
-	normalized, issue := normalizeSIWCInputItemsForWire(wrapper)
+	normalized, issue := normalizeSIWCInputItemsForWireWithOptions(wrapper, options)
 	if issue != nil {
 		return payload, issue
 	}
@@ -335,6 +349,10 @@ func siwcInputItemTypeAllowed(kind string) bool {
 // 对应 DeanZFC normalizeSIWCInput/normalizeSIWCContent；仅改写需要归一的字段，
 // 原生 reasoning、compaction 和服务端工具历史不按消息内容误判。
 func normalizeSIWCInputItem(item gjson.Result, kind string, index int) (string, *siwcInputError) {
+	return normalizeSIWCInputItemWithOptions(item, kind, index, siwcRequestOptions{})
+}
+
+func normalizeSIWCInputItemWithOptions(item gjson.Result, kind string, index int, options siwcRequestOptions) (string, *siwcInputError) {
 	param := fmt.Sprintf("input[%d]", index)
 	raw, field, assistant := item.Raw, "", false
 	switch kind {
@@ -374,7 +392,7 @@ func normalizeSIWCInputItem(item gjson.Result, kind string, index int) (string, 
 		}
 		field = "output"
 	case "agent_message":
-		text, parts, ok := siwcAgentMessageContent(item)
+		text, parts, ok := siwcAgentMessageContentWithOptions(item, options)
 		if !ok {
 			return raw, &siwcInputError{param, "opaque_history", "resend the original text or start a new thread with a text summary"}
 		}

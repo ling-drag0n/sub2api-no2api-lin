@@ -541,6 +541,9 @@ export default {
         passthroughModelFilterDesc: 'Use source model names in the account whitelist or mapping to select accounts. Passthrough preserves the request model. Empty means unrestricted; disabled by default.',
         oauthPassthroughDesc:
           'When enabled, this OpenAI account uses automatic passthrough: the gateway forwards request/response as-is and only swaps auth, while keeping billing/concurrency/audit and necessary safety filtering.',
+        siwcAgentPlaintextCompat: 'SIWC subagent plaintext compatibility',
+        siwcAgentPlaintextCompatDesc:
+          'Enable only when a custom compatibility service explicitly treats encrypted_content as plaintext. Keep disabled for native SIWC.',
         excelBpsEnabled: 'Excel / Basispoints bridge',
         excelBpsEnabledDesc:
           'Route this OpenAI OAuth account through the Excel / Basispoints Responses bridge. Personal access tokens, agent identities, and shadow accounts are excluded.',

@@ -88,7 +88,7 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 		} else if wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 {
 			transport = siwcTransportWebSocket
 		}
-		plan, planErr := prepareSIWCRequestPlan(body, transport, continuation, nil)
+		plan, planErr := prepareSIWCRequestPlanWithOptions(body, transport, continuation, nil, siwcRequestOptionsForAccount(account))
 		if planErr != nil {
 			writeSIWCPlanError(c, planErr)
 			return ctx, openAIResponsesRoute{}, planErr

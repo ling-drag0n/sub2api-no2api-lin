@@ -417,6 +417,39 @@ describe('EditAccountModal', () => {
     expect(mountModal(buildOpenAIPATAccount()).find('[data-test="excel-bps-toggle"]').exists()).toBe(false)
     expect(mountModal(buildAccount()).find('[data-test="excel-bps-toggle"]').exists()).toBe(false)
   })
+
+  it('rehydrates and persists the SIWC plaintext agent compatibility switch', async () => {
+    const account = {
+      ...buildAccount(),
+      type: 'oauth',
+      credentials: { auth_mode: 'siwc', access_token: 'token', chatgpt_account_id: 'acct' },
+      extra: { openai_siwc_agent_plaintext_compat: true },
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const wrapper = mountModal(account)
+    const toggle = wrapper.get('[data-testid="edit-siwc-agent-plaintext-compat"]')
+    expect(toggle.attributes('aria-checked')).toBe('true')
+    await toggle.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalled())
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('openai_siwc_agent_plaintext_compat')
+
+    await wrapper.setProps({ account: { ...account, extra: {} } })
+    const resetToggle = wrapper.get('[data-testid="edit-siwc-agent-plaintext-compat"]')
+    expect(resetToggle.attributes('aria-checked')).toBe('false')
+    updateAccountMock.mockClear()
+    await resetToggle.trigger('click')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalled())
+    expect(updateAccountMock.mock.calls.at(-1)?.[1]?.extra?.openai_siwc_agent_plaintext_compat).toBe(true)
+  })
+
+  it('only renders the SIWC plaintext agent switch for SIWC OAuth accounts', () => {
+    expect(mountModal(buildAccount()).find('[data-testid="edit-siwc-agent-plaintext-compat"]').exists()).toBe(false)
+    expect(mountModal(buildOpenAIPATAccount()).find('[data-testid="edit-siwc-agent-plaintext-compat"]').exists()).toBe(false)
+  })
   beforeEach(() => {
     authIsSimpleMode.value = true
   })

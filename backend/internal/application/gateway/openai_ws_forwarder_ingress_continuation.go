@@ -123,7 +123,7 @@ func (p *openAIWSIngressPooledSession) prepareTurn() (openAIWSIngressTurnContinu
 	currentPreviousResponseID = p.reconcilePreviousResponseID(currentPreviousResponseID, expectedPrev, hasFunctionCallOutput)
 	// 后续帧先等连接池补全续接 ID。窗口切换或补全失败时按完整历史复核。
 	if p.account.IsOpenAISIWC() && p.turn > 1 && currentPreviousResponseID == "" {
-		prepared, problem := prepareSIWCInput(p.current.payloadRaw, false)
+		prepared, problem := prepareSIWCInputWithOptions(p.current.payloadRaw, false, siwcRequestOptionsForAccount(p.account))
 		if problem != nil {
 			return openAIWSIngressTurnContinuation{}, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, problem.Error(), problem)
 		}

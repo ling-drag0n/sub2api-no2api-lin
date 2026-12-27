@@ -71,6 +71,7 @@ function syncOpenAIFields(
 ) {
   state.openaiPassthroughEnabled.value = false
   state.openaiPassthroughModelFilterEnabled.value = false
+  state.openAISiwcAgentPlaintextCompatEnabled.value = false
   state.openAIImageSizeTiers.value = readOpenAIImageSizeTiers(extra)
   state.openaiFlattenNamespacesEnabled.value = false
   state.openAILongContextBillingEnabled.value = false
@@ -103,6 +104,8 @@ function syncOpenAIFields(
 
   state.openaiPassthroughEnabled.value = extra?.openai_passthrough === true || extra?.openai_oauth_passthrough === true
   state.openaiPassthroughModelFilterEnabled.value = extra?.openai_passthrough_model_filter === true
+  state.openAISiwcAgentPlaintextCompatEnabled.value =
+    newAccount.type === 'oauth' && credentials?.auth_mode === 'siwc' && extra?.openai_siwc_agent_plaintext_compat === true
   state.openaiFlattenNamespacesEnabled.value =
     newAccount.type === 'oauth' && extra?.openai_responses_flatten_namespaces === true
   state.openAILongContextBillingEnabled.value = extra?.openai_long_context_billing_enabled === true

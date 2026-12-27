@@ -81,7 +81,7 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload) e
 			if boundary.PreviousResponseIDRemoved && u.account.IsOpenAISIWC() {
 				// 已降级的请求只需在移除锚点后重查完整历史；再次 prepare
 				// 会把普通函数代理误当成未启用搜索，清掉当前轮回程映射。
-				prepared, problem := prepareSIWCInput(boundaryPayload, false)
+				prepared, problem := prepareSIWCInputWithOptions(boundaryPayload, false, siwcRequestOptionsForAccount(u.account))
 				if problem != nil {
 					return problem
 				}

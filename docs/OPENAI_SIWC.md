@@ -126,6 +126,7 @@ Responses 的 HTTP 错误和首次语义输出前的 SSE 错误按结构化错�
 - 按[官方公开的 Responses 端点范围](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)和 ranxi 的端点策略，本项目将 SIWC 独立 `/responses/compact` 判为不支持。选号时不能被历史探测值或 `force_on` 放开；直接转发也在出站前返回本地 `unsupported_endpoint`。Messages 经 `/responses` 生成文本摘要的 fallback 保留，它不调用独立 compact 端点。
 - 看图保留 `input_image`、`input_file` 和图片选项，跳过自动添加的 `image_generation`。Responses 的工具声明按 SIWC 契约处理，独立 Images API 仍走上文所述的标准路径。
 - 输入按原始 `call_id` 核对调用与回执，允许并行调用乱序返回。重复回执、工具族冲突、无从解析的引用在出站前报错。`agent_message` 的纯文本片段转为普通 user 消息，合法 `input_image`/`input_file` 按原顺序保留；`encrypted_content` 始终按原生 Codex opaque payload 处理，不解密、不猜测、不透传。存在可见文本或媒体时，在原位置替换为固定说明 marker；只有 opaque 内容的 agent 消息返回 `opaque_history`，避免静默丢失或把密文误当正文。
+- 账号 Extra 的 `openai_siwc_agent_plaintext_compat` 默认关闭。仅当上游明确约定 `agent_message.encrypted_content` 实际是明文时才开启；开启后只改写 `agent_message` 的 nested/top-level 字符串字段为 `input_text`，不影响普通 `message`、`reasoning` 或 `compaction` 的原生 opaque 字段。
 - 普通 HTTP 请求携带完整所需历史，未解析的 `previous_response_id` 返回明确错误，避免删除锚点后丢失上下文。WS→HTTP bridge 先合并本地完整历史，再按独立请求复核；原生 WS 的显式续接 ID 必须等于当前客户端连接成功交付的上一响应 ID，再由原有物理连接租约处理上游续接。仅格式正确的外部 ID 不构成证明。续接身份只校验终态协议对象，长正文或内容块较多不应使已成功交付的 ID 失效；帧大小仍受原有传输配置约束。
 - Codex prewarm continuation 的账号开关和全局 force 不作用于 SIWC，包括 HTTP 转上游 WS 与本地 429 调度豁免；SIWC 仍保留自己的 HTTP、原生 WS 和额度边界。
 - 客户端 `tool_search` 在请求阶段转换为普通函数，校验搜索调用与结果、发现工具的当前轮次及声明冲突；回程恢复客户端搜索事件。`custom` 与 namespace 工具保持原生语义。连接内搜索续接只接受同一已鉴权连接中成功写给客户端的完整成功终态所证明的调用；失败终态、写出失败或无法确认的旧发现不提供该证明。服务端搜索不直接伪装成客户端搜索。

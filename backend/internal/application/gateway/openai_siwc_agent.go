@@ -33,6 +33,10 @@ func siwcHasAgentMessage(body []byte) bool {
 // The returned parts are already normalized for a user message. When parts is
 // nil, text contains the complete textual content and can remain a JSON string.
 func siwcAgentMessageContent(item gjson.Result) (text string, parts []string, ok bool) {
+	return siwcAgentMessageContentWithOptions(item, siwcRequestOptions{})
+}
+
+func siwcAgentMessageContentWithOptions(item gjson.Result, options siwcRequestOptions) (text string, parts []string, ok bool) {
 	if !item.IsObject() || !siwcAgentMessageFieldsValid(item) {
 		return "", nil, false
 	}
@@ -44,16 +48,29 @@ func siwcAgentMessageContent(item gjson.Result) (text string, parts []string, ok
 	}
 	if content.Type == gjson.String {
 		if strings.TrimSpace(content.Str) == "" {
+			if topLevelOpaque.Exists() && options.agentPlaintextCompat {
+				return topLevelOpaque.Str, []string{`{"type":"input_text","text":` + jsonString(topLevelOpaque.Str) + `}`}, true
+			}
 			return "", nil, false
 		}
 		if !topLevelOpaque.Exists() {
 			return content.Str, nil, true
+		}
+		if options.agentPlaintextCompat {
+			text = content.Str + topLevelOpaque.Str
+			return text, []string{
+				`{"type":"input_text","text":` + jsonString(content.Str) + `}`,
+				`{"type":"input_text","text":` + jsonString(topLevelOpaque.Str) + `}`,
+			}, true
 		}
 		text = content.Str + siwcOpaqueAgentContentMarker
 		return text, []string{
 			`{"type":"input_text","text":` + jsonString(content.Str) + `}`,
 			siwcOpaqueAgentContentPart(),
 		}, true
+	}
+	if !content.Exists() && topLevelOpaque.Exists() && options.agentPlaintextCompat {
+		return topLevelOpaque.Str, []string{`{"type":"input_text","text":` + jsonString(topLevelOpaque.Str) + `}`}, true
 	}
 	if !content.IsArray() {
 		return "", nil, false
@@ -64,6 +81,7 @@ func siwcAgentMessageContent(item gjson.Result) (text string, parts []string, ok
 	media := false
 	visibleText := false
 	opaque := false
+	convertedEncrypted := false
 	ok = true
 	content.ForEach(func(_, part gjson.Result) bool {
 		if !part.IsObject() {
@@ -101,9 +119,16 @@ func siwcAgentMessageContent(item gjson.Result) (text string, parts []string, ok
 				ok = false
 				return false
 			}
-			_, _ = builder.WriteString(siwcOpaqueAgentContentMarker)
-			normalized = append(normalized, siwcOpaqueAgentContentPart())
-			opaque = true
+			value := part.Get("encrypted_content").Str
+			convertedEncrypted = true
+			if options.agentPlaintextCompat {
+				_, _ = builder.WriteString(value)
+				normalized = append(normalized, `{"type":"input_text","text":`+jsonString(value)+`}`)
+			} else {
+				_, _ = builder.WriteString(siwcOpaqueAgentContentMarker)
+				normalized = append(normalized, siwcOpaqueAgentContentPart())
+				opaque = true
+			}
 		default:
 			ok = false
 			return false
@@ -114,12 +139,18 @@ func siwcAgentMessageContent(item gjson.Result) (text string, parts []string, ok
 		return "", nil, false
 	}
 	if topLevelOpaque.Exists() {
-		_, _ = builder.WriteString(siwcOpaqueAgentContentMarker)
-		normalized = append(normalized, siwcOpaqueAgentContentPart())
-		opaque = true
+		convertedEncrypted = true
+		if options.agentPlaintextCompat {
+			_, _ = builder.WriteString(topLevelOpaque.Str)
+			normalized = append(normalized, `{"type":"input_text","text":`+jsonString(topLevelOpaque.Str)+`}`)
+		} else {
+			_, _ = builder.WriteString(siwcOpaqueAgentContentMarker)
+			normalized = append(normalized, siwcOpaqueAgentContentPart())
+			opaque = true
+		}
 	}
 	text = builder.String()
-	if !visibleText && !media {
+	if !visibleText && !media && !(options.agentPlaintextCompat && convertedEncrypted) {
 		return "", nil, false
 	}
 	if !media && !opaque {

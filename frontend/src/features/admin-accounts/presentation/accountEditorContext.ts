@@ -95,6 +95,7 @@ interface SharedOpenAIOptionsContext {
   openAIWSModeOptions: ComputedRef<Array<SelectOption<OpenAIWSMode>>>
   openaiPassthroughEnabled: Ref<boolean>
   openaiPassthroughModelFilterEnabled: Ref<boolean>
+  openAISiwcAgentPlaintextCompatEnabled?: Ref<boolean>
   openaiFlattenNamespacesEnabled: Ref<boolean>
   openaiResponsesWebSocketV2Mode: WritableComputedRef<OpenAIWSMode>
   toggleOpenAIEndpointCapability: (

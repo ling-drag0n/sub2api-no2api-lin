@@ -24,7 +24,7 @@ func PrepareOpenAISIWCProbe(req *http.Request, account *domain.Account) error {
 	if err != nil {
 		return err
 	}
-	body, err = normalizeOpenAISIWCBody(body, strings.HasSuffix(req.URL.Path, "/compact"), false)
+	body, err = normalizeOpenAISIWCBody(body, strings.HasSuffix(req.URL.Path, "/compact"), false, account)
 	if err != nil {
 		return err
 	}

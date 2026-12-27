@@ -227,6 +227,7 @@ const ollamaCloudAccountMode = ref<'ollama_legacy' | 'ollama_credits'>('ollama_l
   // OpenAI & Anthropic settings
   const openaiPassthroughEnabled = ref(false)
   const openaiPassthroughModelFilterEnabled = ref(false)
+  const openAISiwcAgentPlaintextCompatEnabled = ref(false)
   const openAIImageSizeTiers = ref<OpenAIImageSizeTier[]>([...OPENAI_IMAGE_SIZE_TIERS])
   const openaiFlattenNamespacesEnabled = ref(false)
   const openAILongContextBillingEnabled = ref(false)
@@ -596,6 +597,7 @@ const codexRequestCompressionEnabled = ref(true)
     openaiOAuthResponsesWebSocketV2Mode,
     openaiPassthroughEnabled,
     openaiPassthroughModelFilterEnabled,
+    openAISiwcAgentPlaintextCompatEnabled,
     openaiResponsesWebSocketV2Mode,
     planTypeOptions,
     poolModeEnabled,

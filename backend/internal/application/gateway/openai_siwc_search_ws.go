@@ -16,6 +16,7 @@ type siwcWSSearchState struct {
 	lastID   string
 	calls    siwcSearchCalls
 	restorer *apicompat.ResponsesClientToolStreamRestorer
+	options  siwcRequestOptions
 }
 
 func (h *siwcWSSearchState) prepare(body []byte, mayInferPrevious bool) (*siwcRequestPlan, error) {
@@ -31,7 +32,7 @@ func (h *siwcWSSearchState) prepare(body []byte, mayInferPrevious bool) (*siwcRe
 	if continuation {
 		prior = h.calls
 	}
-	plan, err := prepareSIWCRequestPlan(body, siwcTransportWebSocket, continuation, prior)
+	plan, err := prepareSIWCRequestPlanWithOptions(body, siwcTransportWebSocket, continuation, prior, h.options)
 	if err != nil {
 		return nil, err
 	}

@@ -86,12 +86,20 @@ func validSIWCSessionHeader(raw string) bool {
 
 // Both streaming and collected non-streaming SIWC requests use upstream SSE.
 // Native WebSockets have separate envelope fields.
-func normalizeOpenAISIWCBody(body []byte, compact, websocket bool) ([]byte, error) {
+func normalizeOpenAISIWCBody(body []byte, compact, websocket bool, accounts ...*domain.Account) ([]byte, error) {
+	options := siwcRequestOptions{}
+	if len(accounts) > 0 {
+		options = siwcRequestOptionsForAccount(accounts[0])
+	}
+	return normalizeOpenAISIWCBodyWithOptions(body, compact, websocket, options)
+}
+
+func normalizeOpenAISIWCBodyWithOptions(body []byte, compact, websocket bool, options siwcRequestOptions) ([]byte, error) {
 	normalized, err := normalizeOpenAISIWCFields(body, compact, websocket)
 	if err != nil {
 		return nil, err
 	}
-	normalized, inputErr := normalizeSIWCInputItemsForWire(normalized)
+	normalized, inputErr := normalizeSIWCInputItemsForWireWithOptions(normalized, options)
 	if inputErr != nil {
 		return nil, inputErr
 	}

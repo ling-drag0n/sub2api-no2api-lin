@@ -136,6 +136,26 @@
       <OpenAIPassthroughModelFilterField v-if="openaiPassthroughEnabled" v-model="openaiPassthroughModelFilterEnabled" />
     </div>
 
+    <!-- SIWC plaintext agent compatibility (explicit custom-provider opt-in) -->
+    <div
+      v-if="account?.platform === 'openai' && account?.type === 'oauth' && account?.credentials?.auth_mode === 'siwc'"
+      class="border-t border-gray-100 pt-4 dark:border-dark-700"
+    >
+      <div class="flex items-center justify-between gap-4">
+        <div class="min-w-0">
+          <label class="input-label mb-0">{{ t('admin.accounts.openai.siwcAgentPlaintextCompat') }}</label>
+          <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+            {{ t('admin.accounts.openai.siwcAgentPlaintextCompatDesc') }}
+          </p>
+        </div>
+        <Toggle
+          v-model="openAISiwcAgentPlaintextCompatEnabled"
+          data-testid="edit-siwc-agent-plaintext-compat"
+          :aria-label="t('admin.accounts.openai.siwcAgentPlaintextCompat')"
+        />
+      </div>
+    </div>
+
     <slot name="connection-extra" />
   </AccountSectionCard>
 
@@ -410,6 +430,7 @@
 </template>
 
 <script setup lang="ts">
+import { ref } from 'vue'
 import OpenAIAutoResetCreditFields from './OpenAIAutoResetCreditFields.vue'
 import VideoReadPolicy from '../VideoReadPolicy.vue'
 import OpenAIImageToolPolicy from '../OpenAIImageToolPolicy.vue'
@@ -438,6 +459,8 @@ const {
   openAIWSModeOptions, openaiPassthroughEnabled, openaiPassthroughModelFilterEnabled,
   openaiFlattenNamespacesEnabled, openaiResponsesWebSocketV2Mode, t,
 } = props.context
+
+const openAISiwcAgentPlaintextCompatEnabled = props.context.openAISiwcAgentPlaintextCompatEnabled ?? ref(false)
 
 const {
   addOpenAICompactModelMapping, autoPause5hDisabled, autoPause5hThreshold,

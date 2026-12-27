@@ -22,7 +22,7 @@ func normalizeOAuthReplay(c *gin.Context, body []byte, account *domain.Account, 
 		return body, false, nil
 	}
 	if account.IsOpenAISIWC() {
-		normalized, err := normalizeOpenAISIWCBody(body, compact, websocket || gjson.GetBytes(body, "type").String() == "response.create")
+		normalized, err := normalizeOpenAISIWCBody(body, compact, websocket || gjson.GetBytes(body, "type").String() == "response.create", account)
 		if err == nil && websocket && !compact && !lite && !activeHTTPToolTurn(c).Restored() {
 			normalized = reduceSIWCHistoryForRequest(c, normalized)
 		}

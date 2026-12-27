@@ -141,6 +141,61 @@ func TestSIWCAgentMessageOfficialOpaqueFixtureKeepsFollowingInput(t *testing.T) 
 	require.NotContains(t, string(prepared), "opaque-agent-message")
 }
 
+func TestSIWCAgentPlaintextCompatRewritesOnlyAgentContent(t *testing.T) {
+	const header = "Message Type: MESSAGE\nTask name: /root/worker\nSender: /root\nPayload:\n"
+	body := []byte(`{"input":[` +
+		`{"type":"agent_message","content":[{"type":"input_text","text":"` + header + `"},{"type":"encrypted_content","encrypted_content":"ALPHA"},{"type":"input_image","image_url":"data:image/png;base64,AA=="}]},` +
+		`{"type":"reasoning","encrypted_content":"REASONING_CIPHER","summary":[]}]}`)
+	prepared, issue := prepareSIWCInputWithOptions(body, false, siwcRequestOptions{agentPlaintextCompat: true})
+	require.Nil(t, issue)
+	require.Equal(t, header, gjson.GetBytes(prepared, "input.0.content.0.text").Str)
+	require.Equal(t, "ALPHA", gjson.GetBytes(prepared, "input.0.content.1.text").Str)
+	require.Equal(t, "input_image", gjson.GetBytes(prepared, "input.0.content.2.type").Str)
+	require.Equal(t, "REASONING_CIPHER", gjson.GetBytes(prepared, "input.1.encrypted_content").Str)
+	require.NotContains(t, string(prepared), siwcOpaqueAgentContentMarker)
+}
+
+func TestSIWCAgentPlaintextCompatHandlesTopLevelAndOpaqueOnly(t *testing.T) {
+	for _, item := range []string{
+		`{"type":"agent_message","content":"visible","encrypted_content":"ALPHA"}`,
+		`{"type":"agent_message","encrypted_content":"ALPHA"}`,
+	} {
+		prepared, issue := prepareSIWCInputWithOptions([]byte(`{"input":[`+item+`]}`), false, siwcRequestOptions{agentPlaintextCompat: true})
+		require.Nil(t, issue)
+		require.Contains(t, string(prepared), "ALPHA")
+		require.NotContains(t, string(prepared), "encrypted_content")
+		require.NotContains(t, string(prepared), siwcOpaqueAgentContentMarker)
+	}
+}
+
+func TestSIWCAgentPlaintextCompatUsesAccountExtra(t *testing.T) {
+	_, account, _ := siwcForwardFixture(false)
+	account.Extra = map[string]any{siwcAgentPlaintextCompatExtraKey: true}
+	body := []byte(`{"input":[{"type":"agent_message","content":[{"type":"input_text","text":"Payload:\n"},{"type":"encrypted_content","encrypted_content":"ALPHA"}]}]}`)
+	prepared, err := prepareSIWCHTTPRequest(nil, account, body, siwcTransportHTTP)
+	require.NoError(t, err)
+	require.Equal(t, "Payload:\nALPHA", gjson.GetBytes(prepared, "input.0.content").Str)
+	require.NotContains(t, string(prepared), "encrypted_content")
+	require.NotContains(t, string(prepared), siwcOpaqueAgentContentMarker)
+}
+
+func TestSIWCAgentPlaintextCompatAppliesFinalWireAndWebSocketNormalization(t *testing.T) {
+	_, account, _ := siwcForwardFixture(false)
+	account.Extra = map[string]any{siwcAgentPlaintextCompatExtraKey: true}
+	item := `{"type":"agent_message","content":[{"type":"input_text","text":"Payload:\n"},{"type":"encrypted_content","encrypted_content":"ALPHA"}]}`
+	body := []byte(`{"input":[` + item + `]}`)
+	wire, err := normalizeOpenAISIWCBody(body, false, false, account)
+	require.NoError(t, err)
+	require.Equal(t, "Payload:\nALPHA", gjson.GetBytes(wire, "input.0.content").Str)
+	require.NotContains(t, string(wire), "encrypted_content")
+
+	frame := []byte(`{"type":"conversation.item.create","item":` + item + `}`)
+	normalized, issue := normalizeSIWCWSConversationItemWithOptions(frame, siwcRequestOptionsForAccount(account))
+	require.Nil(t, issue)
+	require.Equal(t, "message", gjson.GetBytes(normalized, "item.type").Str)
+	require.Equal(t, "Payload:\nALPHA", gjson.GetBytes(normalized, "item.content").Str)
+}
+
 func TestSIWCAgentMessageReferencesAreNotRebound(t *testing.T) {
 	const agent = `{"type":"agent_message","id":"msg_agent","content":"fixture"}`
 	for _, reference := range []string{`{"type":"item_reference","id":"msg_agent"}`, `{"id":"msg_agent"}`} {

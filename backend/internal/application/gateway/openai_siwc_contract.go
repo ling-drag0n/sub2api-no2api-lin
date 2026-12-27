@@ -30,9 +30,23 @@ type siwcRequestPlan struct {
 	stats   siwcRequestStats
 }
 
+const siwcAgentPlaintextCompatExtraKey = "openai_siwc_agent_plaintext_compat"
+
+type siwcRequestOptions struct {
+	agentPlaintextCompat bool
+}
+
+func siwcRequestOptionsForAccount(account *domain.Account) siwcRequestOptions {
+	return siwcRequestOptions{agentPlaintextCompat: account != nil && account.IsOpenAISIWC() && account.GetExtraBool(siwcAgentPlaintextCompatExtraKey)}
+}
+
 // 对应 Dean prepareSIWCRequest：同一次解码用于诊断和搜索转换，再交原始
 // JSON 输入适配器处理引用与工具配对。无需搜索转换时保留原件字节。
 func prepareSIWCRequestPlan(body []byte, transport siwcRequestTransport, continuation bool, prior siwcSearchCalls) (*siwcRequestPlan, error) {
+	return prepareSIWCRequestPlanWithOptions(body, transport, continuation, prior, siwcRequestOptions{})
+}
+
+func prepareSIWCRequestPlanWithOptions(body []byte, transport siwcRequestTransport, continuation bool, prior siwcSearchCalls, options siwcRequestOptions) (*siwcRequestPlan, error) {
 	invalid := func(param, code, hint string) (*siwcRequestPlan, error) {
 		return nil, &siwcInputError{param, code, hint}
 	}
@@ -82,7 +96,7 @@ func prepareSIWCRequestPlan(body []byte, transport siwcRequestTransport, continu
 		}
 	}
 	plan.mapping.ToolSearch = clientSearch
-	prepared, problem := prepareSIWCInput(body, websocket && continuation)
+	prepared, problem := prepareSIWCInputWithOptions(body, websocket && continuation, options)
 	if problem != nil {
 		return nil, problem
 	}
@@ -199,7 +213,7 @@ func prepareSIWCHTTPRequest(c *gin.Context, account *domain.Account, body []byte
 		return body, nil
 	}
 	hasAgentMessage := siwcHasAgentMessage(body)
-	plan, err := prepareSIWCRequestPlan(body, transport, false, nil)
+	plan, err := prepareSIWCRequestPlanWithOptions(body, transport, false, nil, siwcRequestOptionsForAccount(account))
 	if err != nil {
 		return body, err
 	}

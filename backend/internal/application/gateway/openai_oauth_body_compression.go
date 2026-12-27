@@ -42,7 +42,7 @@ func newOpenAIHTTPUpstreamRequest(
 	if account.IsOpenAISIWC() {
 		var err error
 		compact := strings.HasSuffix(targetURL, "/compact")
-		body, err = normalizeOpenAISIWCBody(body, compact, false)
+		body, err = normalizeOpenAISIWCBody(body, compact, false, account)
 		if err != nil {
 			return nil, err
 		}

@@ -453,7 +453,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
 			isResponseCreate := eventType == "response.create"
 			if account.IsOpenAISIWC() && !isResponseCreate {
-				payload, filterErr = normalizeSIWCWSConversationItem(payload)
+				payload, filterErr = normalizeSIWCWSConversationItemWithOptions(payload, siwcRequestOptionsForAccount(account))
 				if filterErr != nil {
 					return payload, nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, filterErr.Error(), filterErr)
 				}
@@ -716,7 +716,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				return msgType, payload, nil
 			}
 			if account.IsOpenAISIWC() && msgType == coderws.MessageText {
-				if normalized, inputErr := normalizeSIWCWSConversationItem(payload); inputErr != nil {
+				if normalized, inputErr := normalizeSIWCWSConversationItemWithOptions(payload, siwcRequestOptionsForAccount(account)); inputErr != nil {
 					return msgType, payload, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, inputErr.Error(), inputErr)
 				} else {
 					payload = normalized
