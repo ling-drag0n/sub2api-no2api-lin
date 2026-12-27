@@ -14,6 +14,7 @@ import (
 type bulkOpenAISettings struct {
 	longContextBilling                bool
 	ignoreDefaultServiceTierDowngrade bool
+	siwcAgentPlaintextCompat          bool
 	endpointCapabilities              bool
 	responsesMode                     bool
 	customRelay                       bool
@@ -22,7 +23,7 @@ type bulkOpenAISettings struct {
 }
 
 func (s bulkOpenAISettings) Any() bool {
-	return s.longContextBilling || s.ignoreDefaultServiceTierDowngrade || s.endpointCapabilities || s.responsesMode || s.customRelay
+	return s.longContextBilling || s.ignoreDefaultServiceTierDowngrade || s.siwcAgentPlaintextCompat || s.endpointCapabilities || s.responsesMode || s.customRelay
 }
 
 func NormalizeBulkOpenAISettings(input *BulkUpdateAccountsInput) (bulkOpenAISettings, error) {
@@ -38,6 +39,17 @@ func NormalizeBulkOpenAISettings(input *BulkUpdateAccountsInput) (bulkOpenAISett
 		settings.ignoreDefaultServiceTierDowngrade = true
 		if err := ValidateOpenAIIgnoreDefaultServiceTierDowngradeExtra(domain.PlatformOpenAI, input.Extra); err != nil {
 			return settings, err
+		}
+	}
+	if raw, exists := input.Extra[siwcAgentPlaintextCompatExtraKey]; exists {
+		settings.siwcAgentPlaintextCompat = true
+		if raw != nil {
+			if _, ok := raw.(bool); !ok {
+				return settings, infraerrors.BadRequest(
+					"OPENAI_SIWC_AGENT_PLAINTEXT_COMPAT_INVALID",
+					"openai_siwc_agent_plaintext_compat must be a boolean or null",
+				)
+			}
 		}
 	}
 
@@ -221,6 +233,10 @@ func ValidateBulkOpenAISettingsTargets(
 					return 0, invalidBulkOpenAITarget(accountID, err.Error())
 				}
 			}
+		}
+
+		if settings.siwcAgentPlaintextCompat && !account.IsOpenAISIWC() {
+			return 0, invalidBulkOpenAITarget(accountID, "SIWC agent plaintext compatibility requires an OpenAI SIWC OAuth account")
 		}
 
 		if settings.endpointCapabilities || settings.responsesMode {

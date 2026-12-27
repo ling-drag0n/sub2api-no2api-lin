@@ -122,7 +122,7 @@ export interface AccountTableViewContext {
     handleBulkQueryOpenAIQuota: () => Promise<void>
     handleBulkResetOpenAIQuota: () => Promise<void>
     handleBulkProbeUpstreamBilling: () => Promise<void>
-    openBulkEditSelected: () => void
+    openBulkEditSelected: () => Promise<void> | void
     openBulkEditFiltered: () => Promise<void>
     handleBulkToggleSchedulable: (schedulable: boolean) => Promise<void>
   }

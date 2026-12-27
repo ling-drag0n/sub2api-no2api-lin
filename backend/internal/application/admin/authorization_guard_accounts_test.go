@@ -33,6 +33,12 @@ type guardPrivacySchedulerCache struct {
 
 func (c *guardPrivacySchedulerCache) SetAccount(context.Context, *domain.Account) error { return c.err }
 
+func TestNormalizeAuthorizationGuardPriorityDefaultsToOne(t *testing.T) {
+	require.Equal(t, 1, normalizeAuthorizationGuardPriority(0))
+	require.Equal(t, 7, normalizeAuthorizationGuardPriority(7))
+	require.Equal(t, -1, normalizeAuthorizationGuardPriority(-1))
+}
+
 func TestAuthorizationGuardAfterCommitInitializesPrivacy(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

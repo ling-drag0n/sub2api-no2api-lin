@@ -84,10 +84,18 @@ func (a *AuthorizationGuardAccounts) ValidateDraft(ctx context.Context, actorID 
 	return nil
 }
 
+func normalizeAuthorizationGuardPriority(priority int) int {
+	if priority == 0 {
+		return 1
+	}
+	return priority
+}
+
 func (a *AuthorizationGuardAccounts) PrepareCreate(ctx context.Context, actorID int64, draft authguard.AccountDraft, credentials map[string]any) (*domain.Account, []domain.AccountGroup, error) {
 	if err := a.ValidateDraft(ctx, actorID, draft); err != nil {
 		return nil, nil, err
 	}
+	draft.Priority = normalizeAuthorizationGuardPriority(draft.Priority)
 	input := &CreateAccountInput{
 		Name: draft.Name, Notes: draft.Notes, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
 		Credentials: credentials, ProxyID: draft.ProxyID, Concurrency: draft.Concurrency,

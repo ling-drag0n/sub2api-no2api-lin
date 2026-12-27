@@ -159,7 +159,7 @@ function submit() {
   }))
   const request = createAuthorizationGuardImportRequest(
     entries,
-    { concurrency: 20, ...(props.options ?? { name: name.value.trim() }) },
+    { concurrency: 20, priority: 1, ...(props.options ?? { name: name.value.trim() }) },
     clientRequestID,
   )
   clientRequestID = request.client_request_id

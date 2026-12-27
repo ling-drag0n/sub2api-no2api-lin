@@ -20,6 +20,7 @@ describe('AuthorizationGuardImportPanel', () => {
     expect(requests[0].client_request_id).toBe(requests[1].client_request_id)
     expect(requests[0].entries[0].password).toBe(' password ')
     expect(requests[0].options.concurrency).toBe(20)
+    expect(requests[0].options.priority).toBe(1)
     expect(requests[0].entries[0].name).toBeUndefined()
     expect(requests[0].options.name).toBe('')
     await wrapper.get('textarea').setValue('user@example.com\tnew password\tJBSWY3DPEHPK3PXP')

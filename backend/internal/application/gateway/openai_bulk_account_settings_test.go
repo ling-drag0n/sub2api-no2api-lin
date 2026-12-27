@@ -76,6 +76,39 @@ func TestNormalizeBulkOpenAISettingsRejectsMalformedCustomOAuthRelay(t *testing.
 	require.Equal(t, "OPENAI_CUSTOM_RELAY_INVALID", infraerrors.Reason(err))
 }
 
+func TestNormalizeBulkOpenAISettingsValidatesSIWCAgentPlaintextCompat(t *testing.T) {
+	input := &BulkUpdateAccountsInput{Extra: map[string]any{
+		siwcAgentPlaintextCompatExtraKey: true,
+	}}
+
+	settings, err := NormalizeBulkOpenAISettings(input)
+	require.NoError(t, err)
+	require.True(t, settings.siwcAgentPlaintextCompat)
+
+	input.Extra[siwcAgentPlaintextCompatExtraKey] = "true"
+	_, err = NormalizeBulkOpenAISettings(input)
+	require.Error(t, err)
+	require.Equal(t, "OPENAI_SIWC_AGENT_PLAINTEXT_COMPAT_INVALID", infraerrors.Reason(err))
+}
+
+func TestValidateBulkOpenAISettingsTargetsRequiresSIWCOAuthForAgentPlaintextCompat(t *testing.T) {
+	input := &BulkUpdateAccountsInput{AccountIDs: []int64{7}}
+	settings := bulkOpenAISettings{siwcAgentPlaintextCompat: true}
+
+	_, err := ValidateBulkOpenAISettingsTargets(input, settings, map[int64]*domain.Account{
+		7: {ID: 7, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+			Credentials: map[string]any{"auth_mode": domain.OpenAIAuthModeSIWC}},
+	})
+	require.NoError(t, err)
+
+	_, err = ValidateBulkOpenAISettingsTargets(input, settings, map[int64]*domain.Account{
+		7: {ID: 7, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+			Credentials: map[string]any{"auth_mode": "codex"}},
+	})
+	require.Error(t, err)
+	require.Equal(t, "OPENAI_BULK_TARGET_INVALID", infraerrors.Reason(err))
+}
+
 func TestValidateBulkOpenAISettingsTargetsRejectsNonAPIKeyEndpointUpdates(t *testing.T) {
 	input := &BulkUpdateAccountsInput{AccountIDs: []int64{7}}
 	settings := bulkOpenAISettings{endpointCapabilities: true, capabilitiesIncludeChat: true}

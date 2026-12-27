@@ -149,6 +149,46 @@ func TestAdminServiceBulkUpdateAccountsCarriesTLSFingerprintExtra(t *testing.T) 
 	require.Equal(t, int64(7), repo.bulkUpdate.Extra["tls_fingerprint_profile_id"])
 }
 
+func TestAdminServiceBulkUpdateAccountsSIWCAgentPlaintextCompat(t *testing.T) {
+	const extraKey = "openai_siwc_agent_plaintext_compat"
+
+	t.Run("updates SIWC OAuth accounts", func(t *testing.T) {
+		repo := &accountRepoStubForBulkUpdate{
+			getByIDsAccounts: []*domain.Account{{
+				ID: 41, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+				Credentials: map[string]any{"auth_mode": domain.OpenAIAuthModeSIWC},
+			}},
+		}
+		svc := &adminServiceImpl{accountRepo: repo}
+
+		result, err := svc.BulkUpdateAccounts(context.Background(), &gatewaycore.BulkUpdateAccountsInput{
+			AccountIDs: []int64{41}, Extra: map[string]any{extraKey: true},
+		})
+
+		require.NoError(t, err)
+		require.Equal(t, 1, result.Success)
+		require.Equal(t, true, repo.bulkUpdate.Extra[extraKey])
+	})
+
+	t.Run("rejects non-SIWC OAuth accounts before write", func(t *testing.T) {
+		repo := &accountRepoStubForBulkUpdate{
+			getByIDsAccounts: []*domain.Account{{
+				ID: 42, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+				Credentials: map[string]any{"auth_mode": "codex"},
+			}},
+		}
+		svc := &adminServiceImpl{accountRepo: repo}
+
+		result, err := svc.BulkUpdateAccounts(context.Background(), &gatewaycore.BulkUpdateAccountsInput{
+			AccountIDs: []int64{42}, Extra: map[string]any{extraKey: true},
+		})
+
+		require.Nil(t, result)
+		require.ErrorContains(t, err, "SIWC agent plaintext compatibility")
+		require.Empty(t, repo.bulkUpdateIDs)
+	})
+}
+
 func TestNormalizeBulkCPACredentialsPreservesPasswordAndFollowsBaseURL(t *testing.T) {
 	account := &domain.Account{
 		Type: domain.AccountTypeAPIKey,

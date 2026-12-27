@@ -136,42 +136,17 @@
         </div>
       </div>
 
-      <!-- OpenAI OAuth WS mode -->
-      <div v-if="allOpenAIOAuth" class="border-t border-gray-200 pt-4 dark:border-dark-600">
-        <div class="mb-3 flex items-center justify-between">
-          <label
-            id="bulk-edit-openai-ws-mode-label"
-            class="input-label mb-0"
-            for="bulk-edit-openai-ws-mode-enabled"
-          >
-            {{ t('admin.accounts.openai.wsMode') }}
-          </label>
-          <input
-            v-model="enableOpenAIWSMode"
-            id="bulk-edit-openai-ws-mode-enabled"
-            type="checkbox"
-            aria-controls="bulk-edit-openai-ws-mode"
-            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
-          />
-        </div>
-        <div
-          id="bulk-edit-openai-ws-mode"
-          :class="!enableOpenAIWSMode && 'pointer-events-none opacity-50'"
-        >
-          <p class="mb-3 text-xs text-gray-500 dark:text-gray-400">
-            {{ t('admin.accounts.openai.wsModeDesc') }}
-          </p>
-          <p class="mb-3 text-xs text-gray-500 dark:text-gray-400">
-            {{ t(openAIWSModeConcurrencyHintKey) }}
-          </p>
-          <Select
-            v-model="openaiOAuthResponsesWebSocketV2Mode"
-            data-testid="bulk-edit-openai-ws-mode-select"
-            :options="openAIWSModeOptions"
-            aria-labelledby="bulk-edit-openai-ws-mode-label"
-          />
-        </div>
-      </div>
+      <BulkEditOpenAIProtocolOptions
+        :show-ws="allOpenAIOAuth"
+        v-model:enable-ws="enableOpenAIWSMode"
+        v-model:ws-mode="openaiOAuthResponsesWebSocketV2Mode"
+        :ws-mode-options="openAIWSModeOptions"
+        :ws-mode-concurrency-hint-key="openAIWSModeConcurrencyHintKey"
+        :siwc-eligible="allOpenAISiwcOAuth"
+        :show="show"
+        v-model:enable-siwc="enableOpenAISiwcAgentPlaintextCompat"
+        v-model:siwc-enabled="openAISiwcAgentPlaintextCompatEnabled"
+      />
 
       <BulkEditCodexOptions
         v-if="allOpenAIOAuthOnly"
@@ -691,18 +666,21 @@ import VideoReadPolicy from './VideoReadPolicy.vue'
 import BulkEditOpenAIImageSizeOption from './BulkEditOpenAIImageSizeOption.vue'
 import BulkEditOpenAICustomRelayOption from './BulkEditOpenAICustomRelayOption.vue'
 import BulkEditTLSFingerprintOption from './BulkEditTLSFingerprintOption.vue'
+import BulkEditOpenAIProtocolOptions from './BulkEditOpenAIProtocolOptions.vue'
 
 interface Props {
   show: boolean
   accountIds: number[]
   selectedPlatforms: AccountPlatform[]
   selectedTypes: AccountType[]
+  selectedAuthModes?: string[]
   target?: {
     mode: 'selected' | 'filtered'
     filters?: Record<string, unknown>
     previewCount?: number
     selectedPlatforms?: AccountPlatform[]
     selectedTypes?: AccountType[]
+    selectedAuthModes?: string[]
   }
   proxies: ProxyConfig[]
   groups: AdminGroup[]
@@ -722,6 +700,7 @@ const targetMode = computed(() => props.target?.mode ?? 'selected')
 const targetPreviewCount = computed(() => props.target?.previewCount ?? props.accountIds.length)
 const targetSelectedPlatforms = computed(() => props.target?.selectedPlatforms ?? props.selectedPlatforms)
 const targetSelectedTypes = computed(() => props.target?.selectedTypes ?? props.selectedTypes)
+const targetSelectedAuthModes = computed(() => props.target?.selectedAuthModes ?? props.selectedAuthModes ?? [])
 // Grok 快捷端点仅在所选账号全部为 grok 平台时展示（其他平台不显示）
 const allTargetsGrok = computed(
   () =>
@@ -754,6 +733,17 @@ const allOpenAIOAuthOnly = computed(() => {
     targetSelectedPlatforms.value[0] === 'openai' &&
     targetSelectedTypes.value.length > 0 &&
     targetSelectedTypes.value.every(t => t === 'oauth')
+  )
+})
+
+const allOpenAISiwcOAuth = computed(() => {
+  return (
+    targetSelectedPlatforms.value.length === 1 &&
+    targetSelectedPlatforms.value[0] === 'openai' &&
+    targetSelectedTypes.value.length === 1 &&
+    targetSelectedTypes.value[0] === 'oauth' &&
+    targetSelectedAuthModes.value.length === 1 &&
+    targetSelectedAuthModes.value[0] === 'siwc'
   )
 })
 
@@ -861,6 +851,7 @@ const enableCodexCLIOnly = ref(false)
 const enableCodexCLIOnlyAppServer = ref(false)
 const enableOpenAICompactMode = ref(false)
 const enableOpenAICompactModelMapping = ref(false)
+const enableOpenAISiwcAgentPlaintextCompat = ref(false)
 const enableRpmLimit = ref(false)
 const enableCPA = ref(false)
 
@@ -910,6 +901,7 @@ const codexCLIOnlyEnabled = ref(false)
 const codexCLIOnlyAppServerEnabled = ref(false)
 const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAICompactModelMappings = ref<ModelMapping[]>([])
+const openAISiwcAgentPlaintextCompatEnabled = ref(false)
 const rpmLimitEnabled = ref(false)
 const bulkBaseRpm = ref<number | null>(null)
 const bulkRpmStrategy = ref<'tiered' | 'sticky_exempt'>('tiered')
@@ -1159,6 +1151,8 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     openAICompactMode: openAICompactMode.value,
     enableOpenAICompactModelMapping: enableOpenAICompactModelMapping.value,
     openAICompactModelMappings: openAICompactModelMappings.value,
+    enableOpenAISiwcAgentPlaintextCompat: enableOpenAISiwcAgentPlaintextCompat.value && allOpenAISiwcOAuth.value,
+    openAISiwcAgentPlaintextCompatEnabled: openAISiwcAgentPlaintextCompatEnabled.value,
     enableRpmLimit: enableRpmLimit.value,
     rpmLimitEnabled: rpmLimitEnabled.value,
     bulkBaseRpm: bulkBaseRpm.value,
@@ -1257,6 +1251,7 @@ const handleSubmit = async () => {
     enableCodexCLIOnlyAppServer.value ||
     enableOpenAICompactMode.value ||
     enableOpenAICompactModelMapping.value ||
+    (allOpenAISiwcOAuth.value && enableOpenAISiwcAgentPlaintextCompat.value) ||
     enableRpmLimit.value ||
     enableCPA.value ||
     userMsgQueueMode.value !== null

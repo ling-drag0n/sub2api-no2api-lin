@@ -9,6 +9,7 @@ export type AccountBulkEditTarget =
       accountIds: number[]
       selectedPlatforms: AccountPlatform[]
       selectedTypes: AccountType[]
+      selectedAuthModes: string[]
     }
   | {
       mode: 'filtered'
@@ -28,6 +29,7 @@ export type AccountBulkEditTarget =
       previewCount: number
       selectedPlatforms: AccountPlatform[]
       selectedTypes: AccountType[]
+      selectedAuthModes: string[]
     }
 
 export interface AccountActionConfirmOptions {

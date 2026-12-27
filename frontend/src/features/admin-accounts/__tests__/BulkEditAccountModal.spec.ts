@@ -148,6 +148,34 @@ describe('BulkEditAccountModal', () => {
     await flushPromises()
     expect(bulkUpdate).not.toHaveBeenCalled()
   })
+
+  it('仅 SIWC OAuth 批量编辑显示并提交子代理明文兼容开关', async () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth'],
+      selectedAuthModes: ['siwc']
+    })
+
+    await wrapper.get('#bulk-edit-openai-siwc-agent-plaintext-compat-enabled').setValue(true)
+    await wrapper.get('[data-testid="bulk-edit-openai-siwc-agent-plaintext-compat-toggle"]').setValue(true)
+    await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
+    await flushPromises()
+
+    expect(bulkUpdate).toHaveBeenCalledWith([1, 2], {
+      extra: { openai_siwc_agent_plaintext_compat: true }
+    })
+  })
+
+  it('普通 Codex OAuth 不显示 SIWC 子代理明文兼容开关', () => {
+    const wrapper = mountModal({
+      selectedPlatforms: ['openai'],
+      selectedTypes: ['oauth'],
+      selectedAuthModes: ['codex']
+    })
+
+    expect(wrapper.find('#bulk-edit-openai-siwc-agent-plaintext-compat-enabled').exists()).toBe(false)
+  })
+
   beforeEach(() => {
     vi.mocked(bulkUpdate).mockReset()
     vi.mocked(checkMixedChannelRisk).mockReset()

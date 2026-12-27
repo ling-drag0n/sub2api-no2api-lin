@@ -148,6 +148,20 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
     return [...types]
   })
 
+  const accountAuthMode = (account: Account): string => {
+    const credentials = account.credentials as Record<string, unknown> | undefined
+    return String(credentials?.auth_mode ?? credentials?.openai_auth_mode ?? '').trim().toLowerCase()
+  }
+
+  const selAuthModes = computed<string[]>(() => {
+    const modes = new Set(
+      options.accounts.value
+        .filter(a => options.isSelected(a.id))
+        .map(accountAuthMode)
+    )
+    return [...modes]
+  })
+
   const clearSelection = () => {
     cancelSelectAll()
     options.clearSelectedIds()
@@ -407,30 +421,72 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
   const collectSelectionMetadata = (rows: Account[]) => {
     const selectedPlatforms = Array.from(new Set(rows.map(account => account.platform)))
     const selectedTypes = Array.from(new Set(rows.map(account => account.type)))
-    return { selectedPlatforms, selectedTypes }
+    const selectedAuthModes = Array.from(new Set(rows.map(accountAuthMode)))
+    return { selectedPlatforms, selectedTypes, selectedAuthModes }
   }
 
-  const openBulkEditSelected = () => {
-    options.bulkEditTarget.value = {
-      mode: 'selected',
-      accountIds: [...options.selIds.value],
-      selectedPlatforms: [...selPlatforms.value],
-      selectedTypes: [...selTypes.value]
+  const loadSelectedAccounts = async (accountIDs: number[]): Promise<Account[]> => {
+    const selectedIDSet = new Set(accountIDs)
+    const visibleByID = new Map(
+      options.accounts.value
+        .filter(account => selectedIDSet.has(account.id) && options.isSelected(account.id))
+        .map(account => [account.id, account] as const)
+    )
+    const missingIDs = accountIDs.filter(id => !visibleByID.has(id))
+    const missing = await Promise.all(missingIDs.map(id => accountQueries.getById(id)))
+    const missingByID = new Map(missing.map(account => [account.id, account] as const))
+    return accountIDs.map(id => visibleByID.get(id) ?? missingByID.get(id)).filter((account): account is Account => !!account)
+  }
+
+  const loadFilteredAccounts = async (filters: Record<string, unknown>): Promise<Account[]> => {
+    const pageSize = 1000
+    const first = await accountQueries.list(1, pageSize, filters as Parameters<typeof accountQueries.list>[2])
+    const rows = [...first.items]
+    const pageCount = Math.max(first.pages ?? 0, Math.ceil(first.total / pageSize))
+    for (let page = 2; page <= pageCount; page++) {
+      const result = await accountQueries.list(page, pageSize, filters as Parameters<typeof accountQueries.list>[2])
+      rows.push(...result.items)
     }
-    options.showBulkEdit.value = true
+    if (rows.length !== first.total) throw new Error('account list result is incomplete')
+    return rows
+  }
+
+  const openBulkEditSelected = async () => {
+    const accountIDs = [...options.selIds.value]
+    if (accountIDs.length === 0) return
+    try {
+      const rows = allResultsSelected.value
+        ? await loadFilteredAccounts(buildBulkEditFilterSnapshot())
+        : await loadSelectedAccounts(accountIDs)
+      if (rows.length !== accountIDs.length) throw new Error('selected account list result is incomplete')
+      if (accountIDs.length !== options.selIds.value.length || accountIDs.some(id => !options.selectedSet.value.has(id))) return
+      const { selectedPlatforms, selectedTypes, selectedAuthModes } = collectSelectionMetadata(rows)
+      options.bulkEditTarget.value = {
+        mode: 'selected',
+        accountIds: accountIDs,
+        selectedPlatforms,
+        selectedTypes,
+        selectedAuthModes
+      }
+      options.showBulkEdit.value = true
+    } catch (error: any) {
+      console.error('Failed to load selected accounts for bulk edit:', error)
+      options.showError(error?.message || t('common.error'))
+    }
   }
 
   const openBulkEditFiltered = async () => {
     try {
       const filters = buildBulkEditFilterSnapshot()
-      const preview = await accountQueries.list(1, 100, filters)
-      const { selectedPlatforms, selectedTypes } = collectSelectionMetadata(preview.items)
+      const rows = await loadFilteredAccounts(filters)
+      const { selectedPlatforms, selectedTypes, selectedAuthModes } = collectSelectionMetadata(rows)
       options.bulkEditTarget.value = {
         mode: 'filtered',
         filters,
-        previewCount: preview.total,
+        previewCount: rows.length,
         selectedPlatforms,
-        selectedTypes
+        selectedTypes,
+        selectedAuthModes
       }
       options.showBulkEdit.value = true
     } catch (error: any) {
@@ -518,6 +574,7 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
     handleProxyBalanceApplied,
     selPlatforms,
     selTypes,
+    selAuthModes,
     selectingAllResults,
     pageSelected,
     allResultsSelected,

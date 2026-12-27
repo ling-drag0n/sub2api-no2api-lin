@@ -86,6 +86,8 @@ export interface BulkAccountUpdatePayloadState {
   openAICompactMode: OpenAICompactMode
   enableOpenAICompactModelMapping: boolean
   openAICompactModelMappings: ModelMapping[]
+  enableOpenAISiwcAgentPlaintextCompat: boolean
+  openAISiwcAgentPlaintextCompatEnabled: boolean
   enableRpmLimit: boolean
   rpmLimitEnabled: boolean
   bulkBaseRpm: number | null
@@ -280,6 +282,9 @@ export function buildBulkAccountUpdatePayload(
       state.openAICompactModelMappings,
     ) ?? {}
     credentialsChanged = true
+  }
+  if (state.enableOpenAISiwcAgentPlaintextCompat) {
+    ensureExtra().openai_siwc_agent_plaintext_compat = state.openAISiwcAgentPlaintextCompatEnabled
   }
 
   if (state.enableRpmLimit) {
