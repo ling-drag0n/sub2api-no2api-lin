@@ -225,7 +225,14 @@ func (s *OpenAIGatewayService) handleSSEToJSONWithCompact(
 		}
 		return nil, s.writeOpenAINonStreamingProtocolError(resp, c, account, failurePayload, failedMessage)
 	}
-	finalResponse, ok := ExtractOpenAINonStreamingFinalResponse(bodyText)
+	var finalResponse []byte
+	var ok bool
+	if compact {
+		// 压缩结果必须已完成，普通 Responses 仍保留 incomplete/cancelled 终态。
+		finalResponse, ok = ExtractCodexFinalResponse(bodyText)
+	} else {
+		finalResponse, ok = ExtractOpenAINonStreamingFinalResponse(bodyText)
+	}
 
 	usage := &domain.OpenAIUsage{}
 	if ok {

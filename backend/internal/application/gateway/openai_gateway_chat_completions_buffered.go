@@ -67,6 +67,8 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 			UpstreamResponseModelConflict: gatewayprotocol.ObservedUpstreamResponseModelConflict(c),
 			Stream:                        false,
 			SearchCount:                   grokupstream.GrokSearchCountFromResponse(account, finalResponse),
+			ImageCount:                    images.BillableCount(),
+			ImageOutputSizes:              images.Sizes(),
 			Duration:                      time.Since(startTime),
 		}
 	}

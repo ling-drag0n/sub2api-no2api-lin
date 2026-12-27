@@ -206,7 +206,7 @@ func TestOfficialKeyReasoningContentProjection(t *testing.T) {
 	a := newOpenAIRejectedFieldTestAccount()
 	a.Credentials["base_url"] = "https://api.openai.com/v1"
 	body := oauthReasoningContentFixture(false)
-	forwarded, changed, err := normalizeOAuthReplay(body, a, false, false, true)
+	forwarded, changed, err := normalizeOAuthReplay(nil, body, a, false, false, true)
 	require.NoError(t, err)
 	require.True(t, changed)
 	requireOAuthReasoningContentProjection(t, forwarded, true)

@@ -28,6 +28,9 @@ vi.mock('vue-i18n', async (importOriginal) => ({
 vi.mock('@/core/stores/appStore', () => ({
   useAppStore: () => ({ showSuccess: vi.fn(), showError: vi.fn() })
 }))
+vi.mock('@/features/auth', () => ({
+  useAuthStore: () => ({ user: null })
+}))
 
 async function reauthorize(account: Account) {
   const wrapper = mount(ReAuthAccountModal, {

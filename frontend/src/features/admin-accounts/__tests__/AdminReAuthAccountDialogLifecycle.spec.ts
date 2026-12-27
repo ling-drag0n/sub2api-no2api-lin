@@ -340,7 +340,10 @@ describe('AdminReAuthAccountDialog OpenAI operation lifetime', () => {
     async platform => {
       await render({ ...account, platform })
       await submit()
-      expect(mocks.apply).toHaveBeenCalledExactlyOnceWith(17, { type: 'oauth', credentials: token })
+      const expectedCredentials = platform === 'antigravity'
+        ? { ...token, project_id: '', email: '', plan_type: '' }
+        : token
+      expect(mocks.apply).toHaveBeenCalledExactlyOnceWith(17, { type: 'oauth', credentials: expectedCredentials })
       expect(mocks.update).not.toHaveBeenCalled()
       expect(mocks.clearError).not.toHaveBeenCalled()
       expect(wrapper.emitted('reauthorized')).toEqual([[updated]])

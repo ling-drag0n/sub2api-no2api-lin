@@ -200,23 +200,25 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 		if c.restoreResponseModel != nil {
 			payload = c.restoreResponseModel(payload)
 		}
-		return c.messageProjection.Accept(openAIResponsesDeliveryEvent{data: payload}, func(ev openAIResponsesDeliveryEvent) error {
-			return c.conn.Write(ctx, msgType, ev.data)
-		})
-	}
-	write := func(message []byte) error { return c.conn.Write(ctx, msgType, message) }
-	if msgType == coderws.MessageText && c.siwcSearch != nil {
-		err := c.siwcSearch.write(payload, write)
-		kind := gjson.GetBytes(payload, "type").Str
-		if err == nil && (kind == "response.completed" || kind == "response.done") {
-			observeSIWCSuccessfulTerminal(c.siwcContext, payload, true)
-			if c.siwcContext != nil && c.siwcContext.GetBool(siwcSuccessfulTerminalKey) {
-				ClearSIWCCapabilitySuccess(c.siwcContext, c.account)
-			}
+		writeProjected := func(message []byte) error {
+			return c.messageProjection.Accept(openAIResponsesDeliveryEvent{data: message}, func(ev openAIResponsesDeliveryEvent) error {
+				return c.conn.Write(ctx, msgType, ev.data)
+			})
 		}
-		return err
+		// 先恢复 SIWC 工具和续接状态，再执行统一的下行消息过滤。
+		if c.siwcSearch != nil {
+			err := c.siwcSearch.write(payload, writeProjected)
+			if err == nil && (eventType == "response.completed" || eventType == "response.done") {
+				observeSIWCSuccessfulTerminal(c.siwcContext, payload, true)
+				if c.siwcContext != nil && c.siwcContext.GetBool(siwcSuccessfulTerminalKey) {
+					ClearSIWCCapabilitySuccess(c.siwcContext, c.account)
+				}
+			}
+			return err
+		}
+		return writeProjected(payload)
 	}
-	return write(payload)
+	return c.conn.Write(ctx, msgType, payload)
 }
 
 func (c *openAIWSClientFrameConn) Close() error {

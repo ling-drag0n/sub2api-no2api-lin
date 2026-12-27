@@ -12,13 +12,17 @@ import (
 )
 
 // normalizeOpenAIOAuthReplayHistoryForAccount prepares replayed output items
-// for the ChatGPT Codex input schema. HTTP, compact and every native WS turn
-// share the same policy; public API-key and non-OpenAI accounts are untouched.
+// for the ChatGPT Codex HTTP and compact input schema. Public API-key and
+// non-OpenAI accounts are untouched.
 func normalizeOpenAIOAuthReplayHistoryForAccount(body []byte, account *domain.Account, compact, lite bool) ([]byte, bool, error) {
 	return normalizeOAuthReplay(nil, body, account, compact, lite, false)
 }
 
 func normalizeOAuthReplay(c *gin.Context, body []byte, account *domain.Account, compact, lite, websocket bool) ([]byte, bool, error) {
+	// 官方 API Key 的原生 WS 同样禁止回放 response-only reasoning.content。
+	if websocket && officialResponsesKey(account) {
+		return stripOpenAIOAuthReasoningContent(body)
+	}
 	if account == nil || !account.IsOpenAIOAuth() {
 		return body, false, nil
 	}

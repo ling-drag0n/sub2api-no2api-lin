@@ -50,8 +50,8 @@ func TestSIWCOrdinaryEditLocksAndWritesCurrentGrant(t *testing.T) {
 			mock.ExpectQuery(`(?s)SELECT .*FROM "accounts".*FOR UPDATE`).
 				WillReturnRows(siwcEditAccountRows(current))
 			mock.ExpectQuery(`(?s)SELECT .*FOR NO KEY UPDATE`).
-				WillReturnRows(sqlmock.NewRows([]string{"same", "ollama", "proxy", "enabled", "rate", "group", "snapshot", "session", "auto", "usage", "models", "location", "lenovo", "reset", "schedulable", "owner", "extra"}).
-					AddRow(false, false, true, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, true, false, nil))
+				WillReturnRows(sqlmock.NewRows([]string{"same", "ollama", "proxy", "model_catalog_identity_unchanged", "enabled", "rate", "group", "snapshot", "session", "auto", "usage", "models", "location", "lenovo", "reset", "schedulable", "owner", "extra"}).
+					AddRow(false, false, true, false, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, true, false, nil))
 			mock.ExpectExec(`(?s)UPDATE "accounts" SET .*"credentials".*`).WillReturnResult(sqlmock.NewResult(0, 1))
 			mock.ExpectQuery(`(?s)SELECT .*FROM "accounts" WHERE "id" = \$1`).WillReturnRows(siwcEditAccountRows(current))
 			mock.ExpectExec(`(?s)INSERT INTO scheduler_outbox`).WillReturnResult(sqlmock.NewResult(1, 1))

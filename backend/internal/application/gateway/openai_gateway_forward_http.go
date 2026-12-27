@@ -240,12 +240,24 @@ func (f *openAIResponsesHTTPForward) handleRejectedResponse(resp *http.Response)
 			return nil, false, rejection.writeHTTP(f.c, resp.StatusCode)
 		}
 	}
+	// 已补齐的回执只发送一次；保留真实拒绝原因和原有账号、策略处理。
+	allowRecovery := !activeHTTPToolTurn(f.c).Restored()
+	if allowRecovery {
+		if retryBody, retry, retryErr := retryAccountBoundHistory(f.ctx, f.c, resp.StatusCode, complete, f.payload.body, respBody); retryErr != nil {
+			_ = resp.Body.Close()
+			return nil, false, retryErr
+		} else if retry {
+			_ = resp.Body.Close()
+			f.payload.body = retryBody
+			f.payload.view = NewOpenAIRequestView(retryBody)
+			f.payload.decoded = nil
+			return nil, true, nil
+		}
+	}
 	if resp.StatusCode >= 500 && openAIHTTPToolResultRetry(f.c, f.account, respBody) {
 		return nil, false, f.service.toolResultFailover(f.ctx, f.c, f.account, resp.Header, respBody, f.payload.upstreamModel)
 	}
 	upstreamCode := gatewayprotocol.ExtractUpstreamErrorCode(respBody)
-	// 已补齐的回执只发送一次；保留真实拒绝原因和原有账号、策略处理。
-	allowRecovery := !activeHTTPToolTurn(f.c).Restored()
 	if allowRecovery && !f.authRecoveryTried && f.service.openAITokenProvider != nil &&
 		shouldRefreshOpenAIOAuth401(f.account, resp.StatusCode, respBody) {
 		f.authRecoveryTried = true
