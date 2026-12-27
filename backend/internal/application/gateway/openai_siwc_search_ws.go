@@ -16,10 +16,9 @@ type siwcWSSearchState struct {
 	lastID   string
 	calls    siwcSearchCalls
 	restorer *apicompat.ResponsesClientToolStreamRestorer
-	options  siwcRequestOptions
 }
 
-func (h *siwcWSSearchState) prepare(body []byte, mayInferPrevious bool) (*siwcRequestPlan, error) {
+func (h *siwcWSSearchState) prepare(body []byte, mayInferPrevious bool, options ...siwcRequestOptions) (*siwcRequestPlan, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	previous := gjson.GetBytes(body, "previous_response_id")
@@ -32,7 +31,11 @@ func (h *siwcWSSearchState) prepare(body []byte, mayInferPrevious bool) (*siwcRe
 	if continuation {
 		prior = h.calls
 	}
-	plan, err := prepareSIWCRequestPlanWithOptions(body, siwcTransportWebSocket, continuation, prior, h.options)
+	requestOptions := siwcRequestOptions{}
+	if len(options) > 0 {
+		requestOptions = options[0]
+	}
+	plan, err := prepareSIWCRequestPlanWithOptions(body, siwcTransportWebSocket, continuation, prior, requestOptions)
 	if err != nil {
 		return nil, err
 	}

@@ -159,6 +159,7 @@ func TestSIWCAgentPlaintextCompatHandlesTopLevelAndOpaqueOnly(t *testing.T) {
 	for _, item := range []string{
 		`{"type":"agent_message","content":"visible","encrypted_content":"ALPHA"}`,
 		`{"type":"agent_message","encrypted_content":"ALPHA"}`,
+		`{"type":"agent_message","content":[{"type":"encrypted_content","encrypted_content":"ALPHA"}]}`,
 	} {
 		prepared, issue := prepareSIWCInputWithOptions([]byte(`{"input":[`+item+`]}`), false, siwcRequestOptions{agentPlaintextCompat: true})
 		require.Nil(t, issue)

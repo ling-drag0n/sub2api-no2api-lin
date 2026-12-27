@@ -154,7 +154,7 @@ func siwcAgentMessageContentWithOptions(item gjson.Result, options siwcRequestOp
 		return "", nil, false
 	}
 	if !media && !opaque {
-		return text, nil, visibleText
+		return text, nil, visibleText || (options.agentPlaintextCompat && convertedEncrypted)
 	}
 	return text, normalized, true
 }

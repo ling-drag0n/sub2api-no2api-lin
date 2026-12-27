@@ -40,8 +40,7 @@ func prepareSIWCWSInput(account *domain.Account, body []byte, mayInferPrevious b
 	var err error
 	options := siwcRequestOptionsForAccount(account)
 	if len(history) > 0 && history[0] != nil {
-		history[0].options = options
-		plan, err = history[0].prepare(body, mayInferPrevious)
+		plan, err = history[0].prepare(body, mayInferPrevious, options)
 	} else {
 		plan, err = prepareSIWCRequestPlanWithOptions(body, siwcTransportWebSocket, continuation, nil, options)
 	}
