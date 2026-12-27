@@ -781,10 +781,24 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					if failoverErr.ShouldReportAccountScheduleFailure() {
 						h.gatewayService.ReportOpenAIAccountStreamScheduleResult(account.ID, account.GetMappedModel(reqModel), false, nil, llmStream)
 					}
-					// 回执已认领，保留失败上报及 SSE 收尾，但不切号或重放。
-					if toolTurn.Restored() || !failoverErr.ShouldRetryNextAccount() {
+					// 回执已认领或备用主机已尝试时，保留失败上报及 SSE 收尾，不再重放。
+					if toolTurn.Restored() || filteredSource != "" || !failoverErr.ShouldRetryNextAccount() {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
 						return
+					}
+					if failoverErr.Reason == gatewaycore.OpenAIRequestFilteredReason {
+						filteredSource = h.gatewayService.OpenAIRequestFilteredHost(account)
+						addFailedAccountID(&failedAccountIDs, account.ID)
+						if !filteredEnabled || switchCount >= maxAccountSwitches || filteredSource == "" || streamStarted || !gatewaycore.OpenAIRequestFilteredReplaySafe(c, sessionHashBody) ||
+							!h.gatewayService.PrepareOpenAIRequestFilteredRetry(attemptCtx, apiKey.GroupID, filteredSource, failedAccountIDs) {
+							h.handleFailoverExhausted(c, failoverErr, streamStarted)
+							return
+						}
+						lastFailoverErr = failoverErr
+						sessionHash = ""
+						switchCount++
+						h.gatewayService.RecordOpenAIAccountSwitch()
+						continue
 					}
 					if !recoverStreamPool && openAIFirstOutputFailoverExhausted(h.cfg, failoverErr, &firstOutputTimeoutSwitchCount) {
 						h.handleFailoverExhausted(c, failoverErr, streamStarted)
