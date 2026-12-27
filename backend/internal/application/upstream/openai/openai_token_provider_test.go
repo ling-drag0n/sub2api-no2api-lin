@@ -11,13 +11,13 @@ import (
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/testutil"
-	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
 
 func TestShouldLogOpenAITokenCacheGetError(t *testing.T) {
-	require.False(t, shouldLogOpenAITokenCacheGetError(redis.Nil), "a missing cache key is a normal miss")
+	require.False(t, shouldLogOpenAITokenCacheGetError(ports.ErrTokenCacheMiss), "a missing cache key is a normal miss")
 	require.False(t, shouldLogOpenAITokenCacheGetError(nil))
 	require.True(t, shouldLogOpenAITokenCacheGetError(errors.New("redis unavailable")))
 }

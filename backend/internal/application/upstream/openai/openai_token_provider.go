@@ -17,7 +17,6 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/maputil"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/nilcontract"
-	"github.com/redis/go-redis/v9"
 )
 
 const (
@@ -31,7 +30,7 @@ const (
 )
 
 func shouldLogOpenAITokenCacheGetError(err error) bool {
-	return err != nil && !errors.Is(err, redis.Nil)
+	return err != nil && !errors.Is(err, ports.ErrTokenCacheMiss)
 }
 
 type openAITokenRuntimeMetricsStore struct {
