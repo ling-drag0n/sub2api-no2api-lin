@@ -82,44 +82,38 @@ func (c *Client) Authorize(
 	if err != nil {
 		return authguard.ExternalResult{}, errResponseInvalid
 	}
+	request := requestWire{
+		Action:            "start",
+		Email:             login.Email,
+		AuthMode:          login.LoginMode(),
+		Password:          login.Password,
+		MFASecret:         login.TOTPSecret,
+		InboxURL:          login.InboxURL,
+		AuthorizationMode: "oauth",
+		AccountID:         login.ExpectedWorkspaceID,
+	}
+	if request.AuthMode == "email_otp" {
+		request.Password = ""
+		request.MFASecret = ""
+	}
 	if profile == authguard.OAuthProfileSIWC {
 		if err := authguard.ValidateSIWCSession(login.SIWCSession); err != nil {
 			return authguard.ExternalResult{}, errResponseInvalid
 		}
-		request := requestWire{
-			Action:            "start",
-			Email:             login.Email,
-			AuthMode:          "password_2fa",
-			Password:          login.Password,
-			MFASecret:         login.TOTPSecret,
-			AuthorizationMode: "oauth",
-			OAuthProfile:      authguard.OAuthProfileSIWC,
-			ResultMode:        authguard.SIWCResultMode,
-			OAuthSession: &siwcSessionWire{
-				SessionID:        login.SIWCSession.SessionID,
-				AuthorizationURL: login.SIWCSession.AuthorizationURL,
-				RedirectURI:      login.SIWCSession.RedirectURI,
-			},
-			AccountID: login.ExpectedWorkspaceID,
+		request.OAuthProfile = authguard.OAuthProfileSIWC
+		request.ResultMode = authguard.SIWCResultMode
+		request.OAuthSession = &siwcSessionWire{
+			SessionID:        login.SIWCSession.SessionID,
+			AuthorizationURL: login.SIWCSession.AuthorizationURL,
+			RedirectURI:      login.SIWCSession.RedirectURI,
 		}
-		raw, err := json.Marshal(request)
-		if err != nil || len(raw) > maxResponseBytes {
-			return authguard.ExternalResult{}, errResponseInvalid
-		}
-		return c.doSIWC(ctx, base, key, cfg.AllowPrivate, raw, login.SIWCSession)
-	}
-	request := requestWire{
-		Action:            "start",
-		Email:             login.Email,
-		AuthMode:          "password_2fa",
-		Password:          login.Password,
-		MFASecret:         login.TOTPSecret,
-		AuthorizationMode: "oauth",
-		AccountID:         login.ExpectedWorkspaceID,
 	}
 	raw, err := json.Marshal(request)
 	if err != nil || len(raw) > maxResponseBytes {
 		return authguard.ExternalResult{}, errResponseInvalid
+	}
+	if profile == authguard.OAuthProfileSIWC {
+		return c.doSIWC(ctx, base, key, cfg.AllowPrivate, raw, login.SIWCSession)
 	}
 	response, err := c.do(ctx, base, key, cfg.AllowPrivate, raw)
 	if err != nil {
@@ -152,8 +146,9 @@ type requestWire struct {
 	Action            string           `json:"action"`
 	Email             string           `json:"email"`
 	AuthMode          string           `json:"auth_mode"`
-	Password          string           `json:"password"`
-	MFASecret         string           `json:"mfa_secret"`
+	Password          string           `json:"password,omitempty"`
+	MFASecret         string           `json:"mfa_secret,omitempty"`
+	InboxURL          string           `json:"inbox_url,omitempty"`
 	AuthorizationMode string           `json:"authorization_mode"`
 	OAuthProfile      string           `json:"oauth_profile,omitempty"`
 	ResultMode        string           `json:"result_mode,omitempty"`

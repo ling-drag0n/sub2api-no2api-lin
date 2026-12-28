@@ -201,7 +201,7 @@ export function useAuthorizationGuardWorkspace(dialogOpen: Ref<boolean>) {
 
   function updateRegistration(
     registration: AuthorizationGuardRegistration,
-    input: { enabled?: boolean; auto_recover?: boolean; password?: string; totp_secret?: string },
+    input: { enabled?: boolean; auto_recover?: boolean; password?: string; totp_secret?: string; inbox_url?: string },
   ) {
     return runOperation(async () => {
       const next = await updateAuthorizationGuardRegistration(registration.id, {

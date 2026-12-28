@@ -126,14 +126,10 @@ function reset() {
 
 function keepEntries(indexes: number[]) {
   const wanted = new Set(indexes)
-  const lines = rawText.value.replace(/\r\n?/g, '\n').split('\n')
-  const keptLines = new Set(
-    parseResult.value.entries
-      .filter((_, index) => wanted.has(index))
-      .map(entry => entry.line),
-  )
-  for (const error of parseResult.value.errors) keptLines.add(error.line)
-  rawText.value = lines.filter((_, index) => keptLines.has(index + 1)).join('\n')
+  rawText.value = parseResult.value.entries
+    .filter((_, index) => wanted.has(index))
+    .map(({ line: _line, ...entry }) => JSON.stringify(entry))
+    .join('\n')
 }
 
 defineExpose({ keepEntries })
@@ -147,16 +143,17 @@ function submit() {
   if (props.disabled || props.submitting || !parseResult.value.entries.length || parseResult.value.errors.length) return
   const parsedAccountID = accountID.value.trim() ? Number(accountID.value.trim()) : undefined
   if (parsedAccountID !== undefined && (!Number.isSafeInteger(parsedAccountID) || parsedAccountID <= 0)) return
-  const entries: AuthorizationGuardImportEntry[] = parseResult.value.entries.map(entry => ({
-    email: entry.email,
-    // The parser deliberately preserves password whitespace.
-    password: entry.password,
-    totp_secret: entry.totp_secret,
-    name: name.value.trim() || undefined,
-    account_id: parsedAccountID,
-    expected_workspace_id: workspaceID.value.trim() || undefined,
-    ...(parsedAccountID === undefined ? { oauth_profile: oauthProfile.value } : {}),
-  }))
+  const entries: AuthorizationGuardImportEntry[] = parseResult.value.entries.map(({ line: _line, ...entry }) => {
+    const next: AuthorizationGuardImportEntry = {
+      ...entry,
+      name: entry.name || name.value.trim() || undefined,
+      account_id: parsedAccountID,
+      expected_workspace_id: entry.expected_workspace_id || workspaceID.value.trim() || undefined,
+    }
+    if (parsedAccountID === undefined) next.oauth_profile = entry.oauth_profile || oauthProfile.value
+    else delete next.oauth_profile
+    return next
+  })
   const request = createAuthorizationGuardImportRequest(
     entries,
     { concurrency: 20, priority: 1, ...(props.options ?? { name: name.value.trim() }) },

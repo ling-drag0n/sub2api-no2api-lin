@@ -6,7 +6,7 @@
 ## 代码入口
 
 - `data/datasources/authorizationGuardQueries.ts`：外部授权守护设置、登记和任务接口。
-- `authorizationGuardImport.ts`：账密 + TOTP 导入文本解析和请求合同。
+- `authorizationGuardImport.ts`：多格式导入归一化和请求合同，输出规范登录字段。
 - `authorizationGuardAccounts.ts`：账号管理使用的公开组件、账号支持判断与批量登记查询入口。
 - `presentation/widgets/AuthorizationGuardAccountPanel.vue`：已有登记重试、未登记绑定、取消与完成状态。
 - `presentation/widgets/AuthorizationGuardAccountBadge.vue`：账号列表的守护状态和授权入口，不自行请求接口。
@@ -19,6 +19,13 @@
 ## 行为边界
 
 - no2api 只保存加密后的账密登记和 OAuth 凭据，不执行网页登录。
+- 导入支持 `----`、Tab、`|`、`::`、CSV/TSV、JSON/JSONL 及带字段标签的文本；
+  邮箱、密码、TOTP 和 HTTP(S) 邮箱取件链接按内容识别。TOTP 可使用 `otpauth://totp`。
+  账号绑定、新建和批量导入共用解析入口，密码保留空格；部分失败时只保留失败条目为 JSONL。
+- 请求只传规范 `email/password/totp_secret/inbox_url/auth_mode`。有密码时走密码登录，
+  同时有 TOTP 时走密码 + TOTP；无密码且有邮箱取件链接时走邮箱验证码登录。
+  JSON 的字符串 `account_id` 按 sub-convert 语义作为预期工作区，绑定本地账号仍由界面单独指定。
+  邮箱取件链接与密码同属加密登录资料，列表和编辑弹窗不回显；六位临时验证码不能作为长期密钥。
 - 外部服务负责 OAuth 登录，no2api 负责持久任务、凭据版本校验、账号暂停归属和缓存同步。
 - 401 或刷新令牌永久失败时，已登记账号保留并暂停调度；恢复失败保留登记，等待重试或人工处理。
 - 新账号在外部授权成功后复用普通账号创建流程；已有账号恢复时必须匹配原账号凭据、代理和出口。外部授权结果不再经过独立的本地业务 Probe 阶段。

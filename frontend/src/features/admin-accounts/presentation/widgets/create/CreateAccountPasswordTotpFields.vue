@@ -41,7 +41,6 @@
         class="input"
         autocomplete="current-password"
         :disabled="submitting"
-        required
         @input="update('password', $event)"
       />
       <p class="input-hint">{{ t('admin.authorizationGuard.passwordWhitespaceHint') }}</p>
@@ -55,10 +54,22 @@
         class="input font-mono"
         autocomplete="off"
         :disabled="submitting"
-        required
         @input="update('totpSecret', $event)"
       />
       <p class="input-hint">{{ t('admin.authorizationGuard.totpSecretHint') }}</p>
+    </div>
+    <div>
+      <label for="create-openai-login-inbox-url" class="input-label">{{ t('admin.authorizationGuard.inboxURL') }}</label>
+      <input
+        id="create-openai-login-inbox-url"
+        :value="fields.inboxUrl"
+        type="url"
+        class="input"
+        autocomplete="off"
+        :disabled="submitting"
+        @input="update('inboxUrl', $event)"
+      />
+      <p class="input-hint">{{ t('admin.authorizationGuard.inboxURLHint') }}</p>
     </div>
     <div>
       <label for="create-openai-login-workspace" class="input-label">{{ t('admin.authorizationGuard.workspace') }}</label>
@@ -84,6 +95,7 @@ interface PasswordTotpFields {
   email: string
   password: string
   totpSecret: string
+  inboxUrl: string
   workspace: string
 }
 

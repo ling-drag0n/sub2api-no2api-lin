@@ -57,10 +57,12 @@ func testSIWCLogin() authguard.Login {
 
 func TestClientSIWCUsesBoundSessionAndReturnsCallbackOnly(t *testing.T) {
 	login := testSIWCLogin()
+	login.InboxURL = "https://mail.example.test/inbox"
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request map[string]any
 		require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 		require.Equal(t, "password_2fa", request["auth_mode"])
+		require.Equal(t, login.InboxURL, request["inbox_url"])
 		require.Equal(t, "oauth", request["authorization_mode"])
 		require.Equal(t, "siwc", request["oauth_profile"])
 		require.Equal(t, "callback", request["result_mode"])
@@ -235,6 +237,154 @@ func TestClientAuthorizesThroughNativeReloginNDJSON(t *testing.T) {
 	require.Equal(t, "id", result.Credentials["id_token"])
 	require.NotContains(t, result.Credentials, "chatgpt_account_id", "identity metadata is derived from the checked OAuth result, not copied as an account patch")
 	require.Equal(t, "service-key", seenKey)
+}
+
+func TestClientSendsLoginModeAndInboxURL(t *testing.T) {
+	tests := []struct {
+		name          string
+		siwc          bool
+		authMode      string
+		password      string
+		totpSecret    string
+		inboxURL      string
+		wantMode      string
+		wantPassword  bool
+		wantMFASecret bool
+	}{
+		{
+			name:          "codex password and totp",
+			password:      "password",
+			totpSecret:    "JBSWY3DPEHPK3PXP",
+			inboxURL:      "https://mail.example.test/inbox",
+			wantMode:      "password_2fa",
+			wantPassword:  true,
+			wantMFASecret: true,
+		},
+		{
+			name:         "codex password",
+			password:     "password",
+			wantMode:     "password",
+			wantPassword: true,
+		},
+		{
+			name:         "codex password with inbox",
+			password:     "password",
+			inboxURL:     "https://mail.example.test/inbox",
+			wantMode:     "password",
+			wantPassword: true,
+		},
+		{
+			name:       "codex email otp clears password fields",
+			authMode:   "email_otp",
+			password:   "password",
+			totpSecret: "JBSWY3DPEHPK3PXP",
+			inboxURL:   "https://mail.example.test/inbox",
+			wantMode:   "email_otp",
+		},
+		{
+			name:          "siwc password and totp",
+			siwc:          true,
+			password:      "password",
+			totpSecret:    "JBSWY3DPEHPK3PXP",
+			inboxURL:      "https://mail.example.test/inbox",
+			wantMode:      "password_2fa",
+			wantPassword:  true,
+			wantMFASecret: true,
+		},
+		{
+			name:         "siwc password",
+			siwc:         true,
+			password:     "password",
+			wantMode:     "password",
+			wantPassword: true,
+		},
+		{
+			name:         "siwc password with inbox",
+			siwc:         true,
+			password:     "password",
+			inboxURL:     "https://mail.example.test/inbox",
+			wantMode:     "password",
+			wantPassword: true,
+		},
+		{
+			name:       "siwc email otp clears password fields",
+			siwc:       true,
+			authMode:   "email_otp",
+			password:   "password",
+			totpSecret: "JBSWY3DPEHPK3PXP",
+			inboxURL:   "https://mail.example.test/inbox",
+			wantMode:   "email_otp",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			login := authguard.Login{
+				Email:               "user@example.com",
+				AuthMode:            test.authMode,
+				Password:            test.password,
+				TOTPSecret:          test.totpSecret,
+				InboxURL:            test.inboxURL,
+				ExpectedWorkspaceID: "workspace-1",
+			}
+			if test.siwc {
+				login = testSIWCLogin()
+				login.AuthMode = test.authMode
+				login.Password = test.password
+				login.TOTPSecret = test.totpSecret
+				login.InboxURL = test.inboxURL
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var request map[string]any
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+				require.Equal(t, "start", request["action"])
+				require.Equal(t, test.wantMode, request["auth_mode"])
+				if test.wantPassword {
+					require.Equal(t, "password", request["password"])
+				} else {
+					require.NotContains(t, request, "password")
+				}
+				if test.wantMFASecret {
+					require.Equal(t, "JBSWY3DPEHPK3PXP", request["mfa_secret"])
+				} else {
+					require.NotContains(t, request, "mfa_secret")
+				}
+				if test.inboxURL != "" {
+					require.Equal(t, test.inboxURL, request["inbox_url"])
+				} else {
+					require.NotContains(t, request, "inbox_url")
+				}
+				require.Equal(t, "oauth", request["authorization_mode"])
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				if test.siwc {
+					require.Equal(t, "siwc", request["oauth_profile"])
+					require.Equal(t, "callback", request["result_mode"])
+					session, ok := request["oauth_session"].(map[string]any)
+					require.True(t, ok)
+					require.Equal(t, login.SIWCSession.SessionID, session["session_id"])
+					require.Equal(t, login.SIWCSession.AuthorizationURL, session["authorization_url"])
+					require.Equal(t, login.SIWCSession.RedirectURI, session["redirect_uri"])
+					_, _ = io.WriteString(w, `{"type":"result","payload":{"status":"callback_ready","oauth_profile":"siwc","result_mode":"callback","session_id":"session-1","callback_url":"http://127.0.0.1:1455/auth/callback?code=code-token&state=state-token-123456&client_id=oaiapp_issued"}}`+"\n")
+					return
+				}
+				require.NotContains(t, request, "oauth_profile")
+				require.NotContains(t, request, "result_mode")
+				require.NotContains(t, request, "oauth_session")
+				_, _ = io.WriteString(w, `{"type":"result","payload":{"status":"completed","authorization_mode":"oauth","credential":{"type":"codex","access_token":"at","refresh_token":"rt","id_token":"id"}}}`+"\n")
+			}))
+			defer server.Close()
+
+			result, err := NewClient().Authorize(context.Background(), testSettings(server.URL, true), "key", login)
+			require.NoError(t, err)
+			if test.siwc {
+				require.Equal(t, authguard.OAuthProfileSIWC, result.OAuthProfile)
+				require.Equal(t, "session-1", result.SessionID)
+				require.Nil(t, result.Credentials)
+				return
+			}
+			require.Equal(t, "at", result.Credentials["access_token"])
+		})
+	}
 }
 
 func TestClientNormalizesEndpointTrailingSlash(t *testing.T) {

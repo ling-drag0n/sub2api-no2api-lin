@@ -325,7 +325,7 @@ func (s *Service) UpdateRegistration(ctx context.Context, id string, input Regis
 	if input.AutoRecover != nil {
 		reg.AutoRecover = *input.AutoRecover
 	}
-	if input.Password != nil || input.TOTPSecret != nil {
+	if input.Password != nil || input.TOTPSecret != nil || input.InboxURL != nil {
 		var login Login
 		if err := s.open("login:"+reg.ID, reg.LoginCiphertext, &login); err != nil {
 			return Registration{}, err
@@ -335,6 +335,9 @@ func (s *Service) UpdateRegistration(ctx context.Context, id string, input Regis
 		}
 		if input.TOTPSecret != nil {
 			login.TOTPSecret = *input.TOTPSecret
+		}
+		if input.InboxURL != nil {
+			login.InboxURL = *input.InboxURL
 		}
 		login, err = NormalizeLogin(login)
 		if err != nil {
@@ -452,7 +455,7 @@ func importReason(err error) string {
 		return "conflict"
 	}
 	switch err.Error() {
-	case "invalid_email", "invalid_password", "invalid_totp_secret", "invalid_workspace",
+	case "invalid_email", "invalid_password", "invalid_totp_secret", "invalid_inbox_url", "invalid_auth_mode", "invalid_workspace",
 		"invalid_account_options", "invalid_account_groups", "account_expired", "workspace_mismatch", "unsupported_account", "profile_mismatch":
 		return err.Error()
 	default:

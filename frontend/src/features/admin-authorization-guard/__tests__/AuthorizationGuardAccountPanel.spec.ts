@@ -212,6 +212,48 @@ describe('AuthorizationGuardAccountPanel', () => {
     wrapper.unmount()
   })
 
+  it('submits password plus inbox without requiring a TOTP secret', async () => {
+    mocks.importAuthorizationGuard.mockResolvedValue({
+      items: [{ index: 0, registration: registration(), job: job({ status: 'queued', can_cancel: true }) }],
+    })
+    const wrapper = await mountLoaded()
+    await wrapper.get('[data-testid="guard-account-password"]').setValue('fixture-password')
+    await wrapper.get('[data-testid="guard-account-inbox-url"]').setValue('https://mail.example.test/inbox')
+    await wrapper.get('[data-testid="guard-account-submit"]').trigger('click')
+    await flushPromises()
+
+    const [request] = mocks.importAuthorizationGuard.mock.calls[0]!
+    expect(request.entries[0]).toMatchObject({
+      password: 'fixture-password',
+      totp_secret: '',
+      inbox_url: 'https://mail.example.test/inbox',
+      account_id: account.id,
+    })
+    expect(request.entries[0]).not.toHaveProperty('oauth_profile')
+    wrapper.unmount()
+  })
+
+  it('submits email OTP with an inbox and no password', async () => {
+    mocks.importAuthorizationGuard.mockResolvedValue({
+      items: [{ index: 0, registration: registration(), job: job({ status: 'queued', can_cancel: true }) }],
+    })
+    const wrapper = await mountLoaded()
+    await wrapper.get('[data-testid="guard-account-inbox-url"]').setValue('https://mail.example.test/inbox')
+    await wrapper.get('[data-testid="guard-account-submit"]').trigger('click')
+    await flushPromises()
+
+    const [request] = mocks.importAuthorizationGuard.mock.calls[0]!
+    expect(request.entries[0]).toMatchObject({
+      email: 'fixture@example.test',
+      password: '',
+      totp_secret: '',
+      inbox_url: 'https://mail.example.test/inbox',
+      account_id: account.id,
+    })
+    expect(request.entries[0]).not.toHaveProperty('oauth_profile')
+    wrapper.unmount()
+  })
+
   it('emits changed for a queued import but not completed', async () => {
     mocks.importAuthorizationGuard.mockResolvedValue({
       items: [{ index: 0, registration: registration(), job: job({ status: 'queued', can_cancel: true }) }],

@@ -19,6 +19,8 @@ export type AuthorizationGuardJobStage =
 
 export type AuthorizationProfile = 'codex' | 'siwc'
 
+export type AuthorizationGuardLoginMode = 'password' | 'password_2fa' | 'email_otp'
+
 export interface AuthorizationGuardJob {
   id: string
   registration_id: string
@@ -45,6 +47,8 @@ export interface AuthorizationGuardRegistration {
   auto_recover: boolean
   revision: number
   expected_workspace_id?: string
+  auth_mode?: AuthorizationGuardLoginMode
+  inbox_url?: string
   last_checked_at?: string
   last_reason?: string
   last_job?: AuthorizationGuardJob | null
@@ -69,6 +73,8 @@ export interface AuthorizationGuardImportEntry {
   email: string
   password: string
   totp_secret: string
+  auth_mode?: AuthorizationGuardLoginMode
+  inbox_url?: string
   name?: string
   account_id?: number | null
   expected_workspace_id?: string
@@ -149,6 +155,8 @@ export async function updateAuthorizationGuardRegistration(
     auto_recover?: boolean
     password?: string
     totp_secret?: string
+    auth_mode?: AuthorizationGuardLoginMode
+    inbox_url?: string
   },
 ): Promise<AuthorizationGuardRegistration> {
   const { data } = await apiClient.put<AuthorizationGuardRegistration>(

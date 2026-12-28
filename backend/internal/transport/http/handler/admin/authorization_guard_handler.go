@@ -207,7 +207,7 @@ func guardResponse(c *gin.Context, value any, err error) {
 			status, reason = http.StatusForbidden, err.Error()
 		case "invalid_request", "invalid_id", "invalid_settings", "invalid_import", "invalid_search", "invalid_account_ids",
 			"invalid_recovery", "invalid_binding", "invalid_job_status",
-			"invalid_email", "invalid_password", "invalid_totp_secret", "invalid_workspace", "invalid_service_key",
+			"invalid_email", "invalid_password", "invalid_totp_secret", "invalid_inbox_url", "invalid_auth_mode", "invalid_workspace", "invalid_service_key",
 			"invalid_account_options", "invalid_account_groups", "account_expired", "workspace_mismatch",
 			"unsupported_account", "invalid_oauth_profile", "invalid_authorizer_url", "authorizer_https_required", "service_key_required":
 			status, reason = http.StatusBadRequest, err.Error()

@@ -67,12 +67,28 @@ type Login struct {
 	Email               string `json:"email"`
 	Password            string `json:"password"`
 	TOTPSecret          string `json:"totp_secret"`
+	InboxURL            string `json:"inbox_url,omitempty"`
+	AuthMode            string `json:"auth_mode,omitempty"`
 	ExpectedWorkspaceID string `json:"expected_workspace_id,omitempty"`
 	OAuthProfile        string `json:"oauth_profile,omitempty"`
 	// SIWCSession is injected by the no2api OAuth owner after decoding the
 	// caller's login payload. It is deliberately excluded from JSON so callers
 	// cannot select an arbitrary authorization transaction or callback target.
 	SIWCSession *SIWCSession `json:"-"`
+}
+
+// LoginMode derives the external login method from the reusable credentials.
+func (l Login) LoginMode() string {
+	if l.AuthMode != "" {
+		return l.AuthMode
+	}
+	if l.Password == "" && l.InboxURL != "" {
+		return "email_otp"
+	}
+	if l.TOTPSecret != "" {
+		return "password_2fa"
+	}
+	return "password"
 }
 
 // AccountDraft deliberately contains no credentials or arbitrary Extra fields.
@@ -162,6 +178,7 @@ type RegistrationUpdate struct {
 	AutoRecover *bool   `json:"auto_recover,omitempty"`
 	Password    *string `json:"password,omitempty"`
 	TOTPSecret  *string `json:"totp_secret,omitempty"`
+	InboxURL    *string `json:"inbox_url,omitempty"`
 }
 
 type ListFilter struct {

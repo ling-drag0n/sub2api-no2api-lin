@@ -25,8 +25,13 @@
       </label>
       <label class="block">
         <span class="input-label">{{ t('admin.authorizationGuard.totpSecret') }}</span>
-        <input v-model="totpSecret" type="password" class="input font-mono" autocomplete="one-time-code" data-testid="guard-account-totp" :disabled="loading || submitting" />
+        <input v-model="totpSecret" type="password" class="input font-mono" autocomplete="off" data-testid="guard-account-totp" :disabled="loading || submitting" />
         <span class="input-hint">{{ t('admin.authorizationGuard.totpSecretHint') }}</span>
+      </label>
+      <label class="block">
+        <span class="input-label">{{ t('admin.authorizationGuard.inboxURL') }}</span>
+        <input v-model="inboxURL" type="url" class="input" autocomplete="off" data-testid="guard-account-inbox-url" :disabled="loading || submitting" />
+        <span class="input-hint">{{ t('admin.authorizationGuard.inboxURLHint') }}</span>
       </label>
       <button type="button" class="btn btn-primary" data-testid="guard-account-submit" :disabled="!canSubmit || loading" @click="submit">
         {{ submitting ? t('admin.authorizationGuard.importing') : t('admin.authorizationGuard.startImport') }}
@@ -83,6 +88,7 @@ const registration = ref<AuthorizationGuardRegistration | null>(null)
 const email = ref('')
 const password = ref('')
 const totpSecret = ref('')
+const inboxURL = ref('')
 const loading = ref(false)
 const loaded = ref(false)
 const submitting = ref(false)
@@ -103,7 +109,15 @@ const active = computed(() => Boolean(job.value && ACTIVE_JOB_STATUSES.has(job.v
 const canCancel = computed(() => Boolean(job.value && job.value.can_cancel && job.value.stage !== 'sync'))
 const busy = computed(() => submitting.value || retrying.value || cancelling.value)
 const canRetry = computed(() => Boolean(registration.value?.enabled && !active.value && !canCancel.value))
-const parsedLogin = computed(() => parseAuthorizationGuardImportText(`${email.value.trim()}\t${password.value}\t${totpSecret.value}`))
+const parsedLogin = computed(() => {
+  const input: Record<string, string> = {
+    email: email.value.trim().toLowerCase(),
+    password: password.value,
+  }
+  if (totpSecret.value) input.totp_secret = totpSecret.value
+  if (inboxURL.value.trim()) input.inbox_url = inboxURL.value.trim()
+  return parseAuthorizationGuardImportText(JSON.stringify(input))
+})
 const canSubmit = computed(() => loaded.value && !registration.value && !busy.value && parsedLogin.value.entries.length === 1 && !parsedLogin.value.errors.length)
 const statusLabel = computed(() => {
   if (!loaded.value) return t(loading.value ? 'common.loading' : 'admin.authorizationGuard.accountStatusLoadFailed')
@@ -151,6 +165,7 @@ function resetForm() {
   email.value = credentialString(props.account, 'email', 'account_email')
   password.value = ''
   totpSecret.value = ''
+  inboxURL.value = ''
   clientRequestID = undefined
   observedJobID = undefined
 }
@@ -198,11 +213,10 @@ async function submit() {
   submitting.value = true
   error.value = false
   try {
+    const { line: _line, ...login } = parsedLogin.value.entries[0]
     const request = createAuthorizationGuardImportRequest([
       {
-        email: email.value.trim().toLowerCase(),
-        password: password.value,
-        totp_secret: parsedLogin.value.entries[0].totp_secret,
+        ...login,
         name: props.account.name,
         account_id: accountID,
         expected_workspace_id: credentialString(props.account, 'chatgpt_account_id') || undefined,
@@ -219,6 +233,7 @@ async function submit() {
     clientRequestID = undefined
     password.value = ''
     totpSecret.value = ''
+    inboxURL.value = ''
     observeJob(item.job, true)
   } catch {
     if (isCurrent(accountID, version)) error.value = true
@@ -293,7 +308,7 @@ watch(() => props.account.id, accountID => {
   resetForm()
   void loadRegistration(accountID, requestVersion)
 }, { immediate: true })
-watch([email, password, totpSecret], () => { clientRequestID = undefined }, { flush: 'sync' })
+watch([email, password, totpSecret, inboxURL], () => { clientRequestID = undefined }, { flush: 'sync' })
 onBeforeUnmount(() => {
   requestVersion += 1
   requestController.value?.abort()

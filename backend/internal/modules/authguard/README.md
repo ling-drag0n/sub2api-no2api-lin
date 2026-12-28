@@ -6,6 +6,11 @@
   `393_external_authorization_guard.sql` 的独立表，不扩大账号通用 JSON。
 - 服务 Key、密码/TOTP 及旧凭据基线使用现有 `SecretEncryptor` 加密，
   要求稳定的 TOTP 加密主密钥；列表、任务、审计不返回这些字段。
+- 登录资料支持密码、密码 + TOTP、邮箱取件链接三种自动识别模式，使用
+  `Login.LoginMode()` 映射到 sub-convert 的 `password/password_2fa/email_otp`。
+  可选 `inbox_url` 与密码/TOTP 一同加密保存，重试和巡检后的重新授权复用同一份资料；
+  取件由外部服务执行，本模块不访问邮箱地址。TOTP 接受 Base32 或 `otpauth://totp`，
+  不保存六位临时验证码。无需新增数据库字段或迁移。
 - `service.go` 处理配置、导入、注册和手动操作；`worker.go` 执行持久检查点：
   `authorize → sync → done`。浏览器关闭不影响任务。
 - 外部复用已有 `/api/v1/relogin` 的 `start/cancel` 动作；配置完整 `endpoint_url` 和服务 Key，

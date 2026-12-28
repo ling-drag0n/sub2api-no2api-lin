@@ -1,7 +1,7 @@
 import { mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import AuthorizationGuardImportPanel from '../presentation/widgets/AuthorizationGuardImportPanel.vue'
-import { createAuthorizationGuardImportRequest } from '../authorizationGuardImport'
+import { createAuthorizationGuardImportRequest, parseAuthorizationGuardImportText } from '../authorizationGuardImport'
 
 vi.mock('vue-i18n', async importOriginal => ({
   ...await importOriginal<typeof import('vue-i18n')>(),
@@ -75,6 +75,86 @@ describe('AuthorizationGuardImportPanel', () => {
     wrapper.unmount()
   })
 
+  it('preserves reordered inbox, password and TOTP fields from text input', async () => {
+    const wrapper = mount(AuthorizationGuardImportPanel)
+    await wrapper.get('textarea').setValue(
+      'https://mail.example.test/inbox|JBSWY3DPEHPK3PXP|fixture-password|user@example.com',
+    )
+    await wrapper.get('button').trigger('click')
+
+    const request = wrapper.emitted('submit')![0][0] as ReturnType<typeof createAuthorizationGuardImportRequest>
+    expect(request.entries[0]).toMatchObject({
+      email: 'user@example.com',
+      password: 'fixture-password',
+      totp_secret: 'JBSWY3DPEHPK3PXP',
+      inbox_url: 'https://mail.example.test/inbox',
+    })
+    wrapper.unmount()
+  })
+
+  it('keeps per-entry JSON name, workspace and profile ahead of batch defaults', async () => {
+    const wrapper = mount(AuthorizationGuardImportPanel)
+    await wrapper.get('textarea').setValue(JSON.stringify([
+      {
+        email: 'first@example.com', password: 'first-password', totp_secret: 'JBSWY3DPEHPK3PXP',
+        name: 'First account', account_id: 'workspace-first', oauth_profile: 'siwc',
+      },
+      {
+        email: 'second@example.com', password: 'second-password', totp_secret: 'JBSWY3DPEHPK3PXP',
+        name: 'Second account', expected_workspace_id: 'workspace-second', oauth_profile: 'codex',
+      },
+    ]))
+    await wrapper.get('#authorization-guard-import-name').setValue('Batch default')
+    await wrapper.get('#authorization-guard-import-workspace').setValue('workspace-default')
+    await wrapper.get('input[value="siwc"]').setValue(true)
+    await wrapper.get('button').trigger('click')
+
+    const request = wrapper.emitted('submit')![0][0] as ReturnType<typeof createAuthorizationGuardImportRequest>
+    expect(request.entries).toMatchObject([
+      {
+        name: 'First account', expected_workspace_id: 'workspace-first', oauth_profile: 'siwc',
+      },
+      {
+        name: 'Second account', expected_workspace_id: 'workspace-second', oauth_profile: 'codex',
+      },
+    ])
+    wrapper.unmount()
+  })
+
+  it('uses only the UI binding ID and removes the profile for a bound JSON entry', async () => {
+    const wrapper = mount(AuthorizationGuardImportPanel)
+    await wrapper.get('textarea').setValue(JSON.stringify({
+      email: 'bound@example.com', password: 'bound-password', totp_secret: 'JBSWY3DPEHPK3PXP',
+      account_id: 'remote-workspace', oauth_profile: 'siwc',
+    }))
+    await wrapper.get('#authorization-guard-import-account-id').setValue('42')
+    await wrapper.get('button').trigger('click')
+
+    const request = wrapper.emitted('submit')![0][0] as ReturnType<typeof createAuthorizationGuardImportRequest>
+    expect(request.entries[0]).toMatchObject({ account_id: 42, expected_workspace_id: 'remote-workspace' })
+    expect(request.entries[0]).not.toHaveProperty('oauth_profile')
+    wrapper.unmount()
+  })
+
+  it('keeps a failed JSON-array entry as reparsable JSONL', async () => {
+    const wrapper = mount(AuthorizationGuardImportPanel)
+    await wrapper.get('textarea').setValue(JSON.stringify([
+      { email: 'accepted@example.com', password: 'accepted-password', totp_secret: 'JBSWY3DPEHPK3PXP' },
+      { email: 'failed@example.com', password: 'failed-password', totp_secret: 'JBSWY3DPEHPK3PXP' },
+    ]))
+    await wrapper.vm.$nextTick()
+
+    const exposed = wrapper.vm as unknown as { keepEntries: (indexes: number[]) => void }
+    exposed.keepEntries([1])
+    await wrapper.vm.$nextTick()
+    const retained = wrapper.get<HTMLTextAreaElement>('textarea').element.value
+    expect(retained.trim().split(/\r?\n/)).toHaveLength(1)
+    expect(parseAuthorizationGuardImportText(retained).entries).toMatchObject([
+      { email: 'failed@example.com', password: 'failed-password' },
+    ])
+    wrapper.unmount()
+  })
+
   it('derives the protocol from a bound account instead of sending the new-account selection', async () => {
     const wrapper = mount(AuthorizationGuardImportPanel)
     await wrapper.get('textarea').setValue('user@example.com\tpassword\tJBSWY3DPEHPK3PXP')
@@ -109,6 +189,22 @@ describe('AuthorizationGuardImportPanel', () => {
     expect(request.entries.every(entry => !entry.name)).toBe(true)
     expect(request.options.name).toBe('')
     expect(request.options.concurrency).toBe(20)
+    wrapper.unmount()
+  })
+
+  it('keeps only the failed record when a text row is followed by a JSON array', async () => {
+    const wrapper = mount(AuthorizationGuardImportPanel)
+    await wrapper.get('textarea').setValue('text@example.com----password\n' + JSON.stringify([
+      { email: 'accepted@example.com', password: 'accepted-password' },
+      { email: 'failed@example.com', password: 'failed-password', inbox_url: 'https://mail.example.test/inbox' },
+    ]))
+    const exposed = wrapper.vm as unknown as { keepEntries: (indexes: number[]) => void }
+    exposed.keepEntries([2])
+    await wrapper.vm.$nextTick()
+    await wrapper.get('button').trigger('click')
+    const request = wrapper.emitted('submit')![0][0] as ReturnType<typeof createAuthorizationGuardImportRequest>
+    expect(request.entries).toHaveLength(1)
+    expect(request.entries[0]).toMatchObject({ email: 'failed@example.com', password: 'failed-password', inbox_url: 'https://mail.example.test/inbox' })
     wrapper.unmount()
   })
 

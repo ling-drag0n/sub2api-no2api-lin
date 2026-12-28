@@ -273,6 +273,24 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     wrapper.unmount()
   })
 
+  it('submits a JSON-safe password with separators and an inbox without TOTP', async () => {
+    const wrapper = await fillPasswordTotp()
+    await wrapper.get('#create-openai-login-password').setValue('pass----word')
+    await wrapper.get('#create-openai-login-totp').setValue('')
+    await wrapper.get('#create-openai-login-inbox-url').setValue('https://mail.example.test/inbox')
+    await wrapper.get('#create-account-form').trigger('submit')
+    await flushPromises()
+
+    expect(importAuthorizationGuardMock).toHaveBeenCalledTimes(1)
+    expect(importAuthorizationGuardMock.mock.calls[0][0].entries[0]).toMatchObject({
+      email: 'user@example.com',
+      password: 'pass----word',
+      totp_secret: '',
+      inbox_url: 'https://mail.example.test/inbox',
+    })
+    wrapper.unmount()
+  })
+
   it('defaults password/TOTP to Codex and submits SIWC when selected', async () => {
     const wrapper = await fillPasswordTotp()
     await wrapper.get('#create-account-form').trigger('submit')

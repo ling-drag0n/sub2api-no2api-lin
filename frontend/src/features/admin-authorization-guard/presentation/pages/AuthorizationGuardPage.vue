@@ -197,6 +197,11 @@
           <span class="input-label">{{ t('admin.authorizationGuard.totpUpdate') }}</span>
           <input v-model="editDraft.totp_secret" type="password" class="input font-mono" autocomplete="new-password" data-testid="edit-totp" />
         </label>
+        <label>
+          <span class="input-label">{{ t('admin.authorizationGuard.inboxURLUpdate') }}</span>
+          <input v-model="editDraft.inbox_url" type="url" class="input" autocomplete="off" data-testid="edit-inbox-url" />
+          <span class="input-hint">{{ t('admin.authorizationGuard.inboxURLUpdateHint') }}</span>
+        </label>
         <div class="flex justify-end gap-2">
           <button type="button" class="btn btn-secondary" data-testid="cancel-edit" @click="editItem = null">{{ t('common.cancel') }}</button>
           <button type="button" class="btn btn-primary" data-testid="save-edit" :disabled="editSaving" @click="saveEdit">{{ t('common.save') }}</button>
@@ -227,7 +232,7 @@ const importResetKey = ref(0)
 const importPanel = ref<{ keepEntries: (indexes: number[]) => void } | null>(null)
 const editItem = ref<AuthorizationGuardRegistration | null>(null)
 const editSaving = ref(false)
-const editDraft = reactive({ enabled: true, auto_recover: true, password: '', totp_secret: '' })
+const editDraft = reactive({ enabled: true, auto_recover: true, password: '', totp_secret: '', inbox_url: '' })
 const dialogOpen = computed(() => settingsOpen.value || Boolean(editItem.value))
 const workspace = useAuthorizationGuardWorkspace(dialogOpen)
 const {
@@ -372,12 +377,15 @@ async function saveEdit() {
   if (!editItem.value) return
   editSaving.value = true
   try {
-    const updated = await updateRegistration(editItem.value, {
+    const input: Parameters<typeof updateRegistration>[1] = {
       enabled: editDraft.enabled,
       auto_recover: editDraft.auto_recover,
       password: editDraft.password || undefined,
       totp_secret: editDraft.totp_secret || undefined,
-    })
+    }
+    const inboxURL = editDraft.inbox_url.trim()
+    if (inboxURL) input.inbox_url = inboxURL
+    const updated = await updateRegistration(editItem.value, input)
     if (updated) editItem.value = null
   } finally {
     editSaving.value = false
@@ -387,6 +395,7 @@ async function saveEdit() {
 watch(editItem, item => {
   editDraft.password = ''
   editDraft.totp_secret = ''
+  editDraft.inbox_url = ''
   operationError.value = ''
   if (!item) return
   editDraft.enabled = item.enabled

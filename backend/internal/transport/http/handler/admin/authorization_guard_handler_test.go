@@ -40,6 +40,10 @@ func TestAuthorizationGuardHandlerImport(t *testing.T) {
 		calls++
 		require.EqualValues(t, 77, actor)
 		require.Equal(t, " secret ", input.Entries[0].Password)
+		if input.Entries[0].InboxURL != "" {
+			require.Equal(t, "https://mail.example.test/?token=mail-secret-canary", input.Entries[0].InboxURL)
+			require.Equal(t, "password", input.Entries[0].AuthMode)
+		}
 		return []authguard.ImportResult{{Index: 0, Reason: "invalid_totp_secret"}}, nil
 	}}}
 	router := gin.New()
@@ -52,6 +56,7 @@ func TestAuthorizationGuardHandlerImport(t *testing.T) {
 		status     int
 	}{
 		{"normal", `{"client_request_id":"a","entries":[{"email":"fixture@example.com","password":" secret ","totp_secret":"SECRET"}],"options":{}}`, 200},
+		{"inbox", `{"client_request_id":"b","entries":[{"email":"fixture@example.com","password":" secret ","auth_mode":"password","inbox_url":"https://mail.example.test/?token=mail-secret-canary"}],"options":{}}`, 200},
 		{"malformed", `{"password":"secret-canary",`, 400},
 		{"unknown fields", `{"password":"secret-canary"}`, 400},
 		{"trailing object", `{} {}`, 400},
@@ -65,7 +70,7 @@ func TestAuthorizationGuardHandlerImport(t *testing.T) {
 			require.NotContains(t, writer.Body.String(), "secret-canary")
 		})
 	}
-	require.Equal(t, 1, calls)
+	require.Equal(t, 2, calls)
 }
 
 func TestAuthorizationGuardHandlerErrorProjection(t *testing.T) {
@@ -79,6 +84,8 @@ func TestAuthorizationGuardHandlerErrorProjection(t *testing.T) {
 		{authguard.ErrDisabled, 409, "service_disabled"},
 		{errors.New("service_key_required"), 400, "service_key_required"},
 		{errors.New("invalid_oauth_profile"), 400, "invalid_oauth_profile"},
+		{errors.New("invalid_inbox_url"), 400, "invalid_inbox_url"},
+		{errors.New("invalid_auth_mode"), 400, "invalid_auth_mode"},
 		{errors.New("actor_permission_changed"), 403, "actor_permission_changed"},
 		{errors.New("database error containing secret-canary"), 503, "storage_unavailable"},
 	} {

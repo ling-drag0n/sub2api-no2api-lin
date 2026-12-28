@@ -1,11 +1,12 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-const { getSettings, getRegistrations, importBatch, cancelJob } = vi.hoisted(() => ({
+const { getSettings, getRegistrations, importBatch, cancelJob, updateRegistrationMock } = vi.hoisted(() => ({
   getSettings: vi.fn(),
   getRegistrations: vi.fn(),
   importBatch: vi.fn(),
   cancelJob: vi.fn(),
+  updateRegistrationMock: vi.fn(),
 }))
 
 vi.mock('@/common/widgets/layout/AppLayout.vue', () => ({ default: { template: '<main><slot /></main>' } }))
@@ -33,6 +34,7 @@ vi.mock('../data/datasources/authorizationGuardQueries', async importOriginal =>
   getAuthorizationGuardSettings: getSettings,
   listAuthorizationGuardRegistrations: getRegistrations,
   cancelAuthorizationGuardJob: cancelJob,
+  updateAuthorizationGuardRegistration: updateRegistrationMock,
 }))
 vi.mock('../authorizationGuardImport', async importOriginal => ({
   ...await importOriginal<typeof import('../authorizationGuardImport')>(),
@@ -116,8 +118,11 @@ describe('AuthorizationGuardPage', () => {
     )
     await panel.get('button').trigger('click')
     await flushPromises()
-    expect(panel.get<HTMLTextAreaElement>('textarea').element.value)
-      .toBe('failed@example.com\t password \tJBSWY3DPEHPK3PXP')
+    expect(JSON.parse(panel.get<HTMLTextAreaElement>('textarea').element.value)).toEqual({
+      email: 'failed@example.com',
+      password: ' password ',
+      totp_secret: 'JBSWY3DPEHPK3PXP',
+    })
 
     await panel.get('textarea').setValue('failed@example.com\tcorrected\tJBSWY3DPEHPK3PXP')
     await panel.get('button').trigger('click')
@@ -126,6 +131,34 @@ describe('AuthorizationGuardPage', () => {
     expect(second.entries).toHaveLength(1)
     expect(second.entries[0].email).toBe('failed@example.com')
     expect(second.client_request_id).not.toBe(first.client_request_id)
+    wrapper.unmount()
+  })
+
+  it('sends a non-empty inbox URL on edit and omits it when left blank', async () => {
+    const registration = {
+      id: 'r1', email: 'user@example.com', name: 'User', enabled: true, auto_recover: true,
+      revision: 3, last_job: null,
+    }
+    getRegistrations.mockResolvedValue({ items: [registration], total: 1, page: 1, page_size: 20 })
+    updateRegistrationMock.mockResolvedValue(registration)
+    const wrapper = mountPage()
+    await flushPromises()
+
+    await wrapper.get('[data-testid="edit-registration"]').trigger('click')
+    await wrapper.get('[data-testid="edit-inbox-url"]').setValue('https://mail.example.test/inbox')
+    await wrapper.get('[data-testid="save-edit"]').trigger('click')
+    await flushPromises()
+    expect(updateRegistrationMock).toHaveBeenLastCalledWith(
+      'r1',
+      expect.objectContaining({ revision: 3, inbox_url: 'https://mail.example.test/inbox' }),
+    )
+
+    await wrapper.get('[data-testid="edit-registration"]').trigger('click')
+    await wrapper.get('[data-testid="edit-inbox-url"]').setValue('   ')
+    await wrapper.get('[data-testid="save-edit"]').trigger('click')
+    await flushPromises()
+    const [, emptyURLRequest] = updateRegistrationMock.mock.calls.at(-1)!
+    expect('inbox_url' in emptyURLRequest).toBe(false)
     wrapper.unmount()
   })
 

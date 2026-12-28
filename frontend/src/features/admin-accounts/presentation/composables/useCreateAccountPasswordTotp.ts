@@ -34,7 +34,7 @@ interface Options {
 export function useCreateAccountPasswordTotp(options: Options) {
   const { t } = useI18n()
   const appStore = useAppStore()
-  const fields = reactive({ email: '', password: '', totpSecret: '', workspace: '' })
+  const fields = reactive({ email: '', password: '', totpSecret: '', inboxUrl: '', workspace: '' })
   const oauthProfile = ref<AuthorizationProfile>('codex')
   let pendingRequest: AuthorizationGuardImportRequest | undefined
   let requestVersion = 0
@@ -48,6 +48,7 @@ export function useCreateAccountPasswordTotp(options: Options) {
     fields.email = ''
     fields.password = ''
     fields.totpSecret = ''
+    fields.inboxUrl = ''
     fields.workspace = ''
     pendingRequest = undefined
   }
@@ -67,9 +68,10 @@ export function useCreateAccountPasswordTotp(options: Options) {
   async function submit(): Promise<void> {
     if (options.submitting.value) return
     const normalizedEmail = fields.email.trim().toLowerCase()
-    const parsed = parseAuthorizationGuardImportText(
-      `${normalizedEmail}\t${fields.password}\t${fields.totpSecret}`,
-    )
+    const loginInput: Record<string, string> = { email: normalizedEmail, password: fields.password }
+    if (fields.totpSecret) loginInput.totp_secret = fields.totpSecret
+    if (fields.inboxUrl.trim()) loginInput.inbox_url = fields.inboxUrl.trim()
+    const parsed = parseAuthorizationGuardImportText(JSON.stringify(loginInput))
     if (parsed.errors.length || parsed.entries.length !== 1) {
       appStore.showError(t('admin.authorizationGuard.invalidCredentials'))
       return
@@ -78,11 +80,10 @@ export function useCreateAccountPasswordTotp(options: Options) {
     options.submitting.value = true
     const version = requestVersion
     try {
+      const { line: _line, ...login } = parsed.entries[0]
       const payload = {
         entries: [{
-          email: normalizedEmail,
-          password: fields.password,
-          totp_secret: parsed.entries[0].totp_secret,
+          ...login,
           oauth_profile: oauthProfile.value,
           name: options.form.name.trim(),
           expected_workspace_id: fields.workspace.trim() || undefined,
