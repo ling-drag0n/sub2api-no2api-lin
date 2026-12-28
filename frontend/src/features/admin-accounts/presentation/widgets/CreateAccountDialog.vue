@@ -218,10 +218,7 @@ import {
   defaultAPIKeyBaseURL,
 } from '@/core/constants/account'
 import {
-  OPENAI_WS_MODE_CTX_POOL,
   OPENAI_WS_MODE_OFF,
-  OPENAI_WS_MODE_PASSTHROUGH,
-  OPENAI_WS_MODE_HTTP_BRIDGE,
   resolveOpenAIWSModeConcurrencyHintKey,
   type OpenAIWSMode
 } from '@/core/utils/openaiWsMode'
@@ -249,6 +246,7 @@ import {
   DEFAULT_POOL_MODE_RETRY_STATUS_CODES,
   MAX_POOL_MODE_RETRY_COUNT,
   getCodexFingerprintModeOptions,
+  getOpenAIWSModeOptions,
   buildAPIKeySearchExtra,
   normalizePoolModeRetryCount,
   parsePoolModeRetryStatusCodes,
@@ -650,12 +648,7 @@ const geminiSelectedTier = computed(() => {
   }
 })
 
-const openAIWSModeOptions = computed<Array<{ value: OpenAIWSMode; label: string }>>(() => [
-  { value: OPENAI_WS_MODE_OFF, label: t('admin.accounts.openai.wsModeOff') },
-  { value: OPENAI_WS_MODE_CTX_POOL, label: t('admin.accounts.openai.wsModeCtxPool') },
-  { value: OPENAI_WS_MODE_PASSTHROUGH, label: t('admin.accounts.openai.wsModePassthrough') },
-  { value: OPENAI_WS_MODE_HTTP_BRIDGE, label: t('admin.accounts.openai.wsModeHttpBridge') }
-])
+const openAIWSModeOptions = computed(() => getOpenAIWSModeOptions(t))
 const codexFingerprintModeOptions = computed(() => getCodexFingerprintModeOptions(t))
 
 const openaiResponsesWebSocketV2Mode = computed({

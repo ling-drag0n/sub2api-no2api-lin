@@ -20,10 +20,7 @@ import {
 } from '@/core/constants/account'
 import { formatDateTimeLocalInput, parseDateTimeLocalInput } from '@/core/utils/format'
 import {
-  OPENAI_WS_MODE_CTX_POOL,
-  OPENAI_WS_MODE_HTTP_BRIDGE,
   OPENAI_WS_MODE_OFF,
-  OPENAI_WS_MODE_PASSTHROUGH,
   resolveOpenAIWSModeConcurrencyHintKey,
   type OpenAIWSMode,
 } from '@/core/utils/openaiWsMode'
@@ -33,6 +30,7 @@ import { computeAccountFormBadges } from '../accountFormBadges'
 import {
   DEFAULT_POOL_MODE_RETRY_COUNT,
   getCodexFingerprintModeOptions,
+  getOpenAIWSModeOptions,
   isOpenAIPersonalAccessTokenCredentials,
   type CodexFingerprintMode,
   type ModelMapping,
@@ -281,12 +279,7 @@ const codexRequestCompressionEnabled = ref(true)
   const editResetTimezone = ref<string | null>(null)
 
   // Computed OpenAI options & status keys
-  const openAIWSModeOptions = computed<Array<{ value: OpenAIWSMode; label: string }>>(() => [
-    { value: OPENAI_WS_MODE_OFF, label: t('admin.accounts.openai.wsModeOff') },
-    { value: OPENAI_WS_MODE_CTX_POOL, label: t('admin.accounts.openai.wsModeCtxPool') },
-    { value: OPENAI_WS_MODE_PASSTHROUGH, label: t('admin.accounts.openai.wsModePassthrough') },
-    { value: OPENAI_WS_MODE_HTTP_BRIDGE, label: t('admin.accounts.openai.wsModeHttpBridge') },
-  ])
+  const openAIWSModeOptions = computed(() => getOpenAIWSModeOptions(t))
   const codexFingerprintModeOptions = computed(() => getCodexFingerprintModeOptions(t))
   const openaiResponsesWebSocketV2Mode = computed({
     get: () => (account()?.type === 'apikey' ? openaiAPIKeyResponsesWebSocketV2Mode.value : openaiOAuthResponsesWebSocketV2Mode.value),

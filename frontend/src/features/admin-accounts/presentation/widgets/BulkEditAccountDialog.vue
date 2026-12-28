@@ -548,7 +548,7 @@
 </template>
 
 <script setup lang="ts">
-import { ACCOUNT_ERROR_CODE_OPTIONS } from "@/features/admin-accounts/presentation/accountFormPolicy"
+import { ACCOUNT_ERROR_CODE_OPTIONS, getOpenAIWSModeOptions, type CodexFingerprintMode, type ModelMapping } from '@/features/admin-accounts/presentation/accountFormPolicy'
 import { ref, watch, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/core/stores/appStore'
@@ -564,10 +564,9 @@ import GroupSelector from '@/common/widgets/data/GroupSelector.vue'
 import Icon from '@/common/widgets/icons/Icon.vue'
 import { getPresetMappingsByPlatform } from '@/features/admin-accounts/presentation/composables/useModelWhitelist'
 import { isHeaderOverrideCapable, isValidUpstreamRequestIDHeader, validateHeaderOverrideRows, type HeaderOverrideRow } from '@/features/admin-accounts/presentation/credentialsBuilder'
-import { OPENAI_WS_MODE_CTX_POOL, OPENAI_WS_MODE_OFF, OPENAI_WS_MODE_PASSTHROUGH, OPENAI_WS_MODE_HTTP_BRIDGE, resolveOpenAIWSModeConcurrencyHintKey, type OpenAIWSMode } from '@/core/utils/openaiWsMode'
+import { OPENAI_WS_MODE_OFF, resolveOpenAIWSModeConcurrencyHintKey, type OpenAIWSMode } from '@/core/utils/openaiWsMode'
 import { buildBulkAccountUpdatePayload } from '@/features/admin-accounts/presentation/accountBulkUpdatePayload'
 import { openAIHTTPWSModeOptions, type OpenAIHTTPWSMode } from '../openAIHTTPWSMode'
-import { type CodexFingerprintMode, type ModelMapping } from '@/features/admin-accounts/presentation/accountFormPolicy'
 import type { BulkEditCPAContext, BulkEditCapacityContext, BulkEditRoutingPolicyContext } from '@/features/admin-accounts/presentation/bulkEditAccountContext'
 import { areUpstreamBillingProbeTargetsEligible } from '@/features/admin-accounts/presentation/upstreamBillingProbeEligibility'
 import type { NumericInputValue } from '@/core/utils/numberInput'
@@ -871,12 +870,7 @@ const isOpenAIModelRestrictionDisabled = computed(
     openaiPassthroughEnabled.value && editPassthroughModelFilter.value && !openaiPassthroughModelFilterEnabled.value
 )
 
-const openAIWSModeOptions = computed(() => [
-  { value: OPENAI_WS_MODE_OFF, label: t('admin.accounts.openai.wsModeOff') },
-  { value: OPENAI_WS_MODE_CTX_POOL, label: t('admin.accounts.openai.wsModeCtxPool') },
-  { value: OPENAI_WS_MODE_PASSTHROUGH, label: t('admin.accounts.openai.wsModePassthrough') },
-  { value: OPENAI_WS_MODE_HTTP_BRIDGE, label: t('admin.accounts.openai.wsModeHttpBridge') }
-])
+const openAIWSModeOptions = computed(() => getOpenAIWSModeOptions(t))
 const openAICompactModeOptions = computed(() => [
   { value: 'auto', label: t('admin.accounts.openai.compactModeAuto') },
   { value: 'force_on', label: t('admin.accounts.openai.compactModeForceOn') },

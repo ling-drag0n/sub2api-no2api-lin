@@ -57,10 +57,10 @@ func (c *httpWSSessionOutputCollector) Observe(message []byte, eventType string)
 	if eventType == "response.completed" || eventType == "response.done" {
 		response := root.Get("response")
 		status := response.Get("status")
-		if !response.IsObject() || hasDuplicateJSONObjectKeys(response) || (status.Exists() && status.Str != "completed" && !(eventType == "response.done" && status.Str == "done")) ||
-			(response.Get("error").Exists() && response.Get("error").Type != gjson.Null) ||
-			(response.Get("incomplete_details").Exists() && response.Get("incomplete_details").Type != gjson.Null) ||
-			(root.Get("error").Exists() && root.Get("error").Type != gjson.Null) {
+		validStatus := !status.Exists() || status.Str == "completed" || (eventType == "response.done" && status.Str == "done")
+		if !response.IsObject() || hasDuplicateJSONObjectKeys(response) || !validStatus ||
+			response.Get("error").Type != gjson.Null || response.Get("incomplete_details").Type != gjson.Null ||
+			root.Get("error").Type != gjson.Null {
 			c.invalidate()
 			return
 		}

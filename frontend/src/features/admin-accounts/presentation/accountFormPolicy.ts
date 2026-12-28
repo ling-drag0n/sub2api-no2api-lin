@@ -1,4 +1,11 @@
 import type { Account, OpenAIEndpointCapability } from '@/types'
+import {
+  OPENAI_WS_MODE_OFF,
+  OPENAI_WS_MODE_CTX_POOL,
+  OPENAI_WS_MODE_PASSTHROUGH,
+  OPENAI_WS_MODE_HTTP_BRIDGE,
+  type OpenAIWSMode,
+} from '@/core/utils/openaiWsMode'
 
 export interface ModelMapping {
   from: string
@@ -31,6 +38,15 @@ export function isOpenAIPersonalAccessTokenCredentials(credentials?: Record<stri
     .trim()
     .toLowerCase()
   return authMode === 'personalaccesstoken' || authMode === 'personal_access_token'
+}
+
+export function getOpenAIWSModeOptions(t: (key: string) => string): Array<{ value: OpenAIWSMode; label: string }> {
+  return [
+    { value: OPENAI_WS_MODE_OFF, label: t('admin.accounts.openai.wsModeOff') },
+    { value: OPENAI_WS_MODE_CTX_POOL, label: t('admin.accounts.openai.wsModeCtxPool') },
+    { value: OPENAI_WS_MODE_PASSTHROUGH, label: t('admin.accounts.openai.wsModePassthrough') },
+    { value: OPENAI_WS_MODE_HTTP_BRIDGE, label: t('admin.accounts.openai.wsModeHttpBridge') },
+  ]
 }
 
 export function isOpenAIWSSSEAccelerationEligible(account: Pick<Account, 'platform' | 'type' | 'parent_account_id' | 'credentials'>): boolean {
