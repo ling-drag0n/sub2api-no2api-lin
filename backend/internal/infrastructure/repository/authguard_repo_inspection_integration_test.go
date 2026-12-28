@@ -9,6 +9,7 @@ import (
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/authguard"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
@@ -116,8 +117,12 @@ func TestAuthorizationGuardIntegration_RevocationDuringRecovery(t *testing.T) {
 
 func TestAuthorizationGuardIntegration_QualityProbeRevocationPreservesPause(t *testing.T) {
 	f := newAuthGuardIntegrationFixture(t, true)
-	reg, _ := f.createRegistration(t, &f.account.ID, "quality", "manual", "succeeded", "done")
-	require.NoError(t, f.client.Account.UpdateOneID(f.account.ID).SetSchedulable(false).Exec(f.ctx))
+	reg, retry := f.createRegistration(t, &f.account.ID, "quality", "manual", "succeeded", "done")
+	require.NoError(t, f.client.Account.UpdateOneID(f.account.ID).SetSchedulable(false).
+		SetExtra(map[string]any{
+			domain.AccountAutoEnableSourceExtraKey: domain.AccountAutoEnableSourceQualityProbe,
+			"account_quality_status":               "degraded",
+		}).Exec(f.ctx))
 	limits := scheduler.NewRateLimitService(f.accounts, nil, nil, nil, nil)
 	limits.SetOpenAIAuthorizationFailureSink(authguard.NewService(f.store, nil, nil, nil, false))
 	probe := scheduler.NewQualityProbeHealth(limits, f.accounts)
@@ -132,6 +137,90 @@ func TestAuthorizationGuardIntegration_QualityProbeRevocationPreservesPause(t *t
 	require.NoError(t, err)
 	require.Equal(t, "action_required", last.Status)
 	require.Equal(t, "token_revoked", last.Reason)
+
+	// 盾牌重授权清理旧凭据的 401，降智状态和复测权仍归质量探针。
+	paused, err := f.accounts.GetByID(f.ctx, f.account.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.StatusError, paused.Status)
+	require.Contains(t, paused.ErrorMessage, "Token revoked (401)")
+	retry.ID, retry.Status, retry.Stage = uuid.NewString(), "queued", "authorize"
+	_, err = f.store.Queue(f.ctx, retry)
+	require.NoError(t, err)
+	result, err := f.store.Complete(f.ctx, f.claimAuthorize(t, reg.ID), authguard.CommitPlan{
+		Expected: paused, Account: f.newCandidate(paused, "new-access"),
+	})
+	require.NoError(t, err)
+	require.False(t, result.Resumed)
+	saved, err := f.accounts.GetByID(f.ctx, f.account.ID)
+	require.NoError(t, err)
+	require.Equal(t, "new-access", saved.GetOpenAIAccessToken())
+	require.Equal(t, domain.StatusActive, saved.Status)
+	require.Empty(t, saved.ErrorMessage)
+	require.True(t, saved.QualityAutoPaused())
+	require.Equal(t, "degraded", saved.Extra["account_quality_status"])
+}
+
+func TestAuthorizationGuardIntegration_ReauthorizationKeepsIndependentState(t *testing.T) {
+	for _, tc := range []struct {
+		name, message, source, token, wantStatus string
+	}{
+		{"manual pause", "Unauthorized (401): expired", domain.AccountAutoEnableSourceManual, "fresh", domain.StatusActive},
+		{"SIWC pause", "Token revoked (401): revoked", domain.AccountPauseSourceSIWCUsageLimit, "fresh", domain.StatusActive},
+		{"unrelated error", "Workspace deactivated (402): workspace 401", "", "fresh", domain.StatusError},
+		{"refresh token changed", "Authentication failed (401): refresh_token missing", "", "old-access", domain.StatusActive},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAuthGuardIntegrationFixture(t, true)
+			reg, _ := f.createRegistration(t, &f.account.ID, "manual", "manual", "queued", "authorize")
+			job := f.claimAuthorize(t, reg.ID)
+			until := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
+			require.NoError(t, f.client.Account.UpdateOneID(f.account.ID).
+				SetStatus(domain.StatusError).SetErrorMessage(tc.message).SetSchedulable(false).
+				SetExtra(map[string]any{domain.AccountAutoEnableSourceExtraKey: tc.source}).
+				SetRateLimitResetAt(until).SetTempUnschedulableUntil(until).SetTempUnschedulableReason("upstream overload").
+				Exec(f.ctx))
+			result, err := f.store.Complete(f.ctx, job, authguard.CommitPlan{
+				Expected: f.account, Account: f.newCandidate(f.account, tc.token),
+			})
+			require.NoError(t, err)
+			require.False(t, result.Resumed)
+			saved, err := f.accounts.GetByID(f.ctx, f.account.ID)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStatus, saved.Status)
+			if tc.wantStatus == domain.StatusError {
+				require.Equal(t, tc.message, saved.ErrorMessage)
+			} else {
+				require.Empty(t, saved.ErrorMessage)
+			}
+			require.False(t, saved.Schedulable)
+			require.Equal(t, tc.source, saved.Extra[domain.AccountAutoEnableSourceExtraKey])
+			require.Equal(t, "upstream overload", saved.TempUnschedulableReason)
+			require.Equal(t, until, saved.TempUnschedulableUntil.UTC())
+			require.Equal(t, until, saved.RateLimitResetAt.UTC())
+		})
+	}
+}
+
+func TestAuthorizationGuardIntegration_ReplayedGrantKeepsRevocation(t *testing.T) {
+	f := newAuthGuardIntegrationFixture(t, true)
+	reg, _ := f.createRegistration(t, &f.account.ID, "replay", "manual", "queued", "authorize")
+	guard := authguard.NewService(f.store, nil, nil, nil, false)
+	handled, err := guard.HandleAuthorizationFailure(f.ctx, f.account, "token_revoked")
+	require.NoError(t, err)
+	require.True(t, handled)
+	job := f.claimAuthorize(t, reg.ID)
+	_, err = f.store.Complete(f.ctx, job, authguard.CommitPlan{Expected: f.account, Account: f.account})
+	require.ErrorIs(t, err, authguard.ErrSuperseded)
+	paused, err := f.store.GetRegistration(f.ctx, reg.ID)
+	require.NoError(t, err)
+	require.Equal(t, "token_revoked", paused.LastReason)
+	require.NotNil(t, paused.PauseVersion)
+
+	result, err := f.store.Complete(f.ctx, job, authguard.CommitPlan{
+		Expected: f.account, Account: f.newCandidate(f.account, "fresh"),
+	})
+	require.NoError(t, err)
+	require.True(t, result.Resumed)
 }
 
 func TestAuthorizationGuardIntegration_AccountPageReauthorization(t *testing.T) {

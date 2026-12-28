@@ -40,6 +40,33 @@ func TestListDegradedQualityAccountsIncludesOAuthDegradedAnd401(t *testing.T) {
 	require.Empty(t, got.Items[3].Email, "missing email does not hide the degraded account")
 }
 
+func TestDegradedQualityAfterReauthorization(t *testing.T) {
+	checked := time.Now().UTC()
+	grant := checked.Add(time.Minute).UnixMilli()
+	account := domain.Account{
+		ID: 1, Type: domain.AccountTypeOAuth, Platform: domain.PlatformOpenAI,
+		Credentials: map[string]any{"_oauth_granted_at": grant},
+		Extra: map[string]any{
+			accountQualityStatusExtraKey:      "degraded",
+			accountQualityLastCheckedExtraKey: checked.Format(time.RFC3339Nano),
+			accountQualityHistoryExtraKey:     []any{map[string]any{"error": "stage1: API returned 401"}},
+		},
+	}
+	repo := &qualityRepoStub{accounts: []domain.Account{account}}
+	svc := &AccountQualityMonitoringService{accountRepo: repo}
+	got, err := svc.ListDegradedQualityAccounts(t.Context())
+	require.NoError(t, err)
+	require.Len(t, got.Items, 1)
+	require.Equal(t, "degraded", got.Items[0].Reason)
+	require.Nil(t, got.Items[0].HTTPStatus)
+
+	repo.accounts[0].ErrorMessage = "Token revoked (401): new grant"
+	got, err = svc.ListDegradedQualityAccounts(t.Context())
+	require.NoError(t, err)
+	require.Len(t, got.Items, 1)
+	require.Equal(t, "unauthorized", got.Items[0].Reason)
+}
+
 func TestListDegradedQualityAccountsRequiresRepository(t *testing.T) {
 	svc := &AccountQualityMonitoringService{}
 	_, err := svc.ListDegradedQualityAccounts(context.Background())
@@ -87,4 +114,9 @@ func TestListDegradedQualityAccountsIncludes401FromQualityState(t *testing.T) {
 	require.Equal(t, "unauthorized", got.Items[0].Reason)
 	require.Equal(t, 401, *got.Items[0].HTTPStatus)
 	require.Equal(t, observed, *got.Items[0].LastCheckedAt)
+
+	repo.accounts[0].Credentials["_oauth_granted_at"] = observed.Add(time.Minute).UnixMilli()
+	got, err = svc.ListDegradedQualityAccounts(t.Context())
+	require.NoError(t, err)
+	require.Empty(t, got.Items)
 }

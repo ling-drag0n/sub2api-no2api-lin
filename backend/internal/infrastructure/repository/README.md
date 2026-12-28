@@ -94,7 +94,8 @@ API Key 列表排序由 `api_key_repo_sort.go` 定义，在 SQL 分页前按第�
 `SaveChallenge` 不复活已取消任务，`ClearChallenge` 按句柄 CAS 清理。
 `Complete` 复用
 `CreateWithAccountGroups`，在同一事务写入账号、分组、OAuth 凭据、登记状态和任务
-`sync` 检查点。授权守护迁移使用 393（`393_external_authorization_guard.sql`）；迁移 389 的账号触发器只为已登记账号推进 `schedule_version`，
-用于区分自动暂停与管理员手动停调。
+`sync` 检查点。[迁移 393](../../../migrations/393_external_authorization_guard.sql) 的账号触发器只为已登记账号推进 `schedule_version`。
+重授权换发令牌后，`Complete` 清除旧凭据对应的鉴权错误。只有守护仍持有同一版本的停调权才恢复调度。
+人工、质量检测和 SIWC 额度造成的暂停继续生效，独立冷却和质量历史保留。
 
 `account_repo_scheduling.go` 的 `SetModelRateLimitIfLater` 用单条条件 UPDATE 延长模型冷却，供猜测性的 429 兜底使用；显式重置和恢复继续使用原写入方法。无需先读取账号，也不新增迁移。

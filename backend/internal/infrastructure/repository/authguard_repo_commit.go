@@ -175,6 +175,22 @@ func activeJobExists(ctx context.Context, q sqlQueryer, registrationID, excludeI
 	return exists, err
 }
 
+// 只识别本地写入的凭据错误，不能凭上游正文中的 401 清掉封禁、额度或工作区异常。
+func isOAuthCredentialError(message string) bool {
+	prefix, reason, ok := strings.Cut(message, ":")
+	if !ok {
+		return false
+	}
+	switch prefix {
+	case "authorization_guard":
+		return reason == "token_revoked" || reason == "authentication_failed" || reason == "refresh_failed"
+	case "Token revoked (401)", "Unauthorized (401)", "Authentication failed (401)",
+		"Chat Completions authentication failed (401)", "OAuth 401 (no refresh_token)":
+		return true
+	}
+	return false
+}
+
 func (r *authorizationGuardStore) Complete(
 	ctx context.Context,
 	job authguard.Job,
@@ -279,15 +295,17 @@ func (r *authorizationGuardStore) Complete(
 		if !routeMatches {
 			return authguard.CommitResult{}, authguard.ErrSuperseded
 		}
-		guardOwned := reg.PauseVersion != nil && *reg.PauseVersion == reg.ScheduleVersion &&
-			status == domain.StatusError && !schedulable &&
-			strings.HasPrefix(errorMessage, "authorization_guard:")
-		resumed = guardOwned
-		if guardOwned {
+		// 新授权解决旧凭据错误；只有守护仍持有本次暂停时才同时恢复调度。
+		if status == domain.StatusError && isOAuthCredentialError(errorMessage) {
+			if !plan.Expected.OAuthTokensChanged(plan.Account.Credentials) {
+				return authguard.CommitResult{}, authguard.ErrSuperseded
+			}
+			resumed = !schedulable && reg.PauseVersion != nil && *reg.PauseVersion == reg.ScheduleVersion &&
+				strings.HasPrefix(errorMessage, "authorization_guard:")
 			_, err = tx.sql.ExecContext(tx.ctx, `
 				UPDATE accounts
 				   SET credentials=$1::jsonb, status='active',
-				       schedulable=TRUE, error_message=NULL,
+				       schedulable=schedulable OR $3, error_message=NULL,
 				       temp_unschedulable_until=CASE
 				         WHEN temp_unschedulable_reason LIKE 'token refresh retry exhausted:%'
 				           OR temp_unschedulable_reason LIKE 'OAuth 401:%'
@@ -300,7 +318,7 @@ func (r *authorizationGuardStore) Complete(
 				         THEN NULL ELSE temp_unschedulable_reason END,
 				       updated_at=NOW()
 				 WHERE id=$2 AND deleted_at IS NULL
-			`, credentials, accountID)
+			`, credentials, accountID, resumed)
 		} else {
 			_, err = tx.sql.ExecContext(tx.ctx, `
 				UPDATE accounts

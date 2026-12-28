@@ -285,7 +285,8 @@ func TestAuthorizationGuardIntegration_ManualPauseRevokesGuardOwnership(t *testi
 	require.NoError(t, err)
 	require.Equal(t, "manual-takeover-recovery", result.GetCredential("access_token"))
 	require.False(t, result.Schedulable, "manual pause must survive credential recovery")
-	require.Equal(t, domain.StatusError, result.Status)
+	require.Equal(t, domain.StatusActive, result.Status)
+	require.Empty(t, result.ErrorMessage)
 }
 
 func TestAuthorizationGuardIntegration_ClaimReclaimsRunningWithoutLease(t *testing.T) {

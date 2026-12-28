@@ -14,6 +14,14 @@ var (
 	ErrOAuthRefreshCredentialPersist   = errors.New("oauth refresh credential persistence failed")
 )
 
+// OAuthTokensChanged 只看授权令牌，过期时间等元数据变化不代表换了授权。
+func (a *Account) OAuthTokensChanged(credentials map[string]any) bool {
+	access, _ := credentials["access_token"].(string)
+	refresh, _ := credentials["refresh_token"].(string)
+	return a == nil || (access != "" && access != a.GetCredential("access_token")) ||
+		(refresh != "" && refresh != a.GetCredential("refresh_token"))
+}
+
 // StampOAuthGrant 由服务端为完整授权标记版本；重交相同凭据不产生新版本。
 // a 是提交前的账号，首次授权时为 nil。返回值表示本次是否换了授权。
 func (a *Account) StampOAuthGrant(credentials map[string]any, now time.Time) (bool, error) {
@@ -21,8 +29,6 @@ func (a *Account) StampOAuthGrant(credentials map[string]any, now time.Time) (bo
 	if a != nil {
 		previous = a.GetCredentialAsInt64("_token_version")
 	}
-	access, _ := credentials["access_token"].(string)
-	refresh, _ := credentials["refresh_token"].(string)
 	// 完整重授权和后台换令牌都会更新 _token_version，只有前者需要重新首查额度。
 	if a != nil && a.IsOpenAIOAuth() {
 		delete(credentials, "_oauth_granted_at")
@@ -30,8 +36,7 @@ func (a *Account) StampOAuthGrant(credentials map[string]any, now time.Time) (bo
 			credentials["_oauth_granted_at"] = granted
 		}
 	}
-	if a != nil && (access == "" || access == a.GetCredential("access_token")) &&
-		(refresh == "" || refresh == a.GetCredential("refresh_token")) {
+	if !a.OAuthTokensChanged(credentials) {
 		delete(credentials, "_token_version")
 		if previous > 0 {
 			credentials["_token_version"] = previous

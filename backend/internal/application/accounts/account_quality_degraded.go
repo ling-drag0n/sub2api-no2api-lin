@@ -63,12 +63,18 @@ func (s *AccountQualityMonitoringService) ListDegradedQualityAccounts(ctx contex
 		checkedAt := qualityAccountLastCheckedAt(account.Extra)
 		// 运行进度可能还在等待条件写入，或来自早于账号快照的上一轮。
 		if stateResult, ok := stateByID[account.ID]; ok && checkedAt == nil && stateResult.QualityCompletedAt != nil {
+			checkedAt = stateResult.QualityCompletedAt
 			if qualityStatus == "" {
 				qualityStatus = stateResult.QualityStatus
 			}
 			if account.ErrorMessage == "" && !unauthorized && qualityContains401(stateResult.QualityError) {
 				unauthorized = true
 			}
+		}
+		// 完整重授权前的探针 401 只留在历史中；当前账号的新错误仍优先。
+		if unauthorized && account.ErrorMessage == "" && checkedAt != nil &&
+			account.GetCredentialAsInt64("_oauth_granted_at") > checkedAt.UnixMilli() {
+			unauthorized = false
 		}
 		if qualityStatus != "degraded" && !unauthorized {
 			continue
@@ -89,15 +95,10 @@ func (s *AccountQualityMonitoringService) ListDegradedQualityAccounts(ctx contex
 			code := 401
 			entry.HTTPStatus, entry.ErrorMessage = &code, "HTTP 401 Unauthorized"
 		}
-		if checkedAt != nil {
-			entry.LastCheckedAt = checkedAt
-		} else if stateResult, ok := stateByID[account.ID]; ok {
-			checkedAt := stateResult.QualityCompletedAt
-			if checkedAt == nil {
-				checkedAt = stateResult.QualityStartedAt
-			}
-			entry.LastCheckedAt = checkedAt
+		if checkedAt == nil {
+			checkedAt = stateByID[account.ID].QualityStartedAt
 		}
+		entry.LastCheckedAt = checkedAt
 		items = append(items, entry)
 	}
 	return &AccountQualityDegradedAccountsResponse{Items: items, Total: len(items)}, nil
