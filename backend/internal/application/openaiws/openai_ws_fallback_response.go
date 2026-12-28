@@ -52,6 +52,14 @@ func ResolveOpenAIWSFallbackErrorResponse(err error) (statusCode int, errType st
 		if upstreamMessage == "" {
 			upstreamMessage = "previous response not found"
 		}
+	case "http_ws_continuation_unavailable":
+		statusCode = http.StatusBadRequest
+		errType = "invalid_request_error"
+		safeClientMessage = "WebSocket continuation is unavailable. Resend the complete input history."
+	case "http_ws_request_too_large":
+		statusCode = http.StatusRequestEntityTooLarge
+		errType = "invalid_request_error"
+		safeClientMessage = "WebSocket request exceeds the upstream message limit. Resend a smaller complete input history."
 	case "message_too_big":
 		statusCode = http.StatusBadGateway
 		errType = "upstream_error"

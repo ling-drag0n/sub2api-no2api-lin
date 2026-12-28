@@ -39,6 +39,7 @@ const (
 
 	openAIWSPrewarmFailureWindow   = 30 * time.Second
 	openAIWSPrewarmFailureSuppress = 2
+	openAIWSHTTPCheckpointTTL      = 10 * time.Minute
 )
 
 var (
@@ -84,8 +85,9 @@ type OpenAIWSAcquireRequest struct {
 	// ProofFactory runs only when opening a real socket, including prewarm.
 	// A receipt travels with that dial so handshake updates cannot be applied
 	// later using another turn's expected integrity state.
-	ProofFactory      func(context.Context, http.Header) (context.Context, http.Header, error)
-	HandshakeObserver func(context.Context, http.Header)
+	ProofFactory func(context.Context, http.Header) (context.Context, http.Header, error)
+	// HandshakeObserver returns the headers that may be reused with the socket.
+	HandshakeObserver func(ctx context.Context, account *domain.Account, headers http.Header, connected bool) http.Header
 	ProxyURL          string
 	EgressRoute       platformegress.Route
 	PreferredConnID   string
@@ -120,6 +122,24 @@ func (l *OpenAIWSConnLease) ConnID() string {
 		return ""
 	}
 	return l.conn.id
+}
+
+// HTTPWSSessionCheckpoint returns a copy of the baseline attached to this
+// leased socket. The lease is exclusive for the whole turn.
+func (l *OpenAIWSConnLease) HTTPWSSessionCheckpoint() (HTTPWSSessionCheckpoint, bool) {
+	if l == nil || l.conn == nil || l.released.Load() {
+		return HTTPWSSessionCheckpoint{}, false
+	}
+	return l.conn.httpWSSessionCheckpoint()
+}
+
+// SetHTTPWSSessionCheckpoint replaces the socket baseline after a completed
+// upstream turn. It has no effect after the lease is released or socket closed.
+func (l *OpenAIWSConnLease) SetHTTPWSSessionCheckpoint(checkpoint HTTPWSSessionCheckpoint) {
+	if l == nil || l.conn == nil || l.released.Load() {
+		return
+	}
+	l.conn.setHTTPWSSessionCheckpoint(checkpoint)
 }
 
 func (l *OpenAIWSConnLease) QueueWaitDuration() time.Duration {
@@ -267,8 +287,11 @@ type openAIWSConn struct {
 	closedCh  chan struct{}
 	closeOnce sync.Once
 
-	readMu  sync.Mutex
-	writeMu sync.Mutex
+	readMu              sync.Mutex
+	writeMu             sync.Mutex
+	checkpointMu        sync.Mutex
+	checkpoint          *HTTPWSSessionCheckpoint
+	checkpointExpiresAt time.Time
 
 	// readerLoopResults is non-nil only for transports whose control frames are
 	// processed while reading. One resident reader keeps idle sockets alive and
@@ -287,6 +310,47 @@ type openAIWSConn struct {
 	createdAtNano atomic.Int64
 	lastUsedNano  atomic.Int64
 	prewarmed     atomic.Bool
+}
+
+func (c *openAIWSConn) httpWSSessionCheckpoint() (HTTPWSSessionCheckpoint, bool) {
+	if c == nil || c.isClosed() {
+		return HTTPWSSessionCheckpoint{}, false
+	}
+	c.checkpointMu.Lock()
+	defer c.checkpointMu.Unlock()
+	if c.checkpoint == nil {
+		return HTTPWSSessionCheckpoint{}, false
+	}
+	if !c.checkpointExpiresAt.IsZero() && !time.Now().Before(c.checkpointExpiresAt) {
+		// Expiry disables inferred delta, not the current socket's proven
+		// response owner. Explicit previous_response_id still uses this anchor.
+		c.checkpoint.InputItemHashes = nil
+		c.checkpoint.PendingToolCalls = nil
+		c.checkpoint.RequestFingerprint = ""
+		c.checkpointExpiresAt = time.Time{}
+	}
+	return cloneHTTPWSSessionCheckpoint(*c.checkpoint), true
+}
+
+func (c *openAIWSConn) setHTTPWSSessionCheckpoint(checkpoint HTTPWSSessionCheckpoint) {
+	if c == nil || c.isClosed() || checkpoint.AccountID <= 0 {
+		return
+	}
+	checkpoint = cloneHTTPWSSessionCheckpoint(checkpoint)
+	c.checkpointMu.Lock()
+	c.checkpoint = &checkpoint
+	c.checkpointExpiresAt = time.Now().Add(openAIWSHTTPCheckpointTTL)
+	c.checkpointMu.Unlock()
+}
+
+func (c *openAIWSConn) clearHTTPWSSessionCheckpoint() {
+	if c == nil {
+		return
+	}
+	c.checkpointMu.Lock()
+	c.checkpoint = nil
+	c.checkpointExpiresAt = time.Time{}
+	c.checkpointMu.Unlock()
 }
 
 func NewOpenAIWSConn(id string, _ int64, ws OpenAIWSClientConn, handshakeHeaders http.Header) *openAIWSConn {
@@ -499,6 +563,7 @@ func (c *openAIWSConn) closeWith(force bool) {
 	}
 	c.closeOnce.Do(func() {
 		close(c.closedCh)
+		c.clearHTTPWSSessionCheckpoint()
 		if c.ws != nil {
 			if forceCloser, ok := c.ws.(openAIWSForceCloser); ok && force {
 				_ = forceCloser.CloseNow()
@@ -539,6 +604,9 @@ func (c *openAIWSConn) writeJSONWithTimeout(parent context.Context, value any, t
 func (c *openAIWSConn) writeJSON(value any, writeCtx context.Context) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
+	// Native WS, prewarm and HTTP bridge turns all share the socket. Once any
+	// new write starts, its previous HTTP history baseline is no longer valid.
+	c.clearHTTPWSSessionCheckpoint()
 	if c.ws == nil {
 		return ErrOpenAIWSConnClosed
 	}
@@ -715,7 +783,21 @@ func (c *openAIWSConn) handshakeHeader(name string) string {
 }
 
 func (c *openAIWSConn) matchesHandshakeCompatibility(compatibility openAIWSHandshakeCompatibilityKey) bool {
-	return c != nil && c.handshakeCompatibility == compatibility
+	if c == nil {
+		return false
+	}
+	if c.handshakeCompatibility == compatibility {
+		return true
+	}
+	// The upstream can mint a turn state in the successful handshake. Echoing
+	// that same socket's state must not force a new connection on the next turn.
+	// Every other identity, auth, proxy and protocol field still has to match.
+	state := openAIWSTurnStateCompatibilityHash(c.handshakeHeaders)
+	if state == ([32]byte{}) || compatibility.turnStateHash != state {
+		return false
+	}
+	compatibility.turnStateHash = c.handshakeCompatibility.turnStateHash
+	return c.handshakeCompatibility == compatibility
 }
 
 func (c *openAIWSConn) matchesRoutingAffinity(routingAffinity string) bool {
@@ -2140,7 +2222,7 @@ func (p *OpenAIWSConnPool) DialConn(ctx context.Context, req OpenAIWSAcquireRequ
 		req.TLSProfile,
 	)
 	if req.HandshakeObserver != nil && handshakeHeaders != nil {
-		req.HandshakeObserver(ctx, handshakeHeaders)
+		handshakeHeaders = req.HandshakeObserver(ctx, req.Account, handshakeHeaders, err == nil && conn != nil)
 	}
 	if err != nil {
 		var handshakeErr *OpenAIWSHandshakeError

@@ -462,20 +462,56 @@ describe('EditAccountModal', () => {
     checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
 
     const wrapper = mountModal(account)
-    const toggle = wrapper.get('[data-testid="edit-openai-http-ws-sse-acceleration"]')
-    expect(toggle.attributes('aria-checked')).toBe('true')
-    await toggle.trigger('click')
+    const select = wrapper.get<HTMLSelectElement>('[data-testid="edit-openai-http-ws-sse-acceleration"]')
+    expect(select.element.value).toBe('first_turn')
+    await select.setValue('off')
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
     await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalled())
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
+    expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_http_ws_session_mode).toBe('off')
 
-    await wrapper.setProps({ account: { ...account, extra: {} } })
-    const resetToggle = wrapper.get('[data-testid="edit-openai-http-ws-sse-acceleration"]')
-    expect(resetToggle.attributes('aria-checked')).toBe('false')
-    await resetToggle.trigger('click')
+    await wrapper.setProps({ account: { ...account, extra: { openai_http_ws_session_mode: 'full_session' } } })
+    const resetSelect = wrapper.get<HTMLSelectElement>('[data-testid="edit-openai-http-ws-sse-acceleration"]')
+    expect(resetSelect.element.value).toBe('full_session')
     await wrapper.get('form#edit-account-form').trigger('submit.prevent')
     await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(2))
-    expect(updateAccountMock.mock.calls.at(-1)?.[1]?.extra?.openai_oauth_ws_sse_acceleration).toBe(true)
+    expect(updateAccountMock.mock.calls.at(-1)?.[1]?.extra?.openai_http_ws_session_mode).toBe('full_session')
+    expect(updateAccountMock.mock.calls.at(-1)?.[1]?.extra).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
+  })
+
+  it.each([undefined, false, true])('preserves legacy prewarm routing when the HTTP WS selection is unchanged (%s)', async legacyAcceleration => {
+    const extra = {
+      codex_prewarm_continuation_enabled: true,
+      custom_setting: 'keep-me',
+      ...(legacyAcceleration === undefined ? {} : { openai_oauth_ws_sse_acceleration: legacyAcceleration }),
+    }
+    const account = {
+      ...buildAccount(),
+      type: 'oauth',
+      credentials: { auth_mode: 'oauth', access_token: 'token' },
+      extra,
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+
+    const wrapper = mountModal(account)
+    const select = wrapper.get<HTMLSelectElement>('[data-testid="edit-openai-http-ws-sse-acceleration"]')
+    expect(select.element.value).toBe(legacyAcceleration === true ? 'first_turn' : 'off')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
+    const savedExtra = updateAccountMock.mock.calls[0]?.[1]?.extra
+    expect(savedExtra).not.toHaveProperty('openai_http_ws_session_mode')
+    expect(savedExtra).toMatchObject(extra)
+    if (legacyAcceleration === undefined) {
+      expect(savedExtra).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
+    }
+
+    await select.setValue('full_session')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(2))
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra?.openai_http_ws_session_mode).toBe('full_session')
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
+    wrapper.unmount()
   })
 
   it('only renders HTTP streaming WS acceleration for OpenAI OAuth accounts', () => {
@@ -489,7 +525,7 @@ describe('EditAccountModal', () => {
         ...buildAccount(),
         type: 'oauth',
         credentials: { auth_mode: authMode, access_token: 'token' },
-        extra: { openai_oauth_ws_sse_acceleration: true },
+        extra: { openai_oauth_ws_sse_acceleration: true, openai_http_ws_session_mode: 'full_session' },
       }
       updateAccountMock.mockReset().mockResolvedValue(account)
       const wrapper = mountModal(account)
@@ -497,6 +533,7 @@ describe('EditAccountModal', () => {
       await wrapper.get('form#edit-account-form').trigger('submit.prevent')
       await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalled())
       expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
+      expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('openai_http_ws_session_mode')
       wrapper.unmount()
     },
   )
@@ -769,6 +806,7 @@ describe('EditAccountModal', () => {
       account.type = 'oauth'
       account.extra = {
         codex_prewarm_continuation_enabled: true,
+        openai_oauth_ws_sse_acceleration: false,
         custom_setting: 'keep-me'
       }
       updateAccountMock.mockReset().mockResolvedValue(account)
@@ -783,6 +821,8 @@ describe('EditAccountModal', () => {
 
       expect(updateAccountMock).toHaveBeenCalledTimes(1)
       expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.custom_setting).toBe('keep-me')
+      expect(updateAccountMock.mock.calls[0]?.[1]?.extra?.openai_oauth_ws_sse_acceleration).toBe(false)
+      expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('openai_http_ws_session_mode')
       expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty(
         'codex_prewarm_continuation_enabled'
       )

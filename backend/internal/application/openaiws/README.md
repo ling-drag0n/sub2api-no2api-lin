@@ -4,6 +4,8 @@
 
 连接池、连接和租约的可变字段保持私有。网关通过 `Acquire`、`Release`、`MarkBroken`、连接读写和快照方法协作；默认状态存储仍复用同一 GatewayCache，进程内回退与过期策略不变。`FinalResponse` 返回聚合器持有的原终态字节，不增加复制。
 
+`HTTPWSSessionCheckpoint` 只附着在本机 socket 上，网关持有独占租约时读取与提交。请求和历史摘要、待返回工具调用用于自动裁剪，10 分钟后过期。每次实际写入前和关闭连接时清除旧检查点。显式续接的归属摘要使用既有共享状态缓存的独立命名空间，过期时间沿用响应账号粘性。缓存不保留正文，连接池不解析业务载荷。裁剪、续接、回退由 `gateway/openai_http_ws_session_*.go` 负责。
+
 `OpenAIWSAcquireCompatibility` 将外部代理和 IPv6 出口的路由摘要计入握手兼容键。新请求切换代理、轮换代理凭据或恢复直连后，不再复用旧路由的空闲连接；已借出的连接仍按原租约结束。
 
 `openai_ws_client.go` 对接 [RASP](../../platform/rasp/README.md) 的握手 URL、重定向和直连 IP 检查。升级后的消息保持原读写路径。

@@ -33,10 +33,7 @@ func openAIResponseFailureReportsUsage(payload []byte) bool {
 }
 
 func openAIResponseHasReportedUsage(usage *domain.OpenAIUsage) bool {
-	return usage != nil && (usage.InputTokens > 0 || usage.OutputTokens > 0 ||
-		usage.CacheReadInputTokens > 0 || usage.CacheCreationInputTokens > 0 ||
-		usage.ImageInputTokens > 0 || usage.ImageOutputTokens > 0 || usage.ImageCacheReadTokens > 0 ||
-		(usage.ReasoningTokens != nil && *usage.ReasoningTokens > 0) || usage.SVGUsage != nil)
+	return usage.HasObservedTokens() || (usage != nil && usage.SVGUsage != nil)
 }
 
 // A 200 response with an explicit generic failure and no output can be a

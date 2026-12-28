@@ -32,8 +32,8 @@ type openAIWSConnBinding struct {
 	expiresAt time.Time
 }
 
-type openAIWSTurnStateBinding struct {
-	turnState string
+type openAIWSSharedBinding struct {
+	value     string
 	expiresAt time.Time
 }
 
@@ -63,14 +63,14 @@ type defaultOpenAIWSStateStore struct {
 	cache       ports.GatewayCache
 	sharedCache OpenAIWSSharedStateCache
 
-	responseToAccountMu  sync.RWMutex
-	responseToAccount    map[string]openAIWSAccountBinding
-	responseToConnMu     sync.RWMutex
-	responseToConn       map[string]openAIWSConnBinding
-	sessionToTurnStateMu sync.RWMutex
-	sessionToTurnState   map[string]openAIWSTurnStateBinding
-	sessionToConnMu      sync.RWMutex
-	sessionToConn        map[string]openAIWSSessionConnBinding
+	responseToAccountMu sync.RWMutex
+	responseToAccount   map[string]openAIWSAccountBinding
+	responseToConnMu    sync.RWMutex
+	responseToConn      map[string]openAIWSConnBinding
+	sharedStateMu       sync.RWMutex
+	sharedState         map[string]openAIWSSharedBinding
+	sessionToConnMu     sync.RWMutex
+	sessionToConn       map[string]openAIWSSessionConnBinding
 
 	lastCleanupUnixNano atomic.Int64
 }
@@ -79,12 +79,12 @@ type defaultOpenAIWSStateStore struct {
 func NewOpenAIWSStateStore(cache ports.GatewayCache) ports.OpenAIWSStateStore {
 	sharedCache, _ := cache.(OpenAIWSSharedStateCache)
 	store := &defaultOpenAIWSStateStore{
-		cache:              cache,
-		sharedCache:        sharedCache,
-		responseToAccount:  make(map[string]openAIWSAccountBinding, 256),
-		responseToConn:     make(map[string]openAIWSConnBinding, 256),
-		sessionToTurnState: make(map[string]openAIWSTurnStateBinding, 256),
-		sessionToConn:      make(map[string]openAIWSSessionConnBinding, 256),
+		cache:             cache,
+		sharedCache:       sharedCache,
+		responseToAccount: make(map[string]openAIWSAccountBinding, 256),
+		responseToConn:    make(map[string]openAIWSConnBinding, 256),
+		sharedState:       make(map[string]openAIWSSharedBinding, 256),
+		sessionToConn:     make(map[string]openAIWSSessionConnBinding, 256),
 	}
 	store.lastCleanupUnixNano.Store(time.Now().UnixNano())
 	return store
@@ -204,9 +204,27 @@ func (s *defaultOpenAIWSStateStore) DeleteResponseConn(responseID string) {
 	s.responseToConnMu.Unlock()
 }
 
+func httpResponseOwnerKey(groupID int64, responseID string) string {
+	id := normalizeOpenAIWSResponseID(responseID)
+	if id == "" {
+		return ""
+	}
+	return fmt.Sprintf("http-owner:v1:%d:%x", groupID, sha256.Sum256([]byte(id)))
+}
+
+func (s *defaultOpenAIWSStateStore) BindHTTPResponseOwner(ctx context.Context, groupID int64, responseID, owner string, ttl time.Duration) error {
+	return s.bindSharedState(ctx, httpResponseOwnerKey(groupID, responseID), owner, ttl)
+}
+
+func (s *defaultOpenAIWSStateStore) GetHTTPResponseOwner(ctx context.Context, groupID int64, responseID string) (string, bool, error) {
+	return s.getSharedState(ctx, httpResponseOwnerKey(groupID, responseID))
+}
+
 func (s *defaultOpenAIWSStateStore) BindSessionTurnState(ctx context.Context, groupID int64, sessionHash, turnState string, ttl time.Duration) error {
-	key := openAIWSSessionTurnStateKey(groupID, sessionHash)
-	state := strings.TrimSpace(turnState)
+	return s.bindSharedState(ctx, OpenAIWSSessionTurnStateCacheKey(groupID, sessionHash), strings.TrimSpace(turnState), ttl)
+}
+
+func (s *defaultOpenAIWSStateStore) bindSharedState(ctx context.Context, key, state string, ttl time.Duration) error {
 	if key == "" || state == "" {
 		return nil
 	}
@@ -215,21 +233,24 @@ func (s *defaultOpenAIWSStateStore) BindSessionTurnState(ctx context.Context, gr
 	if s.sharedCache != nil {
 		cacheCtx, cancel := WithOpenAIWSStateStoreRedisTimeout(ctx)
 		defer cancel()
-		return s.sharedCache.SetOpenAIWSState(cacheCtx, OpenAIWSSessionTurnStateCacheKey(groupID, sessionHash), state, ttl)
+		return s.sharedCache.SetOpenAIWSState(cacheCtx, key, state, ttl)
 	}
 
-	s.sessionToTurnStateMu.Lock()
-	EnsureBindingCapacity(s.sessionToTurnState, key, openAIWSStateStoreMaxEntriesPerMap)
-	s.sessionToTurnState[key] = openAIWSTurnStateBinding{
-		turnState: state,
+	s.sharedStateMu.Lock()
+	EnsureBindingCapacity(s.sharedState, key, openAIWSStateStoreMaxEntriesPerMap)
+	s.sharedState[key] = openAIWSSharedBinding{
+		value:     state,
 		expiresAt: time.Now().Add(ttl),
 	}
-	s.sessionToTurnStateMu.Unlock()
+	s.sharedStateMu.Unlock()
 	return nil
 }
 
 func (s *defaultOpenAIWSStateStore) GetSessionTurnState(ctx context.Context, groupID int64, sessionHash string) (string, bool, error) {
-	key := openAIWSSessionTurnStateKey(groupID, sessionHash)
+	return s.getSharedState(ctx, OpenAIWSSessionTurnStateCacheKey(groupID, sessionHash))
+}
+
+func (s *defaultOpenAIWSStateStore) getSharedState(ctx context.Context, key string) (string, bool, error) {
 	if key == "" {
 		return "", false, nil
 	}
@@ -237,7 +258,7 @@ func (s *defaultOpenAIWSStateStore) GetSessionTurnState(ctx context.Context, gro
 	if s.sharedCache != nil {
 		cacheCtx, cancel := WithOpenAIWSStateStoreRedisTimeout(ctx)
 		defer cancel()
-		state, ok, err := s.sharedCache.GetOpenAIWSState(cacheCtx, OpenAIWSSessionTurnStateCacheKey(groupID, sessionHash))
+		state, ok, err := s.sharedCache.GetOpenAIWSState(cacheCtx, key)
 		if err != nil || !ok {
 			return "", false, err
 		}
@@ -246,28 +267,28 @@ func (s *defaultOpenAIWSStateStore) GetSessionTurnState(ctx context.Context, gro
 	}
 
 	now := time.Now()
-	s.sessionToTurnStateMu.RLock()
-	binding, ok := s.sessionToTurnState[key]
-	s.sessionToTurnStateMu.RUnlock()
-	if !ok || now.After(binding.expiresAt) || strings.TrimSpace(binding.turnState) == "" {
+	s.sharedStateMu.RLock()
+	binding, ok := s.sharedState[key]
+	s.sharedStateMu.RUnlock()
+	if !ok || now.After(binding.expiresAt) || strings.TrimSpace(binding.value) == "" {
 		return "", false, nil
 	}
-	return binding.turnState, true, nil
+	return binding.value, true, nil
 }
 
 func (s *defaultOpenAIWSStateStore) DeleteSessionTurnState(ctx context.Context, groupID int64, sessionHash string) error {
-	key := openAIWSSessionTurnStateKey(groupID, sessionHash)
+	key := OpenAIWSSessionTurnStateCacheKey(groupID, sessionHash)
 	if key == "" {
 		return nil
 	}
 	if s.sharedCache != nil {
 		cacheCtx, cancel := WithOpenAIWSStateStoreRedisTimeout(ctx)
 		defer cancel()
-		return s.sharedCache.DeleteOpenAIWSState(cacheCtx, OpenAIWSSessionTurnStateCacheKey(groupID, sessionHash))
+		return s.sharedCache.DeleteOpenAIWSState(cacheCtx, key)
 	}
-	s.sessionToTurnStateMu.Lock()
-	delete(s.sessionToTurnState, key)
-	s.sessionToTurnStateMu.Unlock()
+	s.sharedStateMu.Lock()
+	delete(s.sharedState, key)
+	s.sharedStateMu.Unlock()
 	return nil
 }
 
@@ -356,9 +377,9 @@ func (s *defaultOpenAIWSStateStore) cleanupBindings(now time.Time, connectionExi
 	cleanupExpiredConnBindings(s.responseToConn, now, openAIWSStateStoreCleanupMaxPerMap, connectionExists)
 	s.responseToConnMu.Unlock()
 
-	s.sessionToTurnStateMu.Lock()
-	cleanupExpiredTurnStateBindings(s.sessionToTurnState, now, openAIWSStateStoreCleanupMaxPerMap)
-	s.sessionToTurnStateMu.Unlock()
+	s.sharedStateMu.Lock()
+	cleanupExpiredSharedBindings(s.sharedState, now, openAIWSStateStoreCleanupMaxPerMap)
+	s.sharedStateMu.Unlock()
 
 	s.sessionToConnMu.Lock()
 	cleanupExpiredSessionConnBindings(s.sessionToConn, now, openAIWSStateStoreCleanupMaxPerMap, connectionExists)
@@ -398,7 +419,7 @@ func cleanupExpiredConnBindings(bindings map[string]openAIWSConnBinding, now tim
 	}
 }
 
-func cleanupExpiredTurnStateBindings(bindings map[string]openAIWSTurnStateBinding, now time.Time, maxScan int) {
+func cleanupExpiredSharedBindings(bindings map[string]openAIWSSharedBinding, now time.Time, maxScan int) {
 	if len(bindings) == 0 || maxScan <= 0 {
 		return
 	}

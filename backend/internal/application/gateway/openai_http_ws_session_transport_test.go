@@ -1,0 +1,193 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+func TestHTTPWSSessionHandshakeRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name                         string
+		status                       int
+		body                         string
+		advice                       string
+		wantFallback, cool, failover bool
+	}{
+		{"unknown_403", 403, "", "", true, false, false},
+		{"edge_403", 403, "<html>Just a moment...</html>", "", true, false, false},
+		{"account_403", 403, `{"error":{"code":"account_deactivated"}}`, "", false, false, true},
+		{"permission_403", 403, `{"error":{"type":"permission_error"}}`, "", false, false, true},
+		{"model_403", 403, `{"error":{"type":"permission_error","code":"model_access_denied"}}`, "", false, false, false},
+		{"unsupported", 426, "", "", true, true, false},
+		{"server_error", 503, "", "", true, true, false},
+		{"long_advice", 503, "", "480", false, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_ok", "[]")))
+			settings := &svc.cfg.Gateway.OpenAIWS
+			settings.HTTPBridgeEnabled = true
+			settings.FallbackCooldownSeconds = 300
+			settings.RetryTotalBudgetMS = 5
+			settings.RetryBackoffInitialMS = 100
+			headers := http.Header{}
+			if tc.advice != "" {
+				headers.Set("Retry-After", tc.advice)
+			}
+			dialer.results = append([]accelerationDialResult{{status: tc.status, body: []byte(tc.body), headers: headers, err: errors.New("handshake rejected")}}, dialer.results...)
+			body := httpWSSessionFlowRequest("["+httpWSSessionFlowUserOne+"]", "")
+			for i := 0; i < 2; i++ {
+				c, rec := newHTTPWSSessionFlowContext()
+				upstream.Resp = &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + httpWSSessionFlowCompleted("resp_http", "[]") + "\n\n"))}
+				res, err := svc.Forward(t.Context(), c, account, body)
+				if i == 0 && !tc.wantFallback {
+					require.Error(t, err)
+					require.Empty(t, upstream.Requests)
+					if tc.failover {
+						var failure *domain.UpstreamFailoverError
+						require.ErrorAs(t, err, &failure)
+						require.Equal(t, tc.status, failure.StatusCode)
+						return
+					}
+					require.Equal(t, tc.status, rec.Code)
+					require.Equal(t, tc.advice, rec.Header().Get("Retry-After"))
+					continue
+				}
+				require.NoError(t, err)
+				require.NotNil(t, res)
+				require.Equal(t, i > 0 && !tc.cool, res.OpenAIWSMode)
+			}
+			if tc.cool {
+				require.Equal(t, 1, dialer.callCount())
+				c, _ := newHTTPWSSessionFlowContext()
+				c.Request.Header.Set("session_id", "unrelated")
+				result, err := svc.Forward(t.Context(), c, account, body)
+				require.NoError(t, err)
+				require.True(t, result.OpenAIWSMode)
+			}
+			require.Equal(t, 2, dialer.callCount())
+		})
+	}
+}
+
+type httpWSSessionDropConn struct{ *httpWSSessionFlowConn }
+
+func (c *httpWSSessionDropConn) ReadMessage(ctx context.Context) ([]byte, error) {
+	raw, err := c.httpWSSessionFlowConn.ReadMessage(ctx)
+	if string(raw) == "eof" {
+		return nil, io.EOF
+	}
+	return raw, err
+}
+
+func TestHTTPWSSessionLostDeltaRebuildsFullHistory(t *testing.T) {
+	for _, hosted := range []bool{false, true} {
+		first := &httpWSSessionDropConn{newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_first", "["+httpWSSessionFlowAnswerOne+"]"), "eof")}
+		fresh := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_rebuilt", "[]"))
+		svc, account, dialer, httpUpstream := newHTTPWSSessionFlowFixture(t, first, fresh)
+		svc.cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = true
+		svc.cfg.Gateway.OpenAIWS.RetryBackoffInitialMS = 1
+		extra := ""
+		if hosted {
+			extra = `,"tools":[{"type":"web_search"}]`
+		}
+		forwardHTTPWSSessionFlowTurn(t, svc, account, httpWSSessionFlowRequest("["+httpWSSessionFlowUserOne+"]", extra))
+		full := "[" + httpWSSessionFlowUserOne + "," + httpWSSessionFlowAnswerOne + "," + httpWSSessionFlowUserTwo + "]"
+		c, _ := newHTTPWSSessionFlowContext()
+		result, err := svc.Forward(t.Context(), c, account, httpWSSessionFlowRequest(full, extra))
+		require.Empty(t, httpUpstream.Requests)
+		require.Len(t, first.payloads(), 2)
+		require.Equal(t, "resp_first", gjson.GetBytes(first.payloads()[1], "previous_response_id").String())
+		if hosted {
+			require.Error(t, err)
+			require.Empty(t, fresh.payloads())
+			continue
+		}
+		require.NoError(t, err)
+		require.True(t, result.OpenAIWSMode)
+		require.Equal(t, 2, dialer.callCount())
+		require.Len(t, fresh.payloads(), 1)
+		require.JSONEq(t, full, gjson.GetBytes(fresh.payloads()[0], "input").Raw)
+		require.False(t, gjson.GetBytes(fresh.payloads()[0], "previous_response_id").Exists())
+	}
+}
+
+func TestHTTPWSSessionClientToolDisconnectRebuildsPairedHistory(t *testing.T) {
+	const call = `{"type":"function_call","call_id":"call_weather","name":"weather","arguments":"{}"}`
+	const output = `{"type":"function_call_output","call_id":"call_weather","output":"sunny"}`
+	const tools = `,"tools":[{"type":"function","name":"weather","parameters":{"type":"object","properties":{}}}]`
+	first := &httpWSSessionDropConn{newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_call", "["+call+"]"), "eof")}
+	fresh := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_final", "[]"))
+	svc, account, dialer, httpUpstream := newHTTPWSSessionFlowFixture(t, first, fresh)
+	forwardHTTPWSSessionFlowTurn(t, svc, account, httpWSSessionFlowRequest("["+httpWSSessionFlowUserOne+"]", tools))
+	input := "[" + httpWSSessionFlowUserOne + "," + call + "," + output + "]"
+	forwardHTTPWSSessionFlowTurn(t, svc, account, httpWSSessionFlowRequest(input, tools))
+	require.Equal(t, 2, dialer.callCount())
+	require.Empty(t, httpUpstream.Requests)
+	require.Equal(t, "resp_call", gjson.GetBytes(first.payloads()[1], "previous_response_id").Str)
+	require.Len(t, fresh.payloads(), 1)
+	require.JSONEq(t, input, gjson.GetBytes(fresh.payloads()[0], "input").Raw)
+	require.False(t, gjson.GetBytes(fresh.payloads()[0], "previous_response_id").Exists())
+}
+
+func TestHTTPWSSessionHandshakeTemporaryRetry(t *testing.T) {
+	svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_ok", "[]")))
+	svc.cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = true
+	svc.cfg.Gateway.OpenAIWS.RetryTotalBudgetMS = 500
+	svc.cfg.Gateway.OpenAIWS.RetryBackoffInitialMS = 1
+	upstream.Resp = &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + httpWSSessionFlowCompleted("resp_http", "[]") + "\n\n"))}
+	dialer.results = append([]accelerationDialResult{{status: 503, headers: http.Header{"Retry-After-Ms": {"20"}}, err: errors.New("busy")}}, dialer.results...)
+	start := time.Now()
+	forwardHTTPWSSessionFlowTurn(t, svc, account, httpWSSessionFlowRequest("["+httpWSSessionFlowUserOne+"]", ""))
+	require.GreaterOrEqual(t, time.Since(start), 20*time.Millisecond)
+	require.Equal(t, 2, dialer.callCount())
+	require.Empty(t, upstream.Requests)
+}
+
+func TestHTTPWSSessionRecoveryDeadlineAndStaleDial(t *testing.T) {
+	var routes httpWSSessionRoutes
+	now := time.Now()
+	routes.disable("s", "upstream_5xx", now, now, 8*time.Minute)
+	reason, resume := routes.lookup("s", now.Add(7*time.Minute))
+	require.Equal(t, "upstream_5xx", reason)
+	require.False(t, resume)
+	recovery := now.Add(8 * time.Minute)
+	reason, resume = routes.lookup("s", recovery)
+	require.Empty(t, reason)
+	require.True(t, resume)
+	routes.disable("s", "dial_failed", now, recovery.Add(time.Second), 0)
+	reason, resume = routes.lookup("s", recovery.Add(2*time.Second))
+	require.Empty(t, reason)
+	require.False(t, resume)
+	routes.disable("s", "upgrade_required", now, recovery.Add(3*time.Second), 0)
+	reason, _ = routes.lookup("s", recovery.Add(25*time.Hour))
+	require.Equal(t, "upgrade_required", reason)
+}
+
+func TestHTTPWSSessionEdgeBackoffOnlySuppressesFreshDialsForSameKey(t *testing.T) {
+	svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_other", "[]")))
+	svc.cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = true
+	challenge := accelerationDialResult{status: 403, headers: http.Header{"Cf-Mitigated": {"challenge"}}, body: []byte("<html>Just a moment...</html>"), err: errors.New("rejected")}
+	dialer.results = append([]accelerationDialResult{challenge, challenge}, dialer.results...)
+	for i, key := range []int64{8, 8, 8, 9} {
+		c, _ := newHTTPWSSessionFlowContext()
+		c.Set("api_key", &domain.APIKey{ID: key})
+		upstream.Resp = &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + httpWSSessionFlowCompleted("resp_http", "[]") + "\n\n"))}
+		res, err := svc.Forward(t.Context(), c, account, httpWSSessionFlowRequest("["+httpWSSessionFlowUserOne+"]", ""))
+		require.NoError(t, err)
+		require.Equal(t, i == 3, res.OpenAIWSMode)
+		if i == 2 {
+			require.Equal(t, 2, dialer.callCount())
+		}
+	}
+	require.Equal(t, 3, dialer.callCount())
+	require.Len(t, upstream.Requests, 3)
+}

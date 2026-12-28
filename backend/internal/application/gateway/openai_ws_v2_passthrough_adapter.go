@@ -306,7 +306,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			accounttransport.AccountEgressRoute(account, proxyURL),
 			s.resolveTLSProfile(account),
 		)
-		s.captureIntegrityState(proofCtx, handshakeHeaders)
+		handshakeHeaders = s.observeOpenAIWSHandshake(proofCtx, account, handshakeHeaders, err == nil && upstreamConn != nil)
 		cancelDial()
 		if err == nil {
 			openaiws.ApplyOpenAIWSMessageReadLimit(upstreamConn, s.cfg, account)

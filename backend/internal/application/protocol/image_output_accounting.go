@@ -108,6 +108,10 @@ func (c *OpenAIImageOutputCounter) AddSSEPayload(data string) {
 	}
 	c.AddDataArray(root.data)
 	c.addReportedImageCount(root, response)
+	c.addEventOutput(root, response)
+}
+
+func (c *OpenAIImageOutputCounter) addEventOutput(root, response openAIImageAccountingView) {
 	eventType := strings.TrimSpace(root.eventType.String())
 	switch eventType {
 	case "response.output_item.done":
@@ -123,7 +127,7 @@ func (c *OpenAIImageOutputCounter) AddSSEPayload(data string) {
 			c.AddImageOutputItem(output)
 			return
 		}
-		c.AddImageOutputItem(parsed)
+		c.AddImageOutputItem(root.Object)
 	}
 }
 

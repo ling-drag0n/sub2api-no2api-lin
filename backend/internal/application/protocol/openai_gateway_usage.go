@@ -6,6 +6,25 @@ import (
 	"time"
 )
 
+var codexRateLimitHeaders = [...]string{
+	"x-codex-primary-used-percent",
+	"x-codex-primary-reset-after-seconds",
+	"x-codex-primary-window-minutes",
+	"x-codex-secondary-used-percent",
+	"x-codex-secondary-reset-after-seconds",
+	"x-codex-secondary-window-minutes",
+	"x-codex-primary-over-secondary-limit-percent",
+}
+
+// WithoutCodexRateLimitHeaders keeps connection metadata separate from a one-time quota observation.
+func WithoutCodexRateLimitHeaders(headers http.Header) http.Header {
+	remaining := headers.Clone()
+	for _, name := range codexRateLimitHeaders {
+		remaining.Del(name)
+	}
+	return remaining
+}
+
 // ParseCodexRateLimitHeaders extracts Codex usage limits from response headers.
 // Exported for use in ratelimit_service when handling OpenAI 429 responses.
 func ParseCodexRateLimitHeaders(headers http.Header) *OpenAICodexUsageSnapshot {

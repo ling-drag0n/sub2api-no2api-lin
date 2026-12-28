@@ -571,10 +571,12 @@ export default {
         wsModeConcurrencyHint:
           'When WS mode is enabled, account concurrency becomes the WS connection pool limit for this account.',
         wsModePassthroughHint: 'Passthrough mode does not use the WS connection pool.',
-        httpWSSSEAcceleration: 'HTTP streaming WS acceleration',
+        httpWSSSEAcceleration: 'HTTP → WS mode',
         httpWSSSEAccelerationDesc:
-          'For OpenAI OAuth only. Enable the global OpenAI WS capability and this account toggle; it is independent of the account WS mode. The client still uses HTTP and receives SSE while the gateway reuses an upstream WebSocket. Streaming first-turn requests only, not continuations or tool calls.',
-        httpWSSSEAccelerationEnabled: 'Enable HTTP streaming WS acceleration',
+          'Requires global OpenAI WS capability, independently of account WS mode. Clients keep HTTP/SSE. First-turn acceleration handles ordinary initial streaming requests; full-session mode also supports multiple turns and tool continuations.',
+        httpWSModeOff: 'Off',
+        httpWSModeFirstTurn: 'First-turn acceleration',
+        httpWSModeFullSession: 'Full-session WS',
         oauthResponsesWebsocketsV2: 'OAuth WebSocket Mode',
         oauthResponsesWebsocketsV2Desc:
           'Only applies to OpenAI OAuth. This account can use OpenAI WebSocket Mode only when enabled.',

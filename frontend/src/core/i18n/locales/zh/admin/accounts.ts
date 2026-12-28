@@ -643,10 +643,12 @@ export default {
         wsModeDedicated: '独享（dedicated）',
         wsModeConcurrencyHint: '启用 WS mode 后，该账号并发数将作为该账号 WS 连接池上限。',
         wsModePassthroughHint: 'passthrough 模式不使用 WS 连接池。',
-        httpWSSSEAcceleration: 'HTTP 流式 WS 加速',
+        httpWSSSEAcceleration: 'HTTP → WS 模式',
         httpWSSSEAccelerationDesc:
-          '仅对 OpenAI OAuth 生效。需开启全局 OpenAI WS 能力和此账号开关；与账号 WS mode 相互独立。客户端仍使用 HTTP 并接收 SSE，内部复用上游 WebSocket。仅限流式首轮请求，不适用于续接或工具调用。',
-        httpWSSSEAccelerationEnabled: '启用 HTTP 流式 WS 加速',
+          '需开启全局 OpenAI WS 能力，与账号 WS mode 独立。客户端保持 HTTP/SSE；首轮加速仅转发普通首轮流式请求，全会话模式支持多轮和工具续接。',
+        httpWSModeOff: '关闭',
+        httpWSModeFirstTurn: '首轮加速',
+        httpWSModeFullSession: '全会话 WS',
         oauthResponsesWebsocketsV2: 'OAuth WebSocket Mode',
         oauthResponsesWebsocketsV2Desc:
           '仅对 OpenAI OAuth 生效。开启后该账号才允许使用 OpenAI WebSocket Mode 协议。',

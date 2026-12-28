@@ -35,15 +35,7 @@ func WriteOpenAIPassthroughResponseHeaders(dst http.Header, src http.Header, fil
 		return nil
 	}
 
-	for _, rawKey := range []string{
-		"x-codex-primary-used-percent",
-		"x-codex-primary-reset-after-seconds",
-		"x-codex-primary-window-minutes",
-		"x-codex-secondary-used-percent",
-		"x-codex-secondary-reset-after-seconds",
-		"x-codex-secondary-window-minutes",
-		"x-codex-primary-over-secondary-limit-percent",
-	} {
+	for _, rawKey := range codexRateLimitHeaders {
 		vals := getCaseInsensitiveValues(src, rawKey)
 		if len(vals) == 0 {
 			continue

@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 
@@ -13,6 +14,7 @@ import (
 )
 
 const openAIHTTPWSSSEAccelerationReason = "http_sse_acceleration"
+const openAIHTTPWSSessionReason = "http_ws_full_session"
 
 func (s *OpenAIGatewayService) openAIHTTPWSSSEAccelerationConfig() config.GatewayOpenAIWSConfig {
 	if s == nil || s.cfg == nil {
@@ -21,12 +23,8 @@ func (s *OpenAIGatewayService) openAIHTTPWSSSEAccelerationConfig() config.Gatewa
 	return s.cfg.Gateway.OpenAIWS
 }
 
-// resolveOpenAIWSDecisionForHTTPAcceleration keeps the client-facing protocol
-// unchanged while allowing a narrowly defined first HTTP streaming turn to use
-// the existing Responses WSv2 relay. HTTP acceleration is a separate axis from
-// account WS mode: the global WS capability and this account opt-in are the
-// only WS capability gates here. Requests outside the replay-safe boundary
-// remain on the original HTTP/SSE path.
+// HTTP 入站只在这里选择加速模式，原生 WS 保持原路由。
+// 账号与模型改写请求后，Forward 还会按所选模式复查实际出站内容。
 func resolveOpenAIWSDecisionForHTTPAcceleration(
 	c *gin.Context,
 	account *domain.Account,
@@ -39,13 +37,51 @@ func resolveOpenAIWSDecisionForHTTPAcceleration(
 	if clientTransport != OpenAIClientTransportHTTP {
 		return decision
 	}
-	if !httpStreamWSAccelerationEligible(c, account, body, compact, wsCfg) {
+	mode := account.ResolveOpenAIHTTPWSSessionMode()
+	if mode == domain.OpenAIHTTPWSSessionModeFullSession {
+		if !httpWSSessionEligible(c, account, body, compact, wsCfg) {
+			return resolveOpenAIWSDecisionByClientTransport(decision, clientTransport)
+		}
+		return domain.OpenAIWSProtocolDecision{
+			Transport: domain.OpenAIUpstreamTransportResponsesWebsocketV2,
+			Reason:    openAIHTTPWSSessionReason,
+		}
+	}
+	if mode != domain.OpenAIHTTPWSSessionModeFirstTurn || !httpStreamWSAccelerationEligible(c, account, body, compact, wsCfg) {
 		return resolveOpenAIWSDecisionByClientTransport(decision, clientTransport)
 	}
 	return domain.OpenAIWSProtocolDecision{
 		Transport: domain.OpenAIUpstreamTransportResponsesWebsocketV2,
 		Reason:    openAIHTTPWSSSEAccelerationReason,
 	}
+}
+
+func httpWSAccelerationEligible(c *gin.Context, account *domain.Account, body []byte, compact bool, wsCfg *config.GatewayOpenAIWSConfig) bool {
+	if account == nil || account.Concurrency <= 0 || account.IsOpenAIWSForceHTTPEnabled() || account.IsOpenAIPassthroughEnabled() {
+		return false
+	}
+	if wsCfg.ForceHTTP || !wsCfg.Enabled || !wsCfg.OAuthEnabled || !wsCfg.ResponsesWebsocketsV2 || compact {
+		return false
+	}
+	if account.IsOpenAISIWC() || isOpenAICompatMessagesBridgeBodyForRequest(c, body) ||
+		domain.ShouldForwardOpenAIResponsesViaRawChatCompletions(account) ||
+		shouldForwardDeepSeekCompatViaChatCompletions(c, account, body) {
+		return false
+	}
+	return bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) && gjson.ValidBytes(body)
+}
+
+func httpWSSessionEligible(c *gin.Context, account *domain.Account, body []byte, compact bool, wsCfg config.GatewayOpenAIWSConfig) bool {
+	if !httpWSAccelerationEligible(c, account, body, compact, &wsCfg) {
+		return false
+	}
+	if stream := gjson.GetBytes(body, "stream"); stream.Exists() && stream.Type != gjson.True && stream.Type != gjson.False {
+		return false
+	}
+	if background := gjson.GetBytes(body, "background"); background.Exists() && background.Type != gjson.False {
+		return false
+	}
+	return !gjson.GetBytes(body, "conversation").Exists()
 }
 
 func httpStreamWSAccelerationEligible(
@@ -55,24 +91,10 @@ func httpStreamWSAccelerationEligible(
 	compact bool,
 	wsCfg config.GatewayOpenAIWSConfig,
 ) bool {
-	if account == nil || account.Concurrency <= 0 || !account.IsOpenAIWSSSEAccelerationEnabled() || account.IsOpenAIWSForceHTTPEnabled() || account.IsOpenAIPassthroughEnabled() {
-		return false
-	}
-	if wsCfg.ForceHTTP || !wsCfg.Enabled || !wsCfg.OAuthEnabled || !wsCfg.ResponsesWebsocketsV2 {
-		return false
-	}
-	if compact {
-		return false
-	}
 	if c != nil && isOpenAIResponsesLiteHeader(c.GetHeader(gatewayprotocol.ResponsesLiteHeader)) {
 		return false
 	}
-	if isOpenAICompatMessagesBridgeBodyForRequest(c, body) ||
-		domain.ShouldForwardOpenAIResponsesViaRawChatCompletions(account) ||
-		shouldForwardDeepSeekCompatViaChatCompletions(c, account, body) {
-		return false
-	}
-	if !gjson.ValidBytes(body) || gjson.GetBytes(body, "stream").Type != gjson.True {
+	if !httpWSAccelerationEligible(c, account, body, compact, &wsCfg) || gjson.GetBytes(body, "stream").Type != gjson.True {
 		return false
 	}
 	// The first turn must not carry a server-side continuation anchor. The
@@ -80,9 +102,7 @@ func httpStreamWSAccelerationEligible(
 	if gjson.GetBytes(body, "previous_response_id").Exists() {
 		return false
 	}
-	// HTTP tool history is owned by the HTTP/SSE path. The WS relay cannot
-	// publish a complete tool snapshot for a later function_call_output turn,
-	// so keep tool-bearing requests on the original HTTP path.
+	// 首轮模式不维护跨轮工具历史，工具请求留在原 HTTP 路径。
 	if tools := gjson.GetBytes(body, "tools"); tools.Exists() && (!tools.IsArray() || len(tools.Array()) > 0) {
 		return false
 	}
@@ -99,6 +119,20 @@ func httpStreamWSAccelerationEligible(
 
 func isOpenAIHTTPWSSSEAccelerationDecision(decision domain.OpenAIWSProtocolDecision) bool {
 	return decision.Reason == openAIHTTPWSSSEAccelerationReason
+}
+
+func isOpenAIHTTPWSSessionDecision(decision domain.OpenAIWSProtocolDecision) bool {
+	return decision.Reason == openAIHTTPWSSessionReason
+}
+
+func isOpenAIHTTPWSClientBridgeDecision(decision domain.OpenAIWSProtocolDecision) bool {
+	return isOpenAIHTTPWSSSEAccelerationDecision(decision) || isOpenAIHTTPWSSessionDecision(decision)
+}
+
+func (s *OpenAIGatewayService) writeOpenAIHTTPWSSessionUnavailable(c *gin.Context, account *domain.Account) error {
+	err := openaiws.WrapOpenAIWSFallback("http_ws_continuation_unavailable", errors.New("HTTP WebSocket continuation is unavailable; resend the complete input history"))
+	s.writeOpenAIWSFallbackErrorResponse(c, account, err)
+	return err
 }
 
 // HTTP→WS acceleration may fall back only when the upstream connection never

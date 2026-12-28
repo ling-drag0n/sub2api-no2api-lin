@@ -1,5 +1,6 @@
 import type { AutoResetCreditDraft } from './accountAutoResetCredit'
 import type { MediaProtocol } from './seedance'
+import type { OpenAIHTTPWSMode } from './openAIHTTPWSMode'
 import type { ComputedRef, Ref, WritableComputedRef } from 'vue'
 import type { useI18n } from 'vue-i18n'
 import type {
@@ -94,7 +95,7 @@ interface SharedOpenAIOptionsContext {
   openAITextGenerationCapabilityEnabled: ComputedRef<boolean>
   openAIWSModeConcurrencyHintKey: ComputedRef<string>
   openAIWSModeOptions: ComputedRef<Array<SelectOption<OpenAIWSMode>>>
-  openaiOAuthWSSSEAccelerationEnabled: Ref<boolean>
+  openaiHTTPWSMode: Ref<OpenAIHTTPWSMode>
   openaiPassthroughEnabled: Ref<boolean>
   openaiPassthroughModelFilterEnabled: Ref<boolean>
   openAISiwcAgentPlaintextCompatEnabled?: Ref<boolean>

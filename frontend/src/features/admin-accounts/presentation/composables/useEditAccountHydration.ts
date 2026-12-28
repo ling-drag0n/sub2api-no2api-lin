@@ -1,4 +1,5 @@
 import { readVideoReadMode } from '../videoReadPolicy'
+import { readOpenAIHTTPWSMode } from '../openAIHTTPWSMode'
 import { isCustomOpenAIBaseUrl } from '../openAIServiceTierBilling'
 import { readAutoResetCredit } from '../accountAutoResetCredit'
 import type { Account, OpenAICompactMode, OpenAIResponsesMode } from '@/types'
@@ -86,7 +87,7 @@ function syncOpenAIFields(
   state.openAICompactModelMappings.value = []
   state.openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
   state.openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
-  state.openaiOAuthWSSSEAccelerationEnabled.value = false
+  state.openaiHTTPWSMode.value = 'off'
   state.codexFingerprintMode.value = 'off'
   state.codexPrewarmContinuationEnabled.value = false
   state.codexCLIOnlyEnabled.value = false
@@ -140,8 +141,8 @@ function syncOpenAIFields(
     fallbackEnabledKeys: ['responses_websockets_v2_enabled', 'openai_ws_enabled'],
     defaultMode: OPENAI_WS_MODE_OFF,
   })
-  state.openaiOAuthWSSSEAccelerationEnabled.value =
-    isOpenAIWSSSEAccelerationEligible(newAccount) && extra?.openai_oauth_ws_sse_acceleration === true
+  state.openaiHTTPWSMode.value =
+    isOpenAIWSSSEAccelerationEligible(newAccount) ? readOpenAIHTTPWSMode(extra) : 'off'
   state.openaiAPIKeyResponsesWebSocketV2Mode.value = resolveOpenAIWSModeFromExtra(extra, {
     modeKey: 'openai_apikey_responses_websockets_v2_mode',
     enabledKey: 'openai_apikey_responses_websockets_v2_enabled',

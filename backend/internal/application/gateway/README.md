@@ -11,7 +11,7 @@
 | 组合账号归属与跨平台池 | `composite_model_ownership.go`、`composite_pool_accounts.go`、`composite_pool_channel.go` |
 | 无可用账号诊断与恢复提示 | `gateway_model_availability.go`、`model_availability_diagnosis_cache.go`、`model_availability_recovery.go` |
 | 转发阶段 | `openai_gateway_forward*.go`、`gateway_forward*.go` |
-| HTTP 流式 WS 加速 | `openai_http_ws_acceleration.go` 决定普通 OAuth 的独立账号 opt-in，复用现有 WSv2 转发与结算；创建、编辑和批量编辑由管理端写入 `openai_oauth_ws_sse_acceleration` |
+| HTTP → WS 模式 | `openai_http_ws_acceleration.go` 选择普通 OAuth 的 `off/first_turn/full_session`；`openai_http_ws_session_plan.go` 判断逐轮增量，`_output.go` 收集完整输出。管理端创建、编辑和批编写入 `openai_http_ws_session_mode` |
 | OpenAI Responses 自动透传 | `openai_gateway_passthrough.go` 持有请求编排；`openai_gateway_passthrough_request.go` 构建上游请求；`openai_gateway_passthrough_stream.go`、`_stream_support.go`、`_stream_errors.go` 分别处理流转发、事件状态与失败映射；`_nonstream.go`、`_errors.go`、`_headers.go` 处理聚合响应、错误响应和头部策略 |
 | SIWC 直接授权 | `openai_siwc_contract.go` 编排请求，`openai_siwc_input.go`、`_agent.go` 与 `_tools.go` 处理输入和工具声明，`openai_siwc_search*.go` 与 `_response.go` 处理客户端搜索转换及回程，`_gateway.go`、`_history.go`、`_diagnostics.go` 和 `_rejection.go` 分别处理出站、可选去重、形状统计与明确拒绝。见 [SIWC 请求适配](../../../../docs/OPENAI_SIWC.md)及[重构记录](../../../../docs/reviews/siwc-compat-20261225/transport-refactor.md)。 |
 | HTTP/SSE 单次尝试 | `openai_gateway_forward_http.go`、`openai_gateway_stream*.go` |
@@ -30,9 +30,21 @@
 
 [openaiws](../openaiws/README.md) 管理连接池、租约和连接读写生命周期；网关拥有请求重放、身份、准入和逐轮结算。单次 SSE 提交状态、WS 会话状态和逐轮用量保持各自生命周期，状态字段不对其他应用包开放。
 
-HTTP 流式 WS 加速与账号 WS ingress mode 独立。全局 `enabled`、`oauth_enabled`、`responses_websockets_v2` 必须启用，账号并发为正且未设置全局/账号 `force_http`；仅普通 OAuth 的可独立执行流式 Responses 进入加速，客户端仍收 SSE。非流式、续接、工具、Compact、Messages、Lite 和自动透传保留原路径；实际出站载荷在准备后再次核对，避免后加的托管工具进入此路径。已有 Codex 预热续发启用时仍由该功能选择协议，不叠加加速策略。
+HTTP → WS 与账号 WS ingress mode 独立，复用全局 `enabled`、`oauth_enabled`、`responses_websockets_v2` 门槛及 `force_http`。账号字段缺省时，旧 `openai_oauth_ws_sse_acceleration=true` 仍解析为 `first_turn`，其余为 `off`；显式新字段优先。`first_turn` 保持原有资格边界，工具、显式续接、非流式、Compact、Messages、Lite 与自动透传保留原路径。
 
-加速仅在未提交 `response.create` 的握手故障时回退 HTTP，401/403/429 不用 HTTP 绕过。握手 401 允许原有的一次刷新后重握手；已发送后的读写失败、错误事件和首输出超时不在同账号或另一个账号重放。回程、用量解析和计费复用原 WS owner，不另建连接池或结算通道。真实 `Forward` 回归在 `openai_http_ws_acceleration_flow_test.go`，资格矩阵在 `openai_http_ws_acceleration_test.go`。
+`full_session` 让普通 OAuth 的每轮 Responses（包括工具和显式续接）使用现有 WSv2 relay，流式客户端仍收 SSE，非流式客户端仍收 JSON。借到独占 socket 后才读取该连接的 checkpoint；分组、API Key、账号、会话、窗口、请求字段及 input/output 历史摘要匹配时，只发送新增 input 和 `previous_response_id`，历史相等时发送 `input=[]`。不匹配的完整请求继续全量走 WS。function/custom、local shell、客户端 tool search 分别按真实结果类型配对，exec 进度通知保留完整输入。完整的 hosted tool 和加密压缩项可建立新基线，未知或不完整项只放弃增量优化。工具 ID 保留上游原值；reasoning 比较采用既有 OAuth 输入投影，推理密文不变。成功终态含完整输出时才发布下一 checkpoint，稀疏终态用 `output_item.done` 补齐，超限或不完整时只跳过增量优化。
+
+自动增量只认客户端在 OAuth 改写前声明的线程或会话。线程优先于会话，独立的记忆任务分开处理。匿名请求、只有 prompt_cache_key 或正文相似的请求各自发送完整历史。检查点随本机 socket 存活，历史摘要 10 分钟过期。连接关闭或写入新帧会使前一份检查点失效。多实例部署要复用同一条连接仍需会话亲和。
+
+客户端显式提供 `previous_response_id` 时，调度前校验分组、用户、账号和上游身份，同一用户在组内可换 API Key。普通 OAuth 优先原连接，丢失后可在新连接原样提交该 ID，由上游决定是否接受。显式续接不参与自动历史拼接，下一轮完整输入重新建立基线。失效或归属未知时返回错误，不移除客户端锚点。账号粘性和归属摘要使用既有状态存储，Redis 不保存会话正文。
+
+`full_session` 包含 Responses Lite，握手和帧按最终映射模型统一其标记。预热沿用全局或账号开关，对符合条件的非官方客户端在新连接上发送一次 `generate=false,input=[]`，只用预热 ID 连接首个业务帧。官方客户端、显式生成控制、续接及恢复不额外预热。旧账号的原生 WS 和缺省模式仍按原设置处理。
+
+完成事件交付前先发布响应归属和连接定位；下一轮据此取得同一 socket 的独占 lease，再读取上一轮释放前提交的 checkpoint。全会话的尺寸判断使用裁剪后的实际 WS 帧及当前握手限额；帧超限且尚未写入时，完整历史可走既有 HTTP 分流，健康连接保留。
+
+全会话遇到握手 401 先重读同一身份的轮换凭据，仍失败才刷新一次。明确的账号拒绝、模型拒绝和额度耗尽按各自错误处理。未知握手 403 允许完整请求按既有策略回退 HTTP，连续的边缘拦截只短暂影响相同出口上的新握手。426 和暂时性握手故障按会话降级，遵循上游 Retry-After 和现有重试预算，恢复后重新建连。
+
+网关注入的锚点失效、失败终态确认缺少完整历史中已有的工具结果，或可重放的自动增量在收到任何事件前断线时，可用完整请求重新建立 WS。被明确拒绝的字段复用 HTTP 侧修正规则。`canReplay` 同时检查上游执行进度、计量、下游交付和取消状态。上游生成正文或执行工具后，即使尚未写出非流式 JSON，也不重发。单独的心跳和额度通知不阻断原有的 429 换号流程。显式锚点和不明确的业务写入故障不自动重放。图片按实际完成数和上游报告数取较大值。读取事件或组装 JSON 失败时仍返回已计量的结果。转发循环取得结果即停止重试，沿原链路结算。对应回归在 `openai_http_ws_session_*_test.go`。
 
 调度快照、默认 OpenAI 选择器、并发和限流由 [scheduler](../scheduler/README.md) 管理。网关通过消费方接口使用相同的快照、缓存、设置和计费对象；可选接口在构造边界规范化 nil，保留原指针存在性判断。`gatewaySettings` 保留设置服务原有 nil receiver 默认值。
 

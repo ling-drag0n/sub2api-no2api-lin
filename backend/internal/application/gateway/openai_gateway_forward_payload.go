@@ -157,6 +157,12 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesPayload(ctx context.Context
 		opts := codexForwardOAuthOptions(isCodexCLI, isCompactRequest, responsesLite, compatMessagesBridge)
 		opts.PreserveCallerInstructions = preserveCodexPrefix
 		opts.KeepAdditionalToolsIDs = wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2
+		if isOpenAIHTTPWSSessionDecision(wsDecision) {
+			// Preserve upstream item/call identity across HTTP turns. Rewriting
+			// call_ IDs would disconnect tool outputs from the socket's response.
+			opts.PreserveToolCallIDs = true
+			opts.PreserveInputReferences = true
+		}
 		codexResult, preparedIDs, prepareErr := s.prepareOpenAIForwardOAuthRequest(c, account, decoded, opts)
 		if prepareErr != nil {
 			return openAIResponsesForwardPayload{}, prepareErr

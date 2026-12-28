@@ -33,3 +33,7 @@ handler 负责协议边界：校验请求、提取调用上下文、调用 appli
 `openai_video_files.go` 是进程内视频暂存、删除、身份绑定和帧审核入口。`openai_gateway_responses.go` 区分原生客户端读取和显式启用的服务端读取。
 
 `openai_gateway_responses.go` 在审核前调用 `PrepareHTTPToolInput`，按修复后体积重新检查限制；仅观察或未命中时保留原校验。`admin/setting_handler_http_tool_compat.go` 独立读写策略，路由层要求完整管理员会话才能修改。参见[请求生命周期](../../../../../docs/REQUEST_LIFECYCLES.md)。
+
+普通 OpenAI 入口在 HTTP → WS 全会话模式下收到的显式 `previous_response_id` 由应用层先校验分组、用户及上游账号归属，再固定调度账号。同一用户在同组中可以换 Key。已验证的续接跳过独立 HTTP 工具历史恢复，保留客户端锚点。未知归属或未启用全会话时保留原 400。测试 `openai_http_ws_session_handler_test.go` 覆盖真实三轮 POST、工具结果续接、全量重建、终态错误的单次结算、部分图片结果和零用量错误。
+
+跨平台混合分组的 `gateway_handler_responses.go` 也标记 HTTP 入站，委派给 OpenAI 时按账号的 HTTP 加速模式选路。该入口只接收完整历史，保留原有的显式父响应限制。两个入口都在重试前处理已计量的 WS 错误，各自保留原分组和计价上下文。`composite_http_ws_session_test.go` 覆盖协议选择、过载、流中错误和一次结算。

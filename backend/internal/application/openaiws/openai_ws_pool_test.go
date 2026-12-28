@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
@@ -381,45 +382,47 @@ func TestOpenAIWSConnPool_EnsureTargetIdleAsyncFailureSuppress(t *testing.T) {
 }
 
 func TestOpenAIWSConnPool_AcquireQueueWaitMetrics(t *testing.T) {
-	cfg := &config.Config{}
-	cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
-	cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0
-	cfg.Gateway.OpenAIWS.QueueLimitPerConn = 4
+	// 用虚拟时钟精确验证排队时间，避免调度延迟消耗释放定时器的预算。
+	synctest.Test(t, func(t *testing.T) {
+		cfg := &config.Config{}
+		cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+		cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0
+		cfg.Gateway.OpenAIWS.QueueLimitPerConn = 4
 
-	pool := NewOpenAIWSConnPool(cfg)
-	accountID := int64(99)
-	account := &domain.Account{ID: accountID, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey}
-	conn := NewOpenAIWSConn("busy", accountID, &openAIWSFakeConn{}, nil)
-	require.True(t, conn.tryAcquire()) // 占用连接，触发后续排队
+		pool := NewOpenAIWSConnPool(cfg)
+		defer pool.Close()
+		accountID := int64(99)
+		account := &domain.Account{ID: accountID, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey}
+		conn := NewOpenAIWSConn("busy", accountID, &openAIWSFakeConn{}, nil)
+		require.True(t, conn.tryAcquire()) // 占用连接，触发后续排队
 
-	ap := pool.ensureAccountPoolLocked(accountID)
-	ap.mu.Lock()
-	ap.conns[conn.id] = conn
-	ap.lastAcquire = &OpenAIWSAcquireRequest{
-		Account: account,
-		WSURL:   "wss://example.com/v1/responses",
-	}
-	ap.mu.Unlock()
+		ap := pool.ensureAccountPoolLocked(accountID)
+		ap.mu.Lock()
+		ap.conns[conn.id] = conn
+		ap.lastAcquire = &OpenAIWSAcquireRequest{
+			Account: account,
+			WSURL:   "wss://example.com/v1/responses",
+		}
+		ap.mu.Unlock()
 
-	go func() {
-		time.Sleep(60 * time.Millisecond)
-		conn.release()
-	}()
+		const wait = 60 * time.Millisecond
+		time.AfterFunc(wait, conn.release)
 
-	lease, err := pool.Acquire(context.Background(), OpenAIWSAcquireRequest{
-		Account: account,
-		WSURL:   "wss://example.com/v1/responses",
+		lease, err := pool.Acquire(context.Background(), OpenAIWSAcquireRequest{
+			Account: account,
+			WSURL:   "wss://example.com/v1/responses",
+		})
+		require.NoError(t, err)
+		require.NotNil(t, lease)
+		require.True(t, lease.Reused())
+		require.Equal(t, wait, lease.QueueWaitDuration())
+		lease.Release()
+
+		metrics := pool.SnapshotMetrics()
+		require.Equal(t, int64(1), metrics.AcquireQueueWaitTotal)
+		require.Equal(t, wait.Milliseconds(), metrics.AcquireQueueWaitMsTotal)
+		require.GreaterOrEqual(t, metrics.ConnPickTotal, int64(1))
 	})
-	require.NoError(t, err)
-	require.NotNil(t, lease)
-	require.True(t, lease.Reused())
-	require.GreaterOrEqual(t, lease.QueueWaitDuration(), 50*time.Millisecond)
-	lease.Release()
-
-	metrics := pool.SnapshotMetrics()
-	require.GreaterOrEqual(t, metrics.AcquireQueueWaitTotal, int64(1))
-	require.Greater(t, metrics.AcquireQueueWaitMsTotal, int64(0))
-	require.GreaterOrEqual(t, metrics.ConnPickTotal, int64(1))
 }
 
 func TestOpenAIWSConnPool_DialSuccessWakesTopologyWaiterAndCanceledWaiterDoesNotLoseLease(t *testing.T) {

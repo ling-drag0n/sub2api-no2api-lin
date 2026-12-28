@@ -170,18 +170,13 @@
             class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
           />
         </div>
-        <label
+        <Select
           id="bulk-edit-openai-http-ws-sse-acceleration"
-          :class="['flex items-center gap-2 text-sm text-gray-700 dark:text-gray-200', !enableOpenAIWSSSEAcceleration && 'pointer-events-none opacity-50']"
-        >
-          <input
-            v-model="openAIWSSSEAccelerationEnabled"
-            type="checkbox"
-            :disabled="!enableOpenAIWSSSEAcceleration"
-            class="rounded border-gray-300 text-primary-600 focus:ring-primary-500"
-          />
-          {{ t('admin.accounts.openai.httpWSSSEAccelerationEnabled') }}
-        </label>
+          v-model="openaiHTTPWSMode"
+          :options="openAIHTTPWSModeOptions(t)"
+          :disabled="!enableOpenAIWSSSEAcceleration"
+          aria-labelledby="bulk-edit-openai-http-ws-sse-acceleration-label"
+        />
       </div>
 
       <BulkEditCodexOptions
@@ -571,6 +566,7 @@ import { getPresetMappingsByPlatform } from '@/features/admin-accounts/presentat
 import { isHeaderOverrideCapable, isValidUpstreamRequestIDHeader, validateHeaderOverrideRows, type HeaderOverrideRow } from '@/features/admin-accounts/presentation/credentialsBuilder'
 import { OPENAI_WS_MODE_CTX_POOL, OPENAI_WS_MODE_OFF, OPENAI_WS_MODE_PASSTHROUGH, OPENAI_WS_MODE_HTTP_BRIDGE, resolveOpenAIWSModeConcurrencyHintKey, type OpenAIWSMode } from '@/core/utils/openaiWsMode'
 import { buildBulkAccountUpdatePayload } from '@/features/admin-accounts/presentation/accountBulkUpdatePayload'
+import { openAIHTTPWSModeOptions, type OpenAIHTTPWSMode } from '../openAIHTTPWSMode'
 import { type CodexFingerprintMode, type ModelMapping } from '@/features/admin-accounts/presentation/accountFormPolicy'
 import type { BulkEditCPAContext, BulkEditCapacityContext, BulkEditRoutingPolicyContext } from '@/features/admin-accounts/presentation/bulkEditAccountContext'
 import { areUpstreamBillingProbeTargetsEligible } from '@/features/admin-accounts/presentation/upstreamBillingProbeEligibility'
@@ -835,7 +831,7 @@ const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>(['chat_comple
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
-const openAIWSSSEAccelerationEnabled = ref(false)
+const openaiHTTPWSMode = ref<OpenAIHTTPWSMode>('off')
 const codexFingerprintMode = ref<CodexFingerprintMode>('off')
 const codexPrewarmContinuationEnabled = ref(false)
 const codexThinkingTagNormalizationEnabled = ref(false)
@@ -1073,7 +1069,7 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     enableOpenAIAPIKeyWSMode: enableOpenAIAPIKeyWSMode.value,
     openaiAPIKeyResponsesWebSocketV2Mode: openaiAPIKeyResponsesWebSocketV2Mode.value,
     enableOpenAIWSSSEAcceleration: enableOpenAIWSSSEAcceleration.value && allOpenAIWSSSEAccelerationEligible.value,
-    openAIWSSSEAccelerationEnabled: openAIWSSSEAccelerationEnabled.value,
+    openaiHTTPWSMode: openaiHTTPWSMode.value,
     enableCodexFingerprintMode: enableCodexFingerprintMode.value,
     codexFingerprintMode: codexFingerprintMode.value,
     enableCodexPrewarmContinuation: enableCodexPrewarmContinuation.value,
@@ -1403,7 +1399,7 @@ watch(
       groupIds.value = []
       openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
       openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
-      openAIWSSSEAccelerationEnabled.value = false
+      openaiHTTPWSMode.value = 'off'
       codexFingerprintMode.value = 'off'
       codexPrewarmContinuationEnabled.value = false
       codexThinkingTagNormalizationEnabled.value = false

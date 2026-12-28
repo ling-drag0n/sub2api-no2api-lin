@@ -405,15 +405,6 @@ func ReplaceOpenAIWSMessageModel(message []byte, fromModel, toModel string) []by
 	return updated
 }
 
-func PopulateOpenAIUsageFromResponseJSON(body []byte, usage *domain.OpenAIUsage) {
-	if usage == nil || len(body) == 0 {
-		return
-	}
-	if parsed, ok := gatewayprotocol.ExtractOpenAIUsageFromJSONBytes(body); ok {
-		*usage = parsed
-	}
-}
-
 func GetOpenAIGroupIDFromContext(c *gin.Context) int64 {
 	if c == nil {
 		return 0

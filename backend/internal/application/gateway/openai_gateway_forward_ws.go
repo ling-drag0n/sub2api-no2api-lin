@@ -44,13 +44,11 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesWS(ctx context.Context, c *
 		reqStream,
 		hasPreviousResponseID,
 	)
-	httpWSSSEAcceleration := isOpenAIHTTPWSSSEAccelerationDecision(wsDecision)
+	httpWSClientBridge := isOpenAIHTTPWSClientBridgeDecision(wsDecision)
+	fullSession := isOpenAIHTTPWSSessionDecision(wsDecision)
 	maxAttempts := appsettings.OpenAIWSReconnectRetryLimit + 1
-	if httpWSSSEAcceleration {
-		// Allow one additional attempt only after an explicit OAuth refresh during
-		// the pre-submit handshake. A response.create already written to the
-		// upstream socket must never be replayed.
-		maxAttempts = 2
+	if isOpenAIHTTPWSSSEAccelerationDecision(wsDecision) {
+		maxAttempts = 2 // 首轮模式只允许一次握手刷新。
 	}
 	wsAttempts := 0
 	var wsResult *domain.OpenAIForwardResult
@@ -62,6 +60,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesWS(ctx context.Context, c *
 	wsInvalidEncryptedTargetedRetried := false
 	lineageAttemptBody := p.body
 	wsAuthRecoveryTried := false
+	wsTokenReloaded := false
 	recoverPrevResponseNotFound := func(attempt int) bool {
 		if account.IsOpenAISIWC() || codexContinuationRecoveryForbidden(c) {
 			return false
@@ -168,17 +167,26 @@ wsRetryLoop:
 			wsLastFailureReason,
 			&agentTaskRecoveryTried,
 			fingerprintIDs,
-			!wsAuthRecoveryTried && !httpWSSSEAcceleration,
+			!wsAuthRecoveryTried && !httpWSClientBridge,
 		)
-		if wsErr == nil || (wsResult != nil && wsResult.ClientDisconnect) {
+		if wsErr == nil {
 			break
-		}
-		if IsOpenAIDispatchStopped(wsErr) {
-			return nil, wsErr, false
 		}
 		var rejection *siwcRejection
 		if errors.As(wsErr, &rejection) {
 			return wsResult, rejection.writeHTTP(c, http.StatusOK), false
+		}
+		// 转发层已交回本轮结果，保留原计价信息并停止重连或换协议重放。
+		if wsResult != nil {
+			break
+		}
+		var fallback *openaiws.OpenAIWSFallbackError
+		if errors.As(wsErr, &fallback) && fallback.ReplayUnsafe {
+			s.writeOpenAIWSFallbackErrorResponse(c, account, wsErr)
+			return nil, wsErr, false
+		}
+		if IsOpenAIDispatchStopped(wsErr) {
+			return nil, wsErr, false
 		}
 		if denied := openAIWSDialWorkspaceIPFailure(account, wsErr); denied != nil {
 			return nil, denied, false
@@ -192,7 +200,18 @@ wsRetryLoop:
 			}
 			continue
 		}
-		if !wsAuthRecoveryTried && s.openAITokenProvider != nil && isOpenAIWSDialAuthRecoveryCandidate(wsErr, account) {
+		if !wsAuthRecoveryTried && attempt < maxAttempts && s.openAITokenProvider != nil && isOpenAIWSDialAuthRecoveryCandidate(wsErr, account) {
+			if fullSession && !wsTokenReloaded {
+				wsTokenReloaded = true
+				rotated, reloadErr := s.readOpenAIHTTPWSSessionRotatedToken(ctx, account, *token)
+				if reloadErr != nil {
+					return nil, reloadErr, false
+				}
+				if rotated != "" {
+					*token = rotated
+					continue
+				}
+			}
 			wsAuthRecoveryTried = true
 			if refreshedToken, refreshErr := s.tryRefreshOpenAIRequestToken(ctx, c, account, "ws_handshake"); refreshErr != nil {
 				return nil, refreshErr, false
@@ -201,9 +220,29 @@ wsRetryLoop:
 				continue
 			}
 		}
-		if httpWSSSEAcceleration {
-			// Only the handshake refresh above may retry. All other errors may
-			// follow a submitted response.create, including errors with no output.
+		if httpWSClientBridge {
+			if !fullSession || ctx.Err() != nil || attempt == maxAttempts || openAIStreamClientOutputStarted(c, false) {
+				break
+			}
+			reason, _ := classifyOpenAIWSReconnectReason(wsErr)
+			var repair *httpWSSessionRepair
+			if errors.As(wsErr, &repair) {
+				p.openAIResponsesPayload = openAIResponsesPayload{body: repair.body, view: NewOpenAIRequestView(repair.body)}
+				wsReqBody, err = p.decode(c)
+				if err != nil {
+					return nil, err, false
+				}
+				continue
+			}
+			if !wsPrevResponseRecoveryTried && reason == openAIHTTPWSSessionReplayReason {
+				wsPrevResponseRecoveryTried = true
+				wsLastFailureReason = openAIHTTPWSSessionReplayReason
+				continue
+			}
+			if !hasPreviousResponseID && s.retryHTTPWSSessionTransport(ctx, c, p, wsErr, reason, attempt, retryStartedAt) {
+				wsLastFailureReason = reason
+				continue
+			}
 			break
 		}
 		var wsFailoverErr *domain.UpstreamFailoverError
@@ -306,19 +345,21 @@ wsRetryLoop:
 		}
 		break
 	}
+	if wsResult != nil {
+		wsResult.UpstreamModel = upstreamModel
+		if wsResult.BillingModel == "" {
+			wsResult.BillingModel = billingModel
+		}
+		if wsResult.ImageCount > 0 {
+			wsResult.ImageSize = imageSizeTier
+			wsResult.ImageInputSize = imageInputSize
+			wsResult.BillingModel = imageBillingModel
+		}
+	}
 	if wsErr == nil || (wsResult != nil && wsResult.ClientDisconnect) {
 		if wsErr != nil {
 			// The client left before the terminal event: settle drained usage
 			// without HTTP replay or account failover.
-			wsResult.UpstreamModel = upstreamModel
-			if wsResult.BillingModel == "" {
-				wsResult.BillingModel = billingModel
-			}
-			if wsResult.ImageCount > 0 {
-				wsResult.ImageSize = imageSizeTier
-				wsResult.ImageInputSize = imageInputSize
-				wsResult.BillingModel = imageBillingModel
-			}
 			return wsResult, wsErr, false
 		}
 		s.clearOpenAIWSFallbackCooling(account.ID)
@@ -340,31 +381,54 @@ wsRetryLoop:
 			firstTokenMs,
 			wsAttempts,
 		)
-		wsResult.UpstreamModel = upstreamModel
-		if wsResult.BillingModel == "" {
-			wsResult.BillingModel = billingModel
-		}
-		if wsResult.ImageCount > 0 {
-			wsResult.ImageSize = imageSizeTier
-			wsResult.ImageInputSize = imageInputSize
-			wsResult.BillingModel = imageBillingModel
-		}
 		return wsResult, nil, false
+	}
+	if wsResult != nil {
+		s.writeOpenAIWSFallbackErrorResponse(c, account, wsErr)
+		return wsResult, wsErr, false
 	}
 	// Keepalive comments may already have committed HTTP 200, but they are not
 	// semantic output and must not prevent a replay-safe WS-to-HTTP fallback.
 	canReplayThroughHTTP := !openAIStreamClientOutputStarted(c, false)
+	if isOpenAIHTTPWSSessionDecision(wsDecision) && !s.openAIWSHTTPRoutingAllowed(ctx, c, account, p.body, canonicalTransportBody) {
+		// An explicit anchor or tool-only delta cannot be moved to HTTP without
+		// the full history. Keep the upstream failure on the current request.
+		canReplayThroughHTTP = false
+	}
 
-	if httpWSSSEAcceleration {
-		if canReplayThroughHTTP && canFallbackOpenAIHTTPWSSSEAcceleration(wsErr) {
-			s.markOpenAIWSHTTPRecovery(c, account, p.body, "http_ws_acceleration_handshake_http")
+	if httpWSClientBridge {
+		var preflight *openaiws.OpenAIWSFallbackError
+		oversizedBeforeWrite := errors.As(wsErr, &preflight) && preflight.Reason == openAIHTTPWSSessionSizeReason
+		var fallback bool
+		if fullSession {
+			fallback = ctx.Err() == nil && s.allowHTTPWSSessionFallback(c, wsErr, retryStartedAt, canReplayThroughHTTP)
+		} else {
+			fallback = canReplayThroughHTTP && canFallbackOpenAIHTTPWSSSEAcceleration(wsErr)
+		}
+		if fallback {
+			reason := "http_ws_acceleration_handshake_http"
+			if oversizedBeforeWrite {
+				reason = "http_ws_frame_size_http"
+			}
+			s.markOpenAIWSHTTPRecovery(c, account, p.body, reason)
 			p.decoded = nil
 			p.view = NewOpenAIRequestView(p.body)
 			return nil, nil, true
 		}
+		if fullSession {
+			if quota := s.newOpenAIWSDialUsageLimitFailover(ctx, account, upstreamModel, wsErr); quota != nil {
+				if hasPreviousResponseID {
+					quota.NextAccountAction = domain.NextAccountStop
+				}
+				return nil, quota, false
+			}
+		}
 		// Explicit auth handshake rejections are still pre-submit and can use
 		// the normal account cooling/failover contract without HTTP fallback.
 		if authFailover := s.newOpenAIWSDialAuthFailover(ctx, account, upstreamModel, wsErr); authFailover != nil {
+			if fullSession && hasPreviousResponseID {
+				authFailover.NextAccountAction = domain.NextAccountStop
+			}
 			return nil, authFailover, false
 		}
 		// First-output timeouts can already carry the shared failover contract.
@@ -372,10 +436,7 @@ wsRetryLoop:
 		// replaying an ambiguous response.create on the same or another account.
 		var failoverErr *domain.UpstreamFailoverError
 		if errors.As(wsErr, &failoverErr) {
-			stopped := *failoverErr
-			stopped.NextAccountAction = domain.NextAccountStop
-			stopped.RetryableOnSameAccount = false
-			return nil, &stopped, false
+			return nil, stopOpenAIWSFailover(failoverErr), false
 		}
 		s.writeOpenAIWSFallbackErrorResponse(c, account, wsErr)
 		return nil, wsErr, false
@@ -397,4 +458,11 @@ wsRetryLoop:
 		s.writeOpenAIWSFallbackErrorResponse(c, account, wsErr)
 		return nil, wsErr, false
 	}
+}
+
+func stopOpenAIWSFailover(failure *domain.UpstreamFailoverError) *domain.UpstreamFailoverError {
+	stopped := *failure
+	stopped.NextAccountAction = domain.NextAccountStop
+	stopped.RetryableOnSameAccount = false
+	return &stopped
 }

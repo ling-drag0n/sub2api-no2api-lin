@@ -6,6 +6,7 @@ import { applyOpenAIImageSizeTiersToExtra, type OpenAIImageSizeTier } from './op
 
 import { applyCodexImageToolExtra, applyOpenAIAutoPauseExtra, type OpenAIQuotaPauseState } from './openAIAccountPolicies'
 import type { CodexImageToolMode } from './accountEditorContext'
+import type { OpenAIHTTPWSMode } from './openAIHTTPWSMode'
 
 interface CreateOpenAIExtraState extends OpenAIQuotaPauseState {
   videoReadMode?: Ref<VideoReadMode>
@@ -18,7 +19,7 @@ interface CreateOpenAIExtraState extends OpenAIQuotaPauseState {
   accountCategory: Ref<string>
   openaiOAuthInputMethod?: string
   openaiOAuthResponsesWebSocketV2Mode: Ref<OpenAIWSMode>
-  openaiOAuthWSSSEAccelerationEnabled: Ref<boolean>
+  openaiHTTPWSMode: Ref<OpenAIHTTPWSMode>
   openaiAPIKeyResponsesWebSocketV2Mode: Ref<OpenAIWSMode>
   openaiPassthroughEnabled: Ref<boolean>
   openaiPassthroughModelFilterEnabled: Ref<boolean>
@@ -41,7 +42,7 @@ interface CreateOpenAIExtraState extends OpenAIQuotaPauseState {
 }
 
 export function buildCreateOpenAIExtra(state: CreateOpenAIExtraState, base?: Record<string, unknown>): Record<string, unknown> | undefined {
-  const { form, openAIImageSizeTiers, accountCategory, openaiOAuthInputMethod, openaiOAuthResponsesWebSocketV2Mode, openaiOAuthWSSSEAccelerationEnabled, openaiAPIKeyResponsesWebSocketV2Mode, openaiPassthroughEnabled, openaiPassthroughModelFilterEnabled, openaiFlattenNamespacesEnabled, codexPrewarmContinuationEnabled, codexFingerprintMode, customBaseUrlEnabled, customBaseUrl, openAIIgnoreDefaultServiceTierDowngradeEnabled, codexThinkingTagNormalizationEnabled, openAILongContextBillingEnabled, codexCLIOnlyEnabled, codexRequestCompressionEnabled, codexCLIOnlyAppServerEnabled, openAICompactMode, openAITextGenerationCapabilityEnabled, openAIResponsesMode, openAIForceImageAPIEnabled } = state
+  const { form, openAIImageSizeTiers, accountCategory, openaiOAuthInputMethod, openaiOAuthResponsesWebSocketV2Mode, openaiHTTPWSMode, openaiAPIKeyResponsesWebSocketV2Mode, openaiPassthroughEnabled, openaiPassthroughModelFilterEnabled, openaiFlattenNamespacesEnabled, codexPrewarmContinuationEnabled, codexFingerprintMode, customBaseUrlEnabled, customBaseUrl, openAIIgnoreDefaultServiceTierDowngradeEnabled, codexThinkingTagNormalizationEnabled, openAILongContextBillingEnabled, codexCLIOnlyEnabled, codexRequestCompressionEnabled, codexCLIOnlyAppServerEnabled, openAICompactMode, openAITextGenerationCapabilityEnabled, openAIResponsesMode, openAIForceImageAPIEnabled } = state
 
   if (form.platform !== 'openai') {
     return base
@@ -57,11 +58,12 @@ export function buildCreateOpenAIExtra(state: CreateOpenAIExtraState, base?: Rec
     extra.openai_apikey_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiAPIKeyResponsesWebSocketV2Mode.value)
   }
   const accelerationUnsupportedInput = openaiOAuthInputMethod === 'siwc' || openaiOAuthInputMethod === 'agent_identity' || openaiOAuthInputMethod === 'codex_pat'
-  if (form.type === 'oauth' && openaiOAuthWSSSEAccelerationEnabled.value && !accelerationUnsupportedInput) {
-    extra.openai_oauth_ws_sse_acceleration = true
+  if (form.type === 'oauth' && !accelerationUnsupportedInput) {
+    extra.openai_http_ws_session_mode = openaiHTTPWSMode.value
   } else {
-    delete extra.openai_oauth_ws_sse_acceleration
+    delete extra.openai_http_ws_session_mode
   }
+  delete extra.openai_oauth_ws_sse_acceleration
   // 清理兼容旧键，统一改用分类型开关。
   delete extra.responses_websockets_v2_enabled
   delete extra.openai_ws_enabled

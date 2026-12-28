@@ -8,6 +8,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // Keep only output state, rather than retaining every WS frame while an HTTP
@@ -53,6 +54,7 @@ func (r *OpenAIWSNonStreamingResponse) Observe(message []byte, eventType string)
 	if !IsOpenAIWSTerminalEvent(eventType) || !gjson.GetBytes(message, "response").IsObject() {
 		return nil
 	}
+	message = preserveOpenAIWSTerminalError(message)
 	if normalized, changed := gatewayprotocol.NormalizeResponsesStreamingTerminalOutput(message, r.output, r.doneItems, nil); changed {
 		message = normalized
 	}
@@ -61,6 +63,16 @@ func (r *OpenAIWSNonStreamingResponse) Observe(message []byte, eventType string)
 	}
 	r.response = []byte(gjson.GetBytes(message, "response").Raw)
 	return nil
+}
+
+func preserveOpenAIWSTerminalError(message []byte) []byte {
+	outer := gjson.GetBytes(message, "error")
+	if outer.Type != gjson.Null && gjson.GetBytes(message, "response.error").Type == gjson.Null {
+		if updated, err := sjson.SetRawBytes(message, "response.error", []byte(outer.Raw)); err == nil {
+			return updated
+		}
+	}
+	return message
 }
 
 // FinalResponse returns the collected terminal response without copying it.

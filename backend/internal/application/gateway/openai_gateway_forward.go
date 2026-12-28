@@ -71,6 +71,9 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if isOpenAIHTTPWSSSEAccelerationDecision(route.wsDecision) &&
 		!httpStreamWSAccelerationEligible(c, account, payload.body, route.compact, s.openAIHTTPWSSSEAccelerationConfig()) {
 		route.wsDecision = openaiws.OpenAIWSHTTPDecision("http_sse_acceleration_payload_ineligible")
+	} else if isOpenAIHTTPWSSessionDecision(route.wsDecision) &&
+		!httpWSSessionEligible(c, account, payload.body, route.compact, s.openAIHTTPWSSSEAccelerationConfig()) {
+		route.wsDecision = openaiws.OpenAIWSHTTPDecision("http_ws_full_session_payload_ineligible")
 	}
 	// Only the prepared payload and its replay body are needed during transport.
 	route.body = nil
@@ -83,7 +86,7 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if err != nil {
 		return nil, err
 	}
-	if route.wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 &&
+	if route.wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 && !isOpenAIHTTPWSSessionDecision(route.wsDecision) &&
 		s.shouldBypassOpenAIWSForSize(ctx, c, account, payload.body, payload.canonicalTransportBody) {
 		s.markOpenAIWSHTTPRecovery(c, account, payload.body, "ws_request_size_http")
 		route.wsDecision = openaiws.OpenAIWSHTTPDecision("ws_request_size_http")

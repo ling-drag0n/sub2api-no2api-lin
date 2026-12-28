@@ -142,6 +142,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, watch } from 'vue'
+import type { OpenAIHTTPWSMode } from '../openAIHTTPWSMode'
 import { useI18n } from 'vue-i18n'
 import AccountFormTabs from './AccountFormTabs.vue'
 import { computeAccountFormBadges } from '../accountFormBadges'
@@ -455,7 +456,7 @@ const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>(['chat_comple
 const openAIForceImageAPIEnabled = ref(false)
 const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
 const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
-const openaiOAuthWSSSEAccelerationEnabled = ref(false)
+const openaiHTTPWSMode = ref<OpenAIHTTPWSMode>('off')
 const codexFingerprintMode = ref<CodexFingerprintMode>(props.platform === 'openai' ? 'full' : 'off')
 const codexPrewarmContinuationEnabled = ref(props.platform === 'openai')
 const codexThinkingTagNormalizationEnabled = ref(false)
@@ -990,7 +991,7 @@ const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknow
   buildCreateOpenAIExtra({
     form, videoReadMode, codexImageToolMode, tlsFingerprintEnabled, tlsFingerprintProfileId, autoPause5hDisabled, autoPause7dDisabled, autoPause5hThreshold, autoPause7dThreshold, excelBpsEnabled,
     openAIImageSizeTiers, accountCategory, openaiOAuthResponsesWebSocketV2Mode,
-    openaiOAuthWSSSEAccelerationEnabled, openaiOAuthInputMethod: oauthFlowRef.value?.inputMethod, openaiAPIKeyResponsesWebSocketV2Mode, openaiPassthroughEnabled, openaiPassthroughModelFilterEnabled, openaiFlattenNamespacesEnabled,
+    openaiHTTPWSMode, openaiOAuthInputMethod: oauthFlowRef.value?.inputMethod, openaiAPIKeyResponsesWebSocketV2Mode, openaiPassthroughEnabled, openaiPassthroughModelFilterEnabled, openaiFlattenNamespacesEnabled,
     codexPrewarmContinuationEnabled, codexFingerprintMode, customBaseUrlEnabled, apiKeyBaseUrl, openAIIgnoreDefaultServiceTierDowngradeEnabled,
     customBaseUrl, codexThinkingTagNormalizationEnabled, openAILongContextBillingEnabled,
     codexCLIOnlyEnabled, codexRequestCompressionEnabled, codexCLIOnlyAppServerEnabled, openAICompactMode,
@@ -1436,7 +1437,7 @@ const createAccountAdvancedContext = {
   openAIForceImageAPIEnabled, openAILongContextBillingEnabled, openAIResponsesMode,
   openAIResponsesModeOptions, openAITextGenerationCapabilityEnabled, openAIWSModeConcurrencyHintKey,
   openAIWSModeOptions, openaiPassthroughEnabled, openaiPassthroughModelFilterEnabled, openaiFlattenNamespacesEnabled,
-  openaiOAuthWSSSEAccelerationEnabled,
+  openaiHTTPWSMode,
   openaiResponsesWebSocketV2Mode,
   proxies: availableProxies, removeOpenAICompactModelMapping, removeTempUnschedRule,
   rpmLimitEnabled, rpmStickyBuffer, rpmStrategy, sessionIdMaskingEnabled, sessionIdleTimeout,

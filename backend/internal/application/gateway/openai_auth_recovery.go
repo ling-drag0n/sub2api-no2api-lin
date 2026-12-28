@@ -11,6 +11,7 @@ import (
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
+	openaiupstream "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/openai"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	infraerrors "github.com/DR-lin-eng/sub2api-no2api/internal/shared/errors"
 	"github.com/gin-gonic/gin"
@@ -100,6 +101,38 @@ func (s *OpenAIGatewayService) tryRefreshOpenAIRequestToken(ctx context.Context,
 	}
 	token, _, err := s.GetAccessToken(ctx, account)
 	return token, err
+}
+
+// 先检查其他请求是否已经轮换了凭据，只有同一上游身份才可继续本轮。
+func (s *OpenAIGatewayService) readOpenAIHTTPWSSessionRotatedToken(ctx context.Context, account *domain.Account, currentToken string) (string, error) {
+	if err := checkOpenAIDispatch(ctx); err != nil {
+		return "", err
+	}
+	if s.accountRepo != nil {
+		persisted, err := s.accountRepo.GetByID(ctx, account.ID)
+		if stopped := checkOpenAIDispatch(ctx); stopped != nil {
+			return "", stopped
+		}
+		if err == nil && persisted != nil {
+			if err := openaiupstream.ValidateOpenAIOAuthRefreshPrincipal(account, persisted); err != nil {
+				return "", err
+			}
+			if token := strings.TrimSpace(persisted.GetOpenAIAccessToken()); token != "" && token != currentToken {
+				if err := openaiupstream.ValidateOpenAIOAuthRequestPrincipal(persisted, token); err != nil {
+					return "", err
+				}
+				return token, nil
+			}
+		}
+	}
+	token, _, err := s.GetAccessToken(ctx, account)
+	if err != nil || token == currentToken || token == "" {
+		return "", err
+	}
+	if err := openaiupstream.ValidateOpenAIOAuthRequestPrincipal(account, token); err != nil {
+		return "", err
+	}
+	return token, nil
 }
 
 // shouldRefreshOpenAIOAuth401 identifies an authentication response that may

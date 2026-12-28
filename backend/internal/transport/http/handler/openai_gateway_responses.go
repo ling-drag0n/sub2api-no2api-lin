@@ -184,6 +184,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	forceImageTool := !clientVideo && !videoRead && groupForcesOpenAIImageTool(c, apiKey) && isBareOpenAIResponsesPath(c)
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
 	previousResponseID := strings.TrimSpace(gatewayprotocol.OpenAIRequestBodyField(c, body, "previous_response_id").String())
+	httpWSSessionContinuation := false
 	if previousResponseID != "" {
 		previousResponseIDKind := gatewaycore.ClassifyOpenAIPreviousResponseIDKind(previousResponseID)
 		reqLog = reqLog.With(
@@ -198,7 +199,14 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "previous_response_id must be a response.id (resp_*), not a message id")
 			return
 		}
-		if !forceImageTool {
+		if !forceImageTool && requestPlatform == domain.PlatformOpenAI && !compactionRoute.requiresResponses() && !videoRead && !clientVideo {
+			continuationCtx, allowed := h.gatewayService.PrepareHTTPWSSessionContinuation(c.Request.Context(), apiKey, previousResponseID)
+			httpWSSessionContinuation = allowed
+			if allowed {
+				c.Request = c.Request.WithContext(continuationCtx)
+			}
+		}
+		if !forceImageTool && !httpWSSessionContinuation {
 			reqLog.Warn("openai.request_validation_failed",
 				zap.String("reason", "previous_response_id_requires_wsv2"),
 			)
@@ -208,7 +216,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	}
 
 	var toolTurn *gatewaycore.HTTPToolTurn
-	if requestPlatform == domain.PlatformOpenAI && !forceImageTool && !compactionRoute.requiresResponses() && !videoRead && !clientVideo {
+	if requestPlatform == domain.PlatformOpenAI && !forceImageTool && !httpWSSessionContinuation && !compactionRoute.requiresResponses() && !videoRead && !clientVideo {
 		before := len(body)
 		var problem gatewaycore.HTTPToolInputProblem
 		body, toolTurn, problem = h.gatewayService.PrepareHTTPToolInput(c, apiKey, subject.UserID, body)
@@ -729,6 +737,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		if err == nil && !imageIntent && result != nil && result.ImageCount <= 0 && result.FirstTokenMs != nil {
 			ops.SetOpsLatencyMs(c, ops.OpsTimeToFirstTokenMsKey, int64(*result.FirstTokenMs))
 		}
+		reportAccount := true
 		if err != nil {
 			if result == nil && h.handleOpenAIDispatchStop(c, err, streamStarted, false) {
 				return
@@ -749,6 +758,8 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			} else if videoRead && result != nil && len(result.TurnUsages) > 0 {
 				// The bridge already wrote the failure. Never replay paid turns.
 				reqLog.Info("openai.video_read_partial_usage", zap.Int("turns", len(result.TurnUsages)))
+			} else if result.HasMeteredWSUsage() {
+				reportAccount = h.finishMeteredWSFailure(c, err, streamStarted)
 			} else if result != nil && result.ImageCount > 0 {
 				reqLog.Warn("openai.forward_partial_error_with_image_result",
 					zap.Int64("account_id", account.ID),
@@ -900,7 +911,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			if account.Type == domain.AccountTypeOAuth && !account.IsShadow() {
 				h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(c.Request.Context(), account, result.ResponseHeaders)
 			}
-			if !ops.IsClientRequestError(c) && (!videoRead || !skipOpenAIHTTPAccountReport(c, err)) {
+			if reportAccount && !ops.IsClientRequestError(c) && (!videoRead || !skipOpenAIHTTPAccountReport(c, err)) {
 				h.gatewayService.ReportOpenAIAccountStreamScheduleResult(account.ID, account.GetMappedModel(reqModel), (!videoRead || err == nil) && openAIForwardSucceededForScheduling(result), openAIFirstTokenForTTFT(result, imageIntent), llmStream)
 			}
 		} else {
@@ -956,6 +967,17 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		)
 		return
 	}
+}
+
+// 两个 Responses 入口共用失败响应映射，用量仍由各自的原始请求上下文结算。
+func (h *OpenAIGatewayHandler) finishMeteredWSFailure(c *gin.Context, err error, streamStarted bool) (reportAccount bool) {
+	var failure *domain.UpstreamFailoverError
+	if errors.As(err, &failure) {
+		h.handleFailoverExhausted(c, failure, streamStarted || c.Writer.Written())
+		return failure.ShouldReportAccountScheduleFailure()
+	}
+	h.ensureForwardErrorResponse(c, streamStarted)
+	return !skipOpenAIHTTPAccountReport(c, err)
 }
 
 func isOpenAIRemoteCompactPath(c *gin.Context) bool {

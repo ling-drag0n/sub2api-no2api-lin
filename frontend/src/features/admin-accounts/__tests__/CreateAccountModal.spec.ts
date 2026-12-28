@@ -566,7 +566,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     await wrapper.get('[data-testid="account-platform-openai"]').trigger('click')
     await selectButtonByText(wrapper, 'OAuth')
     await wrapper.get('[data-tour="account-tab-openai"]').trigger('click')
-    await wrapper.get('[data-testid="create-openai-http-ws-sse-acceleration"]').trigger('click')
+    await wrapper.get('[data-testid="create-openai-http-ws-sse-acceleration"]').setValue('full_session')
     await wrapper.get('#create-account-name').setValue('Accelerated OAuth')
     await wrapper.get('form#create-account-form').trigger('submit.prevent')
     return wrapper
@@ -583,7 +583,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(importCodexSessionMock).toHaveBeenCalledTimes(1)
     expect(importCodexSessionMock.mock.calls[0][0]).toMatchObject({
       content,
-      extra: { openai_oauth_ws_sse_acceleration: true },
+      extra: { openai_http_ws_session_mode: 'full_session' },
     })
     wrapper.unmount()
   })
@@ -599,6 +599,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(importCodexSessionMock).toHaveBeenCalledTimes(1)
     expect(importCodexSessionMock.mock.calls[0][0].content).toBe(content)
     expect(importCodexSessionMock.mock.calls[0][0].extra ?? {}).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
+    expect(importCodexSessionMock.mock.calls[0][0].extra ?? {}).not.toHaveProperty('openai_http_ws_session_mode')
     wrapper.unmount()
   })
 
@@ -612,6 +613,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(createOpenAICodexPATMock).toHaveBeenCalledTimes(1)
     expect(createOpenAICodexPATMock.mock.calls[0][0].access_token).toBe('pat-token')
     expect(createOpenAICodexPATMock.mock.calls[0][0].extra ?? {}).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
+    expect(createOpenAICodexPATMock.mock.calls[0][0].extra ?? {}).not.toHaveProperty('openai_http_ws_session_mode')
     wrapper.unmount()
   })
 
@@ -638,6 +640,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(createAccountMock).toHaveBeenCalledTimes(1)
     expect(createAccountMock.mock.calls[0][0].credentials.auth_mode).toBe('siwc')
     expect(createAccountMock.mock.calls[0][0].extra ?? {}).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
+    expect(createAccountMock.mock.calls[0][0].extra ?? {}).not.toHaveProperty('openai_http_ws_session_mode')
     wrapper.unmount()
   })
 

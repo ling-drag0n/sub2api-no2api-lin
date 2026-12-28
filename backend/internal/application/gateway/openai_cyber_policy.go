@@ -30,19 +30,26 @@ func detectOpenAICyberPolicy(payload []byte) (bool, string, string) {
 	return gatewayprotocol.DetectOpenAICyberPolicy(payload)
 }
 
-func markOpenAICyberPolicyEvent(c *gin.Context, payload []byte, upstreamStatus int, usage *domain.OpenAIUsage) bool {
+func openAICyberPolicyEvent(c *gin.Context, payload []byte, upstreamStatus int) *CyberPolicyMark {
 	MarkOpenAIVerificationRecommendation(c, payload, upstreamStatus)
 	hit, code, message := detectOpenAICyberPolicy(payload)
 	if !hit {
 		gatewayprotocol.MarkOpenAIUpstreamSafetyEvent(c, upstreamStatus, payload, "")
-		return false
+		return nil
 	}
 	// Bound the diagnostic copy before converting to a string.
 	body := payload
 	if len(body) > 4096 {
 		body = body[:4096]
 	}
-	mark := CyberPolicyMark{Code: code, Message: message, Body: string(body), UpstreamStatus: upstreamStatus}
+	return &CyberPolicyMark{Code: code, Message: message, Body: string(body), UpstreamStatus: upstreamStatus}
+}
+
+func markOpenAICyberPolicyEvent(c *gin.Context, payload []byte, upstreamStatus int, usage *domain.OpenAIUsage) bool {
+	mark := openAICyberPolicyEvent(c, payload, upstreamStatus)
+	if mark == nil {
+		return false
+	}
 	observedUsage := domain.OpenAIUsage{}
 	if usage != nil {
 		observedUsage = *usage
@@ -50,11 +57,15 @@ func markOpenAICyberPolicyEvent(c *gin.Context, payload []byte, upstreamStatus i
 	// Bare error events may carry top-level usage even though the normal
 	// completion-event fast path intentionally skips them.
 	openaiws.ParseOpenAIWSResponseUsageFromCompletedEvent(payload, &observedUsage)
+	recordOpenAICyberPolicyUsage(c, *mark, &observedUsage)
+	return true
+}
+
+func recordOpenAICyberPolicyUsage(c *gin.Context, mark CyberPolicyMark, observedUsage *domain.OpenAIUsage) {
 	mark.UpstreamInTok = observedUsage.InputTokens
 	mark.UpstreamOutTok = observedUsage.OutputTokens
 	mark.ReasoningTokens = observedUsage.ReasoningTokens
 	MarkOpsCyberPolicy(c, mark)
-	return true
 }
 
 // Classify before account-policy handling. Only a scoped Claude hit

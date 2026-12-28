@@ -1,4 +1,5 @@
 import { videoReadPatch, type VideoReadUpdate } from './videoReadPolicy'
+import type { OpenAIHTTPWSMode } from './openAIHTTPWSMode'
 import { openAIImageSizeTiersPayload } from './openaiImageSizeTiers'
 import {
   buildHeaderOverridesObject,
@@ -73,7 +74,7 @@ export interface BulkAccountUpdatePayloadState {
   enableOpenAIAPIKeyWSMode: boolean
   openaiAPIKeyResponsesWebSocketV2Mode: OpenAIWSMode
   enableOpenAIWSSSEAcceleration: boolean
-  openAIWSSSEAccelerationEnabled: boolean
+  openaiHTTPWSMode: OpenAIHTTPWSMode
   enableCodexPrewarmContinuation: boolean
   codexPrewarmContinuationEnabled: boolean
   enableCodexFingerprintMode: boolean
@@ -254,7 +255,9 @@ export function buildBulkAccountUpdatePayload(
     )
   }
   if (state.enableOpenAIWSSSEAcceleration) {
-    ensureExtra().openai_oauth_ws_sse_acceleration = state.openAIWSSSEAccelerationEnabled
+    const extra = ensureExtra()
+    extra.openai_http_ws_session_mode = state.openaiHTTPWSMode
+    extra.openai_oauth_ws_sse_acceleration = false
   }
   if (state.enableCodexPrewarmContinuation) {
     ensureExtra().codex_prewarm_continuation_enabled =

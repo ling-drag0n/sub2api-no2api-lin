@@ -75,6 +75,8 @@ OpenAI 管理员弹窗关闭、卸载，或账号、代理、认证方式、管�
 
 创建和编辑对话框拥有各自的 reactive form，并在 setup 中同步装配 watcher、授权和提交 composable。字段组件只通过明确的 typed context 读写表单与触发动作，不持有 API 或 Store。
 
+普通 OpenAI OAuth 的「HTTP → WS 模式」在创建、编辑和批量编辑中共用 `openAIHTTPWSMode.ts` 的 `off / first_turn / full_session` 选项。保存使用 `extra.openai_http_ws_session_mode`；旧加速布尔字段仅在未设置新模式时读作 `first_turn`。编辑旧账号且未调整该选项时保留原配置，避免无关编辑改变旧预热路由；实际调整模式或批量设置模式时才清除或显式关闭旧值。此选择与客户端 WS mode 独立，仍受后端全局 WS 能力控制。
+
 创建/编辑链路直接依赖账号 Query/Action owner：创建、更新、混合渠道预检、Codex 导入、上游模型同步、CPA 测试和创建后主动计费探测均不再经过统一 admin barrel。Web Search 全局开关与 TLS 指纹 profile 列表继续由 `admin-settings` datasource 所有。旧 `accountsAPI` 保持同名函数身份，供旧导入和其他兼容消费者使用；数据导入与 CRS 预览/同步的运行时调用已直接进入明确 owner。
 
 - `accountEditorContext.ts`: 字段组件的最小类型契约。

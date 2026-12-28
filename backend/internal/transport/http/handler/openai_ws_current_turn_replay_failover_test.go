@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/tlsfingerprint"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/transport/http/server/middleware"
@@ -85,33 +86,44 @@ func TestOpenAIResponsesWebSocket_CurrentTurnOverloadRetry(t *testing.T) {
 	runWSCurrentTurnFailover(t, true)
 }
 
-func runWSCurrentTurnFailover(t *testing.T, overload bool) {
-	t.Helper()
+func TestOpenAIResponsesWebSocket_HTTPBridgeFullSessionReconnectDoesNotRequireHTTPAffinity(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	upstream := &wsReplayFailoverUpstream{calls: map[int64]int{}, bodies: map[int64][][]byte{}, overload: overload}
-
-	groupID := int64(4291)
-	accounts := []service.Account{
-		{
-			ID: 9921, Name: "f1-apikey", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
-			Status: service.StatusActive, Schedulable: true, Concurrency: 2, Priority: 0,
-			Credentials: map[string]any{"api_key": "sk-a", "base_url": "http://127.0.0.1:1"},
-			Extra: map[string]any{
-				"openai_apikey_responses_websockets_v2_enabled": true,
-				"openai_apikey_responses_websockets_v2_mode":    service.OpenAIWSIngressModeHTTPBridge,
-			},
+	upstream := &wsReplayFailoverUpstream{calls: map[int64]int{}, bodies: map[int64][][]byte{}}
+	accounts := []service.Account{{
+		ID: 9922, Name: "http-bridge-oauth", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+		Status: service.StatusActive, Schedulable: true, Concurrency: 2, Priority: 5,
+		Credentials: map[string]any{"access_token": "tok", "chatgpt_account_id": "acct"},
+		Extra: map[string]any{
+			"openai_oauth_responses_websockets_v2_enabled": true,
+			"openai_oauth_responses_websockets_v2_mode":    service.OpenAIWSIngressModeHTTPBridge,
+			domain.OpenAIHTTPWSSessionModeExtraKey:         domain.OpenAIHTTPWSSessionModeFullSession,
 		},
-		{
-			ID: 9922, Name: "f1-oauth", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
-			Status: service.StatusActive, Schedulable: true, Concurrency: 2, Priority: 5,
-			Credentials: map[string]any{"access_token": "tok", "chatgpt_account_id": "acct"},
-			Extra: map[string]any{
-				"openai_oauth_responses_websockets_v2_enabled": true,
-				"openai_oauth_responses_websockets_v2_mode":    service.OpenAIWSIngressModeHTTPBridge,
-			},
-		},
+	}}
+	wsURL := newWSReplayServer(t, upstream, accounts)
+	for _, parent := range []string{"resp_unknown", "resp_f1_replayed"} {
+		// 第一轮返回 resp_f1_replayed。第二轮重连时，即使命中旧账号也要用完整历史重建。
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		conn, _, err := coderws.Dial(ctx, wsURL, nil)
+		require.NoError(t, err)
+		payload := `{"type":"response.create","model":"gpt-5.1","previous_response_id":"` + parent + `","input":[{"type":"message","role":"user","content":"seed"},{"type":"message","role":"assistant","content":"ok-resp_f1_replayed"},{"type":"message","role":"user","content":"turn1"}]}`
+		require.NoError(t, conn.Write(ctx, coderws.MessageText, []byte(payload)))
+		_, msg, err := conn.Read(ctx)
+		cancel()
+		require.NoError(t, err)
+		require.Equal(t, "resp_f1_replayed", gjson.GetBytes(msg, "response.id").String(), string(msg))
+		require.NoError(t, conn.Close(coderws.StatusNormalClosure, "reconnect"))
 	}
+	upstream.mu.Lock()
+	defer upstream.mu.Unlock()
+	require.Len(t, upstream.bodies[9922], 2)
+	for _, body := range upstream.bodies[9922] {
+		require.False(t, gjson.GetBytes(body, "previous_response_id").Exists())
+	}
+}
 
+func newWSReplayServer(t *testing.T, upstream *wsReplayFailoverUpstream, accounts []service.Account) string {
+	t.Helper()
+	groupID := int64(4291)
 	cfg := &config.Config{}
 	cfg.RunMode = config.RunModeSimple
 	cfg.Default.RateMultiplier = 1
@@ -126,7 +138,7 @@ func runWSCurrentTurnFailover(t *testing.T, overload bool) {
 	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
 	cfg.Gateway.MaxAccountSwitches = 2
-	if overload {
+	if upstream.overload {
 		cfg.Gateway.StreamKeepaliveInterval = 1
 	}
 
@@ -168,8 +180,36 @@ func runWSCurrentTurnFailover(t *testing.T, overload bool) {
 	})
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
 	srv := httptest.NewServer(router)
-	defer srv.Close()
-	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/openai/v1/responses"
+	t.Cleanup(srv.Close)
+	return "ws" + strings.TrimPrefix(srv.URL, "http") + "/openai/v1/responses"
+}
+
+func runWSCurrentTurnFailover(t *testing.T, overload bool) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	upstream := &wsReplayFailoverUpstream{calls: map[int64]int{}, bodies: map[int64][][]byte{}, overload: overload}
+
+	accounts := []service.Account{
+		{
+			ID: 9921, Name: "f1-apikey", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 2, Priority: 0,
+			Credentials: map[string]any{"api_key": "sk-a", "base_url": "http://127.0.0.1:1"},
+			Extra: map[string]any{
+				"openai_apikey_responses_websockets_v2_enabled": true,
+				"openai_apikey_responses_websockets_v2_mode":    service.OpenAIWSIngressModeHTTPBridge,
+			},
+		},
+		{
+			ID: 9922, Name: "f1-oauth", Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 2, Priority: 5,
+			Credentials: map[string]any{"access_token": "tok", "chatgpt_account_id": "acct"},
+			Extra: map[string]any{
+				"openai_oauth_responses_websockets_v2_enabled": true,
+				"openai_oauth_responses_websockets_v2_mode":    service.OpenAIWSIngressModeHTTPBridge,
+			},
+		},
+	}
+	wsURL := newWSReplayServer(t, upstream, accounts)
 
 	var pings atomic.Int32
 	dial := func() *coderws.Conn {

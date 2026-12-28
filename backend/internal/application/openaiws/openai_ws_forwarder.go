@@ -56,8 +56,9 @@ var OpenAIWSIngressPreflightPingIdle = 20 * time.Second
 
 // openAIWSFallbackError 表示可安全回退到 HTTP 的 WS 错误（尚未写下游）。
 type OpenAIWSFallbackError struct {
-	Reason string
-	Err    error
+	Reason       string
+	Err          error
+	ReplayUnsafe bool // 已观察到上游执行，保留错误映射，但禁止重连或改走 HTTP。
 }
 
 func (e *OpenAIWSFallbackError) Error() string {

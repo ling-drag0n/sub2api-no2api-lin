@@ -69,8 +69,13 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 
 	compactPath := gatewayprotocol.InternalIsOpenAIResponsesCompactPath(c)
 	codexContinuationEnabled := !account.IsOpenAISIWC() && account.IsCodexPrewarmContinuationEnabled()
+	if _, configured := account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey]; configured && GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP {
+		// An explicit HTTP transport selection owns HTTP routing. Legacy
+		// accounts without it retain the prewarm bundle's existing behavior.
+		codexContinuationEnabled = false
+	}
 	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
-	if !codexContinuationEnabled {
+	if !codexContinuationEnabled || account.ResolveOpenAIHTTPWSSessionMode() == domain.OpenAIHTTPWSSessionModeFullSession {
 		wsDecision = resolveOpenAIWSDecisionForHTTPAcceleration(
 			c,
 			account,
@@ -83,6 +88,18 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 	}
 	if wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 && s.isOpenAIWSFallbackCooling(account.ID) {
 		wsDecision = openaiws.OpenAIWSHTTPDecision("ws_fallback_cooling")
+	}
+	if isOpenAIHTTPWSSessionDecision(wsDecision) {
+		wsDecision = s.routeHTTPWSSession(ctx, c, account, body, startTime, wsDecision)
+	}
+	if GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP &&
+		gjson.GetBytes(body, "previous_response_id").String() != "" &&
+		!isOpenAIHTTPWSSessionDecision(wsDecision) {
+		_, locallyIssued := s.getOpenAIWSStateStore().GetResponseConn(gjson.GetBytes(body, "previous_response_id").String())
+		_, explicitHTTPMode := account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey]
+		if account.ResolveOpenAIHTTPWSSessionMode() == domain.OpenAIHTTPWSSessionModeFullSession || (explicitHTTPMode && locallyIssued) {
+			return ctx, openAIResponsesRoute{}, s.writeOpenAIHTTPWSSessionUnavailable(c, account)
+		}
 	}
 
 	// SIWC has a different request contract. Prepare it before any Codex-only

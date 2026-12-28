@@ -300,6 +300,7 @@ type OpenAIGatewayService struct {
 	distillationCounterSource      distillationCounter
 
 	openaiWSFallbackUntil                 sync.Map // key: int64(accountID), value: time.Time
+	httpWSSessions                        httpWSSessionRoutes
 	openaiAccountRuntimeBlockUntil        sync.Map // key: int64(accountID), value: time.Time
 	openaiAccountRuntimeBlockReason       sync.Map // key: int64(accountID), value: string
 	openaiAccountRuntimeBlockTokenVersion sync.Map // key: int64(accountID), value: int64; auth block creation version

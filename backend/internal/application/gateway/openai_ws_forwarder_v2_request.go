@@ -12,6 +12,7 @@ import (
 
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
 	"github.com/gin-gonic/gin"
@@ -56,6 +57,12 @@ type openAIWSForwardAttempt struct {
 	previousResponseIDKind string
 	promptCacheKey         string
 	prewarmContinuation    bool
+	httpWSSession          bool
+	httpWSParentVerified   bool
+	attempt                int
+	httpWSSessionScope     string
+	httpWSSessionPlan      *HTTPWSSessionTurnPlan
+	requestWriteStarted    bool
 	debug                  bool
 }
 
@@ -116,7 +123,7 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 	payloadStrategy, removedKeys := "full", []string(nil)
 	// A resend after a closed prewarm continuation or an acceleration handshake
 	// refresh is the first full request upstream sees. Keep fields such as include.
-	if !isOpenAIHTTPWSSSEAccelerationDecision(a.decision) && !openaiws.OpenAIWSCodexPrewarmContinuationAbandoned(a.ctx) {
+	if !isOpenAIHTTPWSClientBridgeDecision(a.decision) && !openaiws.OpenAIWSCodexPrewarmContinuationAbandoned(a.ctx) {
 		payloadStrategy, removedKeys = openaiws.ApplyOpenAIWSRetryPayloadStrategy(payload, attempt)
 	}
 	previousResponseID := openaiws.OpenAIWSPayloadString(payload, "previous_response_id")
@@ -148,6 +155,10 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 		turnMetadata = rewriteCodexTurnMetadataValue(turnMetadata, a.fingerprintIDs)
 	}
 	openaiws.SetOpenAIWSTurnMetadata(payload, turnMetadata)
+	httpWSSession := isOpenAIHTTPWSSessionDecision(a.decision)
+	if httpWSSession {
+		projectHTTPWSSessionLite(payload, isOpenAIResponsesLiteHeader(a.c.GetHeader(gatewayprotocol.ResponsesLiteHeader)))
+	}
 	payloadEventType := openaiws.OpenAIWSPayloadString(payload, "type")
 	if payloadEventType == "" {
 		payloadEventType = "response.create"
@@ -173,13 +184,23 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 
 	stateStore := a.service.getOpenAIWSStateStore()
 	groupID := openaiws.GetOpenAIGroupIDFromContext(a.c)
-	sessionHash := a.service.GenerateSessionHash(a.c, nil)
-	if sessionHash == "" {
-		var legacySessionHash string
-		sessionHash, legacySessionHash = openaiws.OpenAIWSSessionHashesFromID(promptCacheKey)
-		attachOpenAILegacySessionHashToGin(a.c, legacySessionHash)
+	var sessionHash, httpWSSessionScope string
+	if httpWSSession {
+		route := currentHTTPWSSession(a.c)
+		sessionHash, httpWSSessionScope = route.identity, route.scope
+		if sessionHash == "" {
+			// 匿名完整请求不共享增量，但显式 ID 仍需校验调用方和账号。
+			httpWSSessionScope = openAIHTTPWSSessionScope(a.c, a.account, "")
+		}
+	} else {
+		sessionHash = a.service.GenerateSessionHash(a.c, nil)
+		if sessionHash == "" {
+			var legacySessionHash string
+			sessionHash, legacySessionHash = openaiws.OpenAIWSSessionHashesFromID(promptCacheKey)
+			attachOpenAILegacySessionHashToGin(a.c, legacySessionHash)
+		}
 	}
-	if turnState == "" && stateStore != nil && sessionHash != "" {
+	if !httpWSSession && turnState == "" && stateStore != nil && sessionHash != "" {
 		savedTurnState, ok, stateErr := stateStore.GetSessionTurnState(a.ctx, groupID, sessionHash)
 		openaiws.LogOpenAIWSSessionTurnStateWarn("get", groupID, sessionHash, stateErr)
 		if stateErr == nil && ok {
@@ -206,14 +227,39 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 		}
 	}
 	storeDisabled := a.service.isOpenAIWSStoreDisabledInRequest(reqBody, a.account)
-	if !forcePreferredConn && stateStore != nil && storeDisabled && previousResponseID == "" && sessionHash != "" {
-		if connID, ok := stateStore.GetSessionConn(groupID, sessionHash); ok {
+	if !forcePreferredConn && stateStore != nil && (storeDisabled || httpWSSession) && previousResponseID == "" && sessionHash != "" {
+		connKey := sessionHash
+		if httpWSSession {
+			connKey = httpWSSessionScope
+		}
+		if connID, ok := stateStore.GetSessionConn(groupID, connKey); ok {
 			preferredConnID = connID
 		}
+	}
+	if httpWSSession && previousResponseID != "" {
+		if grant, ok := a.ctx.Value(httpWSParentGrant{}).(httpWSParentGrant); ok {
+			if grant.responseID != previousResponseID || grant.owner != httpWSResponseOwner(gatewayprotocol.GetAPIKeyFromContext(a.c), a.account) {
+				return openaiws.WrapOpenAIWSFallback("http_ws_continuation_unavailable", errors.New("HTTP WebSocket continuation owner changed"))
+			}
+			a.httpWSParentVerified = !forcePreferredConn
+		}
+		if preferredConnID == "" && !a.httpWSParentVerified {
+			return openaiws.WrapOpenAIWSFallback("http_ws_continuation_unavailable", errors.New("HTTP WebSocket continuation is no longer available; resend the complete input history"))
+		}
+		forcePreferredConn = preferredConnID != ""
 	}
 	storeDisabledConnMode := a.service.openAIWSStoreDisabledConnMode()
 	forceNewConnByPolicy := openaiws.ShouldForceNewConnOnStoreDisabled(storeDisabledConnMode, lastFailureReason)
 	forceNewConn := forceNewConnByPolicy && storeDisabled && previousResponseID == "" && sessionHash != "" && preferredConnID == ""
+	if httpWSSession && preferredConnID == "" {
+		// A new HTTP session must not borrow a socket whose checkpoint belongs
+		// to another session. Once the first turn succeeds, session affinity
+		// reuses the bound socket for subsequent turns.
+		forceNewConn = true
+	}
+	if httpWSSession && previousResponseID == "" && (attempt > 1 || currentHTTPWSSession(a.c).recovering) {
+		preferredConnID, forceNewConn = "", true
+	}
 	// All payload mutations above are complete. Share one immutable snapshot
 	// throughout header projection instead of encoding the full input per reader.
 	// 使用本次实际 WS 出口和已有的 JSON 快照。只有移除了断点才重建独立的
@@ -257,6 +303,9 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 		applyCodexOutboundSessionHeaders(a.c, a.account, headerPayload, promptCacheKey, wsHeaders, a.fingerprintIDs)
 		applyCodexFingerprintWSHeaders(wsHeaders, a.fingerprintIDs)
 	}
+	if httpWSSession {
+		wsHeaders.Del(gatewayprotocol.ResponsesLiteHeader)
+	}
 	applyOpenAIResponsesLiteWebSocketHeader(wsHeaders, headerPayload)
 	applyOpenAICodexSemanticRequestHeaders(wsHeaders, a.c, a.account, headerPayload)
 	openaiws.LogOpenAIWSModeDebug(
@@ -297,6 +346,9 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 	a.groupID, a.sessionHash = groupID, sessionHash
 	a.preferredConnID, a.forcePreferredConn, a.forceNewConn = preferredConnID, forcePreferredConn, forceNewConn
 	a.storeDisabled = storeDisabled
+	a.httpWSSession = httpWSSession
+	a.attempt = attempt
+	a.httpWSSessionScope = httpWSSessionScope
 	a.previousResponseID, a.previousResponseIDKind, a.promptCacheKey = previousResponseID, previousResponseIDKind, promptCacheKey
 	a.reasoningEffort, a.firstOutputTimeout = reasoningEffort, firstOutputTimeout
 	a.debug = debugEnabled
@@ -305,15 +357,13 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 
 func (a *openAIWSForwardAttempt) acquire(acquireCtx context.Context, agentTaskRecoveryTried *bool) (*openaiws.OpenAIWSConnLease, error) {
 	service := a.service
-	lease, err := service.getOpenAIWSConnPool().Acquire(acquireCtx, openaiws.OpenAIWSAcquireRequest{
-		Account:      a.account,
-		WSURL:        a.url,
-		Headers:      a.headers,
-		TLSProfile:   service.resolveTLSProfile(a.account),
-		ProofFactory: service.newOpenAIWSProofFactory(a.account, a.url, a.fingerprintIDs, a.headers),
-		HandshakeObserver: func(dialCtx context.Context, headers http.Header) {
-			service.captureIntegrityState(dialCtx, headers)
-		},
+	request := openaiws.OpenAIWSAcquireRequest{
+		Account:            a.account,
+		WSURL:              a.url,
+		Headers:            a.headers,
+		TLSProfile:         service.resolveTLSProfile(a.account),
+		ProofFactory:       service.newOpenAIWSProofFactory(a.account, a.url, a.fingerprintIDs, a.headers),
+		HandshakeObserver:  service.observeOpenAIWSHandshake,
 		PreferredConnID:    a.preferredConnID,
 		ForceNewConn:       a.forceNewConn,
 		ForcePreferredConn: a.forcePreferredConn,
@@ -324,11 +374,35 @@ func (a *openAIWSForwardAttempt) acquire(acquireCtx context.Context, agentTaskRe
 			}
 			return ""
 		}(),
-	})
+	}
+	var edgeKey string
+	if a.httpWSSession {
+		edgeKey = currentHTTPWSSession(a.c).edgeKey
+		if edgeKey != "" {
+			request.HeadersFactory = func(_ context.Context, h http.Header) (http.Header, error) {
+				if reason, _ := service.httpWSSessions.lookup(edgeKey, time.Now()); reason != "" {
+					return nil, errHTTPWSEdgeCooling
+				}
+				return h, nil
+			}
+		}
+	}
+	lease, err := service.getOpenAIWSConnPool().Acquire(acquireCtx, request)
+	if a.httpWSParentVerified && errors.Is(err, openaiws.ErrOpenAIWSPreferredConnUnavailable) {
+		// 原连接丢失时只尝试全新连接，保留客户端指定的 parent，不借用其他会话。
+		request.PreferredConnID, request.ForcePreferredConn, request.ForceNewConn = "", false, true
+		lease, err = service.getOpenAIWSConnPool().Acquire(acquireCtx, request)
+	}
 	if err != nil {
-		if a.forcePreferredConn {
+		if errors.Is(err, errHTTPWSEdgeCooling) {
+			return nil, openaiws.WrapOpenAIWSFallback("edge_backoff", err)
+		}
+		if request.ForcePreferredConn {
 			if a.ctx != nil && a.ctx.Err() != nil {
 				return nil, a.ctx.Err()
+			}
+			if a.httpWSSession {
+				return nil, openaiws.WrapOpenAIWSFallback("http_ws_continuation_unavailable", err)
 			}
 			return nil, newCodexContinuationTerminalError(
 				"Codex incremental continuation could not reacquire its original upstream WebSocket connection",
@@ -367,10 +441,17 @@ func (a *openAIWSForwardAttempt) acquire(acquireCtx context.Context, agentTaskRe
 			a.account.ProxyID != nil && a.account.Proxy != nil,
 		)
 		var dialErr *openaiws.OpenAIWSDialError
-		if errors.As(err, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusTooManyRequests {
-			service.persistOpenAIWSRateLimitSignal(a.ctx, a.account, dialErr.ResponseHeaders, nil, "rate_limit_exceeded", "rate_limit_error", strings.TrimSpace(err.Error()))
+		if a.httpWSSession && errors.As(err, &dialErr) {
+			service.httpWSSessions.observeDial(edgeKey, dialErr, time.Now())
+			if dialErr.StatusCode == http.StatusForbidden {
+				return nil, openaiws.WrapOpenAIWSFallback(httpWSHandshakeReason(dialErr), err)
+			}
 		}
-		if a.account.IsCodexPrewarmContinuationEnabled() && dialErr != nil && openaiws.ShouldFailoverOpenAIWSPreOutputFailure(dialErr.StatusCode, dialErr.ResponseBody) {
+		if errors.As(err, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusTooManyRequests &&
+			(!a.httpWSSession || !gatewayprotocol.IsOpenAIUsageLimitReachedError(dialErr.ResponseBody)) {
+			service.persistOpenAIWSRateLimitSignal(a.ctx, a.account, dialErr.ResponseHeaders, dialErr.ResponseBody, "rate_limit_exceeded", "rate_limit_error", strings.TrimSpace(err.Error()))
+		}
+		if !a.httpWSSession && a.account.IsCodexPrewarmContinuationEnabled() && dialErr != nil && openaiws.ShouldFailoverOpenAIWSPreOutputFailure(dialErr.StatusCode, dialErr.ResponseBody) {
 			return nil, openaiws.NewOpenAIWSPreOutputFailoverError(
 				dialErr.StatusCode,
 				dialErr.ResponseHeaders,
@@ -381,6 +462,9 @@ func (a *openAIWSForwardAttempt) acquire(acquireCtx context.Context, agentTaskRe
 		return nil, openaiws.WrapOpenAIWSFallback(openaiws.ClassifyOpenAIWSAcquireError(err), err)
 	}
 
+	if edgeKey != "" && !lease.Reused() {
+		service.httpWSSessions.observeDial(edgeKey, nil, time.Now())
+	}
 	return lease, nil
 }
 
@@ -441,7 +525,7 @@ func (a *openAIWSForwardAttempt) observeHandshake(lease *openaiws.OpenAIWSConnLe
 	}
 	a.service.observeOpenAICodexTurnState(a.ctx, a.c, a.account, a.mappedModel, observedTurnState)
 	if handshakeTurnState != "" {
-		if a.stateStore != nil && a.sessionHash != "" {
+		if !a.httpWSSession && a.stateStore != nil && a.sessionHash != "" {
 			stateErr := a.stateStore.BindSessionTurnState(a.ctx, a.groupID, a.sessionHash, handshakeTurnState, a.service.OpenAIWSSessionStickyTTL())
 			openaiws.LogOpenAIWSSessionTurnStateWarn("set", a.groupID, a.sessionHash, stateErr)
 		}
@@ -455,32 +539,42 @@ func (a *openAIWSForwardAttempt) sendRequest(lease *openaiws.OpenAIWSConnLease, 
 	if err := checkOpenAIDispatch(a.ctx); err != nil {
 		return err
 	}
-	if err := a.service.performOpenAIWSGeneratePrewarm(
-		a.ctx,
-		lease,
-		a.decision,
-		a.payload,
-		a.previousResponseID,
-		reqBody,
-		a.account,
-		a.stateStore,
-		a.groupID,
-		&openAIWSPrewarmFirstOutputGuard{
-			c:               a.c,
-			startedAt:       a.startTime,
-			timeout:         a.firstOutputTimeout,
-			originalModel:   a.originalModel,
-			reasoningEffort: a.reasoningEffort,
-		},
-	); err != nil {
-		return err
+	if !a.httpWSSession || a.shouldPrewarmHTTPWSSession(lease) {
+		if err := a.service.performOpenAIWSGeneratePrewarm(
+			a.ctx,
+			lease,
+			a.decision,
+			a.payload,
+			a.previousResponseID,
+			reqBody,
+			a.account,
+			a.stateStore,
+			a.groupID,
+			&openAIWSPrewarmFirstOutputGuard{
+				c:               a.c,
+				startedAt:       a.startTime,
+				timeout:         a.firstOutputTimeout,
+				originalModel:   a.originalModel,
+				reasoningEffort: a.reasoningEffort,
+			},
+		); err != nil {
+			return err
+		}
 	}
 	// Account-level prewarm continuation mutates the business payload after the
 	// warmup response ID is known. Refresh derived log/size fields before write.
 	a.prewarmContinuation = a.previousResponseID == ""
 	a.previousResponseID = openaiws.OpenAIWSPayloadString(a.payload, "previous_response_id")
-	a.prewarmContinuation = a.prewarmContinuation && a.previousResponseID != "" && a.usesCodexRequestProjection() && a.account.IsCodexPrewarmContinuationEnabled()
-	a.payloadJSON = nil
+	a.prewarmContinuation = a.prewarmContinuation && a.previousResponseID != "" && a.usesCodexRequestProjection() && (a.httpWSSession || a.account.IsCodexPrewarmContinuationEnabled())
+	if a.prewarmContinuation {
+		a.payloadJSON = nil
+		if a.httpWSSession {
+			// 预热成功后业务帧新增了 parent，按实际大小复核一次。
+			if err := a.checkHTTPWSSessionFrameSize(); err != nil {
+				return err
+			}
+		}
+	}
 
 	if err := checkOpenAIDispatch(a.ctx); err != nil {
 		return err
@@ -493,6 +587,7 @@ func (a *openAIWSForwardAttempt) sendRequest(lease *openaiws.OpenAIWSConnLease, 
 		}
 		WithSIWCCapabilityDispatch(a.c, a.account, wire, "ws")
 	}
+	a.requestWriteStarted = true
 	if err := lease.WriteJSONWithContextTimeout(a.ctx, a.payload, a.service.openAIWSWriteTimeout()); err != nil {
 		lease.MarkBroken()
 		openaiws.LogOpenAIWSModeInfo(

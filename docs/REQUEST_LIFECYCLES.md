@@ -16,6 +16,10 @@ OpenAI OAuth 账号创建或完整重授权后由后台 HTTP 首查，空闲时�
 
 网关实现入口在 `application/gateway`；`scheduler` 提供相同的账号快照、并发槽位和限流对象，`openaiws` 管理连接池与租约。入口转发和逐轮编排通过这些消费接口协作；用量继续交给 `billing` 的持久、幂等结算。OAuth 同步与定时刷新分别由 `upstream` 和 `tokenrefresh` 拥有；依赖装配保留原启动顺序。
 
+普通 OpenAI OAuth 的 HTTP → WS 模式可在创建、编辑和批量编辑账号时选择。`first_turn` 保持首轮流式加速，`full_session` 让后续 HTTP 及工具轮次继续使用上游 WS，下行保留 SSE 或 JSON。网关先按客户端声明的线程或会话隔离请求，取得独占 socket 后核对历史前缀和请求属性，匹配时只发送新增输入。普通 OpenAI 入口按组和用户确认显式父响应归属并固定上游账号，允许同用户换 Key，原连接失效时保留 ID 尝试新 WS。跨平台混合分组委派给 OpenAI 时同样按 HTTP 模式选路。该入口要求完整历史，显式传入 `previous_response_id` 仍返回 400。自动增量仅在未观察到上游执行、用量或下游交付时，才可针对明确的续接失败或可重放的零事件断线重建一次。架构、预热和回退规则见[网关实现索引](../backend/internal/application/gateway/README.md)。
+
+HTTP → WS 转发按轮记录上游执行进度和有效用量。收到正文、工具执行结果或仅有总 token 数时也停止重放，缺少可计价明细时不推算费用。首轮、全会话和旧账号的 Codex 预热路径共用这条规则。上游已报告有效 token 明细或图片时，即使报错或缺少非流式最终响应，也保留本轮结果，停止重连、HTTP 重放和换号。两个入口分别沿用原请求的分组、订阅和计价信息，只提交一次用量。失败结算不会清零账号的 403 计数。成功握手携带的额度和相对重置时间仅在建连时采集一次，连接复用不刷新该快照。原生 WS 的 `http_bridge` 独立使用完整历史重建上下文。
+
 Anthropic 非流式转发在 `gateway.non_stream_client_disconnect_timeout` 大于零时保留已发出的上游请求和并发名额，断开后继续等待用量，直到转发结束或超时。取消后的新尝试仍受原请求取消约束。Chat SSE 的空闲超时只计算读取上游的等待时间。Responses、Chat 和 Messages 的流内错误用原始错误字段判断临时停调，已输出内容后不拼接其他账号的响应。压缩请求的模型回退同时检查当前账号的映射、错误状态、用量和输出边界。参见[复审与升级说明](reviews/upstream-sync-20261217/README.md)。
 
 ## API Key 模型请求
@@ -420,7 +424,7 @@ ID，指定自己的 Key 观察。`GET` / `PUT /api/v1/admin/settings/http-tool-
 
 客户端首选无状态方式：发送原始 `input`、上一轮完整 `response.output`（包括需要的推理项），
 再追加已经执行的工具结果；不需要重跑工具。`store:false` 或省略 `store` 时，此功能不跨请求
-保存或查找历史。Lin 的普通 HTTP 入口仍不接受 `previous_response_id`，该续接方式走 WSv2。
+保存或查找历史。HTTP 请求仅在启用了 `full_session` 且已验证父响应归属时，才可通过上游 WSv2 使用 `previous_response_id`。
 
 原生 OpenAI HTTP 两轮都显式 `store:true`、有稳定会话头（如 `Session-Id`）且仅使用本地
 函数工具时，网关可用本进程上一轮完整成功的输出补齐纯增量结果。可省略引用，也可在结果前

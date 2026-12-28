@@ -44,15 +44,13 @@ func (p *openAIWSIngressPooledSession) preparePool() error {
 	applyOpenAIResponsesLiteWebSocketHeader(wsHeaders, firstPayload.payloadRaw)
 	applyOpenAICodexSemanticRequestHeaders(wsHeaders, p.c, p.account, firstPayload.payloadRaw)
 	baseAcquireReq := openaiws.OpenAIWSAcquireRequest{
-		Account:      p.account,
-		WSURL:        p.url,
-		Headers:      wsHeaders,
-		TLSProfile:   service.resolveTLSProfile(p.account),
-		ProofFactory: service.newOpenAIWSProofFactory(p.account, p.url, p.fingerprintIDs, wsHeaders),
-		HandshakeObserver: func(dialCtx context.Context, headers http.Header) {
-			service.captureIntegrityState(dialCtx, headers)
-		},
-		EgressRoute: p.account.EgressRoute(),
+		Account:           p.account,
+		WSURL:             p.url,
+		Headers:           wsHeaders,
+		TLSProfile:        service.resolveTLSProfile(p.account),
+		ProofFactory:      service.newOpenAIWSProofFactory(p.account, p.url, p.fingerprintIDs, wsHeaders),
+		HandshakeObserver: service.observeOpenAIWSHandshake,
+		EgressRoute:       p.account.EgressRoute(),
 		ProxyURL: func() string {
 			if p.account.ProxyID != nil && p.account.Proxy != nil {
 				return p.account.Proxy.URL()

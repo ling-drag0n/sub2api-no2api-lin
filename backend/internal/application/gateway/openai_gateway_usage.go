@@ -159,7 +159,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if result == nil {
 		return errors.New("openai usage result is nil")
 	}
-	if s.rateLimitService != nil && input.Account != nil && input.Account.Platform == domain.PlatformOpenAI {
+	if result.SucceededForScheduling() && s.rateLimitService != nil && input.Account != nil && input.Account.Platform == domain.PlatformOpenAI {
 		gatewayOptionalRateLimitService(s.rateLimitService).ResetOpenAI403Counter(ctx, input.Account.ID)
 	}
 
@@ -1054,6 +1054,18 @@ func (s *OpenAIGatewayService) updateCodexUsageSnapshot(ctx context.Context, acc
 		defer cancel()
 		_ = gatewayprotocol.SaveCodexUsageObservation(updateCtx, s.accountRepo, target, updates)
 	}()
+}
+
+// 握手的额度和相对重置时间只在建连时有效。失败握手的响应头交给原有错误处理。
+func (s *OpenAIGatewayService) observeOpenAIWSHandshake(ctx context.Context, account *domain.Account, headers http.Header, connected bool) http.Header {
+	s.captureIntegrityState(ctx, headers)
+	if connected && account.IsOpenAIOAuth() {
+		if snapshot := gatewayprotocol.ParseCodexRateLimitHeaders(headers); snapshot != nil {
+			s.updateCodexUsageSnapshot(ctx, account, snapshot)
+			return gatewayprotocol.WithoutCodexRateLimitHeaders(headers)
+		}
+	}
+	return headers
 }
 
 func (s *OpenAIGatewayService) UpdateCodexUsageSnapshotFromHeaders(ctx context.Context, account *domain.Account, headers http.Header) {

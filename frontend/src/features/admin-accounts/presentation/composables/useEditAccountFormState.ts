@@ -1,4 +1,5 @@
 import { readAutoResetCredit } from '../accountAutoResetCredit'
+import type { OpenAIHTTPWSMode } from '../openAIHTTPWSMode'
 import type { MediaProtocol } from '../seedance'
 import { computed, reactive, ref, watch } from 'vue'
 import type { useI18n } from 'vue-i18n'
@@ -245,7 +246,7 @@ const ollamaCloudAccountMode = ref<'ollama_legacy' | 'ollama_credits'>('ollama_l
   const codexWebSearchEnabled = ref(true)
   const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
   const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
-  const openaiOAuthWSSSEAccelerationEnabled = ref(false)
+  const openaiHTTPWSMode = ref<OpenAIHTTPWSMode>('off')
   const codexFingerprintMode = ref<CodexFingerprintMode>('off')
   const codexPrewarmContinuationEnabled = ref(false)
   const codexThinkingTagNormalizationEnabled = ref(false)
@@ -597,7 +598,7 @@ const codexRequestCompressionEnabled = ref(true)
     openaiAPIKeyResponsesWebSocketV2Mode,
     openaiFlattenNamespacesEnabled,
     openaiOAuthResponsesWebSocketV2Mode,
-    openaiOAuthWSSSEAccelerationEnabled,
+    openaiHTTPWSMode,
     openaiPassthroughEnabled,
     openaiPassthroughModelFilterEnabled,
     openAISiwcAgentPlaintextCompatEnabled,

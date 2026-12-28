@@ -490,21 +490,21 @@ describe('BulkEditAccountModal', () => {
       })
     })
 
-    it('OpenAI OAuth 批量载荷应支持 HTTP 流式 WS 加速的开启和关闭', () => {
+    it('OpenAI OAuth 批量载荷应支持 HTTP WS 全会话和关闭', () => {
       const base = {
         enableOpenAIWSSSEAcceleration: true,
-        openAIWSSSEAccelerationEnabled: true,
+        openaiHTTPWSMode: 'full_session',
         excelBpsMode: 'unchanged',
         userMsgQueueMode: null,
       } as any
       expect(buildBulkAccountUpdatePayload(base)).toEqual({
-        extra: { openai_oauth_ws_sse_acceleration: true },
+        extra: { openai_http_ws_session_mode: 'full_session', openai_oauth_ws_sse_acceleration: false },
       })
       expect(buildBulkAccountUpdatePayload({
         ...base,
-        openAIWSSSEAccelerationEnabled: false,
+        openaiHTTPWSMode: 'off',
       })).toEqual({
-        extra: { openai_oauth_ws_sse_acceleration: false },
+        extra: { openai_http_ws_session_mode: 'off', openai_oauth_ws_sse_acceleration: false },
       })
     })
 
@@ -573,12 +573,12 @@ describe('BulkEditAccountModal', () => {
       })
 
       await wrapper.get('#bulk-edit-openai-http-ws-sse-acceleration-enabled').setValue(true)
-      await wrapper.get('#bulk-edit-openai-http-ws-sse-acceleration').find('input').setValue(true)
+      await wrapper.get('#bulk-edit-openai-http-ws-sse-acceleration').setValue('full_session')
       await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')
       await flushPromises()
 
       expect(bulkUpdate).toHaveBeenCalledWith([1, 2], {
-        extra: { openai_oauth_ws_sse_acceleration: true }
+        extra: { openai_http_ws_session_mode: 'full_session', openai_oauth_ws_sse_acceleration: false }
       })
     })
 

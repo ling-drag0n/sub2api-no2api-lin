@@ -19,6 +19,7 @@ import (
 )
 
 func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err error) {
+	original := message
 	if normalized, changed := normalizeCompletedImageGenerationStatus(message); changed {
 		message = normalized
 	}
@@ -32,9 +33,16 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 		r.upstreamTerminalEvent = eventType
 		return false, rejection
 	}
-	if !r.wroteDownstream && !r.streamOutputStarted && !r.clientDisconnected &&
-		(eventType == "error" || eventType == "response.failed" || eventType == "") &&
-		openAIHTTPToolResultRetry(r.c, r.account, message) {
+	if r.httpWSSession && r.httpWSSessionPlan.CheckpointReusable {
+		r.httpWSSessionOutput.Observe(original, eventType)
+	}
+	isTerminalEvent := openaiws.IsOpenAIWSTerminalEvent(eventType)
+	control := eventType == "ping" || eventType == "pong" || openaiws.IsOpenAIWSRateLimitsPreamble(eventType)
+	if !control && gatewayprotocol.ObserveOpenAIWSUsage(message, eventType, isTerminalEvent, r.usage, r.imageCounter) {
+		r.upstreamProgress = true
+	}
+	failureEvent := eventType == "error" || eventType == "response.failed" || eventType == ""
+	if failureEvent && r.canReplay() && openAIHTTPToolResultRetry(r.c, r.account, message) {
 		r.lease.MarkBroken()
 		return false, r.service.toolResultFailover(r.ctx, r.c, r.account, r.lease.HandshakeHeaders(), message, r.mappedModel)
 	}
@@ -64,14 +72,14 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 
 	isTokenEvent := openaiws.IsOpenAIWSTokenEvent(eventType)
 	startsStreamOutput := isTokenEvent || isLegacyOpenAIWSTokenEvent(eventType)
-	isTerminalEvent := openaiws.IsOpenAIWSTerminalEvent(eventType)
 	checkDelivery := !r.streamOutputStarted && (startsStreamOutput || openAIStreamEventIsReplaySafeStructureTrimmed(eventType))
-	if !r.firstOutputComplete || checkDelivery {
-		semantic := openAIStreamDataStartsClientOutput(string(message), eventType)
+	if !r.firstOutputComplete || checkDelivery || r.httpWSSession && !r.streamOutputStarted {
+		semantic := !control && openAIStreamDataStartsClientOutput(gatewayprotocol.RequestJSONReadOnlyString(message), eventType)
+		r.upstreamProgress = r.upstreamProgress || semantic
 		r.firstOutputComplete = r.firstOutputComplete || isTerminalEvent || semantic
 		// Empty deltas can precede an overload. A complete tool call, on
 		// the other hand, can be delivered without any token delta.
-		if checkDelivery {
+		if checkDelivery || r.httpWSSession {
 			startsStreamOutput = semantic
 		}
 	}
@@ -83,8 +91,11 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 		r.streamOutputStarted = true
 	}
 	if isTerminalEvent {
+		r.pendingHTTPWSSessionError = nil
 		if r.account.IsOpenAIOAuth() {
-			r.completedResponseID = openAIWSCompletedParentID(eventType, response)
+			if gjson.GetBytes(message, "error").Type == gjson.Null && response.Get("incomplete_details").Type == gjson.Null {
+				r.completedResponseID = openAIWSCompletedParentID(eventType, response)
+			}
 			if r.completedResponseID != "" {
 				r.responseID = r.completedResponseID
 			}
@@ -126,9 +137,6 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 			}
 		}
 	}
-	if openaiws.OpenAIWSEventShouldParseUsage(eventType) {
-		openaiws.ParseOpenAIWSResponseUsageFromCompletedEvent(message, r.usage)
-	}
 	if (eventType == "error" || eventType == "response.failed") && isOpenAIWorkspaceIPEvent(r.account, message) {
 		if !r.wroteDownstream && !r.streamOutputStarted {
 			r.lease.MarkBroken()
@@ -136,7 +144,6 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 		}
 		message = openAIWorkspaceIPClientEvent(message)
 	}
-	r.imageCounter.AddSSEData(message)
 	if err := r.nonStreamResponse.Observe(message, eventType); err != nil {
 		r.lease.MarkBroken()
 		ops.InternalSetOpsUpstreamError(r.c, http.StatusBadGateway, "upstream response too large", "")
@@ -144,12 +151,18 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 		gatewayprotocol.OpenAITooLargeError(r.c)
 		return false, err
 	}
+	if pending, err := r.recoverHTTPWSSessionRejection(message, eventType); pending || err != nil {
+		return false, err
+	}
 
 	if eventType == "response.incomplete" || gatewayprotocol.IsOpenAIRefusalStreamEvent(eventType, message) {
 		gatewayprotocol.MarkOpenAIUpstreamSafetyEvent(r.c, 200, message, "")
 	}
 	if eventType == "error" || eventType == "response.failed" {
-		markOpenAICyberPolicyEvent(r.c, message, http.StatusOK, r.usage)
+		// 沿用本轮已核验的计量，避免从策略错误的请求回显中再次取数。
+		if mark := openAICyberPolicyEvent(r.c, message, http.StatusOK); mark != nil {
+			recordOpenAICyberPolicyUsage(r.c, *mark, r.usage)
+		}
 	}
 
 	if eventType == "error" {
@@ -157,6 +170,11 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 	}
 	if err := r.checkTerminalFailure(message, eventType); err != nil {
 		return false, err
+	}
+	if r.httpWSSession && r.completedResponseID != "" && !r.clientDisconnected {
+		// 客户端看到终态即可发下一轮。先发布账号/连接定位，checkpoint
+		// 仍在当前 lease 释放前提交；下一轮取得同一租约后再校验它。
+		r.bindResponseAffinity()
 	}
 	if r.stream {
 		r.sendStreamEvent(message, eventType, startsStreamOutput, isTerminalEvent)
@@ -169,7 +187,7 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 
 func (r *openAIWSResponseRelay) handleErrorEvent(message []byte) error {
 	errCodeRaw, errTypeRaw, errMsgRaw := openaiws.ParseOpenAIWSErrorEventFields(message)
-	if r.allowAuthRecovery && !r.wroteDownstream && !r.streamOutputStarted && r.service.openAITokenProvider != nil &&
+	if r.allowAuthRecovery && r.canReplay() && r.service.openAITokenProvider != nil &&
 		isOpenAIWSTokenAuthRecoveryCandidate(message, r.account) {
 		if refreshed, refreshErr := r.service.refreshOpenAIAfter401(r.ctx, r.c, r.account, "ws_event"); refreshed {
 			r.lease.MarkBroken()
@@ -295,10 +313,10 @@ func (r *openAIWSResponseRelay) handleErrorEvent(message []byte) error {
 	ops.InternalSetOpsUpstreamError(r.c, statusCode, errMsg, "")
 	if r.stream && !r.clientDisconnected {
 		r.flushBufferedStreamEvents("error_event", false)
+		ops.MarkResponseCommitted(r.c)
 		if overload {
 			// The downstream already received output. End the SSE stream once,
 			// without a raw WS error followed by the handler's generic fallback.
-			ops.MarkResponseCommitted(r.c)
 			writeOpenAICompactSSEFailureMessage(r.c, statusCode, openAICapacityShedRetryableClientCode, openAIReplayUnsafeTransientFailureMessage)
 		} else {
 			r.emitStreamMessage(message, true)

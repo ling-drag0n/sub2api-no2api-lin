@@ -54,12 +54,17 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 		lease:                  lease,
 	}
 	defer func() {
-		if !relay.cleanExit {
+		if !relay.cleanExit && (!attemptState.httpWSSession || attemptState.requestWriteStarted) {
 			lease.MarkBroken()
 		}
 		lease.Release()
 	}()
 
+	if attemptState.httpWSSession {
+		if err := attemptState.prepareHTTPWSSessionTurn(lease); err != nil {
+			return nil, err
+		}
+	}
 	attemptState.observeHandshake(lease)
 	if err := attemptState.sendRequest(lease, reqBody); err != nil {
 		return nil, err

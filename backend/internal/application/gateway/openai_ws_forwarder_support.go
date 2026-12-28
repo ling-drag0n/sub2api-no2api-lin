@@ -80,7 +80,8 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		return nil
 	}
 	connID := strings.TrimSpace(lease.ConnID())
-	codexContinuationEnabled := account.IsCodexPrewarmContinuationEnabled()
+	httpSessionPrewarm := isOpenAIHTTPWSSessionDecision(decision)
+	codexContinuationEnabled := !httpSessionPrewarm && account.IsCodexPrewarmContinuationEnabled()
 	if !s.shouldPerformOpenAIWSGeneratePrewarm(account) {
 		return nil
 	}
@@ -110,12 +111,14 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		openaiws.LogOpenAIWSModeInfo("prewarm_skip account_id=%d conn_id=%s reason=already_prewarmed", account.ID, connID)
 		return nil
 	}
-	toolContinuation := NeedsToolContinuation(reqBody)
-	if codexContinuationEnabled {
+	var toolContinuation bool
+	if codexContinuationEnabled || httpSessionPrewarm {
 		// Tool definitions and tool_choice are stable prewarm properties. Only
 		// existing tool-call/output context makes this an in-progress chain that
 		// must not be replaced with a fresh empty prewarm.
 		toolContinuation = openaiws.HasCodexPrewarmBusinessContinuation(reqBody)
+	} else {
+		toolContinuation = NeedsToolContinuation(reqBody)
 	}
 	if toolContinuation {
 		openaiws.LogOpenAIWSModeInfo("prewarm_skip account_id=%d conn_id=%s reason=tool_continuation", account.ID, connID)
@@ -136,7 +139,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 	for k, v := range payload {
 		prewarmPayload[k] = v
 	}
-	if codexContinuationEnabled {
+	if codexContinuationEnabled || httpSessionPrewarm {
 		// Keep the stable request properties (model, instructions, tools, etc.)
 		// while omitting all business input from the warmup request.
 		prewarmPayload["input"] = []any{}
@@ -302,7 +305,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 			}
 			if account.IsOpenAIOAuth() {
 				prewarmResponseID = openAIWSCompletedParentID(eventType, response)
-				if prewarmResponseID == "" || !gjson.ValidBytes(message) {
+				if prewarmResponseID == "" || !gjson.ValidBytes(message) || gjson.GetBytes(message, "error").Type != gjson.Null {
 					lease.MarkBroken()
 					return openaiws.WrapOpenAIWSFallback("prewarm_invalid_completion", errors.New("OpenAI websocket prewarm did not return a completed response id"))
 				}
@@ -322,6 +325,9 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 			rewrittenUserMessages,
 			gatewayprotocol.HasNonEmptyString(payload["instructions"]),
 		)
+	}
+	if httpSessionPrewarm {
+		payload["previous_response_id"] = prewarmResponseID
 	}
 
 	lease.MarkPrewarmed()
@@ -372,8 +378,13 @@ func (s *OpenAIGatewayService) handleOpenAIWSPreOutputFailure(
 }
 
 func (s *OpenAIGatewayService) handleOpenAIWSTerminalTransientFailure(ctx context.Context, account *domain.Account, canonicalModel string, headers http.Header, payload []byte) string {
-	eventType, _, _ := openaiws.ParseOpenAIWSEventEnvelope(payload)
+	eventType, _, response := openaiws.ParseOpenAIWSEventEnvelope(payload)
 	terminalEvent := openaiws.NormalizeOpenAIWSTerminalEvent(eventType)
+	// 事件名只表示传输已结束，实际失败由终态内容决定。保留原始 SSE。
+	if (terminalEvent == "response.completed" || terminalEvent == "response.done") &&
+		(response.Get("status").String() == "failed" || response.Get("error").Type != gjson.Null || gjson.GetBytes(payload, "error").Type != gjson.Null) {
+		terminalEvent = "response.failed"
+	}
 	if terminalEvent != "response.failed" {
 		return terminalEvent
 	}

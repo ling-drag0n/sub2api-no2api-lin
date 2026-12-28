@@ -26,6 +26,18 @@ const CodexPrewarmContinuationExtraKey = "codex_prewarm_continuation_enabled"
 // SSE protocol. It is limited to ordinary OpenAI OAuth accounts.
 const OpenAIWSSSEAccelerationExtraKey = "openai_oauth_ws_sse_acceleration"
 
+// OpenAIHTTPWSSessionModeExtraKey selects how HTTP Responses requests use the
+// upstream WebSocket transport. The legacy boolean above maps to first_turn;
+// new callers should use this explicit mode so full-session continuation is
+// opt-in without changing existing accounts.
+const OpenAIHTTPWSSessionModeExtraKey = "openai_http_ws_session_mode"
+
+const (
+	OpenAIHTTPWSSessionModeOff         = "off"
+	OpenAIHTTPWSSessionModeFirstTurn   = "first_turn"
+	OpenAIHTTPWSSessionModeFullSession = "full_session"
+)
+
 // ExcelBPSEnabledExtraKey enables the account-scoped Excel/Basispoints bridge.
 // The bridge is deliberately limited to ordinary OpenAI OAuth accounts; API
 // keys, shadow accounts, PATs and agent-identity credentials keep the normal
@@ -163,6 +175,39 @@ func (a *Account) IsOpenAIWSSSEAccelerationEnabled() bool {
 	}
 	enabled, ok := a.Extra[OpenAIWSSSEAccelerationExtraKey].(bool)
 	return ok && enabled
+}
+
+// NormalizeOpenAIHTTPWSSessionMode returns the supported HTTP-to-WS mode.
+// Unknown values fail closed so a malformed account field cannot silently
+// enable a persistent upstream session.
+func NormalizeOpenAIHTTPWSSessionMode(mode string) string {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case OpenAIHTTPWSSessionModeFirstTurn:
+		return OpenAIHTTPWSSessionModeFirstTurn
+	case OpenAIHTTPWSSessionModeFullSession:
+		return OpenAIHTTPWSSessionModeFullSession
+	default:
+		return OpenAIHTTPWSSessionModeOff
+	}
+}
+
+// ResolveOpenAIHTTPWSSessionMode resolves the account-level HTTP-to-WS mode.
+// Explicit mode wins; the legacy acceleration boolean remains first_turn for
+// existing accounts. Ineligible accounts always resolve to off.
+func (a *Account) ResolveOpenAIHTTPWSSessionMode() string {
+	if a == nil || !a.IsOpenAIOAuth() || a.IsOpenAISIWC() || a.IsShadow() || a.IsOpenAIAgentIdentity() || a.IsOpenAIPersonalAccessToken() {
+		return OpenAIHTTPWSSessionModeOff
+	}
+	if a.Extra != nil {
+		if value, exists := a.Extra[OpenAIHTTPWSSessionModeExtraKey]; exists {
+			raw, _ := value.(string)
+			return NormalizeOpenAIHTTPWSSessionMode(raw)
+		}
+	}
+	if a.IsOpenAIWSSSEAccelerationEnabled() {
+		return OpenAIHTTPWSSessionModeFirstTurn
+	}
+	return OpenAIHTTPWSSessionModeOff
 }
 
 // IsCodexThinkingTagNormalizationEnabled reports whether the narrow legacy

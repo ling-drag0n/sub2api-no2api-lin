@@ -33,6 +33,7 @@ type openAIWSResponseRelay struct {
 	clientDisconnected           bool
 	disconnectDrainStartedAt     time.Time
 	wroteDownstream              bool
+	upstreamProgress             bool
 	streamOutputStarted          bool
 	flushBatchSize               int
 	flushInterval                time.Duration
@@ -45,27 +46,31 @@ type openAIWSResponseRelay struct {
 	flushedBufferedEventCount    int
 	messageProjection            openAIResponsesMessageProjection
 
-	usage                 *domain.OpenAIUsage
-	imageCounter          *gatewayprotocol.OpenAIImageOutputCounter
-	nonStreamResponse     *openaiws.OpenAIWSNonStreamingResponse
-	modelObserver         gatewayprotocol.UpstreamResponseModelObserver
-	timing                openaitiming.Collector
-	needModelReplace      bool
-	mappedModelBytes      []byte
-	responseID            string
-	completedResponseID   string
-	responseTurnState     string
-	firstTokenMs          *int
-	localFirstEventTTFTMs *int
-	eventCount            int
-	tokenEventCount       int
-	terminalEventCount    int
-	firstEventType        string
-	lastEventType         string
-	upstreamTerminalEvent string
+	usage                     *domain.OpenAIUsage
+	imageCounter              *gatewayprotocol.OpenAIImageOutputCounter
+	nonStreamResponse         *openaiws.OpenAIWSNonStreamingResponse
+	modelObserver             gatewayprotocol.UpstreamResponseModelObserver
+	timing                    openaitiming.Collector
+	needModelReplace          bool
+	mappedModelBytes          []byte
+	responseID                string
+	completedResponseID       string
+	httpWSSessionOutput       httpWSSessionOutputCollector
+	responseTurnState         string
+	firstTokenMs              *int
+	localFirstEventTTFTMs     *int
+	eventCount                int
+	tokenEventCount           int
+	terminalEventCount        int
+	firstEventType            string
+	lastEventType             string
+	upstreamTerminalEvent     string
+	requestBody               map[string]any
+	pendingHTTPWSSessionError []byte
 }
 
 func (r *openAIWSResponseRelay) run(reqBody map[string]any) (*domain.OpenAIForwardResult, error) {
+	r.requestBody = reqBody
 	if mapping := siwcHTTPMapping(r.c, r.account); !mapping.Empty() {
 		r.siwcRestorer = apicompat.NewResponsesClientToolStreamRestorer(mapping)
 	}
@@ -115,14 +120,46 @@ func (r *openAIWSResponseRelay) run(reqBody map[string]any) (*domain.OpenAIForwa
 	r.flushBatchSize = r.service.openAIWSEventFlushBatchSize()
 	r.flushInterval = r.service.openAIWSEventFlushInterval()
 	r.lastFlushAt = time.Now()
-	if err := r.readEvents(upstreamReadCtx); err != nil {
-		var rejection *siwcRejection
-		if errors.As(err, &rejection) {
-			return r.buildResult(reqBody), err
-		}
-		return nil, err
+	var result *domain.OpenAIForwardResult
+	err := r.readEvents(upstreamReadCtx)
+	if err == nil {
+		result, err = r.finish(reqBody)
 	}
-	return r.finish(reqBody)
+	if err == nil || result != nil {
+		return result, err
+	}
+	var rejection *siwcRejection
+	if errors.As(err, &rejection) {
+		return r.buildResult(reqBody), err
+	}
+	// 读事件和组装非流式响应都可能在计量后失败。缺失最终响应时，即使
+	// 事件名为 response.completed，也不能按成功上报调度。
+	if r.hasMeteredWork() {
+		r.upstreamTerminalEvent = "error"
+		return r.buildResult(reqBody), err
+	}
+	// 有执行进度但没有计量时，保留原错误，不构造空账单。
+	if r.upstreamProgress {
+		var failover *domain.UpstreamFailoverError
+		if errors.As(err, &failover) {
+			return nil, stopOpenAIWSFailover(failover)
+		}
+		var fallback *openaiws.OpenAIWSFallbackError
+		if errors.As(err, &fallback) {
+			fallback.ReplayUnsafe = true
+		}
+	}
+	return nil, err
+}
+
+func (r *openAIWSResponseRelay) hasMeteredWork() bool {
+	return r.usage.HasObservedTokens() || r.imageCounter.BillableCount() > 0
+}
+
+// 非流式请求在生成完整 JSON 前没有下行字节，上游仍可能已执行工具或生成文本。
+func (r *openAIWSResponseRelay) canReplay() bool {
+	return !r.upstreamProgress && !r.hasMeteredWork() && !r.wroteDownstream &&
+		!r.clientDisconnected && r.ctx.Err() == nil
 }
 
 func (r *openAIWSResponseRelay) clientRequestCanceled() bool {
@@ -271,9 +308,18 @@ readLoop:
 			if r.clientDisconnected {
 				break
 			}
+			if len(r.pendingHTTPWSSessionError) > 0 {
+				// EOF/超时只允许交付已暂存的参数错误，不证明请求可以重放。
+				return r.handleErrorEvent(r.pendingHTTPWSSessionError)
+			}
 			if !r.wroteDownstream {
 				reason := openaiws.ClassifyOpenAIWSReadFallbackReason(readErr)
-				if r.prewarmContinuation && reason == "read_event" && r.ctx.Err() == nil {
+				// 仅在上游尚未返回任何事件时，允许外层用自包含历史重建自动增量。
+				if r.httpWSSession && (r.httpWSSessionPlan.Delta || r.prewarmContinuation) && r.eventCount == 0 &&
+					reason == "read_event" && r.ctx.Err() == nil && openaiws.IsOpenAIWSClientDisconnectError(readErr) {
+					reason = openAIHTTPWSDeltaDisconnect
+				}
+				if !r.httpWSSession && r.prewarmContinuation && reason == "read_event" && r.ctx.Err() == nil {
 					reason = openaiws.OpenAIWSPrewarmContinuationClosedReason
 				}
 				return openaiws.WrapOpenAIWSFallback(reason, readErr)

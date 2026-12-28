@@ -10,6 +10,7 @@ import (
 
 	appbilling "github.com/DR-lin-eng/sub2api-no2api/internal/application/billing"
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/logger"
@@ -173,7 +174,7 @@ func (r *openAIWSResponseRelay) buildResult(reqBody map[string]any) *domain.Open
 		UpstreamResponseModel:         r.modelObserver.Model(),
 		OpenAITiming:                  r.timing.Snapshot(),
 		UpstreamResponseModelConflict: r.modelObserver.Conflict(),
-		ImageCount:                    r.imageCounter.Count(),
+		ImageCount:                    r.imageCounter.BillableCount(),
 		ImageOutputSizes:              r.imageCounter.Sizes(),
 		ServiceTier:                   extractOpenAIServiceTier(reqBody),
 		ReasoningEffort:               extractOpenAIReasoningEffort(reqBody, r.mappedModel, r.originalModel),
@@ -184,6 +185,23 @@ func (r *openAIWSResponseRelay) buildResult(reqBody map[string]any) *domain.Open
 		Duration:                      time.Since(r.startTime),
 		FirstTokenMs:                  r.firstTokenMs,
 		ClientDisconnect:              r.clientDisconnected,
+	}
+}
+
+func (r *openAIWSResponseRelay) bindResponseAffinity() {
+	if r.responseID == "" || r.stateStore == nil {
+		return
+	}
+	ttl := r.service.openAIWSResponseStickyTTL()
+	if r.httpWSSession {
+		if owner := httpWSResponseOwner(gatewayprotocol.GetAPIKeyFromContext(r.c), r.account); owner != "" {
+			openaiws.LogOpenAIWSBindResponseAccountWarn(r.groupID, r.account.ID, r.responseID, r.stateStore.BindHTTPResponseOwner(r.ctx, r.groupID, r.responseID, owner, ttl))
+		}
+	}
+	openaiws.LogOpenAIWSBindResponseAccountWarn(r.groupID, r.account.ID, r.responseID, r.stateStore.BindResponseAccount(r.ctx, r.groupID, r.responseID, r.account.ID, ttl))
+	r.stateStore.BindResponseConn(r.responseID, r.lease.ConnID(), ttl)
+	if r.httpWSSession && r.sessionHash != "" {
+		r.stateStore.BindSessionConn(r.groupID, r.httpWSSessionScope, r.lease.ConnID(), r.service.OpenAIWSSessionStickyTTL())
 	}
 }
 
@@ -221,7 +239,6 @@ func (r *openAIWSResponseRelay) finish(reqBody map[string]any) (*domain.OpenAIFo
 		}
 		finalResponse = r.service.correctToolCallsInResponseBody(finalResponse)
 		finalResponse = restoreOpenAIResponsesInstructionsEchoInResponse(r.c, finalResponse)
-		openaiws.PopulateOpenAIUsageFromResponseJSON(finalResponse, r.usage)
 		if r.responseID == "" {
 			r.responseID = strings.TrimSpace(gjson.GetBytes(finalResponse, "id").String())
 		}
@@ -241,13 +258,26 @@ func (r *openAIWSResponseRelay) finish(reqBody map[string]any) (*domain.OpenAIFo
 	}
 
 	publish := !r.account.IsOpenAIOAuth() || (r.completedResponseID != "" && !r.clientDisconnected && r.cleanExit)
-	if publish && r.responseID != "" && r.stateStore != nil {
-		ttl := r.service.openAIWSResponseStickyTTL()
-		openaiws.LogOpenAIWSBindResponseAccountWarn(r.groupID, r.account.ID, r.responseID, r.stateStore.BindResponseAccount(r.ctx, r.groupID, r.responseID, r.account.ID, ttl))
-		r.stateStore.BindResponseConn(r.responseID, r.lease.ConnID(), ttl)
+	if publish && !r.httpWSSession {
+		r.bindResponseAffinity()
 	}
-	if publish && r.stateStore != nil && r.storeDisabled && r.sessionHash != "" {
+	if publish && r.stateStore != nil && r.storeDisabled && !r.httpWSSession && r.sessionHash != "" {
 		r.stateStore.BindSessionConn(r.groupID, r.sessionHash, r.lease.ConnID(), r.service.OpenAIWSSessionStickyTTL())
+	}
+	if publish && r.httpWSSession && r.completedResponseID != "" {
+		output, complete := r.httpWSSessionOutput.Output()
+		// Response ownership is independent of optional history compression.
+		// Hosted/large outputs may prevent delta inference while the completed
+		// response remains a valid explicit parent on this socket.
+		checkpoint := openaiws.HTTPWSSessionCheckpoint{
+			Scope: r.httpWSSessionScope, AccountID: r.account.ID, ResponseID: r.completedResponseID,
+		}
+		if r.httpWSSessionPlan != nil && complete {
+			if full, ok, checkpointErr := CompleteHTTPWSSessionTurn(*r.httpWSSessionPlan, r.completedResponseID, output); checkpointErr == nil && ok {
+				checkpoint = full
+			}
+		}
+		r.lease.SetHTTPWSSessionCheckpoint(checkpoint)
 	}
 	if r.localFirstEventTTFTMs != nil &&
 		(r.upstreamTerminalEvent == "response.completed" || r.upstreamTerminalEvent == "response.done") {

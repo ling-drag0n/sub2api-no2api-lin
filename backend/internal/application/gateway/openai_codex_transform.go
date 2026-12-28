@@ -27,6 +27,7 @@ type codexOAuthTransformOptions struct {
 	// normalizing the caller's top-level instructions field.
 	PreserveCallerInstructions          bool
 	PreserveToolCallIDs                 bool
+	PreserveInputReferences             bool
 	OmitPromotedSystemMessagesFromInput bool
 	// ResponsesLite carries hosted tools through input.additional_tools.
 	ResponsesLite bool
@@ -99,7 +100,7 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 		result.Modified = true
 	}
 	// 工具续链需求会影响存储策略与 input 过滤逻辑。
-	needsToolContinuation := NeedsToolContinuation(reqBody)
+	needsToolContinuation := NeedsToolContinuation(reqBody) || opts.PreserveInputReferences
 
 	model := ""
 	if v, ok := reqBody["model"].(string); ok {
@@ -248,6 +249,7 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 		}
 		input = filterCodexInputWithOptions(input, codexInputFilterOptions{
 			PreserveReferences: needsToolContinuation,
+			PreserveItemIDs:    opts.PreserveInputReferences,
 			PreserveCallIDs:    opts.PreserveToolCallIDs, KeepAdditionalToolsIDs: opts.KeepAdditionalToolsIDs,
 		})
 		reqBody["input"] = input
@@ -258,6 +260,7 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 		// reuse the same ID/context policy as array input.
 		reqBody["input"] = filterCodexInputWithOptions([]any{inputItem}, codexInputFilterOptions{
 			PreserveReferences: needsToolContinuation,
+			PreserveItemIDs:    opts.PreserveInputReferences,
 			PreserveCallIDs:    opts.PreserveToolCallIDs, KeepAdditionalToolsIDs: opts.KeepAdditionalToolsIDs,
 		})
 		result.Modified = true
@@ -1392,6 +1395,7 @@ func isInstructionsEmpty(reqBody map[string]any) bool {
 }
 
 type codexInputFilterOptions struct {
+	PreserveItemIDs        bool
 	KeepAdditionalToolsIDs bool
 	PreserveReferences     bool
 	PreserveCallIDs        bool
@@ -1517,7 +1521,7 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		if isCodexToolCallItemType(typ) {
 			if !isCodexExternalMessageOutputMap(m, typ) {
 				callID, ok := m["call_id"].(string)
-				if gatewayprotocol.IsCodexToolCallContextItemType(typ) && (!ok || strings.TrimSpace(callID) == "") {
+				if !opts.PreserveItemIDs && gatewayprotocol.IsCodexToolCallContextItemType(typ) && (!ok || strings.TrimSpace(callID) == "") {
 					if id, ok := m["id"].(string); ok && strings.TrimSpace(id) != "" {
 						callID = id
 						ensureCopy()
@@ -1566,7 +1570,7 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 		} else if !opts.PreserveReferences {
 			ensureCopy()
 			delete(newItem, "id")
-		} else if id, exists := m["id"]; exists {
+		} else if id, exists := m["id"]; exists && !opts.PreserveItemIDs {
 			// Reuse the same type-aware prefix contract as API-key and raw WS
 			// payloads. Do not synthesize IDs: only the upstream can issue a
 			// resolvable rs/msg/fc object reference.

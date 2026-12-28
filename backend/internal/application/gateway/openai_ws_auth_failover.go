@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
@@ -72,5 +73,34 @@ func (s *OpenAIGatewayService) newOpenAIWSDialAuthFailover(
 		ResponseHeaders:   openaiws.CloneHeader(dialErr.ResponseHeaders),
 		Scope:             domain.GatewayFailureScopeAccount,
 		NextAccountAction: domain.NextAccountRetry,
+	}
+}
+
+// newOpenAIWSDialUsageLimitFailover handles only a structured pre-submit
+// usage_limit_reached 429. Ordinary rate-limit 429s keep their existing path.
+func (s *OpenAIGatewayService) newOpenAIWSDialUsageLimitFailover(
+	ctx context.Context,
+	account *domain.Account,
+	canonicalModel string,
+	wsErr error,
+) *domain.UpstreamFailoverError {
+	var dialErr *openaiws.OpenAIWSDialError
+	if !errors.As(wsErr, &dialErr) || dialErr.StatusCode != http.StatusTooManyRequests || !gatewayprotocol.IsOpenAIUsageLimitReachedError(dialErr.ResponseBody) {
+		return nil
+	}
+	codeRaw, typeRaw, messageRaw := openaiws.ParseOpenAIWSErrorEventFields(dialErr.ResponseBody)
+
+	responseBody := append([]byte(nil), dialErr.ResponseBody...)
+	responseHeaders := openaiws.CloneHeader(dialErr.ResponseHeaders)
+	s.persistOpenAIWSRateLimitSignal(ctx, account, responseHeaders, responseBody, codeRaw, typeRaw, messageRaw, canonicalModel)
+
+	return &domain.UpstreamFailoverError{
+		StatusCode:              http.StatusTooManyRequests,
+		ResponseBody:            responseBody,
+		ResponseHeaders:         responseHeaders,
+		UpstreamRetryAfter:      gatewayprotocol.OpenAIUpstreamRetryAfterDelay(responseHeaders, responseBody),
+		StreamUsageLimitReached: true,
+		Scope:                   domain.GatewayFailureScopeAccount,
+		NextAccountAction:       domain.NextAccountRetry,
 	}
 }

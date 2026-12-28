@@ -305,6 +305,7 @@ func filterSchedulerExtra(extra map[string]any) map[string]any {
 		"openai_oauth_responses_websockets_v2_enabled",
 		"openai_oauth_responses_websockets_v2_mode",
 		domain.OpenAIWSSSEAccelerationExtraKey,
+		domain.OpenAIHTTPWSSessionModeExtraKey,
 		"openai_apikey_responses_websockets_v2_enabled",
 		"openai_apikey_responses_websockets_v2_mode",
 		"responses_websockets_v2_enabled",

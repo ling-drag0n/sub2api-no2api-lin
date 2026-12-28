@@ -31,6 +31,7 @@ import (
 // This converts Responses API requests to Anthropic format, forwards to Anthropic
 // upstream, and converts responses back to Responses format.
 func (h *GatewayHandler) Responses(c *gin.Context) {
+	setOpenAIClientTransportHTTP(c)
 	streamStarted := false
 
 	requestStart := time.Now()
@@ -483,8 +484,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 			accountReleaseFunc()
 		}
 
-		// 提交 usage 记录。成功路径与"流中断但 Forward 已观测到 usage 的部分结果"
-		// 错误路径共用；failover 错误恒定 result=nil，不会重复计费。
+		// 成功和已有用量的失败共用同一结算入口，委派请求保留原分组与计价上下文。
 		submitForwardUsage := func(result *domain.ForwardResult) {
 			logNonStreamDisconnectBilling(c, reqLog, nonStreamDrain, account, result)
 			if delegatedResult != nil {
@@ -530,6 +530,19 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		}
 
 		if err != nil {
+			if delegatedResult.HasMeteredWSUsage() {
+				if !delegatedResult.ClientDisconnect && !settleMarkedOpenAIResult(c, delegatedResult) {
+					responder := h.openAIHandler
+					if responder == nil {
+						responder = &OpenAIGatewayHandler{errorPassthroughService: h.errorPassthroughService}
+					}
+					if responder.finishMeteredWSFailure(c, err, streamStarted) {
+						sticky.Failed(c.Request.Context(), account, reqModel)
+					}
+				}
+				submitForwardUsage(result)
+				return
+			}
 			var failoverErr *domain.UpstreamFailoverError
 			if errors.As(err, &failoverErr) {
 				sticky.Failed(c.Request.Context(), account, reqModel)

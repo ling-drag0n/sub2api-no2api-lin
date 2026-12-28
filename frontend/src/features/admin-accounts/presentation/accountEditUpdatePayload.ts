@@ -1,4 +1,5 @@
 import { writeVideoReadMode } from './videoReadPolicy'
+import { readOpenAIHTTPWSMode, type OpenAIHTTPWSMode } from './openAIHTTPWSMode'
 import { changedMediaOrigin, mediaProtocolFromCredentials } from './seedance'
 import { applyAutoResetCredit, autoResetCreditError } from './accountAutoResetCredit'
 import { applyCodexImageToolExtra, applyOpenAIAutoPauseExtra } from './openAIAccountPolicies'
@@ -183,7 +184,7 @@ export interface EditAccountUpdatePayloadContext extends EditorFields {
   }
   openaiAPIKeyResponsesWebSocketV2Mode: Ref<OpenAIWSMode>
   openaiOAuthResponsesWebSocketV2Mode: Ref<OpenAIWSMode>
-  openaiOAuthWSSSEAccelerationEnabled: Ref<boolean>
+  openaiHTTPWSMode: Ref<OpenAIHTTPWSMode>
   t: ReturnType<typeof useI18n>['t']
   writeQuotaNotifyToExtra: ReturnType<typeof useQuotaNotifyState>['writeToExtra']
 }
@@ -924,9 +925,18 @@ function applyOpenAIExtra(
         context.openaiAPIKeyResponsesWebSocketV2Mode.value,
       )
   }
-  if (isOpenAIWSSSEAccelerationEligible(account) && context.openaiOAuthWSSSEAccelerationEnabled.value) {
-    extra.openai_oauth_ws_sse_acceleration = true
+  if (isOpenAIWSSSEAccelerationEligible(account)) {
+    const mode = context.openaiHTTPWSMode.value
+    // 无关编辑保留旧预热路由；只有实际调整模式时才迁移旧配置。
+    if (
+      Object.prototype.hasOwnProperty.call(extra, 'openai_http_ws_session_mode') ||
+      mode !== readOpenAIHTTPWSMode(account.extra)
+    ) {
+      extra.openai_http_ws_session_mode = mode
+      delete extra.openai_oauth_ws_sse_acceleration
+    }
   } else {
+    delete extra.openai_http_ws_session_mode
     delete extra.openai_oauth_ws_sse_acceleration
   }
   delete extra.responses_websockets_v2_enabled
