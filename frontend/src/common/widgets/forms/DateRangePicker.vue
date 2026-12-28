@@ -95,6 +95,7 @@ interface DatePreset {
 interface Props {
   startDate: string
   endDate: string
+  rolling24Hours?: boolean
 }
 
 interface Emits {
@@ -103,7 +104,7 @@ interface Emits {
   (e: 'change', range: { startDate: string; endDate: string; preset: string | null }): void
 }
 
-const props = defineProps<Props>()
+const props = withDefaults(defineProps<Props>(), { rolling24Hours: true })
 const emit = defineEmits<Emits>()
 
 const { t, locale } = useI18n()
@@ -112,7 +113,7 @@ const isOpen = ref(false)
 const containerRef = ref<HTMLElement | null>(null)
 const localStartDate = ref(props.startDate)
 const localEndDate = ref(props.endDate)
-const activePreset = ref<string | null>('last24Hours')
+const activePreset = ref<string | null>(null)
 
 const today = () => {
   // Use local timezone to avoid UTC timezone issues
@@ -272,14 +273,14 @@ const selectPreset = (preset: DatePreset) => {
 }
 
 const onDateChange = () => {
-  // Rolling ranges carry a time component; only the last24Hours preset produces them
+  // 从链接带入的固定时间也包含时分秒，重新应用时不能切换为滚动窗口。
   if (
     localStartDate.value &&
     localEndDate.value &&
     hasTimeComponent(localStartDate.value) &&
     hasTimeComponent(localEndDate.value)
   ) {
-    activePreset.value = 'last24Hours'
+    activePreset.value = props.rolling24Hours ? 'last24Hours' : null
     return
   }
   // Check if current dates match any preset
@@ -320,36 +321,21 @@ const handleEscape = (event: KeyboardEvent) => {
   }
 }
 
-// Discard edits on dismissal after Apply's parent updates have been flushed.
-watch(isOpen, (open) => {
-  if (open) return
+function syncRange() {
   localStartDate.value = props.startDate
   localEndDate.value = props.endDate
   onDateChange()
+}
+
+watch(() => [props.startDate, props.endDate, props.rolling24Hours], syncRange, { immediate: true })
+// Discard edits on dismissal after Apply's parent updates have been flushed.
+watch(isOpen, (open) => {
+  if (!open) syncRange()
 }, { flush: 'post' })
-
-// Sync local state with props
-watch(
-  () => props.startDate,
-  (val) => {
-    localStartDate.value = val
-    onDateChange()
-  }
-)
-
-watch(
-  () => props.endDate,
-  (val) => {
-    localEndDate.value = val
-    onDateChange()
-  }
-)
 
 onMounted(() => {
   document.addEventListener('click', handleClickOutside)
   document.addEventListener('keydown', handleEscape)
-  // Initialize active preset detection
-  onDateChange()
 })
 
 onUnmounted(() => {

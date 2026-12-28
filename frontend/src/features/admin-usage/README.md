@@ -6,6 +6,7 @@
 
 - `data/datasources/adminUsageDatasource.ts`: 用量列表、统计、搜索和清理任务协议；`adminUsageAPI` 仅保留兼容对象，新 presentation 调用使用命名导出。
 - `presentation/pages/UsagePage.vue`: 用量、错误与用户排行三类视图的页面编排。
+- [useUsageDateRange](../../common/composables/useUsageDateRange.ts) 供管理端和用户端共用。刷新「近 24 小时」时按当前时间统一更新查询区间，翻页、排序和分批导出复用同一区间。链接中的固定时间和自定义日期保持原值。
 - `presentation/widgets/UsageFilters.vue`: 用户、API Key、账号、分组、模型及请求属性筛选。
 - `usageTable.ts`: 用户端与管理员端共享用量表的稳定公开入口；内部实现仍由本 feature 持有。
 - `usageStatsCards.ts`: 用户端与管理员端共享统计卡片的稳定公开入口。

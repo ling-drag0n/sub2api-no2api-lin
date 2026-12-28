@@ -4,6 +4,7 @@
 
 - [data/datasources/usageDatasource.ts](data/datasources/usageDatasource.ts)：本人列表、统计、错误、dashboard 快照及 Key 已结算/待结算查询。
 - [presentation/pages/UsagePage.vue](presentation/pages/UsagePage.vue)：筛选、分页、查询取消、导出和详情编排。
+- [useUsageDateRange](../../common/composables/useUsageDateRange.ts) 让明细、统计、图表和错误列表在同一次刷新中使用相同的起止时间。
 - [presentation/widgets](presentation/widgets/)：用户错误请求及详情。
 - 共享用量组件由 [admin-usage](../admin-usage/README.md) 的具体公开出口持有；用户视图必须使用用户 audience，不渲染账号、上游端点或管理员成本字段。
 

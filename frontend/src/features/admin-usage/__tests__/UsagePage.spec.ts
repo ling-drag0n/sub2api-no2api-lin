@@ -4,7 +4,7 @@ import { defineComponent, ref } from 'vue'
 
 import UsageView from '@/features/admin-usage/presentation/pages/UsagePage.vue'
 
-const { list, getStats, getSnapshotV2, getById, getModelStats, listErrorLogs, routeQuery } = vi.hoisted(() => {
+const { list, getStats, getSnapshotV2, getById, getModelStats, getUserBreakdown, listErrorLogs, routeQuery } = vi.hoisted(() => {
   vi.stubGlobal('localStorage', {
     getItem: vi.fn(() => null),
     setItem: vi.fn(),
@@ -17,6 +17,7 @@ const { list, getStats, getSnapshotV2, getById, getModelStats, listErrorLogs, ro
     getSnapshotV2: vi.fn(),
     getById: vi.fn(),
     getModelStats: vi.fn(),
+    getUserBreakdown: vi.fn(),
     listErrorLogs: vi.fn(),
     routeQuery: {} as Record<string, string>,
   }
@@ -46,6 +47,7 @@ vi.mock('@/features/admin-usage/data/datasources/adminUsageDatasource', () => ({
 vi.mock('@/features/admin-dashboard/data/datasources/adminDashboardDatasource', () => ({
   getModelStats,
   getSnapshotV2,
+  getUserBreakdown,
 }))
 
 vi.mock('@/features/admin-users/data/datasources/adminUsersDatasource', () => ({
@@ -144,7 +146,7 @@ const mountRouteFilteredUsageView = () => mount(UsageView, {
     UserBalanceHistoryModal: true, Pagination: true, Select: true,
     DateRangePicker: true, Icon: true, TokenUsageTrend: true,
     ModelDistributionChart: true, GroupDistributionChart: true,
-    EndpointDistributionChart: true, UserTokenRanking: true,
+    EndpointDistributionChart: true,
   } },
 })
 
@@ -234,6 +236,69 @@ describe('admin UsageView route filters', () => {
   afterEach(() => {
     Object.keys(routeQuery).forEach((key) => delete routeQuery[key])
     vi.useRealTimers()
+  })
+
+  it('refreshes a single rolling window for logs and charts, then keeps it fixed while paging', async () => {
+    vi.setSystemTime(new Date('2026-12-28T12:00:00Z'))
+    list.mockResolvedValue({ items: [], total: 100, pages: 5 })
+    const wrapper = mountRouteFilteredUsageView()
+    vi.advanceTimersByTime(120)
+    await flushPromises()
+
+    vi.setSystemTime(new Date('2026-12-28T12:05:00Z'))
+    wrapper.getComponent(UsageFiltersStub).vm.$emit('refresh')
+    await flushPromises()
+    const { start_date, end_date } = list.mock.calls[1][0]
+    expect(Date.parse(end_date)).toBe(Date.now())
+    expect(Date.parse(end_date) - Date.parse(start_date)).toBe(86_400_000)
+    for (const request of [list, getStats, getModelStats, getSnapshotV2]) {
+      expect(request).toHaveBeenCalledTimes(2)
+      expect(request.mock.calls[1][0]).toMatchObject({ start_date, end_date })
+    }
+    expect(getStats.mock.calls[1][0].nocache).toBe(1)
+    vi.advanceTimersByTime(60_000)
+    wrapper.getComponent({ name: 'Pagination' }).vm.$emit('update:page', 2)
+    await flushPromises()
+    expect(list.mock.calls[2][0]).toMatchObject({ page: 2, start_date, end_date })
+    wrapper.unmount()
+  })
+
+  it('reloads the mounted ranking once whether or not the timestamp changes', async () => {
+    getUserBreakdown.mockResolvedValue({ users: [] })
+    const wrapper = mountRouteFilteredUsageView()
+    const filters = wrapper.getComponent(UsageFiltersStub)
+    await wrapper.findAll('[data-testid="usage-detail-tab"]')[2].trigger('click')
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenCalledTimes(1)
+    vi.advanceTimersByTime(60_000)
+    filters.vm.$emit('refresh')
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenCalledTimes(2)
+    expect(getUserBreakdown.mock.lastCall![0].end_date).toBe(list.mock.lastCall![0].end_date)
+    filters.vm.$emit('refresh')
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+  })
+
+  it('keeps explicit route timestamps fixed until reset restores the rolling preset', async () => {
+    routeQuery.start_date = '2026-10-01T08:00:00+08:00'
+    routeQuery.end_date = '2026-10-02T08:00:00+08:00'
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    expect(wrapper.getComponent({ name: 'DateRangePicker' }).props('rolling24Hours')).toBe(false)
+    vi.advanceTimersByTime(60_000)
+    const filters = wrapper.getComponent(UsageFiltersStub)
+    filters.vm.$emit('refresh')
+    await flushPromises()
+    expect(list.mock.calls[1][0]).toMatchObject(routeQuery)
+    filters.vm.$emit('reset')
+    vi.advanceTimersByTime(60_000)
+    filters.vm.$emit('refresh')
+    await flushPromises()
+    expect(Date.parse(list.mock.calls[3][0].end_date)).toBe(Math.floor(Date.now() / 1000) * 1000)
+    expect(wrapper.getComponent({ name: 'DateRangePicker' }).props('rolling24Hours')).toBe(true)
+    wrapper.unmount()
   })
 
   it('marks the fast list total as a lower bound and clears it on the last page', async () => {
@@ -588,6 +653,24 @@ describe('admin UsageView errors tab filter forwarding', () => {
     }))
     return { resolve, reject }
   }
+
+  it('drops hidden error rows when refresh advances the usage window', async () => {
+    const wrapper = await mountErrorsView()
+    const tabs = wrapper.findAll('[data-testid="usage-detail-tab"]')
+    listErrorLogs.mockResolvedValueOnce({ items: [{ id: 5 }], total: 1 })
+    await tabs[1].trigger('click')
+    await flushPromises()
+    await tabs[0].trigger('click')
+    vi.advanceTimersByTime(60_000)
+    wrapper.getComponent(UsageFiltersStub).vm.$emit('refresh')
+    await flushPromises()
+    expect(listErrorLogs).toHaveBeenCalledTimes(1)
+    await tabs[1].trigger('click')
+    await flushPromises()
+    expect(listErrorLogs).toHaveBeenCalledTimes(2)
+    expect(listErrorLogs.mock.calls[1][0].end_time).toBe(new Date(list.mock.calls[1][0].end_date).toISOString())
+    wrapper.unmount()
+  })
 
   it('forwards model/account_id/group_id to listErrorLogs on the errors tab', async () => {
     const wrapper = await mountErrorsView()

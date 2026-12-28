@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { ref } from 'vue'
 
+import { getLast24HourRange } from '@/core/utils/dateRange'
 import DateRangePicker from '../DateRangePicker.vue'
 
 const messages: Record<string, string> = {
@@ -63,15 +64,10 @@ describe('DateRangePicker', () => {
     expect((wrapper.findAll('input[type="date"]')[0].element as HTMLInputElement).value).toBe('2026-11-16')
     wrapper.unmount()
   })
-  it('uses last 24 hours as the default recognized preset', () => {
-    const now = new Date()
-    const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000)
-
+  it('recognizes the default rolling window and distinguishes it from two calendar days', async () => {
+    const { start, end } = getLast24HourRange()
     const wrapper = mount(DateRangePicker, {
-      props: {
-        startDate: formatLocalDate(yesterday),
-        endDate: formatLocalDate(now)
-      },
+      props: { startDate: start, endDate: end },
       global: {
         stubs: {
           Icon: true
@@ -80,6 +76,29 @@ describe('DateRangePicker', () => {
     })
 
     expect(wrapper.text()).toContain('Last 24 Hours')
+    await wrapper.setProps({ startDate: '2026-10-14', endDate: '2026-10-15' })
+    expect(wrapper.text()).not.toContain('Last 24 Hours')
+    wrapper.unmount()
+  })
+
+  it('keeps explicit timestamps fixed on apply until the rolling preset is selected', async () => {
+    const props = {
+      startDate: '2026-10-01T08:00:00+08:00',
+      endDate: '2026-10-02T08:00:00+08:00',
+      rolling24Hours: false
+    }
+    const wrapper = mount(DateRangePicker, { props, global: { stubs: { Icon: true } } })
+    expect(wrapper.get('.date-picker-trigger').text()).not.toContain('Last 24 Hours')
+    await wrapper.get('.date-picker-trigger').trigger('click')
+    await wrapper.get('.date-picker-apply').trigger('click')
+    expect(wrapper.emitted('change')?.[0]).toEqual([
+      { startDate: props.startDate, endDate: props.endDate, preset: null }
+    ])
+    await wrapper.get('.date-picker-trigger').trigger('click')
+    await wrapper.findAll('.date-picker-preset').find(node => node.text() === 'Last 24 Hours')!.trigger('click')
+    await wrapper.get('.date-picker-apply').trigger('click')
+    expect(wrapper.emitted('change')?.[1]?.[0]).toMatchObject({ preset: 'last24Hours' })
+    wrapper.unmount()
   })
 
   it('emits range updates with last24Hours preset when applied', async () => {

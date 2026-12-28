@@ -12,8 +12,9 @@
             <div class="flex items-center gap-2">
               <span class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('dashboard.timeRange') }}:</span>
               <DateRangePicker
-                v-model:start-date="startDate"
-                v-model:end-date="endDate"
+                :start-date="startDate"
+                :end-date="endDate"
+                :rolling24-hours="rolling24Hours"
                 @change="onDateRangeChange"
               />
             </div>
@@ -247,7 +248,8 @@ import UserErrorRequestsTable from '@/features/usage/presentation/widgets/UserEr
 import { getPersistedPageSize } from '@/common/composables/usePersistedPageSize'
 import { formatReasoningEffort } from '@/core/utils/format'
 import { safeLocalStorage } from '@/core/utils/safeStorage'
-import { getLast24HourRange, parseRangeBoundary, toDateInputValue } from '@/core/utils/dateRange'
+import { toDateInputValue } from '@/core/utils/dateRange'
+import { useUsageDateRange, type UsageDateRange } from '@/common/composables/useUsageDateRange'
 import { BILLING_MODE_IMAGE, getBillingModeLabel } from '@/core/utils/billingMode'
 import { calculateOutputTokensPerSecond } from '@/core/utils/usageMetrics'
 import { resolveUsageRequestType, requestTypeToLegacyStream } from '@/core/utils/usageRequestType'
@@ -345,17 +347,6 @@ let statsReqSeq = 0
 let errorReqSeq = 0
 let modelStatsReqSeq = 0
 
-const getGranularityForRange = (start: string, end: string): 'day' | 'hour' => {
-  const startTime = parseRangeBoundary(start).getTime()
-  const endTime = parseRangeBoundary(end).getTime()
-  return Math.ceil((endTime - startTime) / (1000 * 60 * 60 * 24)) <= 1 ? 'hour' : 'day'
-}
-
-const defaultRange = getLast24HourRange()
-const startDate = ref(defaultRange.start)
-const endDate = ref(defaultRange.end)
-const granularity = ref<'day' | 'hour'>(getGranularityForRange(startDate.value, endDate.value))
-
 const modelDistributionMetric = ref<DistributionMetric>('tokens')
 const groupDistributionMetric = ref<DistributionMetric>('tokens')
 const endpointDistributionMetric = ref<DistributionMetric>('tokens')
@@ -365,13 +356,12 @@ const errorViewEnabled = computed(() => appStore.cachedPublicSettings?.allow_use
 const usageDetailEnabled = computed(() => appStore.cachedPublicSettings?.allow_user_view_usage_details ?? false)
 
 const filters = ref<UsageQueryParams>({
-  start_date: startDate.value,
-  end_date: endDate.value,
   request_type: undefined,
   billing_type: null,
   billing_mode: null,
   native_compaction_v2: null,
 })
+const { startDate, endDate, rolling24Hours, granularity, setDateRange, refreshDateRange } = useUsageDateRange(filters)
 
 const pagination = reactive({
   page: 1,
@@ -434,8 +424,6 @@ const normalizedFilters = computed<UsageQueryParams>(() => {
   const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
   return {
     ...filters.value,
-    start_date: startDate.value,
-    end_date: endDate.value,
     stream: legacyStream === null ? undefined : legacyStream,
   }
 })
@@ -546,49 +534,41 @@ const refreshModelOptions = (models: ModelStat[]) => {
   modelOptionValues.value = Array.from(set).sort()
 }
 
-const applyFilters = () => {
-  pagination.page = 1
+const loadData = () => {
   void loadLogs()
   void loadStats()
   void loadModelStats()
   void loadChartData()
-  resetErrorRows()
+  refreshErrorRows()
+}
+
+const applyFilters = () => {
+  pagination.page = 1
+  errorPage.value = 1
+  loadData()
 }
 
 const refreshData = () => {
-  void loadLogs()
-  void loadStats()
-  void loadModelStats()
-  void loadChartData()
-  if (activeTab.value === 'errors') void loadErrors()
+  refreshDateRange()
+  loadData()
 }
 
 const resetFilters = () => {
-  const range = getLast24HourRange()
-  startDate.value = range.start
-  endDate.value = range.end
   filters.value = {
-    start_date: range.start,
-    end_date: range.end,
     request_type: undefined,
     billing_type: null,
     billing_mode: null,
     native_compaction_v2: null,
   }
-  granularity.value = getGranularityForRange(range.start, range.end)
-  applyFilters()
+  setDateRange()
   if (activeTab.value === 'errors') {
     errorFilter.value = { model: '', category: '', api_key_id: null, status_code: null }
-    applyErrorFilters()
   }
+  applyFilters()
 }
 
-const onDateRangeChange = (range: { startDate: string; endDate: string; preset: string | null }) => {
-  startDate.value = range.startDate
-  endDate.value = range.endDate
-  filters.value.start_date = range.startDate
-  filters.value.end_date = range.endDate
-  granularity.value = getGranularityForRange(range.startDate, range.endDate)
+const onDateRangeChange = (range: UsageDateRange) => {
+  setDateRange(range)
   applyFilters()
 }
 
@@ -888,8 +868,7 @@ const loadFilterOptions = async () => {
   }
 }
 
-const resetErrorRows = () => {
-  errorPage.value = 1
+const refreshErrorRows = () => {
   if (activeTab.value === 'errors') {
     void loadErrors()
   } else {
@@ -958,7 +937,7 @@ onMounted(() => {
   loadSavedErrColumns()
   document.addEventListener('click', handleColumnClickOutside)
   void loadFilterOptions()
-  refreshData()
+  loadData()
 })
 
 onUnmounted(() => {

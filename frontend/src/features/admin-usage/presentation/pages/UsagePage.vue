@@ -9,8 +9,9 @@
             <div class="flex items-center gap-2">
               <span class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.dashboard.timeRange') }}:</span>
               <DateRangePicker
-                v-model:start-date="startDate"
-                v-model:end-date="endDate"
+                :start-date="startDate"
+                :end-date="endDate"
+                :rolling24-hours="rolling24Hours"
                 @change="onDateRangeChange"
               />
             </div>
@@ -239,7 +240,8 @@ import {
 import { formatReasoningEffort } from '@/core/utils/format'
 import { calculateOutputTokensPerSecond } from '@/core/utils/usageMetrics'
 import { resolveUsageRequestType, requestTypeToLegacyStream } from '@/core/utils/usageRequestType'
-import { getLast24HourRange, hasTimeComponent, parseRangeBoundary, toDateInputValue } from '@/core/utils/dateRange'
+import { hasTimeComponent, toDateInputValue } from '@/core/utils/dateRange'
+import { useUsageDateRange, type UsageDateRange } from '@/common/composables/useUsageDateRange'
 import AppLayout from '@/common/widgets/layout/AppLayout.vue'; import Pagination from '@/common/widgets/data/Pagination.vue'; import Select from '@/common/widgets/forms/Select.vue'; import DateRangePicker from '@/common/widgets/forms/DateRangePicker.vue'
 import UsageStatsCards from '@/features/admin-usage/presentation/widgets/UsageStatsCards.vue'; import UsageFilters from '@/features/admin-usage/presentation/widgets/UsageFilters.vue'
 import UsageTable from '@/features/admin-usage/presentation/widgets/UsageTable.vue'; import UsageExportProgress from '@/features/admin-usage/presentation/widgets/UsageExportProgress.vue'
@@ -263,7 +265,7 @@ type EndpointSource = 'inbound' | 'upstream' | 'path'
 type ModelDistributionSource = 'requested' | 'upstream' | 'mapping'
 const route = useRoute()
 const usageStats = ref<AdminUsageStatsResponse | null>(null); const usageLogs = ref<AdminUsageLog[]>([]); const loading = ref(false); const exporting = ref(false)
-const trendData = ref<TrendDataPoint[]>([]); const requestedModelStats = ref<ModelStat[]>([]); const upstreamModelStats = ref<ModelStat[]>([]); const mappingModelStats = ref<ModelStat[]>([]); const groupStats = ref<GroupStat[]>([]); const chartsLoading = ref(false); const modelStatsLoading = ref(false); const granularity = ref<'day' | 'hour'>('hour')
+const trendData = ref<TrendDataPoint[]>([]); const requestedModelStats = ref<ModelStat[]>([]); const upstreamModelStats = ref<ModelStat[]>([]); const mappingModelStats = ref<ModelStat[]>([]); const groupStats = ref<GroupStat[]>([]); const chartsLoading = ref(false); const modelStatsLoading = ref(false)
 const modelDistributionMetric = ref<DistributionMetric>('tokens')
 const modelDistributionSource = ref<ModelDistributionSource>('requested')
 const loadedModelSources = reactive<Record<ModelDistributionSource, boolean>>({
@@ -323,15 +325,8 @@ const handleRankingSelectUser = (userId: number, email: string) => {
 }
 
 const granularityOptions = computed(() => [{ value: 'day', label: t('admin.dashboard.day') }, { value: 'hour', label: t('admin.dashboard.hour') }])
-// Use local timezone to avoid UTC timezone issues
-const getGranularityForRange = (start: string, end: string): 'day' | 'hour' => {
-  const startTime = parseRangeBoundary(start).getTime()
-  const endTime = parseRangeBoundary(end).getTime()
-  const daysDiff = Math.ceil((endTime - startTime) / (1000 * 60 * 60 * 24))
-  return daysDiff <= 1 ? 'hour' : 'day'
-}
-const defaultRange = getLast24HourRange()
-const startDate = ref(defaultRange.start); const endDate = ref(defaultRange.end)
+const filters = ref<AdminUsageQueryParams>({ user_id: undefined, model: undefined, group_id: undefined, request_type: undefined, billing_type: null, upstream_model_mismatch: null, native_compaction_v2: null })
+const { startDate, endDate, rolling24Hours, granularity, setDateRange, refreshDateRange } = useUsageDateRange(filters)
 const formatCompactRangeBoundary = (value: string) => {
   if (!value) return ''
   const match = value.match(/^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})/)
@@ -342,7 +337,6 @@ const formattedDateRangeLabel = computed(() => {
   if (!startDate.value || !endDate.value) return ''
   return `${formatCompactRangeBoundary(startDate.value)} ~ ${formatCompactRangeBoundary(endDate.value)}`
 })
-const filters = ref<AdminUsageQueryParams>({ user_id: undefined, model: undefined, group_id: undefined, request_type: undefined, billing_type: null, upstream_model_mismatch: null, native_compaction_v2: null, start_date: startDate.value, end_date: endDate.value })
 const usageFiltersRef = ref<UsageUserFilterLabelTarget | null>(null)
 const { loadRouteUserFilterLabel } = useRouteUserFilterLabel({
   getUserId: () => filters.value.user_id,
@@ -372,31 +366,18 @@ const applyRouteQueryFilters = () => {
   const queryEndDate = getSingleQueryValue(route.query.end_date)
   const queryUserId = getNumericQueryValue(route.query.user_id)
 
-  if (queryStartDate) {
-    startDate.value = queryStartDate
+  if (queryStartDate || queryEndDate) {
+    setDateRange({
+      startDate: queryStartDate ?? startDate.value,
+      endDate: queryEndDate ?? endDate.value,
+      preset: null,
+    })
   }
-  if (queryEndDate) {
-    endDate.value = queryEndDate
-  }
-
-  filters.value = {
-    ...filters.value,
-    user_id: queryUserId,
-    start_date: startDate.value,
-    end_date: endDate.value
-  }
-  granularity.value = getGranularityForRange(startDate.value, endDate.value)
+  filters.value.user_id = queryUserId
 }
 
-const onDateRangeChange = (range: { startDate: string; endDate: string; preset: string | null }) => {
-  startDate.value = range.startDate
-  endDate.value = range.endDate
-  filters.value = {
-    ...filters.value,
-    start_date: range.startDate,
-    end_date: range.endDate
-  }
-  granularity.value = getGranularityForRange(range.startDate, range.endDate)
+const onDateRangeChange = (range: UsageDateRange) => {
+  setDateRange(range)
   applyFilters()
 }
 
@@ -477,8 +458,8 @@ const loadModelStats = async (source: ModelDistributionSource, force = false) =>
     const requestType = filters.value.request_type
     const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
     const baseParams = {
-      start_date: filters.value.start_date || startDate.value,
-      end_date: filters.value.end_date || endDate.value,
+      start_date: startDate.value,
+      end_date: endDate.value,
       user_id: filters.value.user_id,
       model: filters.value.model,
       api_key_id: filters.value.api_key_id,
@@ -527,8 +508,8 @@ const loadChartData = async () => {
     const requestType = filters.value.request_type
     const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
     const snapshot = await getSnapshotV2({
-      start_date: filters.value.start_date || startDate.value,
-      end_date: filters.value.end_date || endDate.value,
+      start_date: startDate.value,
+      end_date: endDate.value,
       granularity: granularity.value,
       user_id: filters.value.user_id,
       model: filters.value.model,
@@ -550,14 +531,12 @@ const loadChartData = async () => {
     groupStats.value = snapshot.groups || []
   } catch (error) { console.error('Failed to load chart data:', error) } finally { if (seq === chartReqSeq) chartsLoading.value = false }
 }
-const applyFilters = () => {
-  pagination.page = 1
+const loadData = (force = false) => {
   invalidateModelStatsCache()
   loadLogs()
-  loadStats()
+  loadStats(force)
   loadModelStats(modelDistributionSource.value, true)
   loadChartData()
-  errPage.value = 1
   if (activeTab.value === 'errors') {
     loadAdminErrors()
   } else {
@@ -567,21 +546,20 @@ const applyFilters = () => {
     errTotal.value = 0
   }
 }
+const applyFilters = () => {
+  pagination.page = 1
+  errPage.value = 1
+  loadData()
+}
 const refreshData = () => {
-  invalidateModelStatsCache()
-  loadLogs()
-  loadStats(true)
-  loadModelStats(modelDistributionSource.value, true)
-  loadChartData()
-  if (activeTab.value === 'errors') loadAdminErrors()
-  if (rankingMounted.value) rankingRef.value?.reload()
+  const rangeChanged = refreshDateRange()
+  loadData(true)
+  // 时间变化会触发排行组件自身的 watch，手动重载仅用于范围不变的刷新。
+  if (!rangeChanged) rankingRef.value?.reload()
 }
 const resetFilters = () => {
-  const range = getLast24HourRange()
-  startDate.value = range.start
-  endDate.value = range.end
-  filters.value = { start_date: startDate.value, end_date: endDate.value, request_type: undefined, billing_type: null, billing_mode: undefined, upstream_model_mismatch: null, native_compaction_v2: null }
-  granularity.value = getGranularityForRange(startDate.value, endDate.value)
+  filters.value = { request_type: undefined, billing_type: null, billing_mode: undefined, upstream_model_mismatch: null, native_compaction_v2: null }
+  setDateRange()
   applyFilters()
 }
 const handlePageChange = (p: number) => { pagination.page = p; loadLogs() }
@@ -612,6 +590,8 @@ const exportToExcel = async () => {
   if (exporting.value) return; exporting.value = true; exportProgress.show = true
   const c = new AbortController(); exportAbortController = c
   try {
+    // 导出过程中页面仍可刷新，所有分批请求及文件名使用开始时的筛选。
+    const exportParams = buildUsageListParams(1, 100, true)
     let p = 1; let total = pagination.total; let exportedCount = 0
     const includeUsername = !hiddenColumns.has('username')
     const XLSX = await import('xlsx')
@@ -632,7 +612,7 @@ const exportToExcel = async () => {
     const ws = XLSX.utils.aoa_to_sheet([headers])
     while (true) {
       const res = await listUsage(
-        buildUsageListParams(p, 100, true),
+        { ...exportParams, page: p },
         { signal: c.signal }
       )
       if (c.signal.aborted) break; if (p === 1) { total = res.total; exportProgress.total = total }
@@ -664,7 +644,7 @@ const exportToExcel = async () => {
       const workbookBytes = XLSX.write(wb, { bookType: 'xlsx', type: 'buffer', compression: true })
       saveAs(
         new Blob([workbookBytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }),
-        `usage_${toDateInputValue(filters.value.start_date ?? '')}_to_${toDateInputValue(filters.value.end_date ?? '')}.xlsx`
+        `usage_${toDateInputValue(exportParams.start_date ?? '')}_to_${toDateInputValue(exportParams.end_date ?? '')}.xlsx`
       )
       appStore.showSuccess(t('usage.exportSuccess'))
     }
