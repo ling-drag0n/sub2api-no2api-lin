@@ -299,9 +299,10 @@ func writeSIWCError(c *gin.Context, status int, code, message, param string) {
 	ops.MarkResponseCommitted(c)
 	c.Header("Content-Type", "application/json; charset=utf-8")
 	detail := gin.H{"type": "invalid_request_error", "code": code, "message": message}
-	if status == http.StatusForbidden {
+	switch status {
+	case http.StatusForbidden:
 		detail["type"] = "permission_error"
-	} else if status == http.StatusTooManyRequests {
+	case http.StatusTooManyRequests:
 		detail["type"] = "rate_limit_error"
 	}
 	if param != "" {
