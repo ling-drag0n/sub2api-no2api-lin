@@ -108,8 +108,8 @@ func (a *fakeAccounts) ValidateDraft(context.Context, int64, AccountDraft) error
 	return a.validateErr
 }
 
-func (a *fakeAccounts) Inspect(_ context.Context, account *domain.Account) (*domain.Account, string, error) {
-	return account, a.inspectReason, a.inspectErr
+func (a *fakeAccounts) Inspect(_ context.Context, account *domain.Account) (*domain.Account, string, time.Duration, error) {
+	return account, a.inspectReason, 0, a.inspectErr
 }
 
 func (a *fakeAccounts) AfterCommit(context.Context, *domain.Account) error {
@@ -486,7 +486,7 @@ func (s *fakeStore) ClaimInspection(context.Context, time.Time, time.Time) (Regi
 	return Registration{}, ErrNotFound
 }
 
-func (s *fakeStore) RecordInspection(context.Context, string, int64, time.Time, string) error {
+func (s *fakeStore) RecordInspection(context.Context, Registration, time.Time, time.Time, string) error {
 	return nil
 }
 
@@ -968,72 +968,6 @@ func TestNewImportCommitsWithoutRequiringExistingBusinessRoute(t *testing.T) {
 	require.Equal(t, "succeeded", completed.Status)
 	require.Equal(t, 1, store.completeCalls)
 	require.Equal(t, 1, accounts.afterCalls)
-}
-
-func TestFailureWithDisabledOrUnstableGlobalServiceCapturesTerminalPause(t *testing.T) {
-	for _, tc := range []struct {
-		name      string
-		enabled   bool
-		stableKey bool
-	}{
-		{name: "disabled", enabled: false, stableKey: true},
-		{name: "unstable key", enabled: true, stableKey: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			service, store, authorizer, accounts, _ := newTestService(t)
-			_, _ = importExisting(t, service, accounts, validImportRequest())
-			store.settings.Enabled = tc.enabled
-			service.stableKey = tc.stableKey
-			handled, err := service.HandleAuthorizationFailure(
-				context.Background(), accounts.accounts[42], "token_revoked",
-			)
-			require.NoError(t, err)
-			require.True(t, handled)
-			require.Equal(t, 1, store.captureCalls)
-			require.Empty(t, authorizer.authorizeCalls)
-			var captured Job
-			for _, job := range store.jobs {
-				if job.Kind == "automatic" {
-					captured = job
-				}
-			}
-			require.Equal(t, "action_required", captured.Status)
-			require.Equal(t, "done", captured.Stage)
-			require.Equal(t, "token_revoked", captured.Reason)
-		})
-	}
-}
-
-func TestAutomaticFailureStopsWhenAutoRecoverOffButManualJobCanRun(t *testing.T) {
-	service, store, authorizer, accounts, _ := newTestService(t)
-	store.settings.AutoRecover = false
-	registration, job := importExisting(t, service, accounts, validImportRequest())
-	store.mu.Lock()
-	initial := store.jobs[job.ID]
-	initial.Status, initial.Stage = "succeeded", "done"
-	store.jobs[job.ID] = initial
-	store.mu.Unlock()
-	handled, err := service.HandleAuthorizationFailure(context.Background(), accounts.accounts[42], "token_revoked")
-	require.NoError(t, err)
-	require.True(t, handled)
-	require.Equal(t, 1, store.captureCalls)
-	var captured Job
-	for _, candidate := range store.jobs {
-		if candidate.RegistrationID == registration.ID && candidate.Kind == "automatic" {
-			captured = candidate
-		}
-	}
-	require.Equal(t, "action_required", captured.Status)
-	require.Equal(t, "done", captured.Stage)
-	require.Empty(t, captured.BaselineCiphertext)
-
-	configureSuccessfulExternal(authorizer, registration.Email)
-	manual, err := service.Retry(context.Background(), registration.ID)
-	require.NoError(t, err)
-	require.Equal(t, "manual", manual.Kind)
-	require.NoError(t, service.runNext(context.Background()))
-	current, _ := store.GetJob(context.Background(), manual.ID)
-	require.Equal(t, "succeeded", current.Status)
 }
 
 func TestUnknownAuthorizationResultStopsWithoutRetryingPost(t *testing.T) {

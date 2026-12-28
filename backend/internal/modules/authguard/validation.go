@@ -115,7 +115,7 @@ func Reason(reason string) string {
 		"profile_mismatch", "client_mismatch", "host_mismatch",
 		"verification_unavailable", "deadline_exceeded", "settings_changed",
 		"credentials_changed", "actor_permission_changed", "encryption_unavailable", "storage_unavailable",
-		"cache_sync_pending", "account_expired", "inspection_failed", "no_issue":
+		"cache_sync_pending", "account_expired", "inspection_failed", "no_issue", domain.AccountPauseSourceSIWCUsageLimit:
 		return reason
 	default:
 		return "authorization_failed"

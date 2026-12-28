@@ -65,9 +65,9 @@ func TestSIWCGuardExpiredTokenRequiresDurableRejection(t *testing.T) {
 		status                    int
 	}{
 		{"invalid grant", "invalid_grant", "terminal", "refresh_failed", 400},
-		{"revoked", "token_revoked", "terminal", "refresh_failed", 401},
-		{"permission", "access_denied", "terminal", "verification_unavailable", 403},
-		{"configuration", "invalid_client", "terminal", "verification_unavailable", 400},
+		{"revoked", "token_revoked", "terminal", "token_revoked", 401},
+		{"permission", "access_denied", "terminal", "additional_verification", 403},
+		{"configuration", "invalid_client", "terminal", "client_mismatch", 400},
 		{"quota", "insufficient_quota", "terminal", "verification_unavailable", 403},
 		{"throttle with conflicting code", "invalid_grant", "intent", "verification_unavailable", 429},
 		{"outage with conflicting code", "token_revoked", "intent", "verification_unavailable", 503},
@@ -88,7 +88,7 @@ func TestSIWCGuardExpiredTokenRequiresDurableRejection(t *testing.T) {
 			for range 2 {
 				observed, reason, err := quota.InspectGuardAuthorization(context.Background(), account)
 				require.Equal(t, tt.reason, reason)
-				if reason == "refresh_failed" {
+				if reason != "verification_unavailable" {
 					require.NoError(t, err)
 					require.Equal(t, repo.snapshot().Credentials, observed.Credentials)
 				} else {
@@ -104,6 +104,25 @@ func TestSIWCGuardExpiredTokenRequiresDurableRejection(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSIWCGuardRevocationReturnsActualBearerOwner(t *testing.T) {
+	original := newDurableSIWCAccount(siwcfixture.New(t))
+	current := cloneSIWCJournalAccount(original)
+	current.Credentials["access_token"] = "rotated-access"
+	current.Credentials["refresh_token"] = "rotated-refresh"
+	repo := newSIWCJournalRepo(current)
+	cache := &stubQuotaTokenCache{tokens: map[string]string{domain.OpenAITokenCacheKey(original): "rotated-access"}}
+	service := NewOpenAIQuotaService(repo, nil, NewOpenAITokenProvider(repo, cache, nil), nil)
+	capture := &quotaAccountTransportCapture{responseCode: 401, responseBody: `{"error":{"code":"token_revoked"}}`}
+	service.SetHTTPUpstream(capture, nil)
+
+	observed, reason, err := service.InspectGuardAuthorization(context.Background(), original)
+	require.NoError(t, err)
+	require.Equal(t, "token_revoked", reason)
+	require.Equal(t, "Bearer rotated-access", capture.request.Header.Get("Authorization"))
+	require.Equal(t, current.Credentials, observed.Credentials)
+	require.Equal(t, "old-access-token", original.GetOpenAIAccessToken())
 }
 
 func TestSIWCGuardRejectionMustMatchInspectedGrant(t *testing.T) {
@@ -124,7 +143,9 @@ func TestSIWCGuardRejectionMustMatchInspectedGrant(t *testing.T) {
 			}
 			current.Credentials[siwcRefreshJournalKey] = journal
 			service := NewOpenAIQuotaService(newSIWCJournalRepo(current), nil, nil, nil)
-			require.Nil(t, service.rejectedSIWCGrant(context.Background(), account))
+			rejected, reason := service.rejectedSIWCGrant(context.Background(), account)
+			require.Nil(t, rejected)
+			require.Empty(t, reason)
 		})
 	}
 }

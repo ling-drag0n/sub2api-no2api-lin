@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"time"
 
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	refresh "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/refresh"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
@@ -51,17 +52,22 @@ func (s *TokenRefreshService) prepareRefreshBlock(account *domain.Account, until
 
 // 只允许本次刷新实际使用的账号快照认领失败。until 为零表示永久错误，
 // 非零时仅延长临时冷却。旧请求不得在人工修复后重写状态或发布停调。
-func (s *TokenRefreshService) persistOpenAIRefreshFailure(ctx context.Context, account *domain.Account, until time.Time, message string) error {
+func (s *TokenRefreshService) persistOpenAIRefreshFailure(ctx context.Context, account *domain.Account, until time.Time, message string, cause error) error {
 	// Permanent OpenAI refresh failures are the explicit terminal signal for
 	// external reauthorization. Give a registered account the first chance to
 	// atomically capture the failure and queue recovery; an unregistered account
 	// falls through to the historical SetError path.
 	if until.IsZero() {
-		handled, handoffErr := s.handoffOpenAIAuthorizationFailure(ctx, account, "refresh_failed")
+		_, code := gatewayprotocol.OpenAIRefreshRejection(cause)
+		reason := gatewayprotocol.OpenAIGuardRejectionReason(code)
+		if reason == "" {
+			reason = "refresh_failed"
+		}
+		handled, handoffErr := s.handoffOpenAIAuthorizationFailure(ctx, account, reason)
 		if handoffErr != nil {
 			slog.Error("token_refresh.authorization_guard_handoff_failed",
 				"account_id", account.ID,
-				"reason", "refresh_failed",
+				"reason", reason,
 				"error", handoffErr,
 			)
 		} else if handled {

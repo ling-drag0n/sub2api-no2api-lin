@@ -236,8 +236,8 @@ func (f *openAIResponsesHTTPForward) handleRejectedResponse(resp *http.Response)
 		return nil, false, denied
 	}
 	if complete {
-		if rejection := classifySIWCRejection(f.account, resp.StatusCode, respBody); rejection != nil {
-			if failover := siwcCapabilityFailover(f.c, rejection); failover != nil {
+		if rejection := f.service.observeSIWCRejection(f.c, f.account, resp.StatusCode, respBody); rejection != nil {
+			if failover := siwcFailover(f.c, rejection); failover != nil {
 				learnSIWCCapabilityEvidence(f.c, f.account, rejection.evidence)
 				_ = resp.Body.Close()
 				return nil, false, failover

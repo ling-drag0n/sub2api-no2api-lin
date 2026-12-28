@@ -204,7 +204,7 @@ func TestOpenAIGeneratedImage_UnexpectedURLBecomesBase64ByDefault(t *testing.T) 
 	}}
 	svc := &OpenAIGatewayService{httpUpstream: upstream}
 
-	_, _, _, err := svc.handleOpenAIImagesNonStreamingResponse(resp, c)
+	_, _, _, err := svc.handleOpenAIImagesNonStreamingResponse(resp, c, nil, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, "cG5nLWJ5dGVz", gjson.Get(rec.Body.String(), "data.0.b64_json").String())
@@ -225,7 +225,7 @@ func TestOpenAIGeneratedImage_UnexpectedURLNeverLeaksWhenDownloadFails(t *testin
 	}
 	svc := &OpenAIGatewayService{}
 
-	_, _, _, err := svc.handleOpenAIImagesNonStreamingResponse(resp, c)
+	_, _, _, err := svc.handleOpenAIImagesNonStreamingResponse(resp, c, nil, nil)
 
 	require.ErrorIs(t, err, ErrGeneratedImageUnavailable)
 	require.NotContains(t, rec.Body.String(), rawURL)
@@ -353,7 +353,7 @@ func TestOpenAIImagesPseudoStreamingResponse_WrapsFinalJSON(t *testing.T) {
 	}
 	svc := &OpenAIGatewayService{}
 
-	_, imageCount, _, err := svc.handleOpenAIImagesPseudoStreamingResponse(resp, c)
+	_, imageCount, _, err := svc.handleOpenAIImagesPseudoStreamingResponse(resp, c, nil, "")
 
 	require.NoError(t, err)
 	require.Equal(t, 1, imageCount)
@@ -377,7 +377,7 @@ func TestOpenAIImagesNonStreamingResponse_StripsEmptyDataKeepalives(t *testing.T
 	}
 	svc := &OpenAIGatewayService{}
 
-	_, imageCount, _, err := svc.handleOpenAIImagesNonStreamingResponse(resp, c)
+	_, imageCount, _, err := svc.handleOpenAIImagesNonStreamingResponse(resp, c, nil, nil)
 
 	require.NoError(t, err)
 	require.Equal(t, 1, imageCount)

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/gateway"
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	openaiupstream "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/openai"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/authguard"
@@ -120,16 +121,23 @@ func (a *AuthorizationGuardAccounts) PrepareCreate(ctx context.Context, actorID 
 	return account, groups, nil
 }
 
-func (a *AuthorizationGuardAccounts) Inspect(ctx context.Context, account *domain.Account) (*domain.Account, string, error) {
+func (a *AuthorizationGuardAccounts) Inspect(ctx context.Context, account *domain.Account) (*domain.Account, string, time.Duration, error) {
+	// 因共享额度停调时未执行远程验证，不能把跳过巡检记为已恢复。
+	if account.SIWCUsagePaused() {
+		return account, domain.AccountPauseSourceSIWCUsageLimit, 0, nil
+	}
+	if account.AutoPauseOnExpired && account.ExpiresAt != nil && !account.ExpiresAt.After(time.Now()) {
+		return account, "account_expired", 0, nil
+	}
 	if account.Status != domain.StatusActive && account.Status != domain.StatusError ||
-		account.AutoPauseOnExpired && account.ExpiresAt != nil && !account.ExpiresAt.After(time.Now()) ||
 		!account.Schedulable && account.Status != domain.StatusError {
-		return account, "no_issue", nil
+		return account, "manual_pause_preserved", 0, nil
 	}
 	if a.quota == nil {
-		return account, "", fmt.Errorf("verification_unavailable")
+		return account, "", 0, fmt.Errorf("verification_unavailable")
 	}
-	return a.quota.InspectGuardAuthorization(ctx, account)
+	observed, reason, err := a.quota.InspectGuardAuthorization(ctx, account)
+	return observed, reason, gatewayprotocol.OpenAIAuthRetryAfter(err), err
 }
 
 func (a *AuthorizationGuardAccounts) AfterCommit(ctx context.Context, account *domain.Account) error {

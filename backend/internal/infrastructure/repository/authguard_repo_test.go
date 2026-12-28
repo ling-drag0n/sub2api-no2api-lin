@@ -70,11 +70,12 @@ func TestAuthorizationGuardStoreRecordInspectionUsesRevisionCAS(t *testing.T) {
 
 	when := time.Unix(123, 0).UTC()
 	mock.ExpectExec(`UPDATE external_authorization_registrations`).
-		WithArgs(when, "no_issue", "reg-1", int64(9)).
+		WithArgs(when, "no_issue", when.Add(time.Hour), "reg-1", int64(9), nil).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	store := &authorizationGuardStore{sql: db}
-	require.NoError(t, store.RecordInspection(context.Background(), "reg-1", 9, when, "no_issue"))
+	reg := authguard.Registration{ID: "reg-1", Revision: 9}
+	require.NoError(t, store.RecordInspection(context.Background(), reg, when, when.Add(time.Hour), "no_issue"))
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -85,11 +86,12 @@ func TestAuthorizationGuardStoreRecordInspectionConflict(t *testing.T) {
 
 	when := time.Unix(123, 0).UTC()
 	mock.ExpectExec(`UPDATE external_authorization_registrations`).
-		WithArgs(when, "inspection_failed", "reg-1", int64(9)).
+		WithArgs(when, "inspection_failed", when.Add(time.Minute), "reg-1", int64(9), nil).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 
 	store := &authorizationGuardStore{sql: db}
-	require.ErrorIs(t, store.RecordInspection(context.Background(), "reg-1", 9, when, "inspection_failed"), authguard.ErrConflict)
+	reg := authguard.Registration{ID: "reg-1", Revision: 9}
+	require.ErrorIs(t, store.RecordInspection(context.Background(), reg, when, when.Add(time.Minute), "inspection_failed"), authguard.ErrConflict)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

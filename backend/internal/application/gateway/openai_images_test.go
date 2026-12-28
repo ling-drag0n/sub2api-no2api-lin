@@ -1179,7 +1179,7 @@ func TestOpenAIImagesStreamingResponse_StopsSyntheticKeepaliveAfterFirstRealEven
 	}
 	svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{ImageStreamKeepaliveInterval: 1}}}
 
-	_, _, _, _, err := svc.handleOpenAIImagesStreamingResponse(resp, c, time.Now())
+	_, _, _, _, err := svc.handleOpenAIImagesStreamingResponse(resp, c, time.Now(), "", nil, nil)
 
 	require.NoError(t, err)
 	require.Contains(t, rec.Body.String(), `data: {"type":"image_generation.completed"`)

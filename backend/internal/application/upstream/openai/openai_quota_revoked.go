@@ -41,7 +41,7 @@ func (s *OpenAIQuotaService) quotaTokenRevokedError(ctx context.Context, owner *
 		if upstreamErr.Metadata == nil {
 			upstreamErr.Metadata = make(map[string]string)
 		}
-		upstreamErr.Metadata["authorization_guard"] = "queued"
+		upstreamErr.Metadata["authorization_guard"] = "action_required"
 		return upstreamErr
 	} else if handoffErr != nil {
 		slog.Error("openai_quota.authorization_guard_handoff_failed",

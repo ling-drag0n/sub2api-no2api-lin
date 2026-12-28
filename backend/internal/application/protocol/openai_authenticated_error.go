@@ -16,11 +16,28 @@ import (
 func OpenAIRefreshRejection(err error) (int, string) {
 	var app *infraerrors.ApplicationError
 	if !errors.As(err, &app) || app == nil ||
-		(app.Reason != "OPENAI_OAUTH_TOKEN_REFRESH_FAILED" && app.Reason != "OPENAI_SIWC_TOKEN_FAILED") {
+		(app.Reason != "OPENAI_OAUTH_TOKEN_REFRESH_FAILED" && app.Reason != "OPENAI_SIWC_TOKEN_FAILED" && app.Reason != "OPENAI_SIWC_REAUTH_REQUIRED") {
 		return 0, ""
 	}
 	status, _ := strconv.Atoi(app.Metadata["upstream_status"])
 	return status, app.Metadata["upstream_error_code"]
+}
+
+// OpenAIGuardRejectionReason 只消费明确的拒绝码，普通 401 仍允许刷新一次。
+func OpenAIGuardRejectionReason(code string) string {
+	switch code {
+	case "token_revoked", "token_invalidated":
+		return "token_revoked"
+	case "account_deactivated", "account_disabled":
+		return "account_disabled"
+	case "deactivated_workspace", "organization_deactivated":
+		return "workspace_deactivated"
+	case "invalid_client", "unauthorized_client", "invalid_scope":
+		return "client_mismatch"
+	case "access_denied", "ip_not_authorized":
+		return "additional_verification"
+	}
+	return ""
 }
 
 func IsOpenAIRefreshWorkspaceIPDenied(err error) bool {
@@ -39,6 +56,13 @@ func IsOpenAIRefreshTemporary(err error) bool {
 func IsPermanentOAuthRefreshError(err error) bool {
 	if err == nil || IsOpenAIRefreshTemporary(err) {
 		return false
+	}
+	// 停用只认签发方的结构化拒绝，不匹配无关错误正文。
+	if status, code := OpenAIRefreshRejection(err); status >= 400 && status < 500 {
+		switch OpenAIGuardRejectionReason(code) {
+		case "account_disabled", "workspace_deactivated":
+			return true
+		}
 	}
 	msg := strings.ToLower(err.Error())
 	for _, needle := range []string{

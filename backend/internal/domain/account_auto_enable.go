@@ -13,6 +13,8 @@ const (
 	AccountAutoEnableAtExtraKey = "account_auto_enable_at"
 	// AccountAutoEnableSourceOpenAIOAuthFailure identifies the OAuth failure circuit.
 	AccountAutoEnableSourceOpenAIOAuthFailure = "openai_oauth_failure_circuit"
+	// 共享额度没有可靠的重置时间，由管理员确认后恢复，普通 OAuth 额度策略不接管。
+	AccountPauseSourceSIWCUsageLimit = "siwc_usage_limit"
 	// 旧版无来源的停调也可能来自余额或健康巡检，不能按人工操作处理。
 	AccountAutoEnableSourceManual       = "manual"
 	AccountAutoEnableSourceQualityProbe = "account_quality"
@@ -23,6 +25,10 @@ const (
 	AccountQualityPausedAtExtraKey      = "account_quality_paused_at"
 	AccountQualityResumedAtExtraKey     = "account_quality_resumed_at"
 )
+
+func (a *Account) SIWCUsagePaused() bool {
+	return a != nil && !a.Schedulable && a.Extra[AccountAutoEnableSourceExtraKey] == AccountPauseSourceSIWCUsageLimit && a.IsOpenAISIWC()
+}
 
 func (a *Account) QualityAutoPaused() bool {
 	return a != nil && !a.Schedulable && a.Extra[AccountAutoEnableSourceExtraKey] == AccountAutoEnableSourceQualityProbe

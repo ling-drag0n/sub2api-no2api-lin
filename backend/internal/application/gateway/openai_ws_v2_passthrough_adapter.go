@@ -851,7 +851,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				// 按原始上游事件统计图片，再由逐轮 take 结算一次。
 				turnImages.observe(string(payload))
 				eventType, _, _ := openaiws.ParseOpenAIWSEventEnvelope(payload)
-				if siwcEventRejection(account, eventType, payload) != nil {
+				if s.siwcEventRejection(c, account, eventType, payload) != nil {
 					// 保留原始事件给用量统计，WriteFrame 仅回写脱敏副本。
 					return nil
 				}

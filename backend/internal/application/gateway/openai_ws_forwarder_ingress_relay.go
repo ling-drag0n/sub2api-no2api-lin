@@ -186,7 +186,7 @@ func (r *openAIWSIngressRelay) relayEvent(upstreamMessage []byte) (*domain.OpenA
 	}
 
 	eventType, eventResponseID, _ := openaiws.ParseOpenAIWSEventEnvelope(upstreamMessage)
-	rejection := siwcEventRejection(r.account, eventType, upstreamMessage)
+	rejection := r.service.siwcEventRejection(r.c, r.account, eventType, upstreamMessage)
 	if rejection != nil {
 		learnSIWCCapabilityEvidence(r.c, r.account, rejection.evidence)
 	}

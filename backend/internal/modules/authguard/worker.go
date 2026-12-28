@@ -92,6 +92,13 @@ func (s *Service) runNext(ctx context.Context) (returnErr error) {
 	if job.Stage == "sync" {
 		return s.synchronize(ctx, job)
 	}
+	if job.Kind == "automatic" {
+		for _, reason := range []string{reg.LastReason, job.Trigger} {
+			if RequiresManualAuthorization(reason) {
+				return s.finish(ctx, job, "action_required", reason)
+			}
+		}
+	}
 	cfg, key, err := s.connection(ctx)
 	if err != nil {
 		return s.finish(ctx, job, "action_required", "service_not_ready")

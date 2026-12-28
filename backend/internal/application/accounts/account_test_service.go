@@ -793,9 +793,16 @@ func (s *AccountTestService) TestOpenAIAccountConnection(c *gin.Context, account
 	defer func() { _ = resp.Body.Close() }()
 	captureAccountTestTurnState(ctx, resp.Header)
 
-	// 质量探针将结构化故障交给专用健康策略，不执行人工连接测试的恢复和强制停调。
-	if quality && resp.StatusCode != http.StatusOK {
-		return gatewayprotocol.NewProbeUpstreamError(resp.StatusCode, resp.Header, accountProbeErrorBody(resp.Body))
+	// 共享额度错误优先处理，其他质量探针故障仍交给专用健康策略。
+	var errorBody []byte
+	if resp.StatusCode != http.StatusOK {
+		errorBody = accountProbeErrorBody(resp.Body)
+		if failure := s.checkSIWCProbeLimit(ctx, credentialAccount, errorBody); failure != "" {
+			return s.sendErrorAndEnd(c, failure)
+		}
+		if quality {
+			return gatewayprotocol.NewProbeUpstreamError(resp.StatusCode, resp.Header, errorBody)
+		}
 	}
 
 	if isOAuth && s.accountRepo != nil {
@@ -815,8 +822,7 @@ func (s *AccountTestService) TestOpenAIAccountConnection(c *gin.Context, account
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		body := accountProbeErrorBody(resp.Body)
-		body = openaiupstream.RedactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, credentialAccount, body)
+		body := openaiupstream.RedactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, credentialAccount, errorBody)
 		if !gatewaycore.AgentIdentityTaskRecoveryWasTried(ctx) && credentialAccount.IsOpenAIAgentIdentity() && openaiupstream.IsAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, body) {
 			expectedTaskID := credentialAccount.GetCredential("task_id")
 			if err := openaiupstream.EnsureAgentIdentityTaskForAccount(ctx, s.accountRepo, s.agentIdentityWS, &s.agentIdentityTaskMu, credentialAccount, expectedTaskID, s.cfg); err != nil {
@@ -843,7 +849,7 @@ func (s *AccountTestService) TestOpenAIAccountConnection(c *gin.Context, account
 	}
 
 	// Process SSE stream
-	return s.processOpenAIStream(c, resp.Body)
+	return s.processOpenAIStreamForAccount(c, resp.Body, credentialAccount)
 }
 
 // testOpenAIChatCompletionsConnection tests an OpenAI-compatible APIKey account
@@ -1037,6 +1043,9 @@ func (s *AccountTestService) testOpenAICompactConnection(c *gin.Context, account
 	defer func() { _ = resp.Body.Close() }()
 
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if failure := s.checkSIWCProbeLimit(ctx, credentialAccount, body); failure != "" {
+		return s.sendErrorAndEnd(c, failure)
+	}
 	body = openaiupstream.RedactAgentIdentitySensitiveBodyForAccount(ctx, s.accountRepo, credentialAccount, body)
 	compactionFound := gatewaycore.OpenAICompactProbeFoundCompactionItem(body)
 	if !gatewaycore.AgentIdentityTaskRecoveryWasTried(ctx) && credentialAccount.IsOpenAIAgentIdentity() && openaiupstream.IsAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, body) {
@@ -1727,9 +1736,30 @@ func (s *AccountTestService) processOpenAIChatCompletionsStream(c *gin.Context, 
 	}
 }
 
-// processOpenAIStream processes the SSE stream from OpenAI Responses API
+const siwcUsageLimitProbeError = "SIWC shared usage limit reached"
+
+// 已识别的共享额度错误不能再走普通 429 处理，即使本次停调未生效。
+func (s *AccountTestService) checkSIWCProbeLimit(ctx context.Context, account *domain.Account, body []byte) string {
+	if !account.IsOpenAISIWC() || !gatewayprotocol.IsSIWCUsageLimitError(body) {
+		return ""
+	}
+	if err := gatewayprotocol.PauseSIWCUsageLimit(ctx, s.accountRepo, account); err != nil {
+		return siwcUsageLimitProbeError + " (pause not applied)"
+	}
+	return siwcUsageLimitProbeError
+}
+
+// Grok 等兼容协议只解析流，不触发 OpenAI 账号状态变更。
 func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader) error {
-	quality := c.Request != nil && isQualityProbeRequest(c.Request.Context())
+	return s.processOpenAIStreamForAccount(c, body, nil)
+}
+
+func (s *AccountTestService) processOpenAIStreamForAccount(c *gin.Context, body io.Reader, account *domain.Account) error {
+	ctx := context.Background()
+	if c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	quality := isQualityProbeRequest(ctx)
 	limited := &io.LimitedReader{R: body, N: maxTextProbeBytes + 1}
 	reader := bufio.NewReader(limited)
 	seenText := false
@@ -1771,7 +1801,13 @@ func (s *AccountTestService) processOpenAIStream(c *gin.Context, body io.Reader)
 		}
 
 		eventType, _ := data["type"].(string)
-		if quality && (eventType == "response.failed" || eventType == "error" || data["error"] != nil) {
+		failed := eventType == "error" || eventType == "response.failed" || data["error"] != nil
+		if failed || eventType == "" {
+			if failure := s.checkSIWCProbeLimit(ctx, account, []byte(jsonStr)); failure != "" {
+				return s.sendErrorAndEnd(c, failure)
+			}
+		}
+		if quality && failed {
 			return gatewayprotocol.NewProbeStreamError(jsonStr)
 		}
 		switch eventType {

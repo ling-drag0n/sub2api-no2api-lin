@@ -472,9 +472,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			return nil, denied
 		}
 		if complete {
-			if rejection := classifySIWCRejection(account, resp.StatusCode, respBody); rejection != nil {
+			if rejection := s.observeSIWCRejection(c, account, resp.StatusCode, respBody); rejection != nil {
 				learnSIWCCapabilityEvidence(c, account, rejection.evidence)
-				if failover := siwcCapabilityFailover(c, rejection); failover != nil {
+				if failover := siwcFailover(c, rejection); failover != nil {
 					return nil, failover
 				}
 				_ = writeClientMessage(rejection.clientEvent(nil))
@@ -637,7 +637,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			upstreamMessage = normalized
 		}
 		eventType, eventResponseID, response := openaiws.ParseOpenAIWSEventEnvelope(upstreamMessage)
-		rejection := siwcEventRejection(account, eventType, upstreamMessage)
+		rejection := s.siwcEventRejection(c, account, eventType, upstreamMessage)
 		if rejection != nil {
 			learnSIWCCapabilityEvidence(c, account, rejection.evidence)
 		}
@@ -700,7 +700,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 				upstreamMessage = openAIWorkspaceIPClientEvent(upstreamMessage)
 			} else if rejection != nil {
 				if !wroteDownstream && !clientDisconnected {
-					if failover := siwcCapabilityFailover(c, rejection); failover != nil {
+					if failover := siwcFailover(c, rejection); failover != nil {
 						upstreamTerminalEvent = eventType
 						return resultWithUsage(), failover
 					}

@@ -1,12 +1,15 @@
 package gateway
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -23,6 +26,8 @@ type siwcRejection struct {
 	code, message string
 	account       *domain.Account
 	evidence      SIWCCapabilityMask
+	usage         *domain.OpenAIUsage
+	replayUnsafe  bool
 }
 
 func (e *siwcRejection) Error() string { return "SIWC upstream rejection: " + e.code }
@@ -31,17 +36,23 @@ func (e *siwcRejection) capabilityMismatch() bool {
 	return e != nil && (e.code == openAISIWCCapabilityCode || e.code == "codex_unsupported_capability")
 }
 
-// failoverError is limited to the provider's structured capability rejection.
-// It skips only this account for the current request and does not alter the
-// account health or cooldown state.
+func (e *siwcRejection) sharingLimit() bool {
+	return e != nil && e.code == gatewayprotocol.SIWCUsageLimitCode
+}
+
+func (e *siwcRejection) maySwitch() bool {
+	return e.capabilityMismatch() || (e.sharingLimit() && !e.replayUnsafe)
+}
+
+// 能力不匹配只影响本次请求。共享额度耗尽属于账号，不得在原账号重放。
 func (e *siwcRejection) failoverError() *domain.UpstreamFailoverError {
-	if !e.capabilityMismatch() {
+	if !e.maySwitch() {
 		return nil
 	}
 	body, _ := json.Marshal(gin.H{
 		"error": gin.H{"code": e.code, "message": e.message},
 	})
-	return &domain.UpstreamFailoverError{
+	failure := &domain.UpstreamFailoverError{
 		StatusCode:        e.status,
 		ResponseBody:      body,
 		Scope:             domain.GatewayFailureScopeRequest,
@@ -50,9 +61,15 @@ func (e *siwcRejection) failoverError() *domain.UpstreamFailoverError {
 		ClientStatusCode:  e.status,
 		ClientMessage:     e.message,
 	}
+	if e.sharingLimit() {
+		failure.Scope = domain.GatewayFailureScopeAccount
+		failure.Reason = gatewayprotocol.SIWCUsageLimitCode
+		failure.StreamUsageLimitReached = true
+	}
+	return failure
 }
 
-func siwcCapabilityFailover(c *gin.Context, e *siwcRejection) *domain.UpstreamFailoverError {
+func siwcFailover(c *gin.Context, e *siwcRejection) *domain.UpstreamFailoverError {
 	failover := e.failoverError()
 	if failover != nil && c != nil {
 		c.Set(ops.OpsUpstreamErrorDetailKey, "")
@@ -60,11 +77,48 @@ func siwcCapabilityFailover(c *gin.Context, e *siwcRejection) *domain.UpstreamFa
 	return failover
 }
 
-// ranxi 的资格拒绝和 kiss 的能力拒绝只读取已知错误字段。流内错误
+// 先处理账号级状态，是否能换号由各传输路径按下游是否已有输出决定。
+func (s *OpenAIGatewayService) observeSIWCRejection(c *gin.Context, account *domain.Account, status int, body []byte) *siwcRejection {
+	rejection := classifySIWCRejection(account, status, body)
+	if !rejection.sharingLimit() {
+		return rejection
+	}
+	ctx := context.Background()
+	if c != nil {
+		if c.Request != nil {
+			ctx = c.Request.Context()
+		}
+		ops.InternalSetOpsUpstreamError(c, rejection.status, rejection.code, "")
+		c.Set(ops.OpsUpstreamErrorDetailKey, "")
+		ops.AppendOpsUpstreamError(c, domain.OpsUpstreamErrorEvent{
+			Platform: account.Platform, AccountID: account.ID, AccountName: account.Name,
+			UpstreamStatusCode: rejection.status, Kind: "http_error", Message: rejection.code,
+		})
+	}
+	if s != nil && gatewayprotocol.PauseSIWCUsageLimit(ctx, s.accountRepo, account) == nil {
+		s.BlockAccountScheduling(account, time.Time{}, domain.AccountPauseSourceSIWCUsageLimit)
+	}
+	return rejection
+}
+
+// 资格、额度和能力拒绝只读取已知错误字段。流内错误
 // 可以没有 HTTP 状态，显式状态优先。普通 delta 和自由文本不参与判断。
 func classifySIWCRejection(account *domain.Account, status int, body []byte) *siwcRejection {
 	if account == nil || !account.IsOpenAISIWC() {
 		return nil
+	}
+	if gatewayprotocol.IsSIWCUsageLimitError(body) {
+		rejection := &siwcRejection{
+			status: http.StatusTooManyRequests, code: gatewayprotocol.SIWCUsageLimitCode,
+			message: "Subscription sharing usage limit reached.", account: account,
+			replayUnsafe: openAIJSONFailureHasSemanticOutput(body) || openAIResponseFailureReportsUsage(body),
+		}
+		// 终态本身也可能携带已计费用量。即使首字还未写出也不重放。
+		if usage, ok := gatewayprotocol.ExtractOpenAIUsageFromJSONBytes(body); ok && openAIResponseHasReportedUsage(&usage) {
+			rejection.usage = &usage
+			rejection.replayUnsafe = true
+		}
+		return rejection
 	}
 	if status == http.StatusOK {
 		if typ := gjson.GetBytes(body, "type").Str; typ != "" && typ != "error" && typ != "response.failed" {
@@ -185,13 +239,28 @@ func firstSIWCJSONField(body []byte, paths ...string) string {
 	return ""
 }
 
-func siwcEventRejection(account *domain.Account, eventType string, body []byte) *siwcRejection {
+func (s *OpenAIGatewayService) siwcEventRejection(c *gin.Context, account *domain.Account, eventType string, body []byte) *siwcRejection {
 	// Some upstreams omit `type` on a failed SSE data frame. The structured
 	// failure-envelope check below keeps ordinary deltas out of this path.
 	if eventType != "" && eventType != "error" && eventType != "response.failed" {
 		return nil
 	}
-	return classifySIWCRejection(account, http.StatusOK, body)
+	return s.observeSIWCRejection(c, account, http.StatusOK, body)
+}
+
+// 共享额度拒绝在判定能否重放时已经读过用量，脱敏帧不再携带这些字段。
+func (e *siwcRejection) captureStreamUsage(body []byte, dst *domain.OpenAIUsage) {
+	if e.sharingLimit() {
+		if e.usage != nil {
+			*dst = *e.usage
+		}
+	} else if usage, ok := gatewayprotocol.ExtractOpenAIUsageFromJSONBytes(body); ok {
+		*dst = usage
+	}
+}
+
+func (e *siwcRejection) markLimitStreamFailure(c *gin.Context) {
+	ops.MarkOpsStreamFailure(c, "rate_limit_error", e.code, e.message, e.status)
 }
 
 func (e *siwcRejection) writeHTTP(c *gin.Context, upstreamStatus int) error {
@@ -199,6 +268,12 @@ func (e *siwcRejection) writeHTTP(c *gin.Context, upstreamStatus int) error {
 		learnSIWCCapabilityEvidence(c, e.account, e.evidence)
 	}
 	if c != nil && c.Writer != nil {
+		if e.sharingLimit() {
+			upstreamStatus = e.status
+			if gatewaySSEStarted(c) {
+				e.markLimitStreamFailure(c)
+			}
+		}
 		ops.InternalSetOpsUpstreamError(c, upstreamStatus, e.code, "")
 		c.Set(ops.OpsUpstreamErrorDetailKey, "")
 		writeSIWCError(c, e.status, e.code, e.message, "")
@@ -224,8 +299,11 @@ func writeSIWCError(c *gin.Context, status int, code, message, param string) {
 	ops.MarkResponseCommitted(c)
 	c.Header("Content-Type", "application/json; charset=utf-8")
 	detail := gin.H{"type": "invalid_request_error", "code": code, "message": message}
-	if status == http.StatusForbidden {
+	switch status {
+	case http.StatusForbidden:
 		detail["type"] = "permission_error"
+	case http.StatusTooManyRequests:
+		detail["type"] = "rate_limit_error"
 	}
 	if param != "" {
 		detail["param"] = param
@@ -236,6 +314,9 @@ func writeSIWCError(c *gin.Context, status int, code, message, param string) {
 // 只重建下行错误事件。调用方在替换前从原始事件采集用量。
 func (e *siwcRejection) clientEvent(raw []byte) []byte {
 	detail := gin.H{"type": "upstream_error", "code": e.code, "message": e.message}
+	if e.sharingLimit() {
+		detail["type"] = "rate_limit_error"
+	}
 	event := gin.H{"type": "error", "status": e.status, "error": detail}
 	if gjson.GetBytes(raw, "type").Str == "response.failed" {
 		response := gin.H{"object": "response", "status": "failed", "error": detail}

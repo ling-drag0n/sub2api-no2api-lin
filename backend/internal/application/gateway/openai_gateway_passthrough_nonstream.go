@@ -151,10 +151,13 @@ func (s *OpenAIGatewayService) handlePassthroughSSEToJSONWithAccount(
 		if policyErr, handled := writeOpenAIUpstreamPolicyError(c, resp.StatusCode, failurePayload); handled {
 			return nil, policyErr
 		}
-		if rejection := classifySIWCRejection(account, http.StatusOK, failurePayload); rejection != nil {
-			if failover := siwcCapabilityFailover(c, rejection); failover != nil && !openAIResponseFailureHasSemanticOutput(bodyText, failurePayload) {
+		if rejection := s.observeSIWCRejection(c, account, http.StatusOK, failurePayload); rejection != nil {
+			if failover := siwcFailover(c, rejection); failover != nil && !openAIResponseFailureHasSemanticOutput(bodyText, failurePayload) {
 				learnSIWCCapabilityEvidence(c, account, rejection.evidence)
 				return nil, failover
+			}
+			if rejection.usage != nil {
+				return &openaiNonStreamingResultPassthrough{OpenAIUsage: rejection.usage, usage: rejection.usage}, rejection.writeHTTP(c, http.StatusOK)
 			}
 			return nil, rejection.writeHTTP(c, http.StatusOK)
 		}

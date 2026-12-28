@@ -86,6 +86,12 @@ func (h *QualityProbeHealth) HandleQualityProbeError(ctx context.Context, accoun
 	}
 	if authError != "" {
 		s.notifyAccountSchedulingBlocked(account, time.Time{}, "auth_error")
+		// 只同步已通过凭据校验的明确终态。普通 401 仍按质量探针自身的冷却策略处理。
+		if reason := protocol.OpenAIGuardRejectionReason(failure.Code); reason != "" {
+			if _, err := s.handoffOpenAIAuthorizationFailure(ctx, account, reason); err != nil {
+				slog.Warn("quality_probe_guard_handoff_failed", "account_id", account.ID, "error", err)
+			}
+		}
 	} else {
 		s.notifyAccountSchedulingBlocked(account, cooldown.Until, cooldown.Kind)
 		if cooldown.Kind == ProbeOAuth401 || cooldown.Kind == ProbeTemporary {

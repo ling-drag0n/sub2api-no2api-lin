@@ -172,7 +172,7 @@ func (s *OpenAIGatewayService) handleOpenAIResponseFailedBeforeOutput(
 		return denied, true
 	}
 	if rejection := classifySIWCRejection(account, http.StatusOK, payload); rejection != nil {
-		if failover := siwcCapabilityFailover(c, rejection); failover != nil {
+		if failover := siwcFailover(c, rejection); failover != nil {
 			learnSIWCCapabilityEvidence(c, account, rejection.evidence)
 			return failover, true
 		}
@@ -346,5 +346,6 @@ func openAIStreamErrorEventShouldFailover(payload []byte, message string) bool {
 	case 403:
 		return false
 	}
-	return openAIStreamFailureIsExplicitlyRetryable(payload, message) || hasOpenAIStreamTransientRetryMarker(strings.ToLower(message))
+	return openAIStreamFailureIsExplicitlyRetryable(payload, message) ||
+		(hasOpenAIStreamTransientRetryMarker(strings.ToLower(message)) && !isOpenAIStreamDeterministicClientError(payload, message))
 }

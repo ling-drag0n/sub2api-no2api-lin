@@ -41,6 +41,8 @@ vi.mock('vue-i18n', async importOriginal => ({
       'admin.authorizationGuard.jobStatus.succeeded': 'Succeeded',
       'admin.authorizationGuard.jobStatus.action_required': 'Action required',
       'admin.authorizationGuard.jobStatus.cancelled': 'Cancelled',
+      'admin.authorizationGuard.accountGuardStatus': 'Authorization guard status',
+      'admin.authorizationGuard.reasonCodes.token_revoked': 'Token revoked',
       'admin.authorizationGuard.reasonCodes.authorization_failed': 'Authorization failed',
       'admin.authorizationGuard.reasonCodes.email_otp_required': 'Email OTP required',
       'admin.authorizationGuard.reasonCodes.external_cancel_pending': 'External cancellation pending',
@@ -144,6 +146,24 @@ describe('AuthorizationGuardAccountPanel', () => {
   beforeEach(() => {
     vi.resetAllMocks()
     mocks.listRegistrations.mockResolvedValue(response([]))
+  })
+
+  it('shows the current revocation until a new authorization starts', async () => {
+    mocks.listRegistrations.mockResolvedValue(response([registration({
+      last_reason: 'token_revoked',
+      last_job: job({ status: 'succeeded', stage: 'done', reason: 'completed' }),
+    })]))
+    const wrapper = await mountLoaded()
+    expect(wrapper.text()).toContain('Authorization guard status')
+    expect(wrapper.text()).toContain('Token revoked')
+    expect(wrapper.text()).not.toContain('Succeeded')
+
+    mocks.retryRegistration.mockResolvedValue(job({ status: 'queued', reason: undefined }))
+    await wrapper.get('[data-testid="guard-account-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('Queued')
+    expect(wrapper.text()).not.toContain('Token revoked')
+    wrapper.unmount()
   })
 
   it('retries an existing registration without importing or changing account settings', async () => {

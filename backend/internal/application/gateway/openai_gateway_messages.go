@@ -583,6 +583,13 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// 8. Handle error response with failover
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
+		if rejection := s.observeSIWCRejection(c, account, resp.StatusCode, respBody); rejection.sharingLimit() {
+			if failover := siwcFailover(c, rejection); failover != nil {
+				return nil, failover
+			}
+			writeAnthropicError(c, rejection.status, "rate_limit_error", rejection.message)
+			return nil, rejection
+		}
 		if !distillation && !AgentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && openaiupstream.IsAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
 			expectedTaskID := account.GetCredential("task_id")
 			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
@@ -867,10 +874,14 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
 		payload := []byte(failedFrame)
 		gatewayprotocol.MarkOpenAIUpstreamSafetyEvent(c, 200, payload, requestID)
-		if rejection := classifySIWCRejection(account, http.StatusOK, payload); rejection != nil {
-			if failover := siwcCapabilityFailover(c, rejection); failover != nil && !acc.HasContent() {
+		if rejection := s.observeSIWCRejection(c, account, http.StatusOK, payload); rejection != nil {
+			if failover := siwcFailover(c, rejection); failover != nil && !acc.HasContent() {
 				learnSIWCCapabilityEvidence(c, account, rejection.evidence)
 				return nil, failover
+			}
+			if rejection.sharingLimit() {
+				writeAnthropicError(c, rejection.status, "rate_limit_error", rejection.message)
+				return &domain.OpenAIForwardResult{RequestID: requestID, Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Usage: usage}, rejection
 			}
 			return nil, rejection.writeHTTP(c, http.StatusOK)
 		}
@@ -2501,6 +2512,20 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			// 回写让客户端感知并停止重试（F4），丢弃后续转换输出。
 			if eventType == "response.failed" || isBareErrorEvent {
 				payloadBytes := []byte(payload)
+				if rejection := s.observeSIWCRejection(c, account, http.StatusOK, payloadBytes); rejection.sharingLimit() {
+					if !clientOutputStarted && !clientDisconnected && rejection.maySwitch() {
+						streamFailoverErr = siwcFailover(c, rejection)
+						return true
+					}
+					if !clientDisconnected {
+						if gatewaySSEStarted(c) {
+							rejection.markLimitStreamFailure(c)
+						}
+						writeAnthropicError(c, rejection.status, "rate_limit_error", rejection.message)
+					}
+					streamNonFailoverErr = rejection
+					return true
+				}
 				if hit, code, msg := detectOpenAICyberPolicy(payloadBytes); hit {
 					MarkOpsCyberPolicy(c, CyberPolicyMark{
 						Code:            code,

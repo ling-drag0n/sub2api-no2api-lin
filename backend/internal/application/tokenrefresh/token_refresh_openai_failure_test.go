@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	refresh "github.com/DR-lin-eng/sub2api-no2api/internal/application/upstream/refresh"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/ports"
@@ -120,18 +121,22 @@ func TestOpenAIPermanentRefreshFailureHandsOffToGuard(t *testing.T) {
 	repo := &testutil.TokenRefreshAccountRepo{}
 	repo.AccountsByID = map[int64]*domain.Account{account.ID: account}
 	svc := &TokenRefreshService{accountRepo: repo}
+	wantReason := "refresh_failed"
 	svc.SetOpenAIAuthorizationFailureSink(authorizationFailureHandler(func(_ context.Context, failed *domain.Account, reason string) (bool, error) {
 		require.Same(t, account, failed)
-		require.Equal(t, "refresh_failed", reason)
+		require.Equal(t, wantReason, reason)
 		return true, nil
 	}))
 
-	require.NoError(t, svc.persistOpenAIRefreshFailure(t.Context(), account, time.Time{}, "fixture failure"))
+	require.NoError(t, svc.persistOpenAIRefreshFailure(t.Context(), account, time.Time{}, "fixture failure", errors.New("invalid_grant")))
+	wantReason = "token_revoked"
+	revoked := gatewayprotocol.OpenAIAuthenticatedError(502, "OPENAI_OAUTH_TOKEN_REFRESH_FAILED", "refresh", 401, nil, []byte(`{"error":"token_invalidated"}`))
+	require.NoError(t, svc.persistOpenAIRefreshFailure(t.Context(), account, time.Time{}, "fixture failure", revoked))
 	require.Zero(t, repo.ConditionalErrorCalls, "守护接管后不再重复写入普通刷新失败状态")
 	require.Equal(t, domain.StatusActive, account.Status)
 
 	svc.SetOpenAIAuthorizationFailureSink(nil)
-	require.NoError(t, svc.persistOpenAIRefreshFailure(t.Context(), account, time.Time{}, "fixture failure"))
+	require.NoError(t, svc.persistOpenAIRefreshFailure(t.Context(), account, time.Time{}, "fixture failure", revoked))
 	require.Equal(t, 1, repo.ConditionalErrorCalls)
 	require.Equal(t, domain.StatusError, account.Status)
 }

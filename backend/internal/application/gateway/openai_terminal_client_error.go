@@ -19,14 +19,13 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func isOpenAIStreamDeterministicClientErrorCode(code string) bool {
-	switch strings.ToLower(strings.TrimSpace(code)) {
-	case "invalid_request",
-		"invalid_request_error",
-		"bad_request_error",
-		"invalid_argument",
+func isOpenAIStreamParameterErrorCode(code string) bool {
+	switch code {
+	case "invalid_argument",
 		"invalid_value",
 		"invalid_type",
+		"invalid_parameter",
+		"invalid_function_parameters",
 		"invalid_prompt",
 		"invalid_json_schema",
 		"invalid_encrypted_content",
@@ -43,11 +42,7 @@ func isOpenAIStreamDeterministicClientErrorCode(code string) bool {
 		"context_too_large",
 		"string_above_max_length",
 		"integer_below_min_value",
-		"array_above_max_length",
-		"previous_response_not_found",
-		"thinking_signature_invalid",
-		"cyber_policy",
-		"content_policy_violation":
+		"array_above_max_length":
 		return true
 	default:
 		return false
@@ -85,6 +80,7 @@ func isOpenAIStreamGenericServerCodeOrType(lower string) bool {
 		"internal_error",
 		"upstream_error",
 		"service_unavailable",
+		"service_unavailable_error",
 		"overloaded_error",
 		"api_error":
 		return true
@@ -157,10 +153,26 @@ func isOpenAIStreamDeterministicClientError(payload []byte, message string) bool
 	if gatewayprotocol.IsOpenAIContextWindowError(message, payload) {
 		return true
 	}
-	if hasOpenAIStreamTransientRetryMarker(lower) || isOpenAIStreamGenericServerCodeOrType(typ) || isOpenAIStreamGenericServerCodeOrType(code) {
+	if isOpenAIStreamGenericServerCodeOrType(typ) || isOpenAIStreamGenericServerCodeOrType(code) {
 		return false
 	}
-	return strings.Contains(typ, "invalid_request") || typ == "bad_request_error" || typ == "content_policy_violation" || isOpenAIStreamDeterministicClientErrorCode(code) || (status == 400 && typ == "" && code == "")
+	// 参数错误附带的重试建议通常要求先修改输入。只有纯重试提示或上游临时故障例外。
+	if isOpenAIStreamParameterErrorCode(code) {
+		switch strings.TrimRight(lower, ".! ") {
+		case "please retry", "please retry later", "please try again", "please try again later":
+			return false
+		}
+		return !strings.HasPrefix(lower, "temporary upstream ") && !strings.HasPrefix(lower, "temporary server ")
+	}
+	if hasOpenAIStreamTransientRetryMarker(lower) {
+		return false
+	}
+	switch code {
+	case "invalid_request", "invalid_request_error", "bad_request_error",
+		"previous_response_not_found", "thinking_signature_invalid", "cyber_policy", "content_policy_violation":
+		return true
+	}
+	return strings.Contains(typ, "invalid_request") || typ == "bad_request_error" || typ == "content_policy_violation" || (status == 400 && typ == "" && code == "")
 }
 
 func terminalErrorFields(payload []byte) (string, string, string) {

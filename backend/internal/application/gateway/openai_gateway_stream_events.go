@@ -163,14 +163,11 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 	}
 	eventType := strings.TrimSpace(eventTypeRaw)
 	markOpenAITerminalSafety(f.c, eventType, dataBytes, f.upstreamHeaders.Get("x-request-id"))
-	var siwcRejection *siwcRejection
-	if eventType == "" || eventType == "error" || eventType == "response.failed" {
-		siwcRejection = siwcEventRejection(f.account, eventType, dataBytes)
-	}
-	if siwcRejection != nil && siwcRejection.capabilityMismatch() &&
+	siwcRejection := f.service.siwcEventRejection(f.c, f.account, eventType, dataBytes)
+	if siwcRejection.maySwitch() &&
 		!openAISemanticOutputStarted(f.c, f.clientOutputStarted) {
 		learnSIWCCapabilityEvidence(f.c, f.account, siwcRejection.evidence)
-		f.earlyErr = siwcCapabilityFailover(f.c, siwcRejection)
+		f.earlyErr = siwcFailover(f.c, siwcRejection)
 		return
 	}
 	if siwcRejection == nil && !f.clientOutputStarted && (eventType == "error" || eventType == "") &&
@@ -207,7 +204,7 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 		line = "data: " + data
 		failureEnvelopeMessage, isFailureEnvelope = OpenAIWorkspaceIPDeniedMessage, true
 	} else if rejection := siwcRejection; rejection != nil {
-		f.service.ParseSSEUsageBytes(dataBytes, f.usage)
+		rejection.captureStreamUsage(dataBytes, f.usage)
 		dataBytes = rejection.clientEvent(dataBytes)
 		data, trimmedData = string(dataBytes), string(dataBytes)
 		line = "data: " + data
@@ -228,7 +225,12 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 	}
 
 	forceFlushFailedEvent := isFailureEnvelope
-	if isFailureEnvelope && f.handleFailureEnvelope(dataBytes, eventType, failureEnvelopeMessage) {
+	if siwcRejection.sharingLimit() {
+		// 已判定不能重放，避免通用错误处理再次分类脱敏后的帧。
+		siwcRejection.markLimitStreamFailure(f.c)
+		f.sawFailedEvent, f.sawTerminalEvent, f.sawResponseFailedEvent = true, true, true
+		f.failedMessage = siwcRejection.message
+	} else if isFailureEnvelope && f.handleFailureEnvelope(dataBytes, eventType, failureEnvelopeMessage) {
 		return
 	}
 	reconstructedOutput := false

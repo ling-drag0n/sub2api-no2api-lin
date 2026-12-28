@@ -311,7 +311,8 @@ func siwcPendingRefreshError(journal *siwcRefreshJournal) error {
 		case "access_denied", "insufficient_quota", "usage_limit_reached", "deactivated_workspace", "account_deactivated", "account_disabled", "organization_deactivated":
 			return infraerrors.New(http.StatusForbidden, "OPENAI_SIWC_PERMISSION_REQUIRED", "SIWC account requires permission or eligibility review before continuing")
 		}
-		return siwcRefreshError("OPENAI_SIWC_REAUTH_REQUIRED", "SIWC refresh grant is no longer valid: "+journal.ErrorCode)
+		return infraerrors.New(http.StatusServiceUnavailable, "OPENAI_SIWC_REAUTH_REQUIRED", "SIWC refresh grant is no longer valid: "+journal.ErrorCode).
+			WithMetadata(map[string]string{"upstream_error_code": journal.ErrorCode})
 	}
 	return siwcRefreshError("OPENAI_SIWC_REFRESH_OUTCOME_UNKNOWN", "SIWC refresh was sent; outcome is unknown and the previous refresh token will not be replayed")
 }

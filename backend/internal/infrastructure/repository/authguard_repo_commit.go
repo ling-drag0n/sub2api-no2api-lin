@@ -104,7 +104,10 @@ func (r *authorizationGuardStore) CaptureFailure(
 	guardPaused := !schedulable && status == domain.StatusError &&
 		reg.PauseVersion != nil && *reg.PauseVersion == reg.ScheduleVersion &&
 		strings.HasPrefix(errorMessage, "authorization_guard:")
-	if guardPaused {
+	if !schedulable && status == domain.StatusError && authguard.RequiresManualAuthorization(reg.LastReason) {
+		return true, nil
+	}
+	if guardPaused && !authguard.RequiresManualAuthorization(reason) {
 		previous, err := latestJob(tx.ctx, tx.sql, reg.ID)
 		if err != nil {
 			return false, err
@@ -130,23 +133,15 @@ func (r *authorizationGuardStore) CaptureFailure(
 		if err := appendAuthorizationGuardOutbox(tx.ctx, tx.sql, account.ID); err != nil {
 			return false, err
 		}
-		var version int64
-		if err := scanSingleRow(tx.ctx, tx.sql, `
-			SELECT schedule_version
-			  FROM external_authorization_registrations
-			 WHERE id=$1
-			 FOR UPDATE
-		`, []any{reg.ID}, &version); err != nil {
-			return false, err
-		}
-		reg.PauseVersion = &version
-		if _, err := tx.sql.ExecContext(tx.ctx, `
-			UPDATE external_authorization_registrations
-			   SET pause_version=$1, updated_at=NOW()
-			 WHERE id=$2
-		`, version, reg.ID); err != nil {
-			return false, err
-		}
+	}
+	// 账号触发器已推进 schedule_version。记录所有登记的原因，只接管守护自己的停调。
+	if _, err := tx.sql.ExecContext(tx.ctx, `
+		UPDATE external_authorization_registrations
+		   SET pause_version=CASE WHEN $1 THEN schedule_version END,
+		       last_reason=$3, last_checked_at=NOW(), updated_at=NOW()
+		 WHERE id=$2
+	`, guardOwned, reg.ID, reason); err != nil {
+		return false, err
 	}
 	if active, err := activeJobExists(tx.ctx, tx.sql, reg.ID, job.ID); err != nil {
 		return false, err
@@ -239,7 +234,9 @@ func (r *authorizationGuardStore) Complete(
 	if err != nil {
 		return authguard.CommitResult{}, err
 	}
-	if trustVersion != job.ConfigVersion || reg.Revision != job.SecretVersion || !reg.Enabled {
+	// 登录期间可能刚收到撤销通知，提交时以锁内的最新登记为准。
+	if trustVersion != job.ConfigVersion || reg.Revision != job.SecretVersion || !reg.Enabled ||
+		(storedJob.Kind == "automatic" && authguard.RequiresManualAuthorization(reg.LastReason)) {
 		return authguard.CommitResult{}, authguard.ErrSuperseded
 	}
 
@@ -386,17 +383,31 @@ func (r *authorizationGuardStore) ClaimInspection(
 		return authguard.Registration{}, err
 	}
 	defer tx.rollback()
-	var id string
-	err = scanSingleRow(tx.ctx, tx.sql, `
-		SELECT id
-		  FROM external_authorization_registrations
-		 WHERE enabled=TRUE
-		   AND account_id IS NOT NULL
-		   AND next_inspection_at <= $1
-		 ORDER BY next_inspection_at, updated_at, id
-		 FOR UPDATE SKIP LOCKED
+	// 缺失或软删除的账号仍领取一次，以便停用登记。只锁登记，保持账号写入的锁顺序。
+	reg, err := scanRegistrationQuery(tx.ctx, tx.sql, `
+		SELECT `+authGuardRegistrationColumns+`
+		  FROM external_authorization_registrations r
+		 WHERE r.enabled AND r.account_id IS NOT NULL AND r.next_inspection_at <= $1
+		   AND NOT EXISTS (
+		       SELECT 1 FROM accounts a
+		        WHERE a.id=r.account_id AND a.deleted_at IS NULL
+		          AND (a.status <> 'active' OR NOT a.schedulable
+		               OR (a.auto_pause_on_expired AND a.expires_at <= $1)
+		               -- 仅完整重授权更新 _oauth_granted_at。后台刷新和手动开调度不解除旧授权的终态。
+		               OR (r.last_reason IN ('token_revoked','account_disabled','workspace_deactivated',
+		                                     'additional_verification','client_mismatch','identity_mismatch','candidate_rejected')
+		                   AND COALESCE(a.credentials->'_oauth_granted_at' <=
+		                                to_jsonb(EXTRACT(EPOCH FROM r.last_checked_at) * 1000), TRUE)))
+		   )
+		   AND NOT EXISTS (
+		       SELECT 1 FROM external_authorization_jobs j
+		        WHERE j.registration_id=r.id
+		          AND (j.status IN ('queued','running','retry_wait') OR j.challenge_ciphertext <> '')
+		   )
+		 ORDER BY r.next_inspection_at, r.updated_at, r.id
+		 FOR UPDATE OF r SKIP LOCKED
 		 LIMIT 1
-	`, []any{now}, &id)
+	`, now)
 	if err != nil {
 		return authguard.Registration{}, translateAuthGuardNotFound(err)
 	}
@@ -404,11 +415,7 @@ func (r *authorizationGuardStore) ClaimInspection(
 		UPDATE external_authorization_registrations
 		   SET next_inspection_at=$1, updated_at=NOW()
 		 WHERE id=$2
-	`, next, id); err != nil {
-		return authguard.Registration{}, err
-	}
-	reg, err := scanRegistration(tx.ctx, tx.sql, id, false)
-	if err != nil {
+	`, next, reg.ID); err != nil {
 		return authguard.Registration{}, err
 	}
 	if err := tx.commit(); err != nil {
@@ -419,9 +426,8 @@ func (r *authorizationGuardStore) ClaimInspection(
 
 func (r *authorizationGuardStore) RecordInspection(
 	ctx context.Context,
-	id string,
-	revision int64,
-	checkedAt time.Time,
+	reg authguard.Registration,
+	checkedAt, next time.Time,
 	reason string,
 ) error {
 	normalizedReason := authguard.Reason(reason)
@@ -429,14 +435,10 @@ func (r *authorizationGuardStore) RecordInspection(
 		UPDATE external_authorization_registrations
 		   SET last_checked_at=$1,
 		       last_reason=$2,
-		       next_inspection_at=CASE
-		         WHEN $2 = 'inspection_failed'
-		         THEN LEAST(next_inspection_at, $1::timestamptz + INTERVAL '1 minute')
-		         ELSE next_inspection_at
-		       END,
+		       next_inspection_at=$3,
 		       updated_at=NOW()
-		 WHERE id=$3 AND revision=$4
-	`, checkedAt, normalizedReason, id, revision)
+		 WHERE id=$4 AND revision=$5 AND last_checked_at IS NOT DISTINCT FROM $6
+	`, checkedAt, normalizedReason, next, reg.ID, reg.Revision, reg.LastCheckedAt)
 	if err != nil {
 		return err
 	}

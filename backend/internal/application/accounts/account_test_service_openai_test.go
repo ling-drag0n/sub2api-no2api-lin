@@ -123,6 +123,27 @@ func (r *openAIAccountTestRepo) SetError(_ context.Context, id int64, errorMsg s
 	return nil
 }
 
+func TestSIWCTestConnectionStopsBeforeQuotaReconciliation(t *testing.T) {
+	for _, mode := range []string{"manual", "quality"} {
+		t.Run(mode, func(t *testing.T) {
+			c, _ := newTestContext()
+			if mode == "quality" {
+				c.Request = c.Request.WithContext(withQualityProbe(c.Request.Context(), "default"))
+			}
+			repo := &accountTestSIWCPauseRepo{}
+			upstream := &queuedHTTPUpstream{responses: []*http.Response{newJSONResponse(http.StatusTooManyRequests, testSIWCSharingLimitEvent)}}
+			service := &AccountTestService{accountRepo: repo, httpUpstream: upstream}
+			account := testAccountTestSIWCAccount()
+			account.Credentials["access_token"] = "fixture-token"
+			err := service.TestOpenAIAccountConnection(c, account, "gpt-5.4", "", "")
+			require.EqualError(t, err, siwcUsageLimitProbeError)
+			require.Equal(t, []int64{account.ID}, repo.paused)
+			require.Len(t, upstream.requests, 1)
+			require.Equal(t, "/v1/responses", upstream.requests[0].URL.Path)
+		})
+	}
+}
+
 func TestAccountTestService_OpenAISuccessPersistsSnapshotFromHeaders(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	ctx, recorder := newTestContext()
