@@ -98,6 +98,21 @@ func TestQualityProbeHistoryShowsEditedPresetText(t *testing.T) {
 	require.Equal(t, qualityTiboPrompt, entry["question"])
 }
 
+func TestQualityProbeSkipsSIWCUsagePauseOnly(t *testing.T) {
+	s := DefaultAccountQualitySettings()
+	a := domain.Account{
+		ID: 7, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive,
+		Credentials: map[string]any{"auth_mode": domain.OpenAIAuthModeSIWC},
+		Extra:       map[string]any{domain.AccountAutoEnableSourceExtraKey: domain.AccountPauseSourceSIWCUsageLimit},
+	}
+	require.False(t, s.probeEligible(&a))
+	a.Schedulable = true
+	require.True(t, s.probeEligible(&a))
+	a.Schedulable = false
+	a.Extra[domain.AccountAutoEnableSourceExtraKey] = domain.AccountAutoEnableSourceManual
+	require.True(t, s.probeEligible(&a))
+}
+
 func TestQualityProbeWaitsForCooldownButNotManualPause(t *testing.T) {
 	now := time.Now()
 	future := now.Add(time.Hour)

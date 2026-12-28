@@ -999,7 +999,7 @@ func (s *TokenRefreshService) RefreshWithRetryWithRateGate(
 			persistentlyBlocked := false
 			var setErr error
 			if account.IsOpenAIOAuth() {
-				if setErr := s.persistOpenAIRefreshFailure(ctx, account, time.Time{}, errorMsg); setErr != nil {
+				if setErr := s.persistOpenAIRefreshFailure(ctx, account, time.Time{}, errorMsg, err); setErr != nil {
 					return setErr
 				}
 				persistentlyBlocked = true
@@ -1111,7 +1111,7 @@ func (s *TokenRefreshService) RefreshWithRetryWithRateGate(
 		reason += ": " + logredact.RedactText(lastErr.Error())
 	}
 	if account.IsOpenAIOAuth() {
-		if setErr := s.persistOpenAIRefreshFailure(ctx, account, until, reason); setErr != nil {
+		if setErr := s.persistOpenAIRefreshFailure(ctx, account, until, reason, lastErr); setErr != nil {
 			return setErr
 		}
 		slog.Info("token_refresh.temp_unschedulable_set", "account_id", account.ID, "until", until.Format(time.RFC3339))

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 
@@ -15,97 +14,86 @@ import (
 	sharedopenai "github.com/DR-lin-eng/sub2api-no2api/internal/shared/openai"
 )
 
-// probeAuthorization checks one registered account through its business route.
-// It never selects an account or changes stored tokens, quota state, error
-// state, reset credits, or scheduling.
-func (s *OpenAIQuotaService) probeAuthorization(ctx context.Context, account *domain.Account) (string, error) {
+// probeAuthorization 只返回实际探测的凭据快照和结论，不写入账号状态。
+func (s *OpenAIQuotaService) probeAuthorization(ctx context.Context, account *domain.Account) (*domain.Account, string, error) {
 	if s == nil || account == nil || !account.IsOpenAIOAuth() || account.IsShadow() ||
 		account.IsOpenAIAgentIdentity() || account.IsOpenAIPersonalAccessToken() {
-		return "unsupported_account", errors.New("unsupported authorization candidate")
+		return account, "unsupported_account", errors.New("unsupported authorization candidate")
 	}
-	if account.IsOpenAISIWC() {
-		return s.probeSIWCAuthorization(ctx, account)
+	url := chatGPTUsageURL
+	headers := map[string]string{"Accept": "application/json"}
+	siwc := account.IsOpenAISIWC()
+	if siwc {
+		if s.tokenProvider == nil || s.httpUpstream == nil {
+			return account, "verification_unavailable", errors.New("SIWC probe transport unavailable")
+		}
+		token, err := s.tokenProvider.GetAccessToken(ctx, account)
+		if err != nil || strings.TrimSpace(token) == "" {
+			return s.guardRefreshFailure(ctx, account, err)
+		}
+		// 预刷新或缓存可能返回新令牌。只对发出请求的那一版凭据交接失败。
+		if token != account.GetOpenAIAccessToken() {
+			owner, err := s.tokenProvider.cachedTokenOwner(ctx, account, token)
+			if err != nil {
+				return account, "verification_unavailable", errors.New("SIWC probe credentials changed")
+			}
+			account = owner
+		}
+		url = sharedopenai.SIWCResource + "/models"
+		headers["User-Agent"] = "Sub2API"
+		headers["Authorization"] = "Bearer " + token
+	} else {
+		token := strings.TrimSpace(account.GetOpenAIAccessToken())
+		if err := ValidateOpenAIOAuthRequestPrincipal(account, token); err != nil {
+			return account, "identity_mismatch", nil
+		}
+		workspace := strings.TrimSpace(account.GetCredential("chatgpt_account_id"))
+		if token == "" || workspace == "" {
+			return account, "candidate_rejected", nil
+		}
+		headers["Authorization"] = "Bearer " + token
+		headers["ChatGPT-Account-Id"] = workspace
 	}
-	if err := ValidateOpenAIOAuthRequestPrincipal(account, account.GetOpenAIAccessToken()); err != nil {
-		return "identity_mismatch", errors.New("authorization candidate identity mismatch")
-	}
-	token := strings.TrimSpace(account.GetOpenAIAccessToken())
-	workspace := strings.TrimSpace(account.GetCredential("chatgpt_account_id"))
-	if token == "" || workspace == "" {
-		return "candidate_rejected", errors.New("incomplete authorization candidate")
-	}
-	headers := map[string]string{
-		"Authorization": "Bearer " + token, "ChatGPT-Account-Id": workspace, "Accept": "application/json",
-	}
-	status, _, body, err := s.doCodexQuotaHTTP(ctx, account, http.MethodGet, chatGPTUsageURL, headers, nil)
-	if err != nil {
-		return "verification_unavailable", errors.New("authorization probe transport unavailable")
-	}
+
+	status, replyHeaders, body, err := s.doCodexQuotaHTTP(ctx, account, http.MethodGet, url, headers, nil)
 	switch {
+	case err != nil:
+		return account, "verification_unavailable", errors.New("authorization probe transport unavailable")
+	case siwc && gatewayprotocol.IsSIWCUsageLimitError(body):
+		return account, domain.AccountPauseSourceSIWCUsageLimit, nil
 	case gatewayprotocol.IsOpenAIWorkspaceDeactivatedError(status, body):
-		return "workspace_deactivated", nil
-	case status == http.StatusUnauthorized:
-		return "authentication_failed", nil
-	case status == http.StatusForbidden:
-		code := gatewayprotocol.ExtractUpstreamErrorCode(body)
-		if code == "account_deactivated" || code == "account_disabled" {
-			return "account_disabled", nil
+		return account, "workspace_deactivated", nil
+	case gatewayprotocol.IsOpenAIWorkspaceIPResponse(status, body):
+		return account, "additional_verification", nil
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		if reason := gatewayprotocol.OpenAIGuardRejectionReason(gatewayprotocol.ExtractUpstreamErrorCode(body)); reason != "" {
+			return account, reason, nil
 		}
-		return "additional_verification", nil
+		if status == http.StatusUnauthorized {
+			return account, "authentication_failed", nil
+		}
+		return account, "additional_verification", nil
 	case status != http.StatusOK:
-		return "verification_unavailable", fmt.Errorf("authorization probe unavailable")
+		return account, "verification_unavailable", gatewayprotocol.OpenAIAuthenticatedError(
+			http.StatusBadGateway, "OPENAI_AUTH_PROBE_FAILED", "authorization probe unavailable", status, replyHeaders, body)
 	}
-	var response map[string]json.RawMessage
-	if json.Unmarshal(body, &response) != nil || response == nil {
-		return "verification_unavailable", errors.New("invalid authorization probe response")
-	}
-	if _, hasPlan := response["plan_type"]; !hasPlan {
-		if _, hasLimit := response["rate_limit"]; !hasLimit {
-			return "verification_unavailable", errors.New("incomplete authorization probe response")
+
+	if siwc {
+		if !validSIWCModelCatalog(body) {
+			return account, "verification_unavailable", errors.New("invalid SIWC model catalog")
+		}
+	} else {
+		var response map[string]json.RawMessage
+		if json.Unmarshal(body, &response) != nil || response == nil {
+			return account, "verification_unavailable", errors.New("invalid authorization probe response")
+		}
+		if _, hasPlan := response["plan_type"]; !hasPlan {
+			if _, hasLimit := response["rate_limit"]; !hasLimit {
+				return account, "verification_unavailable", errors.New("incomplete authorization probe response")
+			}
 		}
 	}
-	return "no_issue", nil
-}
-
-var errSIWCProbeTokenUnavailable = errors.New("SIWC probe token unavailable")
-
-// probeSIWCAuthorization checks the account's model catalog without generating
-// inference or guessing a model available to the user's ChatGPT plan.
-func (s *OpenAIQuotaService) probeSIWCAuthorization(ctx context.Context, account *domain.Account) (string, error) {
-	if s == nil || s.tokenProvider == nil || s.httpUpstream == nil {
-		return "verification_unavailable", errors.New("SIWC probe transport unavailable")
-	}
-	token, err := s.tokenProvider.GetAccessToken(ctx, account)
-	if err != nil || strings.TrimSpace(token) == "" {
-		return "verification_unavailable", errSIWCProbeTokenUnavailable
-	}
-	headers := map[string]string{
-		"Authorization": "Bearer " + token,
-		"Accept":        "application/json",
-		"User-Agent":    "Sub2API",
-	}
-	status, _, responseBody, requestErr := s.doCodexQuotaHTTP(ctx, account, http.MethodGet, sharedopenai.SIWCResource+"/models", headers, nil)
-	if requestErr != nil {
-		return "verification_unavailable", errors.New("SIWC probe transport unavailable")
-	}
-	switch {
-	case status == http.StatusUnauthorized:
-		return "authentication_failed", nil
-	case status == http.StatusForbidden:
-		code := gatewayprotocol.ExtractUpstreamErrorCode(responseBody)
-		if code == "account_deactivated" || code == "account_disabled" {
-			return "account_disabled", nil
-		}
-		return "additional_verification", nil
-	case status == http.StatusTooManyRequests || status >= http.StatusInternalServerError:
-		return "verification_unavailable", errors.New("SIWC probe upstream unavailable")
-	case status != http.StatusOK:
-		return "verification_unavailable", errors.New("SIWC probe rejected")
-	}
-	if !validSIWCModelCatalog(responseBody) {
-		return "verification_unavailable", errors.New("invalid SIWC model catalog")
-	}
-	return "no_issue", nil
+	return account, "no_issue", nil
 }
 
 // 兼容公开模型列表与已有的 models/slug 格式。空目录或代理错误页缺乏
@@ -137,59 +125,68 @@ func validSIWCModelCatalog(body []byte) bool {
 	return false
 }
 
-// 预刷新失败时，GetAccessToken 可能只返回旧 access token 已过期。
-// 仅凭同一授权已落库的明确失效记录交接，避免误用旧快照或重发刷新请求。
-func (s *OpenAIQuotaService) rejectedSIWCGrant(ctx context.Context, account *domain.Account) *domain.Account {
+// SIWC 的预刷新可能只返回旧令牌过期。仅依据同一授权已落库的拒绝结果交接。
+func (s *OpenAIQuotaService) rejectedSIWCGrant(ctx context.Context, account *domain.Account) (*domain.Account, string) {
 	if s.accountRepo == nil || ctx.Err() != nil || account.GetOpenAIRefreshToken() == "" {
-		return nil
+		return nil, ""
 	}
 	current, err := s.accountRepo.GetByID(ctx, account.ID)
 	if err != nil || ValidateOpenAIOAuthRefreshPrincipal(account, current) != nil ||
 		current.GetOpenAIRefreshToken() != account.GetOpenAIRefreshToken() {
-		return nil
+		return nil, ""
 	}
 	journal, err := readSIWCRefreshJournal(current)
 	if err != nil || journal == nil || journal.State != "terminal" || journal.Receipt != "" ||
-		journal.Fingerprint != siwcGrantFingerprint(current) || !siwcTerminalRefreshCode(journal.ErrorCode) ||
-		infraerrors.Reason(siwcPendingRefreshError(journal)) != "OPENAI_SIWC_REAUTH_REQUIRED" {
-		return nil
+		journal.Fingerprint != siwcGrantFingerprint(current) || !siwcTerminalRefreshCode(journal.ErrorCode) {
+		return nil, ""
 	}
-	return current
+	if reason := gatewayprotocol.OpenAIGuardRejectionReason(journal.ErrorCode); reason != "" {
+		return current, reason
+	}
+	if infraerrors.Reason(siwcPendingRefreshError(journal)) == "OPENAI_SIWC_REAUTH_REQUIRED" {
+		return current, "refresh_failed"
+	}
+	return nil, ""
 }
 
-// InspectGuardAuthorization preserves the normal refresh path. SIWC may have
-// already persisted a rejected refresh before the catalog request was sent.
-func (s *OpenAIQuotaService) InspectGuardAuthorization(ctx context.Context, account *domain.Account) (*domain.Account, string, error) {
-	reason, err := s.probeAuthorization(ctx, account)
-	if errors.Is(err, errSIWCProbeTokenUnavailable) {
-		if rejected := s.rejectedSIWCGrant(ctx, account); rejected != nil {
-			return rejected, "refresh_failed", nil
+func (s *OpenAIQuotaService) guardRefreshFailure(ctx context.Context, account *domain.Account, err error) (*domain.Account, string, error) {
+	if gatewayprotocol.IsOpenAIRefreshTemporary(err) {
+		return account, "verification_unavailable", err
+	}
+	if account.IsOpenAISIWC() {
+		if current, reason := s.rejectedSIWCGrant(ctx, account); current != nil {
+			return current, reason, nil
 		}
-	}
-	if err != nil || reason != "authentication_failed" || account.GetOpenAIRefreshToken() == "" {
-		return account, reason, err
-	}
-	if s.tokenProvider == nil {
-		return account, "verification_unavailable", errors.New("token refresher unavailable")
-	}
-	// RefreshAfterUnauthorized updates the account object it receives with the
-	// refreshed credentials. Inspection must not mutate the caller's observed
-	// snapshot: the persisted account reread below is the only authoritative
-	// result used for classification and failure handoff.
-	refreshAccount := domain.SnapshotOAuthRefreshAccount(account)
-	if err := s.tokenProvider.RefreshAfterUnauthorized(ctx, refreshAccount); err != nil {
+	} else {
+		status, code := gatewayprotocol.OpenAIRefreshRejection(err)
+		if reason := gatewayprotocol.OpenAIGuardRejectionReason(code); status >= 400 && status < 500 && reason != "" {
+			return account, reason, nil
+		}
 		if gatewayprotocol.IsPermanentOAuthRefreshError(err) {
-			if account.IsOpenAISIWC() {
-				return refreshAccount, "refresh_failed", nil
-			}
 			return account, "refresh_failed", nil
 		}
-		return account, "verification_unavailable", errors.New("token refresh not completed")
 	}
-	refreshed, err := s.accountRepo.GetByID(ctx, account.ID)
-	if err != nil {
-		return account, "verification_unavailable", errors.New("refreshed account unavailable")
+	return account, "verification_unavailable", errors.New("token refresh not completed")
+}
+
+// InspectGuardAuthorization 仅对普通 401 刷新一次，重新读取落库后的凭据再验证。
+func (s *OpenAIQuotaService) InspectGuardAuthorization(ctx context.Context, account *domain.Account) (*domain.Account, string, error) {
+	observed, reason, err := s.probeAuthorization(ctx, account)
+	if reason == "authentication_failed" && observed.GetOpenAIRefreshToken() != "" {
+		if s.tokenProvider == nil {
+			return observed, "verification_unavailable", errors.New("token refresher unavailable")
+		}
+		if err := s.tokenProvider.RefreshAfterUnauthorized(ctx, domain.SnapshotOAuthRefreshAccount(observed)); err != nil {
+			return s.guardRefreshFailure(ctx, observed, err)
+		}
+		refreshed, readErr := s.accountRepo.GetByID(ctx, observed.ID)
+		if readErr != nil || ValidateOpenAIOAuthRefreshPrincipal(observed, refreshed) != nil {
+			return observed, "verification_unavailable", errors.New("refreshed account unavailable")
+		}
+		observed, reason, err = s.probeAuthorization(ctx, refreshed)
 	}
-	reason, err = s.probeAuthorization(ctx, refreshed)
-	return refreshed, reason, err
+	if reason == domain.AccountPauseSourceSIWCUsageLimit {
+		err = gatewayprotocol.PauseSIWCUsageLimit(ctx, s.accountRepo, observed)
+	}
+	return observed, reason, err
 }

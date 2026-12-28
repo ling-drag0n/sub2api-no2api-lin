@@ -18,6 +18,7 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/common/widgets/icons/Icon.vue'
+import { visibleGuardReason } from '../../authorizationGuardAccountSupport'
 import type { AuthorizationGuardRegistration } from '../../data/datasources/authorizationGuardQueries'
 
 const props = defineProps<{ registration?: AuthorizationGuardRegistration | null }>()
@@ -60,19 +61,19 @@ const badge = computed(() => {
     return status(t('admin.authorizationGuard.accountReady'), 'active', t('admin.authorizationGuard.badgeReady'))
   }
   // 具体原因优先于通用任务状态，尤其是尚未得到外部确认的取消。
-  const reason = job?.reason || registration.last_reason
-  if (job && reason && !['queued', 'running', 'completed'].includes(reason)) {
+  const guardReason = visibleGuardReason(registration)
+  const reason = guardReason || job?.reason
+  if (reason && !['queued', 'running', 'completed'].includes(reason)) {
     const result = reasonStatus(reason)
     if (result) return result
   }
-  if (job?.status) {
+  if (!guardReason && job?.status) {
     const label = resolveLabel(tm('admin.authorizationGuard.jobStatus'), job.status)
     if (label) {
       if (['cancelled', 'superseded'].includes(job.status)) return status(label, 'muted')
       return status(label, ['queued', 'running', 'succeeded'].includes(job.status) ? 'active' : 'warning')
     }
   }
-  const last = registration.last_reason && reasonStatus(registration.last_reason)
-  return last || status(t('admin.authorizationGuard.jobStatus.unknown'), 'warning')
+  return status(t('admin.authorizationGuard.jobStatus.unknown'), 'warning')
 })
 </script>

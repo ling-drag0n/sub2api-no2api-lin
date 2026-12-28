@@ -52,6 +52,7 @@ func TestIsPermanentOAuthRefreshError(t *testing.T) {
 	for _, code := range []string{
 		"invalid_grant", "invalid_refresh_token", "token_expired", "app_session_terminated",
 		"refresh_token_reused", "refresh_token_invalidated", "token_revoked", "token_invalidated", "invalid_client",
+		"account_disabled", "account_deactivated", "deactivated_workspace", "organization_deactivated",
 		"unauthorized_client", "access_denied", "invalid_scope",
 	} {
 		err := OpenAIAuthenticatedError(502, "OPENAI_OAUTH_TOKEN_REFRESH_FAILED", "refresh failed", 401,

@@ -12,16 +12,20 @@ import (
 
 type inspectionSnapshotAccounts struct {
 	*fakeAccounts
-	observed *domain.Account
-	cancel   context.CancelFunc
+	observed   *domain.Account
+	cancel     context.CancelFunc
+	retryAfter time.Duration
 }
 
-func (a *inspectionSnapshotAccounts) Inspect(context.Context, *domain.Account) (*domain.Account, string, error) {
+func (a *inspectionSnapshotAccounts) Inspect(context.Context, *domain.Account) (*domain.Account, string, time.Duration, error) {
+	if a.retryAfter > 0 {
+		return a.observed, "verification_unavailable", a.retryAfter, errors.New("rate limited")
+	}
 	if a.cancel != nil {
 		a.cancel()
-		return cloneAccount(a.observed), "", context.Canceled
+		return cloneAccount(a.observed), "", 0, context.Canceled
 	}
-	return cloneAccount(a.observed), "refresh_failed", nil
+	return cloneAccount(a.observed), "refresh_failed", 0, nil
 }
 
 type inspectionSnapshotStore struct {
@@ -63,6 +67,7 @@ type inspectionOutcomeStore struct {
 	registration     Registration
 	captureErr       error
 	recordedReason   string
+	nextDelay        time.Duration
 	recordContextErr error
 }
 
@@ -77,7 +82,8 @@ func (s *inspectionOutcomeStore) CaptureFailure(ctx context.Context, account *do
 	return s.fakeStore.CaptureFailure(ctx, account, reason, job)
 }
 
-func (s *inspectionOutcomeStore) RecordInspection(ctx context.Context, _ string, _ int64, _ time.Time, reason string) error {
+func (s *inspectionOutcomeStore) RecordInspection(ctx context.Context, _ Registration, checked, next time.Time, reason string) error {
+	s.nextDelay = next.Sub(checked)
 	s.recordedReason, s.recordContextErr = reason, ctx.Err()
 	return ctx.Err()
 }
@@ -91,7 +97,9 @@ func TestPeriodicInspectionRecordsHandoffFailures(t *testing.T) {
 		wantReason    string
 	}{
 		{name: "healthy", inspectReason: "no_issue", wantReason: "no_issue"},
-		{name: "failure handed off", inspectReason: "refresh_failed", wantReason: "refresh_failed"},
+		{name: "skipped manual pause preserves last result", inspectReason: "manual_pause_preserved"},
+		{name: "stale SIWC result", inspectErr: domain.ErrAccountPauseSuperseded},
+		{name: "handoff owns the result", inspectReason: "refresh_failed"},
 		{name: "probe unavailable", inspectErr: errors.New("probe unavailable"), wantReason: "inspection_failed"},
 		{name: "handoff unavailable", inspectReason: "refresh_failed", captureErr: errors.New("storage unavailable"), wantReason: "inspection_failed"},
 	} {
@@ -105,12 +113,46 @@ func TestPeriodicInspectionRecordsHandoffFailures(t *testing.T) {
 			service.inspectOne(context.Background(), store.settings)
 
 			require.Equal(t, test.wantReason, outcome.recordedReason)
+			if test.inspectReason == "refresh_failed" && test.captureErr == nil {
+				require.Equal(t, 1, store.captureCalls)
+			}
 			require.NoError(t, outcome.recordContextErr)
 			if test.captureErr != nil {
 				require.Len(t, store.jobs, 1, "failed handoff must not be reported as a queued recovery")
 			}
 		})
 	}
+}
+
+func TestInspectionRespectsRetryAfter(t *testing.T) {
+	service, store, _, accounts, _ := newTestService(t)
+	reg, _ := importExisting(t, service, accounts, validImportRequest())
+	outcome := &inspectionOutcomeStore{fakeStore: store, registration: reg}
+	service.store = outcome
+	service.accounts = &inspectionSnapshotAccounts{fakeAccounts: accounts, retryAfter: 75 * time.Minute}
+	service.inspectOne(t.Context(), store.settings)
+	require.Equal(t, 75*time.Minute, outcome.nextDelay)
+	require.Zero(t, store.captureCalls)
+}
+
+func TestInspectionBackoffAndRecovery(t *testing.T) {
+	service, store, _, accounts, _ := newTestService(t)
+	reg, _ := importExisting(t, service, accounts, validImportRequest())
+	outcome := &inspectionOutcomeStore{fakeStore: store, registration: reg}
+	service.store = outcome
+	accounts.inspectErr = errors.New("unavailable")
+	for _, delay := range []time.Duration{1, 5, 15, 30, 60, 60} {
+		service.inspectOne(t.Context(), store.settings)
+		require.Equal(t, delay*time.Minute, outcome.nextDelay)
+		last := time.Now().UTC()
+		outcome.registration.LastCheckedAt = &last
+		outcome.registration.NextInspectionAt = last.Add(outcome.nextDelay)
+		outcome.registration.LastReason = outcome.recordedReason
+	}
+	accounts.inspectErr, accounts.inspectReason = nil, "no_issue"
+	service.inspectOne(t.Context(), store.settings)
+	require.Equal(t, time.Duration(store.settings.IntervalMinutes)*time.Minute, outcome.nextDelay)
+	require.Zero(t, store.captureCalls)
 }
 
 func TestPeriodicInspectionRecordsFailureAfterProbeContextEnds(t *testing.T) {

@@ -720,6 +720,39 @@ func markOpsLocalBusinessLimited429(c *gin.Context, status int) {
 	appops.MarkOpsClientBusinessLimited(c, appops.OpsClientBusinessLimitedReasonLocalRateLimit)
 }
 
+// 只有转发已终止且错误帧已经写出时调用。换号期间的失败事件不能决定请求结果。
+func markOpenAIForwardedStreamFailure(c *gin.Context) {
+	if c.Writer.Status() >= 400 || c.Request.Context().Err() != nil || shouldSkipOpsErrorLogForCyber(c) {
+		return
+	}
+	if _, marked := appops.GetOpsStreamError(c); marked {
+		return
+	}
+	v, _ := c.Get(appops.OpsUpstreamErrorsKey)
+	events, _ := v.([]*domain.OpsUpstreamErrorEvent)
+	if len(events) == 0 {
+		return
+	}
+	last := events[len(events)-1]
+	if !isOpenAIStreamTerminalEvent(c, last) {
+		return
+	}
+	// OpenAIStreamFailureStatus 为内容策略拒绝保留 400，不计入账号 SLA。
+	if last.UpstreamStatusCode == http.StatusBadRequest || gatewayprotocol.GetOpsOpenAISafety(c) != nil || appops.IsClientRequestError(c) {
+		appops.MarkOpsStreamErrorValue(c, appops.OpsStreamError{
+			ErrType: "invalid_request_error", Message: last.Message, IntendedStatus: http.StatusBadRequest, RequestScoped: true,
+		})
+	} else if last.UpstreamStatusCode >= 400 {
+		appops.MarkOpsStreamFailure(c, "upstream_error", "", last.Message, last.UpstreamStatusCode)
+	}
+}
+
+func isOpenAIStreamTerminalEvent(c *gin.Context, event *domain.OpsUpstreamErrorEvent) bool {
+	return event != nil && event.AccountID > 0 && event.AccountID == c.GetInt64(opsAccountIDKey) &&
+		event.Platform == domain.PlatformOpenAI &&
+		(event.Kind == "http_error" || event.Kind == "stream_failed_after_output")
+}
+
 // OpsErrorLoggerMiddleware records error responses (status >= 400) into ops_error_logs.
 //
 // Notes:
@@ -765,10 +798,15 @@ func OpsErrorLoggerMiddleware(ops *appops.OpsService) gin.HandlerFunc {
 			return
 		}
 		if status < 400 {
-			if streamErr, marked := appops.GetOpsStreamError(c); marked {
+			// 含用量的策略拒绝走结算路径，不会进入 forward_failed。
+			if c.GetBool(opsStreamKey) && gatewayprotocol.GetOpsOpenAISafety(c) != nil {
+				markOpenAIForwardedStreamFailure(c)
+			}
+			streamErr, marked := appops.GetOpsStreamError(c)
+			if marked {
 				// In-band results are the final request outcome even when a retry
 				// left upstream-attempt context behind. Request-scoped signals keep
-				// the existing recovered-attempt path below when such context exists.
+				// earlier attempts below for diagnostics without claiming recovery.
 				logOpsStreamError(c, ops, status)
 				if !streamErr.RequestScoped || !hasOpsUpstreamErrorContext(c) {
 					return
@@ -781,6 +819,10 @@ func OpsErrorLoggerMiddleware(ops *appops.OpsService) gin.HandlerFunc {
 				if arr, ok := v.([]*domain.OpsUpstreamErrorEvent); ok && len(arr) > 0 {
 					events = arr
 				}
+			}
+			// 单个终态错误已由 logOpsStreamError 记录，没有更早的换号历史。
+			if marked && len(events) == 1 && isOpenAIStreamTerminalEvent(c, events[0]) {
+				return
 			}
 			// Also accept single upstream fields set by gateway services (rare for successful requests).
 			hasUpstreamContext := len(events) > 0
@@ -924,9 +966,12 @@ func OpsErrorLoggerMiddleware(ops *appops.OpsService) gin.HandlerFunc {
 			}
 
 			recoveredMsg := "Recovered upstream error"
-			if finalAccountAuth {
+			if marked || c.Request.Context().Err() != nil {
+				recoveredMsg = "Upstream attempt error"
+			} else if finalAccountAuth {
 				recoveredMsg = "Recovered account authentication failure"
-			} else if effectiveUpstreamStatus > 0 {
+			}
+			if !finalAccountAuth && effectiveUpstreamStatus > 0 {
 				recoveredMsg += " " + strconvItoa(effectiveUpstreamStatus)
 			}
 			if upstreamErrorMessage != nil && strings.TrimSpace(*upstreamErrorMessage) != "" {
@@ -1173,8 +1218,7 @@ func OpsErrorLoggerMiddleware(ops *appops.OpsService) gin.HandlerFunc {
 // handleStreamingAwareError 通过 ops.MarkOpsStreamError 标记这类错误，
 // 此函数据此补记一条错误日志，让并发限流/流内失败在错误看板里可见。
 //
-// 仅在 status<400 且不存在上游错误上下文时调用：上游透传错误已由中间件的
-// upstream-context 分支落库，无需在此重复记录。
+// 已标记的终态优先于换号尝试。请求级错误不继承之前账号的状态与归因。
 func logOpsStreamError(c *gin.Context, ops *appops.OpsService, wireStatus int) {
 	streamErr, ok := appops.GetOpsStreamError(c)
 	if !ok {

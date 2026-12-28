@@ -69,12 +69,6 @@ func TestGatewayServiceAcceptEncodingOnWire(t *testing.T) {
 					req, _, err := svc.BuildUpstreamRequest(context.Background(), c, account,
 						[]byte(`{"model":"claude-sonnet-4-6","messages":[]}`), "test-token", "oauth", "claude-sonnet-4-6", false, false)
 					require.NoError(t, err)
-					// buildUpstreamRequest validates and sets the account URL; use the
-					// test server's TLS transport while retaining the generated path.
-					req.URL.Scheme = "https"
-					req.URL.Host = req.URL.Host
-					// The account URL is already the test server URL. The client from
-					// httptest trusts its ephemeral certificate.
 					resp, err := client.Do(req)
 					require.NoError(t, err)
 					_, err = io.Copy(io.Discard, resp.Body)

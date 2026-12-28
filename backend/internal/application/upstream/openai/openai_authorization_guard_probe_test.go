@@ -25,7 +25,10 @@ func TestAuthorizationGuardProbeReadOnlyClassification(t *testing.T) {
 	}{
 		{"valid", `{"plan_type":"plus","rate_limit":{}}`, "no_issue", 200, false},
 		{"valid limit", `{"rate_limit":{}}`, "no_issue", 200, false},
-		{"authentication", `{"error":{"code":"token_invalidated"}}`, "authentication_failed", 401, false},
+		{"authentication", `{"error":{"code":"token_expired"}}`, "authentication_failed", 401, false},
+		{"invalidated", `{"error":{"code":"token_invalidated"}}`, "token_revoked", 401, false},
+		{"workspace IP", `{"error":{"code":"ip_not_authorized"}}`, "additional_verification", 401, false},
+		{"workspace disabled", `{"error":{"code":"deactivated_workspace"}}`, "workspace_deactivated", 402, false},
 		{"disabled", `{"error":{"code":"account_deactivated"}}`, "account_disabled", 403, false},
 		{"challenge", `{"error":{"code":"verification_required"}}`, "additional_verification", 403, false},
 		{"rate limit", `{}`, "verification_unavailable", 429, true},
@@ -46,7 +49,7 @@ func TestAuthorizationGuardProbeReadOnlyClassification(t *testing.T) {
 			capture := &quotaAccountTransportCapture{responseCode: test.code, responseBody: test.body}
 			service := NewOpenAIQuotaService(nil, nil, nil, nil)
 			service.SetHTTPUpstream(capture, nil)
-			reason, err := service.probeAuthorization(context.Background(), account)
+			_, reason, err := service.probeAuthorization(context.Background(), account)
 			require.Equal(t, test.reason, reason)
 			require.Equal(t, test.wantError, err != nil)
 			require.Equal(t, http.MethodGet, capture.request.Method)
@@ -69,7 +72,7 @@ func TestAuthorizationGuardProbeRejectsUnsupportedWithoutNetwork(t *testing.T) {
 		{Platform: domain.PlatformGemini, Type: domain.AccountTypeOAuth},
 	} {
 		service := NewOpenAIQuotaService(nil, nil, nil, nil)
-		reason, err := service.probeAuthorization(context.Background(), account)
+		_, reason, err := service.probeAuthorization(context.Background(), account)
 		require.Error(t, err)
 		require.Equal(t, "unsupported_account", reason)
 	}
@@ -77,7 +80,7 @@ func TestAuthorizationGuardProbeRejectsUnsupportedWithoutNetwork(t *testing.T) {
 
 func TestAuthorizationGuardProbeRequiresBusinessTransport(t *testing.T) {
 	service := NewOpenAIQuotaService(nil, nil, nil, nil)
-	reason, err := service.probeAuthorization(context.Background(), &domain.Account{
+	_, reason, err := service.probeAuthorization(context.Background(), &domain.Account{
 		Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
 		Credentials: map[string]any{"access_token": "fixture", "chatgpt_account_id": "workspace"},
 	})
@@ -153,6 +156,9 @@ func (authorizationGuardRefreshExecutor) CacheKey(account *domain.Account) strin
 
 type authorizationGuardProbeTransport struct {
 	tokens []string
+	status int
+	body   string
+	header http.Header
 }
 
 func (t *authorizationGuardProbeTransport) DoWithTLS(
@@ -164,10 +170,10 @@ func (t *authorizationGuardProbeTransport) DoWithTLS(
 ) (*http.Response, error) {
 	t.tokens = append(t.tokens, strings.TrimPrefix(req.Header.Get("Authorization"), "Bearer "))
 	return &http.Response{
-		StatusCode: http.StatusUnauthorized,
-		Status:     http.StatusText(http.StatusUnauthorized),
-		Header:     make(http.Header),
-		Body:       io.NopCloser(strings.NewReader(`{"error":{"code":"token_invalidated"}}`)),
+		StatusCode: t.status,
+		Status:     http.StatusText(t.status),
+		Header:     t.header,
+		Body:       io.NopCloser(strings.NewReader(t.body)),
 	}, nil
 }
 
@@ -178,6 +184,36 @@ func (t *authorizationGuardProbeTransport) Do(
 	accountConcurrency int,
 ) (*http.Response, error) {
 	return t.DoWithTLS(req, proxyURL, accountID, accountConcurrency, nil)
+}
+
+func TestInspectGuardAuthorizationRejectsRevokedWithoutRefreshAndPreservesBackoff(t *testing.T) {
+	for _, mode := range []string{"oauth", domain.OpenAIAuthModeSIWC} {
+		t.Run(mode, func(t *testing.T) {
+			account := &domain.Account{ID: 75, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+				Credentials: map[string]any{
+					"access_token": "fixture-token", "refresh_token": "fixture-refresh", "auth_mode": mode,
+					"chatgpt_account_id": "workspace", "expires_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+				}}
+			repo := &authorizationGuardAccountRepository{account: account}
+			provider := NewOpenAITokenProvider(repo, nil, nil)
+			provider.SetRefreshAPI(&authorizationGuardRefreshCoordinator{repo: repo}, authorizationGuardRefreshExecutor{})
+			transport := &authorizationGuardProbeTransport{status: 401, body: `{"error":{"code":"token_revoked"}}`}
+			service := NewOpenAIQuotaService(repo, nil, provider, nil)
+			service.SetHTTPUpstream(transport, nil)
+			observed, reason, err := service.InspectGuardAuthorization(context.Background(), account)
+			require.NoError(t, err)
+			require.Equal(t, "token_revoked", reason)
+			require.Same(t, account, observed)
+			require.Same(t, account, repo.account)
+			require.Equal(t, []string{"fixture-token"}, transport.tokens)
+
+			transport.status = http.StatusTooManyRequests
+			transport.header = http.Header{"Retry-After": {"97"}}
+			_, reason, err = service.InspectGuardAuthorization(context.Background(), account)
+			require.Equal(t, "verification_unavailable", reason)
+			require.Equal(t, 97*time.Second, gatewayprotocol.OpenAIAuthRetryAfter(err))
+		})
+	}
 }
 
 func TestInspectGuardAuthorizationReturnsRefreshedSnapshotAfterRefresh(t *testing.T) {
@@ -194,7 +230,7 @@ func TestInspectGuardAuthorizationReturnsRefreshedSnapshotAfterRefresh(t *testin
 	repo := &authorizationGuardAccountRepository{account: original}
 	provider := NewOpenAITokenProvider(repo, nil, nil)
 	provider.SetRefreshAPI(&authorizationGuardRefreshCoordinator{repo: repo}, authorizationGuardRefreshExecutor{})
-	transport := &authorizationGuardProbeTransport{}
+	transport := &authorizationGuardProbeTransport{status: 401, body: `{"error":{"code":"token_expired"}}`}
 	service := NewOpenAIQuotaService(repo, nil, provider, nil)
 	service.SetHTTPUpstream(transport, nil)
 
@@ -216,6 +252,10 @@ func TestInspectGuardAuthorizationUsesSharedPermanentRefreshClassifier(t *testin
 	}{
 		{name: "refresh token reused", code: "refresh_token_reused", status: http.StatusUnauthorized, wantReason: "refresh_failed"},
 		{name: "invalid refresh token", code: "invalid_refresh_token", status: http.StatusBadRequest, wantReason: "refresh_failed"},
+		{name: "revoked", code: "token_revoked", status: http.StatusUnauthorized, wantReason: "token_revoked"},
+		{name: "client", code: "invalid_client", status: http.StatusBadRequest, wantReason: "client_mismatch"},
+		{name: "workspace IP", code: "ip_not_authorized", status: http.StatusUnauthorized, wantReason: "additional_verification"},
+		{name: "throttled revoked", code: "token_revoked", status: http.StatusTooManyRequests, wantReason: "verification_unavailable", wantError: true},
 		{name: "rate limited", code: "refresh_token_reused", status: http.StatusTooManyRequests, wantReason: "verification_unavailable", wantError: true},
 		{name: "upstream unavailable", code: "refresh_token_reused", status: http.StatusServiceUnavailable, wantReason: "verification_unavailable", wantError: true},
 	} {
@@ -233,11 +273,11 @@ func TestInspectGuardAuthorizationUsesSharedPermanentRefreshClassifier(t *testin
 			repo := &authorizationGuardAccountRepository{account: original}
 			refreshErr := gatewayprotocol.OpenAIAuthenticatedError(
 				502, "OPENAI_OAUTH_TOKEN_REFRESH_FAILED", "refresh failed", test.status,
-				nil, []byte(`{"error":{"code":"`+test.code+`"}}`),
+				http.Header{"Retry-After": {"93"}}, []byte(`{"error":{"code":"`+test.code+`"}}`),
 			)
 			provider := NewOpenAITokenProvider(repo, nil, nil)
 			provider.SetRefreshAPI(&authorizationGuardRefreshCoordinator{repo: repo}, authorizationGuardRefreshExecutor{err: refreshErr})
-			transport := &authorizationGuardProbeTransport{}
+			transport := &authorizationGuardProbeTransport{status: 401, body: `{"error":{"code":"token_expired"}}`}
 			service := NewOpenAIQuotaService(repo, nil, provider, nil)
 			service.SetHTTPUpstream(transport, nil)
 
@@ -245,6 +285,9 @@ func TestInspectGuardAuthorizationUsesSharedPermanentRefreshClassifier(t *testin
 
 			require.Equal(t, test.wantReason, reason)
 			require.Equal(t, test.wantError, err != nil)
+			if test.wantError {
+				require.Equal(t, 93*time.Second, gatewayprotocol.OpenAIAuthRetryAfter(err))
+			}
 			require.Same(t, original, observed)
 			require.Equal(t, []string{"old-access"}, transport.tokens)
 		})
@@ -262,7 +305,7 @@ func TestInspectGuardAuthorizationKeepsOriginalSnapshotWithoutRefresh(t *testing
 			"chatgpt_account_id": "workspace",
 		},
 	}
-	transport := &authorizationGuardProbeTransportOK{}
+	transport := &authorizationGuardProbeTransport{status: 200, body: `{"plan_type":"plus"}`}
 	service := NewOpenAIQuotaService(nil, nil, nil, nil)
 	service.SetHTTPUpstream(transport, nil)
 
@@ -271,30 +314,4 @@ func TestInspectGuardAuthorizationKeepsOriginalSnapshotWithoutRefresh(t *testing
 	require.NoError(t, err)
 	require.Equal(t, "no_issue", reason)
 	require.Same(t, original, observed)
-}
-
-type authorizationGuardProbeTransportOK struct{}
-
-func (*authorizationGuardProbeTransportOK) DoWithTLS(
-	*http.Request,
-	string,
-	int64,
-	int,
-	*tlsfingerprint.Profile,
-) (*http.Response, error) {
-	return &http.Response{
-		StatusCode: http.StatusOK,
-		Status:     http.StatusText(http.StatusOK),
-		Header:     make(http.Header),
-		Body:       io.NopCloser(strings.NewReader(`{"plan_type":"plus"}`)),
-	}, nil
-}
-
-func (t *authorizationGuardProbeTransportOK) Do(
-	req *http.Request,
-	proxyURL string,
-	accountID int64,
-	accountConcurrency int,
-) (*http.Response, error) {
-	return t.DoWithTLS(req, proxyURL, accountID, accountConcurrency, nil)
 }

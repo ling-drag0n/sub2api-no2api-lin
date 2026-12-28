@@ -87,7 +87,7 @@ func TestGPTImage26EmptyAdvancedOutputIsNotBillable(t *testing.T) {
 			c, _ := gin.CreateTestContext(rec)
 			c.Request = httptest.NewRequest("POST", "/v1/images/generations", nil)
 			upstream := &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{"data":[]}`))}
-			_, count, _, err := (&OpenAIGatewayService{cfg: &config.Config{}}).handleOpenAIImagesNonStreamingResponse(upstream, c, &OpenAIImagesRequest{OutputFormat: format, N: 1})
+			_, count, _, err := (&OpenAIGatewayService{cfg: &config.Config{}}).handleOpenAIImagesNonStreamingResponse(upstream, c, nil, &OpenAIImagesRequest{OutputFormat: format, N: 1})
 			require.Error(t, err)
 			require.Zero(t, count)
 			require.Empty(t, rec.Body.String(), "empty success responses must not be committed or charged")

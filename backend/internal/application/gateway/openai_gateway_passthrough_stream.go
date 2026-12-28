@@ -365,14 +365,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			MarkOpenAIVerificationRecommendation(c, dataBytes, http.StatusOK)
 			rawEventType := strings.TrimSpace(gjson.GetBytes(dataBytes, "type").String())
 			markOpenAITerminalSafety(c, rawEventType, dataBytes, upstreamRequestID)
-			var siwcRejection *siwcRejection
-			if rawEventType == "" || rawEventType == "error" || rawEventType == "response.failed" {
-				siwcRejection = siwcEventRejection(account, rawEventType, dataBytes)
-			}
-			if siwcRejection != nil && siwcRejection.capabilityMismatch() &&
+			siwcRejection := s.siwcEventRejection(c, account, rawEventType, dataBytes)
+			if siwcRejection.maySwitch() &&
 				!openAISemanticOutputStarted(c, clientOutputStarted) {
 				learnSIWCCapabilityEvidence(c, account, siwcRejection.evidence)
-				return resultWithUsage(), siwcCapabilityFailover(c, siwcRejection)
+				return resultWithUsage(), siwcFailover(c, siwcRejection)
 			}
 			if siwcRejection == nil && !clientOutputStarted && (rawEventType == "error" || rawEventType == "") &&
 				!openAIStreamClientOutputStarted(c, false) && openAIHTTPToolResultRetry(c, account, dataBytes) {
@@ -428,7 +425,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				line = "data: " + trimmedData
 				failureEnvelopeMessage, isFailureEnvelope = OpenAIWorkspaceIPDeniedMessage, true
 			} else if rejection := siwcRejection; rejection != nil {
-				s.ParseSSEUsageBytes(dataBytes, usage)
+				rejection.captureStreamUsage(dataBytes, usage)
 				dataBytes = rejection.clientEvent(dataBytes)
 				trimmedData = string(dataBytes)
 				line = "data: " + trimmedData
@@ -440,7 +437,11 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					failureRules.apply(s, c, account, dataBytes, mappedModel)
 				}
 			}
-			if isFailureEnvelope {
+			if siwcRejection.sharingLimit() {
+				siwcRejection.markLimitStreamFailure(c)
+				sawFailedEvent, sawTerminalEvent, sawResponseFailedEvent = true, true, true
+				forceFlushFailedEvent, failedMessage = true, siwcRejection.message
+			} else if isFailureEnvelope {
 				sawResponseFailedEvent = eventType == "response.failed"
 				failedMessage = failureEnvelopeMessage
 				if failedMessage == "" {

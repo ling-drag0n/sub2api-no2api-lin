@@ -7,7 +7,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/authguard"
+	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -31,7 +34,10 @@ func TestAuthorizationGuardIntegration_InspectionSkipsUnboundRegistrations(t *te
 	claimed, err := f.store.ClaimInspection(f.ctx, now, next)
 	require.NoError(t, err)
 	require.Equal(t, bound.ID, claimed.ID)
-	require.WithinDuration(t, next, claimed.NextInspectionAt, time.Microsecond)
+	require.WithinDuration(t, now.Add(-time.Minute), claimed.NextInspectionAt, time.Microsecond)
+	reserved, err := f.store.GetRegistration(f.ctx, claimed.ID)
+	require.NoError(t, err)
+	require.WithinDuration(t, next, reserved.NextInspectionAt, time.Microsecond)
 	_, err = f.store.ClaimInspection(f.ctx, now, next)
 	require.ErrorIs(t, err, authguard.ErrNotFound)
 	untouched, err := f.store.GetRegistration(f.ctx, unbound.ID)
@@ -61,35 +67,171 @@ func TestAuthorizationGuardIntegration_InspectionSkipsLockedRegistrations(t *tes
 	require.Equal(t, available.ID, claimed.ID)
 }
 
+func TestAuthorizationGuardIntegration_InspectionEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		name, accountStatus, reason, jobStatus string
+		schedulable                            bool
+	}{
+		{"revoked", "error", "token_revoked", "action_required", false},
+		{"enabled without new credentials", "active", "token_revoked", "action_required", true},
+		{"legacy revoked", "error", "inspection_failed", "succeeded", false},
+		{"paused", "active", "no_issue", "succeeded", false},
+		{"waiting for verification", "active", "additional_verification", "succeeded", true},
+		{"recovering", "active", "", "retry_wait", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAuthGuardIntegrationFixture(t, true)
+			reg, _ := f.createRegistration(t, &f.account.ID, "candidate", "manual", tc.jobStatus, "done")
+			_, err := integrationDB.ExecContext(f.ctx, "UPDATE accounts SET status=$1, schedulable=$2 WHERE id=$3", tc.accountStatus, tc.schedulable, f.account.ID)
+			require.NoError(t, err)
+			_, err = integrationDB.ExecContext(f.ctx, "UPDATE external_authorization_registrations SET last_reason=$1 WHERE id=$2", tc.reason, reg.ID)
+			require.NoError(t, err)
+			now := time.Now().UTC()
+			_, err = f.store.ClaimInspection(f.ctx, now, now.Add(time.Minute))
+			require.ErrorIs(t, err, authguard.ErrNotFound)
+			current, err := f.store.GetRegistration(f.ctx, reg.ID)
+			require.NoError(t, err)
+			require.True(t, current.Enabled)
+			require.Equal(t, tc.reason, current.LastReason)
+		})
+	}
+}
+
+func TestAuthorizationGuardIntegration_RevocationDuringRecovery(t *testing.T) {
+	f := newAuthGuardIntegrationFixture(t, true)
+	reg, _ := f.createRegistration(t, &f.account.ID, "inflight", "automatic", "queued", "authorize")
+	job := f.claimAuthorize(t, reg.ID)
+	guard := authguard.NewService(f.store, nil, nil, nil, false)
+	handled, err := guard.HandleAuthorizationFailure(f.ctx, f.account, "token_revoked")
+	require.NoError(t, err)
+	require.True(t, handled)
+
+	_, err = f.store.Complete(f.ctx, job, authguard.CommitPlan{Expected: f.account, Account: f.newCandidate(f.account, "late-access")})
+	require.ErrorIs(t, err, authguard.ErrSuperseded)
+	current, err := f.accounts.GetByID(f.ctx, f.account.ID)
+	require.NoError(t, err)
+	require.False(t, current.Schedulable)
+	require.Equal(t, f.account.GetOpenAIAccessToken(), current.GetOpenAIAccessToken())
+}
+
+func TestAuthorizationGuardIntegration_QualityProbeRevocationPreservesPause(t *testing.T) {
+	f := newAuthGuardIntegrationFixture(t, true)
+	reg, _ := f.createRegistration(t, &f.account.ID, "quality", "manual", "succeeded", "done")
+	require.NoError(t, f.client.Account.UpdateOneID(f.account.ID).SetSchedulable(false).Exec(f.ctx))
+	limits := scheduler.NewRateLimitService(f.accounts, nil, nil, nil, nil)
+	limits.SetOpenAIAuthorizationFailureSink(authguard.NewService(f.store, nil, nil, nil, false))
+	probe := scheduler.NewQualityProbeHealth(limits, f.accounts)
+	probe.HandleQualityProbeError(f.ctx, f.account, "gpt-5", protocol.NewProbeUpstreamError(401, nil,
+		[]byte(`{"error":{"code":"token_invalidated"}}`)))
+
+	current, err := f.store.GetRegistration(f.ctx, reg.ID)
+	require.NoError(t, err)
+	require.Equal(t, "token_revoked", current.LastReason)
+	require.Nil(t, current.PauseVersion, "后台登记不接管已有的停调")
+	last, err := latestJob(f.ctx, integrationDB, reg.ID)
+	require.NoError(t, err)
+	require.Equal(t, "action_required", last.Status)
+	require.Equal(t, "token_revoked", last.Reason)
+}
+
+func TestAuthorizationGuardIntegration_AccountPageReauthorization(t *testing.T) {
+	f := newAuthGuardIntegrationFixture(t, true)
+	reg, _ := f.createRegistration(t, &f.account.ID, "reauthorized", "automatic", "action_required", "done")
+	now := time.Now().UTC()
+	require.NoError(t, f.store.RecordInspection(f.ctx, reg, now, now, "token_revoked"))
+
+	// 重新开启调度、后台换令牌都不是新授权。
+	credentials := map[string]any{"access_token": "rotated", "_token_version": now.Add(time.Second).UnixMilli()}
+	require.NoError(t, f.client.Account.UpdateOneID(f.account.ID).SetCredentials(credentials).Exec(f.ctx))
+	_, err := f.store.ClaimInspection(f.ctx, now.Add(time.Minute), now.Add(time.Hour))
+	require.ErrorIs(t, err, authguard.ErrNotFound)
+
+	// 账号页完成新授权后，不需要再到守护面板手动清理旧结果。
+	changed, err := f.account.StampOAuthGrant(credentials, now.Add(2*time.Second))
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.NoError(t, f.client.Account.UpdateOneID(f.account.ID).SetCredentials(credentials).Exec(f.ctx))
+	claimed, err := f.store.ClaimInspection(f.ctx, now.Add(time.Minute), now.Add(time.Hour))
+	require.NoError(t, err)
+	require.Equal(t, reg.ID, claimed.ID)
+}
+
+func TestAuthorizationGuardIntegration_InspectionCanRetireDeletedAccount(t *testing.T) {
+	f := newAuthGuardIntegrationFixture(t, true)
+	reg, _ := f.createRegistration(t, &f.account.ID, "deleted", "manual", "succeeded", "done")
+	_, err := integrationDB.ExecContext(f.ctx, "UPDATE accounts SET deleted_at=NOW(), schedulable=false WHERE id=$1", f.account.ID)
+	require.NoError(t, err)
+	now := time.Now().UTC()
+	claimed, err := f.store.ClaimInspection(f.ctx, now, now.Add(time.Minute))
+	require.NoError(t, err)
+	require.Equal(t, reg.ID, claimed.ID)
+	claimed.Revision++
+	claimed.Enabled = false
+	updated, err := f.store.UpdateRegistration(f.ctx, claimed, reg.Revision)
+	require.NoError(t, err)
+	require.False(t, updated.Enabled)
+}
+
+func TestAuthorizationGuardIntegration_RevocationUntilManualRecovery(t *testing.T) {
+	f := newAuthGuardIntegrationFixture(t, true)
+	reg, _ := f.createRegistration(t, &f.account.ID, "revoked", "import", "succeeded", "done")
+	now := time.Now().UTC()
+	failure := authguard.Job{
+		ID: uuid.NewString(), RegistrationID: reg.ID, AccountID: reg.AccountID, Kind: "automatic",
+		Trigger: "token_revoked", Reason: "token_revoked", Status: "action_required", Stage: "done",
+		SecretVersion: reg.Revision, ConfigVersion: 1, Attempt: 1, NextRunAt: now, Deadline: now.Add(time.Hour),
+	}
+	handled, err := f.store.CaptureFailure(f.ctx, f.account, failure.Trigger, failure)
+	require.NoError(t, err)
+	require.True(t, handled)
+	current, err := f.store.GetRegistration(f.ctx, reg.ID)
+	require.NoError(t, err)
+	require.True(t, current.Enabled)
+	require.Equal(t, "token_revoked", current.LastReason)
+	require.ErrorIs(t, f.store.RecordInspection(f.ctx, reg, now, now, "no_issue"), authguard.ErrConflict)
+	_, err = f.store.ClaimInspection(f.ctx, now, now.Add(time.Hour))
+	require.ErrorIs(t, err, authguard.ErrNotFound)
+
+	// 旧版会把巡检失败写在已撤销的登记上。
+	_, err = integrationDB.ExecContext(f.ctx, "UPDATE external_authorization_registrations SET last_reason='inspection_failed' WHERE id=$1", reg.ID)
+	require.NoError(t, err)
+	page, err := f.store.ListRegistrations(f.ctx, authguard.ListFilter{Page: 1, PageSize: 1, AccountIDs: []int64{f.account.ID}})
+	require.NoError(t, err)
+	require.Len(t, page.Items, 1)
+	require.Equal(t, "token_revoked", page.Items[0].LastReason)
+
+	manual := failure
+	manual.ID, manual.Kind, manual.Trigger, manual.Status, manual.Stage, manual.Reason = uuid.NewString(), "manual", "manual", "queued", "authorize", ""
+	_, err = f.store.Queue(f.ctx, manual)
+	require.NoError(t, err)
+	job := f.claimAuthorize(t, reg.ID)
+	_, err = f.store.Complete(f.ctx, job, authguard.CommitPlan{Expected: f.account, Account: f.newCandidate(f.account, "new-access")})
+	require.NoError(t, err)
+	job, err = f.store.GetJob(f.ctx, job.ID)
+	require.NoError(t, err)
+	job.Stage, job.Status = "done", "succeeded"
+	require.NoError(t, f.store.SaveJob(f.ctx, job))
+	claimed, err := f.store.ClaimInspection(f.ctx, now.Add(time.Hour), now.Add(2*time.Hour))
+	require.NoError(t, err)
+	require.Equal(t, reg.ID, claimed.ID)
+	require.Empty(t, claimed.LastReason)
+}
+
 func TestAuthorizationGuardIntegration_InspectionRetryDue(t *testing.T) {
 	f := newAuthGuardIntegrationFixture(t, true)
 	reg, _ := f.createRegistration(t, &f.account.ID, "inspection", "manual", "succeeded", "done")
-	checkedAt := time.Now().UTC().Truncate(time.Microsecond)
-	for _, test := range []struct {
-		name   string
-		reason string
-		due    time.Duration
-		want   time.Duration
-	}{
-		{name: "failure shortens interval", reason: "inspection_failed", due: 30 * time.Minute, want: time.Minute},
-		{name: "failure preserves earlier due", reason: "inspection_failed", due: 15 * time.Second, want: 15 * time.Second},
-		{name: "failure preserves overdue", reason: "inspection_failed", due: -time.Minute, want: -time.Minute},
-		{name: "success preserves interval", reason: "no_issue", due: 30 * time.Minute, want: 30 * time.Minute},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			_, err := integrationDB.ExecContext(f.ctx, `
-				UPDATE external_authorization_registrations SET next_inspection_at=$1 WHERE id=$2
-			`, checkedAt.Add(test.due), reg.ID)
-			require.NoError(t, err)
-			require.NoError(t, f.store.RecordInspection(f.ctx, reg.ID, reg.Revision, checkedAt, test.reason))
-			recorded, err := f.store.GetRegistration(f.ctx, reg.ID)
-			require.NoError(t, err)
-			require.Equal(t, test.reason, recorded.LastReason)
-			require.NotNil(t, recorded.LastCheckedAt)
-			require.WithinDuration(t, checkedAt, *recorded.LastCheckedAt, time.Microsecond)
-			require.WithinDuration(t, checkedAt.Add(test.want), recorded.NextInspectionAt, time.Microsecond)
-		})
-	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	next := now.Add(5 * time.Minute)
+	require.NoError(t, f.store.RecordInspection(f.ctx, reg, now, next, "inspection_failed"))
+	// 迟到的成功不能把较新的检查结果覆盖掉。
+	require.ErrorIs(t, f.store.RecordInspection(f.ctx, reg, now, now, "no_issue"), authguard.ErrConflict)
+	_, err := f.store.ClaimInspection(f.ctx, next.Add(-time.Second), next)
+	require.ErrorIs(t, err, authguard.ErrNotFound)
+	claimed, err := f.store.ClaimInspection(f.ctx, next, next.Add(time.Hour))
+	require.NoError(t, err)
+	require.Equal(t, "inspection_failed", claimed.LastReason)
+	require.Equal(t, 5*time.Minute, claimed.NextInspectionAt.Sub(*claimed.LastCheckedAt))
+	require.NoError(t, f.store.RecordInspection(f.ctx, claimed, next, next.Add(15*time.Minute), "no_issue"))
 }
 
 func TestAuthorizationGuardIntegration_HistoryIndex(t *testing.T) {

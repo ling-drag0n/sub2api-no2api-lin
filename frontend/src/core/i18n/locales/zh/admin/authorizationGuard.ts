@@ -152,6 +152,7 @@ export default {
     result_expired: '授权结果已过期',
     result_invalid: '授权结果无效',
     candidate_rejected: '凭据校验未通过',
+    client_mismatch: 'OAuth 客户端配置不匹配',
     deadline_exceeded: '任务超时',
     settings_changed: '设置已变更',
     credentials_changed: '凭据已变更',
@@ -160,6 +161,8 @@ export default {
     storage_unavailable: '存储不可用',
     cache_sync_pending: '等待缓存同步',
     inspection_failed: '巡检失败',
+    verification_unavailable: '暂时无法验证授权',
+    siwc_usage_limit: 'SIWC 共享额度已用尽',
     no_issue: '未发现异常',
   },
 }

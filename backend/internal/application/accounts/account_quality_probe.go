@@ -184,7 +184,7 @@ func qualityProbeAccountActive(a *domain.Account, now time.Time) bool {
 }
 
 func (s AccountQualitySettings) probeInScope(a *domain.Account, now time.Time) bool {
-	if !qualityProbeAccountActive(a, now) {
+	if !qualityProbeAccountActive(a, now) || a.SIWCUsagePaused() {
 		return false
 	}
 	switch s.AccountScope {

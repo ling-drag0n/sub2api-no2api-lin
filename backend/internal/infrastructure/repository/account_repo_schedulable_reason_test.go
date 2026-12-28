@@ -88,6 +88,46 @@ func TestAccountRepositorySetSchedulableWithReasonIsAtomic(t *testing.T) {
 	require.Equal(t, service.AccountAutoEnableAtExtraKey, exec.execArgs[0][4])
 	require.Equal(t, "", exec.execArgs[0][5])
 	require.Equal(t, int64(0), exec.execArgs[0][6])
+	require.Nil(t, exec.execArgs[0][10], "普通调度变更必须把 SIWC 身份作为 SQL NULL 传入")
+}
+
+func TestAccountRepositoryPauseSIWCUsageLimitUsesCompleteGrantIdentity(t *testing.T) {
+	exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
+	repo := newAccountRepositoryWithSQL(nil, exec, nil)
+	account := &domain.Account{
+		ID:          42,
+		Platform:    domain.PlatformOpenAI,
+		Type:        domain.AccountTypeOAuth,
+		Status:      domain.StatusActive,
+		Schedulable: true,
+		Credentials: map[string]any{"auth_mode": domain.OpenAIAuthModeSIWC, "siwc_subject": "subject-1", "client_id": "client-1", "siwc_host_id": "host-1"},
+	}
+
+	require.NoError(t, repo.PauseSIWCUsageLimit(context.Background(), account))
+	require.Len(t, exec.execArgs, 1)
+	identity, ok := exec.execArgs[0][10].(string)
+	require.True(t, ok)
+	require.JSONEq(t, `{"siwc_subject":"subject-1","client_id":"client-1","siwc_host_id":"host-1"}`, identity)
+	normalized := normalizeSQLWhitespace(exec.execQueries[0])
+	require.Contains(t, normalized, "a.credentials @> $11::jsonb")
+	require.Contains(t, normalized, "a.schedulable AND a.status = 'active'")
+	require.Equal(t, domain.AccountPauseSourceSIWCUsageLimit, exec.execArgs[0][5])
+	require.Equal(t, int64(0), exec.execArgs[0][6])
+}
+
+func TestAccountRepositoryPauseSIWCUsageLimitRejectsIncompleteIdentity(t *testing.T) {
+	for _, credentials := range []map[string]any{
+		{"auth_mode": domain.OpenAIAuthModeSIWC},
+		{"auth_mode": domain.OpenAIAuthModeSIWC, "siwc_subject": "subject-only"},
+		{"auth_mode": domain.OpenAIAuthModeSIWC, "client_id": "client-only"},
+		{"auth_mode": domain.OpenAIAuthModeSIWC, "siwc_subject": "subject-1", "client_id": "client-1"},
+	} {
+		exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
+		repo := newAccountRepositoryWithSQL(nil, exec, nil)
+		account := &domain.Account{ID: 42, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Schedulable: true, Credentials: credentials}
+		require.ErrorIs(t, repo.PauseSIWCUsageLimit(context.Background(), account), domain.ErrAccountPauseSuperseded)
+		require.Empty(t, exec.execQueries)
+	}
 }
 
 func TestAccountRepositorySetSchedulableWithReasonReturnsNotFoundForMissingAccount(t *testing.T) {

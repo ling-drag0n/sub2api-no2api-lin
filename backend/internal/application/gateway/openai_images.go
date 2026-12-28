@@ -907,6 +907,9 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		respBody := s.readUpstreamErrorBody(resp)
 		_ = resp.Body.Close()
 		respBody = s.redactAgentIdentitySensitiveBody(upstreamCtx, account, respBody)
+		if err := s.checkSIWCImageLimit(c, account, resp.StatusCode, respBody); err != nil {
+			return nil, err
+		}
 		resp.Body = io.NopCloser(bytes.NewReader(respBody))
 		upstreamMsg := strings.TrimSpace(upstreamerror.InternalExtractUpstreamErrorMessage(respBody))
 		upstreamMsg = upstreamerror.SanitizeUpstreamErrorMessage(upstreamMsg)
@@ -954,7 +957,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	var imageCount int
 	var firstTokenMs *int
 	if parsed.Stream && isEventStreamResponse(resp.Header) {
-		streamUsage, streamCount, streamSizes, ttft, err := s.handleOpenAIImagesStreamingResponse(resp, c, startTime, parsed.ResponseFormat)
+		streamUsage, streamCount, streamSizes, ttft, err := s.handleOpenAIImagesStreamingResponse(resp, c, startTime, parsed.ResponseFormat, nil, account)
 		if err != nil {
 			if streamCount > 0 {
 				return &domain.OpenAIForwardResult{
@@ -999,9 +1002,9 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 		var nonStreamCount int
 		var nonStreamSizes []string
 		if parsed.Stream {
-			nonStreamUsage, nonStreamCount, nonStreamSizes, err = s.handleOpenAIImagesPseudoStreamingResponse(resp, c, parsed.ResponseFormat)
+			nonStreamUsage, nonStreamCount, nonStreamSizes, err = s.handleOpenAIImagesPseudoStreamingResponse(resp, c, account, parsed.ResponseFormat)
 		} else {
-			nonStreamUsage, nonStreamCount, nonStreamSizes, err = s.handleOpenAIImagesNonStreamingResponse(resp, c, parsed)
+			nonStreamUsage, nonStreamCount, nonStreamSizes, err = s.handleOpenAIImagesNonStreamingResponse(resp, c, account, parsed)
 		}
 		if err != nil {
 			return nil, err
@@ -1215,15 +1218,35 @@ func cloneMultipartHeader(src textproto.MIMEHeader) textproto.MIMEHeader {
 	return dst
 }
 
-func (s *OpenAIGatewayService) handleOpenAIImagesNonStreamingResponse(resp *http.Response, c *gin.Context, options ...*OpenAIImagesRequest) (domain.OpenAIUsage, int, []string, error) {
+// 图片响应可能以 HTTP 200 携带错误。必须在写出图片或计算默认张数之前处理。
+func (s *OpenAIGatewayService) checkSIWCImageLimit(c *gin.Context, account *domain.Account, status int, body []byte) error {
+	if !account.IsOpenAISIWC() || !bytes.Contains(body, []byte(gatewayprotocol.SIWCUsageLimitCode)) {
+		return nil
+	}
+	rejection := s.observeSIWCRejection(c, account, status, body)
+	if !rejection.sharingLimit() {
+		return nil
+	}
+	if !c.Writer.Written() && rejection.maySwitch() {
+		return siwcFailover(c, rejection)
+	}
+	if gatewaySSEStarted(c) {
+		rejection.markLimitStreamFailure(c)
+		_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", rejection.clientEvent(body))
+		c.Writer.Flush()
+		return rejection
+	}
+	return rejection.writeHTTP(c, status)
+}
+
+func (s *OpenAIGatewayService) handleOpenAIImagesNonStreamingResponse(resp *http.Response, c *gin.Context, account *domain.Account, parsed *OpenAIImagesRequest) (domain.OpenAIUsage, int, []string, error) {
 	body, err := gatewayprotocol.ReadUpstreamResponseBody(resp.Body, s.cfg, c, gatewayprotocol.OpenAITooLargeError)
 	if err != nil {
 		return domain.OpenAIUsage{}, 0, nil, err
 	}
 	body = stripOpenAIImagesEmptySSEKeepalives(body)
-	var parsed *OpenAIImagesRequest
-	if len(options) > 0 {
-		parsed = options[0]
+	if err := s.checkSIWCImageLimit(c, account, resp.StatusCode, body); err != nil {
+		return domain.OpenAIUsage{}, 0, nil, err
 	}
 	if parsed != nil && (parsed.OutputFormat == "gif" || parsed.OutputFormat == "svg") && extractOpenAIImageCountFromJSONBytes(body) == 0 {
 		return domain.OpenAIUsage{}, 0, nil, &domain.OpenAIImagesUpstreamError{StatusCode: 502, ErrorType: "upstream_error", Message: "Images API returned no image file"}
@@ -1257,13 +1280,16 @@ func (s *OpenAIGatewayService) handleOpenAIImagesNonStreamingResponse(resp *http
 	return usage, count, sizes, nil
 }
 
-func (s *OpenAIGatewayService) handleOpenAIImagesPseudoStreamingResponse(resp *http.Response, c *gin.Context, responseFormat ...string) (domain.OpenAIUsage, int, []string, error) {
+func (s *OpenAIGatewayService) handleOpenAIImagesPseudoStreamingResponse(resp *http.Response, c *gin.Context, account *domain.Account, responseFormat string) (domain.OpenAIUsage, int, []string, error) {
 	body, err := gatewayprotocol.ReadUpstreamResponseBody(resp.Body, s.cfg, c, gatewayprotocol.OpenAITooLargeError)
 	if err != nil {
 		return domain.OpenAIUsage{}, 0, nil, err
 	}
 	body = stripOpenAIImagesEmptySSEKeepalives(body)
-	if strings.EqualFold(strings.TrimSpace(gatewayprotocol.FirstOptionalString(responseFormat)), "url") {
+	if err := s.checkSIWCImageLimit(c, account, resp.StatusCode, body); err != nil {
+		return domain.OpenAIUsage{}, 0, nil, err
+	}
+	if strings.EqualFold(strings.TrimSpace(responseFormat), "url") {
 		body, err = s.rewriteOpenAIImagesResponseURLsStrict(c, body)
 		if err != nil {
 			return domain.OpenAIUsage{}, 0, nil, err
@@ -1281,17 +1307,11 @@ func (s *OpenAIGatewayService) handleOpenAIImagesPseudoStreamingResponse(resp *h
 	return usage, extractOpenAIImageCountFromJSONBytes(body), gatewayprotocol.CollectOpenAIResponseImageOutputSizesFromJSONBytes(body), nil
 }
 
-func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
-	resp *http.Response,
-	c *gin.Context,
-	startTime time.Time,
-	responseFormat ...string,
-) (domain.OpenAIUsage, int, []string, *int, error) {
-	return s.HandleOpenAIImagesStreamingResponseWithDirect(resp, c, startTime, gatewayprotocol.FirstOptionalString(responseFormat), nil)
+func (s *OpenAIGatewayService) HandleOpenAIImagesStreamingResponseWithDirect(resp *http.Response, c *gin.Context, startTime time.Time, format string, direct *OpenAIImagesRequest) (domain.OpenAIUsage, int, []string, *int, error) {
+	return s.handleOpenAIImagesStreamingResponse(resp, c, startTime, format, direct, nil)
 }
 
-func (s *OpenAIGatewayService) HandleOpenAIImagesStreamingResponseWithDirect(resp *http.Response, c *gin.Context, startTime time.Time, format string, direct *OpenAIImagesRequest) (domain.OpenAIUsage, int, []string, *int, error) {
-	responseFormat := []string{format}
+func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(resp *http.Response, c *gin.Context, startTime time.Time, format string, direct *OpenAIImagesRequest, account *domain.Account) (domain.OpenAIUsage, int, []string, *int, error) {
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	if direct != nil || contentType == "" {
@@ -1343,7 +1363,7 @@ func (s *OpenAIGatewayService) HandleOpenAIImagesStreamingResponseWithDirect(res
 			return
 		}
 		var rewriteErr error
-		if strings.EqualFold(strings.TrimSpace(gatewayprotocol.FirstOptionalString(responseFormat)), "url") {
+		if strings.EqualFold(strings.TrimSpace(format), "url") {
 			line, rewriteErr = s.rewriteOpenAIImagesSSELineStrict(c, line)
 		} else {
 			line, rewriteErr = s.rewriteOpenAIImagesSSELineAsBase64(c, line)
@@ -1354,6 +1374,12 @@ func (s *OpenAIGatewayService) HandleOpenAIImagesStreamingResponseWithDirect(res
 		}
 		trimmedLine := strings.TrimSpace(string(line))
 		data, isDataLine := gatewayprotocol.ExtractOpenAISSEDataLine(trimmedLine)
+		if isDataLine && account.IsOpenAISIWC() {
+			if err := s.checkSIWCImageLimit(c, account, resp.StatusCode, []byte(data)); err != nil {
+				responseRewriteErr = err
+				return
+			}
+		}
 		realEventLine := trimmedLine != "" && (!isDataLine || !isOpenAIImagesEmptySSEData(data))
 		if realEventLine {
 			syntheticKeepaliveEnabled = false

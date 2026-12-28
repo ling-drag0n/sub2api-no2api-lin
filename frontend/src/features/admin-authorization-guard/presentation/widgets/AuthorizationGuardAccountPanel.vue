@@ -71,6 +71,7 @@ import {
   credentialString,
   isAuthorizationGuardAccount,
   listAuthorizationGuardAccounts,
+  visibleGuardReason,
   type AuthorizationGuardAccount,
 } from '../../authorizationGuardAccountSupport'
 
@@ -97,6 +98,7 @@ let clientRequestID: string | undefined
 let observedJobID: string | undefined
 
 const job = computed(() => registration.value?.last_job || null)
+const guardReason = computed(() => visibleGuardReason(registration.value))
 const active = computed(() => Boolean(job.value && ACTIVE_JOB_STATUSES.has(job.value.status)))
 const canCancel = computed(() => Boolean(job.value && job.value.can_cancel && job.value.stage !== 'sync'))
 const busy = computed(() => submitting.value || retrying.value || cancelling.value)
@@ -107,9 +109,8 @@ const statusLabel = computed(() => {
   if (!loaded.value) return t(loading.value ? 'common.loading' : 'admin.authorizationGuard.accountStatusLoadFailed')
   if (!registration.value) return t('admin.authorizationGuard.accountNotRegistered')
   if (!registration.value.enabled) return t('admin.authorizationGuard.registrationDisabled')
-  if (!job.value) return t('admin.authorizationGuard.accountReady')
-  const key = `admin.authorizationGuard.jobStatus.${job.value.status}`
-  return t(key) === key ? t('admin.authorizationGuard.jobStatus.unknown') : t(key)
+  if (guardReason.value) return t('admin.authorizationGuard.accountGuardStatus')
+  return jobLabel.value || t('admin.authorizationGuard.accountReady')
 })
 const jobLabel = computed(() => {
   if (!job.value) return ''
@@ -120,7 +121,7 @@ const cancelLabel = computed(() => job.value?.reason === 'external_cancel_pendin
   ? t('admin.authorizationGuard.cancelPending')
   : t('admin.authorizationGuard.cancelTask'))
 const reasonLabel = computed(() => {
-  const reason = job.value?.reason || registration.value?.last_reason
+  const reason = guardReason.value || job.value?.reason
   if (!reason) return ''
   const key = `admin.authorizationGuard.reasonCodes.${reason}`
   return t(key) === key ? t('admin.authorizationGuard.reasonCodes.authorization_failed') : t(key)

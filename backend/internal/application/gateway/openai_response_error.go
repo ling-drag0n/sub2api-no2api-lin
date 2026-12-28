@@ -52,8 +52,8 @@ func (s *OpenAIGatewayService) handleOpenAINonStreamingFailureEnvelope(
 	if policyErr, handled := writeOpenAIUpstreamPolicyError(c, resp.StatusCode, failurePayload); handled {
 		return policyErr
 	}
-	if rejection := classifySIWCRejection(account, resp.StatusCode, failurePayload); rejection != nil {
-		if failover := siwcCapabilityFailover(c, rejection); failover != nil && !openAIJSONFailureHasSemanticOutput(body) {
+	if rejection := s.observeSIWCRejection(c, account, resp.StatusCode, failurePayload); rejection != nil {
+		if failover := siwcFailover(c, rejection); failover != nil && !openAIJSONFailureHasSemanticOutput(body) {
 			learnSIWCCapabilityEvidence(c, account, rejection.evidence)
 			return failover
 		}

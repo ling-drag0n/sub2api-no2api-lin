@@ -284,6 +284,9 @@ func (s *AccountTestService) testOpenAIImageAPIKey(c *gin.Context, ctx context.C
 		return s.sendErrorAndEnd(c, fmt.Sprintf("Failed to read response: %s", err.Error()))
 	}
 
+	if failure := s.checkSIWCProbeLimit(ctx, credentialAccount, body); failure != "" {
+		return s.sendErrorAndEnd(c, failure)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return s.sendErrorAndEnd(c, fmt.Sprintf("API returned %d: %s", resp.StatusCode, string(body)))
 	}

@@ -152,6 +152,7 @@ export default {
     result_expired: 'Authorization result expired',
     result_invalid: 'Authorization result invalid',
     candidate_rejected: 'Candidate rejected',
+    client_mismatch: 'OAuth client configuration mismatch',
     deadline_exceeded: 'Task deadline exceeded',
     settings_changed: 'Settings changed',
     credentials_changed: 'Credentials changed',
@@ -160,6 +161,8 @@ export default {
     storage_unavailable: 'Storage unavailable',
     cache_sync_pending: 'Waiting for cache synchronization',
     inspection_failed: 'Inspection failed',
+    verification_unavailable: 'Authorization verification temporarily unavailable',
+    siwc_usage_limit: 'SIWC sharing usage limit reached',
     no_issue: 'No issue found',
   },
 }

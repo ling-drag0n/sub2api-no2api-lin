@@ -47,7 +47,7 @@ func TestImagesNewlineKeepalivesPreserveContentAndUsage(t *testing.T) {
 			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}},
 				Body: io.NopCloser(strings.NewReader("\n\n" + completed + "\n\n" + "data: [DONE]\n\n\n"))}
 			svc := &OpenAIGatewayService{cfg: &config.Config{Gateway: config.GatewayConfig{ImageStreamDataIntervalTimeout: interval}}}
-			usage, images, _, _, err := svc.handleOpenAIImagesStreamingResponse(resp, c, time.Now())
+			usage, images, _, _, err := svc.handleOpenAIImagesStreamingResponse(resp, c, time.Now(), "", nil, nil)
 			require.NoError(t, err)
 			require.Equal(t, 7, usage.InputTokens)
 			require.Equal(t, 9, usage.OutputTokens)

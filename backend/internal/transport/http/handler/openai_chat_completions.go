@@ -431,6 +431,9 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				}
 
 				upstreamErrorAlreadyCommunicated := openAIForwardErrorAlreadyCommunicated(c, writerSizeBeforeForward, err)
+				if upstreamErrorAlreadyCommunicated && reqStream && (result == nil || !result.ClientDisconnect) {
+					markOpenAIForwardedStreamFailure(c)
+				}
 				wroteFallback := false
 				if !upstreamErrorAlreadyCommunicated {
 					wroteFallback = h.ensureOpenAIStreamReadErrorResponse(c, err, streamStarted)

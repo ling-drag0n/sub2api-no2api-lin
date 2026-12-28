@@ -210,7 +210,7 @@ func TestAuthorizationGuardIntegration_CaptureFailureAndCompletePublishOutbox(t 
 		RegistrationID: registration.ID,
 		AccountID:      &accountID,
 		Kind:           "automatic",
-		Trigger:        "token_revoked",
+		Trigger:        "refresh_failed",
 		Status:         "queued",
 		Stage:          "authorize",
 		ConfigVersion:  1,
@@ -228,7 +228,7 @@ func TestAuthorizationGuardIntegration_CaptureFailureAndCompletePublishOutbox(t 
 		return count
 	}
 	before := outboxCount()
-	handled, err := f.store.CaptureFailure(f.ctx, f.account, "token_revoked", failureJob)
+	handled, err := f.store.CaptureFailure(f.ctx, f.account, failureJob.Trigger, failureJob)
 	require.NoError(t, err)
 	require.True(t, handled)
 	require.Equal(t, before+1, outboxCount(), "failure pause must publish an account-changed event in its transaction")
@@ -252,7 +252,7 @@ func TestAuthorizationGuardIntegration_ManualPauseRevokesGuardOwnership(t *testi
 		RegistrationID: registration.ID,
 		AccountID:      &accountID,
 		Kind:           "automatic",
-		Trigger:        "token_revoked",
+		Trigger:        "refresh_failed",
 		Status:         "queued",
 		Stage:          "authorize",
 		ConfigVersion:  1,
@@ -261,7 +261,7 @@ func TestAuthorizationGuardIntegration_ManualPauseRevokesGuardOwnership(t *testi
 		NextRunAt:      time.Now().UTC(),
 		Deadline:       time.Now().UTC().Add(20 * time.Minute),
 	}
-	handled, err := f.store.CaptureFailure(f.ctx, f.account, "token_revoked", failureJob)
+	handled, err := f.store.CaptureFailure(f.ctx, f.account, failureJob.Trigger, failureJob)
 	require.NoError(t, err)
 	require.True(t, handled)
 

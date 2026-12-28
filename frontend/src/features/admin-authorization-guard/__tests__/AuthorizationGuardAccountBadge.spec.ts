@@ -81,6 +81,35 @@ describe('AuthorizationGuardAccountBadge', () => {
     expect(wrapper.attributes('title')).toContain('已登记，可授权')
   })
 
+  it.each(['token_revoked', 'account_disabled', 'siwc_usage_limit', 'verification_unavailable'] as const)(
+    'shows %s instead of an earlier successful job',
+    last_reason => {
+      const wrapper = render(registration({
+        last_reason,
+        last_job: job({ status: 'succeeded', stage: 'done', reason: 'completed' }),
+      }))
+      expect(wrapper.text()).toBe(zh.reasonCodes[last_reason])
+      expect(wrapper.attributes('title')).toContain(zh.reasonCodes[last_reason])
+    },
+  )
+
+  it('shows a newer successful check after reauthorization from the account page', () => {
+    const wrapper = render(registration({
+      last_reason: 'no_issue',
+      last_checked_at: '2026-12-23T00:01:00Z',
+      last_job: job({ kind: 'automatic', status: 'action_required', stage: 'done', reason: 'token_revoked' }),
+    }))
+    expect(wrapper.text()).toBe(zh.reasonCodes.no_issue)
+  })
+
+  it('keeps a new recovery attempt visible while the previous inspection still reports revocation', () => {
+    const wrapper = render(registration({
+      last_reason: 'token_revoked',
+      last_job: job({ status: 'running', reason: undefined }),
+    }))
+    expect(wrapper.text()).toBe(zh.jobStatus.running)
+  })
+
   it('shows a concrete reason before a generic status and preserves long details', () => {
     const wrapper = render(registration({
       last_reason: 'refresh_failed',

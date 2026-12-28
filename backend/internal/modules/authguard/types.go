@@ -219,10 +219,9 @@ type Store interface {
 	ClearChallenge(context.Context, string, string) (Job, error)
 	Complete(context.Context, Job, CommitPlan) (CommitResult, error)
 	CaptureFailure(context.Context, *domain.Account, string, Job) (bool, error)
-	// ClaimInspection advances next_inspection_at under a row lock, so several
-	// instances cannot probe the same registration at the same time.
+	// ClaimInspection 预留下次检查时间，返回预留前的快照供失败退避使用。
 	ClaimInspection(context.Context, time.Time, time.Time) (Registration, error)
-	RecordInspection(context.Context, string, int64, time.Time, string) error
+	RecordInspection(context.Context, Registration, time.Time, time.Time, string) error
 }
 
 type ExternalResult struct {
@@ -244,6 +243,6 @@ type Accounts interface {
 	PrepareCreate(context.Context, int64, AccountDraft, map[string]any) (*domain.Account, []domain.AccountGroup, error)
 	AuthorizeActor(context.Context, int64) error
 	ValidateDraft(context.Context, int64, AccountDraft) error
-	Inspect(context.Context, *domain.Account) (*domain.Account, string, error)
+	Inspect(context.Context, *domain.Account) (*domain.Account, string, time.Duration, error)
 	AfterCommit(context.Context, *domain.Account) error
 }

@@ -39,6 +39,22 @@ func TestNormalizeAuthorizationGuardPriorityDefaultsToOne(t *testing.T) {
 	require.Equal(t, -1, normalizeAuthorizationGuardPriority(-1))
 }
 
+func TestAuthorizationGuardPreservesSIWCPauseWithoutReprobing(t *testing.T) {
+	guard := &AuthorizationGuardAccounts{}
+	account := &domain.Account{
+		ID: 81, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive,
+		Credentials: map[string]any{"auth_mode": domain.OpenAIAuthModeSIWC},
+		Extra:       map[string]any{domain.AccountAutoEnableSourceExtraKey: domain.AccountPauseSourceSIWCUsageLimit},
+	}
+	_, reason, _, err := guard.Inspect(t.Context(), account)
+	require.NoError(t, err)
+	require.Equal(t, domain.AccountPauseSourceSIWCUsageLimit, reason)
+	account.Extra[domain.AccountAutoEnableSourceExtraKey] = domain.AccountAutoEnableSourceManual
+	_, reason, _, err = guard.Inspect(t.Context(), account)
+	require.NoError(t, err)
+	require.Equal(t, "manual_pause_preserved", reason)
+}
+
 func TestAuthorizationGuardAfterCommitInitializesPrivacy(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

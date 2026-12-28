@@ -278,9 +278,9 @@ func TestAuthorizationGuardIntegration_InheritedRouteRecovery(t *testing.T) {
 			require.NoError(t, err)
 			registration, _ := f.createRegistration(t, &accountID, "inherit", "import", "done", "done")
 			now := time.Now().UTC()
-			handled, err := f.store.CaptureFailure(f.ctx, expected, "token_revoked", authguard.Job{
+			handled, err := f.store.CaptureFailure(f.ctx, expected, "refresh_failed", authguard.Job{
 				ID: uuid.NewString(), RegistrationID: registration.ID, AccountID: &accountID,
-				Kind: "automatic", Trigger: "token_revoked", Status: "queued", Stage: "authorize",
+				Kind: "automatic", Trigger: "refresh_failed", Status: "queued", Stage: "authorize",
 				ConfigVersion: 1, SecretVersion: 1, Attempt: 1,
 				NextRunAt: now, Deadline: now.Add(20 * time.Minute),
 			})
@@ -580,11 +580,11 @@ func TestAuthorizationGuardIntegration_CompleteImportAndExistingState(t *testing
 		registration, _ := f.createRegistration(t, &accountID, "resume", "import", "done", "done")
 		failureJob := authguard.Job{
 			ID: uuid.NewString(), RegistrationID: registration.ID, AccountID: &accountID,
-			Kind: "automatic", Trigger: "token_revoked", Status: "queued", Stage: "authorize",
+			Kind: "automatic", Trigger: "refresh_failed", Status: "queued", Stage: "authorize",
 			ConfigVersion: 1, SecretVersion: 1, Attempt: 1,
 			NextRunAt: time.Now().UTC(), Deadline: time.Now().UTC().Add(20 * time.Minute),
 		}
-		handled, err := f.store.CaptureFailure(f.ctx, account, "token_revoked", failureJob)
+		handled, err := f.store.CaptureFailure(f.ctx, account, failureJob.Trigger, failureJob)
 		require.NoError(t, err)
 		require.True(t, handled)
 		job := f.claimAuthorize(t, registration.ID)

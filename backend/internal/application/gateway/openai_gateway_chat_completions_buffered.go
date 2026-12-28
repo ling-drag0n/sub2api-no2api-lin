@@ -74,8 +74,8 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	}
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
 		payload := []byte(failedFrame)
-		if rejection := classifySIWCRejection(account, http.StatusOK, payload); rejection != nil {
-			if failover := siwcCapabilityFailover(c, rejection); failover != nil && !acc.HasContent() {
+		if rejection := s.observeSIWCRejection(c, account, http.StatusOK, payload); rejection != nil {
+			if failover := siwcFailover(c, rejection); failover != nil && !acc.HasContent() {
 				learnSIWCCapabilityEvidence(c, account, rejection.evidence)
 				return resultWithUsage(), failover
 			}

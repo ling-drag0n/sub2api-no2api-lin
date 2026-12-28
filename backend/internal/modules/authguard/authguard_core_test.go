@@ -108,8 +108,8 @@ func (a *fakeAccounts) ValidateDraft(context.Context, int64, AccountDraft) error
 	return a.validateErr
 }
 
-func (a *fakeAccounts) Inspect(_ context.Context, account *domain.Account) (*domain.Account, string, error) {
-	return account, a.inspectReason, a.inspectErr
+func (a *fakeAccounts) Inspect(_ context.Context, account *domain.Account) (*domain.Account, string, time.Duration, error) {
+	return account, a.inspectReason, 0, a.inspectErr
 }
 
 func (a *fakeAccounts) AfterCommit(context.Context, *domain.Account) error {
@@ -486,7 +486,7 @@ func (s *fakeStore) ClaimInspection(context.Context, time.Time, time.Time) (Regi
 	return Registration{}, ErrNotFound
 }
 
-func (s *fakeStore) RecordInspection(context.Context, string, int64, time.Time, string) error {
+func (s *fakeStore) RecordInspection(context.Context, Registration, time.Time, time.Time, string) error {
 	return nil
 }
 
@@ -970,12 +970,13 @@ func TestNewImportCommitsWithoutRequiringExistingBusinessRoute(t *testing.T) {
 	require.Equal(t, 1, accounts.afterCalls)
 }
 
-func TestFailureWithDisabledOrUnstableGlobalServiceCapturesTerminalPause(t *testing.T) {
+func TestRevocationAlwaysCapturesTerminalPause(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		enabled   bool
 		stableKey bool
 	}{
+		{name: "revoked with automatic recovery enabled", enabled: true, stableKey: true},
 		{name: "disabled", enabled: false, stableKey: true},
 		{name: "unstable key", enabled: true, stableKey: false},
 	} {
@@ -1000,6 +1001,30 @@ func TestFailureWithDisabledOrUnstableGlobalServiceCapturesTerminalPause(t *test
 			require.Equal(t, "action_required", captured.Status)
 			require.Equal(t, "done", captured.Stage)
 			require.Equal(t, "token_revoked", captured.Reason)
+		})
+	}
+}
+
+func TestTerminalFailureSupersedesQueuedRecovery(t *testing.T) {
+	for _, tc := range []struct{ trigger, lastReason, want string }{
+		{"token_revoked", "", "token_revoked"},
+		{"refresh_failed", "token_revoked", "token_revoked"},
+		{"refresh_failed", "workspace_deactivated", "workspace_deactivated"},
+		{"refresh_failed", "account_disabled", "account_disabled"},
+	} {
+		t.Run(tc.trigger+"/"+tc.lastReason, func(t *testing.T) {
+			service, store, authorizer, accounts, _ := newTestService(t)
+			reg, job := importExisting(t, service, accounts, validImportRequest())
+			job.Kind, job.Trigger = "automatic", tc.trigger
+			store.jobs[job.ID] = job
+			reg.LastReason = tc.lastReason
+			store.registrations[reg.ID] = reg
+			require.NoError(t, service.runNext(t.Context()))
+			require.Empty(t, authorizer.authorizeCalls)
+			current, err := store.GetJob(t.Context(), job.ID)
+			require.NoError(t, err)
+			require.Equal(t, "action_required", current.Status)
+			require.Equal(t, tc.want, current.Reason)
 		})
 	}
 }

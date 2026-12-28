@@ -12,6 +12,17 @@ export type AuthorizationGuardAccount = {
   credentials?: Record<string, unknown> | null
 }
 
+// 账号页也能重授权。复查结果可取代旧的自动任务，保留待确认的操作。
+export function visibleGuardReason(registration?: AuthorizationGuardRegistration | null) {
+  const reason = registration?.last_reason
+  const job = registration?.last_job
+  if (!job) return reason
+  if (job.can_cancel) return
+  if (job.status === 'action_required' && job.kind === 'automatic' && registration.last_checked_at &&
+      Date.parse(registration.last_checked_at) > Date.parse(job.updated_at)) return reason
+  if (reason !== 'no_issue' && ['succeeded', 'cancelled', 'superseded'].includes(job.status)) return reason
+}
+
 export function credentialString(account: AuthorizationGuardAccount, ...keys: string[]): string {
   const credentials = account.credentials
   if (!credentials) return ''

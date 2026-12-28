@@ -819,6 +819,35 @@ func (r *accountRepository) SetSchedulableWithReasonAndAutoEnable(
 	autoEnableSource string,
 	autoEnableAt *time.Time,
 ) error {
+	return r.setSchedulingState(ctx, id, schedulable, reason, autoEnableSource, autoEnableAt, nil)
+}
+
+// 延迟返回的旧请求不能覆盖管理员停调、已换绑的订阅或其他策略的暂停。
+func (r *accountRepository) PauseSIWCUsageLimit(ctx context.Context, observed *domain.Account) error {
+	if !observed.IsOpenAISIWC() || !observed.Schedulable || observed.Status != domain.StatusActive {
+		return domain.ErrAccountPauseSuperseded
+	}
+	subject := strings.TrimSpace(observed.GetCredential("siwc_subject"))
+	clientID := strings.TrimSpace(observed.GetCredential("client_id"))
+	hostID := strings.TrimSpace(observed.GetCredential("siwc_host_id"))
+	// 与 ValidateOpenAIOAuthRefreshPrincipal 使用同一组身份字段，缺失时不按 ID 猜测。
+	if subject == "" || clientID == "" || hostID == "" {
+		return domain.ErrAccountPauseSuperseded
+	}
+	identityJSON, err := json.Marshal(map[string]string{
+		"siwc_subject": subject,
+		"client_id":    clientID,
+		"siwc_host_id": hostID,
+	})
+	if err != nil {
+		return err
+	}
+	identity := string(identityJSON)
+	return r.setSchedulingState(ctx, observed.ID, false, "SIWC 共享额度已用尽，待人工恢复",
+		domain.AccountPauseSourceSIWCUsageLimit, nil, identity)
+}
+
+func (r *accountRepository) setSchedulingState(ctx context.Context, id int64, schedulable bool, reason, autoEnableSource string, autoEnableAt *time.Time, siwcIdentity any) error {
 	if r == nil || r.sql == nil {
 		return fmt.Errorf("account repository SQL executor is unavailable")
 	}
@@ -846,6 +875,11 @@ func (r *accountRepository) SetSchedulableWithReasonAndAutoEnable(
 				updated_at = NOW()
 			WHERE a.id = $8
 				AND a.deleted_at IS NULL
+				AND ($11::jsonb IS NULL OR (
+					a.schedulable AND a.status = 'active' AND a.platform = 'openai' AND a.type = 'oauth'
+					AND lower(btrim(a.credentials->>'auth_mode')) = 'siwc'
+					AND a.credentials @> $11::jsonb
+				))
 				-- 请求返回时账号可能已被人工或其他策略停调。熔断只可首次停调或续写自己的暂停。
 				AND ($6 <> '`+domain.AccountAutoEnableSourceOpenAIOAuthFailure+`' OR (
 					a.platform = 'openai' AND a.type = 'oauth' AND a.status = 'active'
@@ -872,6 +906,7 @@ func (r *accountRepository) SetSchedulableWithReasonAndAutoEnable(
 		id,
 		domain.SchedulerOutboxEventAccountChanged,
 		domain.AccountQualityAnswerStreakExtraKey,
+		siwcIdentity,
 	)
 	if err != nil {
 		return err
@@ -881,7 +916,7 @@ func (r *accountRepository) SetSchedulableWithReasonAndAutoEnable(
 		return err
 	}
 	if affected == 0 {
-		if autoEnableSource == domain.AccountAutoEnableSourceOpenAIOAuthFailure {
+		if autoEnableSource == domain.AccountAutoEnableSourceOpenAIOAuthFailure || siwcIdentity != nil {
 			return domain.ErrAccountPauseSuperseded
 		}
 		return domain.ErrAccountNotFound

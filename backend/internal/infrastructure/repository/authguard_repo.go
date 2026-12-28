@@ -339,7 +339,13 @@ func (r *authorizationGuardStore) ListRegistrations(ctx context.Context, filter 
 			if err != nil {
 				return authguard.RegistrationPage{}, err
 			}
-			items[indexByID[job.RegistrationID]].LastJob = &job
+			reg := &items[indexByID[job.RegistrationID]]
+			reg.LastJob = &job
+			// 旧版巡检失败会覆盖撤销原因，仅在同一授权仍由守护停调时还原。
+			if reg.LastReason == "inspection_failed" && job.Trigger == "token_revoked" &&
+				job.SecretVersion == reg.Revision && reg.PauseVersion != nil && *reg.PauseVersion == reg.ScheduleVersion {
+				reg.LastReason = "token_revoked"
+			}
 		}
 		if err := jobRows.Err(); err != nil {
 			return authguard.RegistrationPage{}, err
@@ -362,18 +368,21 @@ func (r *authorizationGuardStore) UpdateRegistration(
 		return authguard.Registration{}, err
 	}
 	defer tx.rollback()
-	if err := lockAuthorizationGuardAccount(tx.ctx, tx.sql, reg.AccountID); err != nil {
-		return authguard.Registration{}, err
+	// 账号已删除时仍可关闭原登记，写入时复核绑定和删除状态。
+	lockErr := lockAuthorizationGuardAccount(tx.ctx, tx.sql, reg.AccountID)
+	if lockErr != nil && (reg.Enabled || !errors.Is(lockErr, authguard.ErrSuperseded)) {
+		return authguard.Registration{}, lockErr
 	}
 	res, err := tx.sql.ExecContext(tx.ctx, `
 		UPDATE external_authorization_registrations
 		   SET account_id=$1, email=$2, name=$3, enabled=$4, auto_recover=$5,
 		       revision=$6, login_ciphertext=$7, draft=$8::jsonb,
 		       expected_workspace_id=$9, updated_at=NOW()
-		 WHERE id=$10 AND revision=$11
+		 WHERE id=$10 AND revision=$11 AND account_id IS NOT DISTINCT FROM $1
+		   AND (NOT $12 OR NOT EXISTS (SELECT 1 FROM accounts WHERE id=$1 AND deleted_at IS NULL))
 	`, nullableID(reg.AccountID), reg.Email, reg.Name, reg.Enabled, reg.AutoRecover,
 		reg.Revision, reg.LoginCiphertext, string(draft), reg.ExpectedWorkspaceID,
-		reg.ID, expectedRevision)
+		reg.ID, expectedRevision, lockErr != nil)
 	if err != nil {
 		return authguard.Registration{}, err
 	}
@@ -498,7 +507,7 @@ func (r *authorizationGuardStore) Claim(ctx context.Context, leaseToken string, 
 		   ))
 		 ORDER BY j.next_run_at, j.created_at, j.id
 		 LIMIT 1
-		 FOR UPDATE OF r SKIP LOCKED
+		 FOR UPDATE OF r, j SKIP LOCKED
 	`, []any{now}, &id, &registrationID)
 	if err != nil {
 		return authguard.Job{}, authguard.Registration{}, translateAuthGuardNotFound(err)
