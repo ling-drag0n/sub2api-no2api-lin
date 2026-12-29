@@ -231,7 +231,7 @@ func prepareSIWCHTTPRequest(c *gin.Context, account *domain.Account, body []byte
 		// the marker is beyond that diagnostic budget.
 		c.Set(siwcAgentHistoryKey, true)
 	}
-	return normalizeSIWCReasoningEffort(plan.body, gjson.GetBytes(plan.body, "model").Str, account)
+	return plan.body, nil
 }
 
 func stageSIWCRequestPlan(c *gin.Context, account *domain.Account, plan *siwcRequestPlan) {

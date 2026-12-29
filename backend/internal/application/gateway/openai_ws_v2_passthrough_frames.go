@@ -186,7 +186,7 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 		if eventType == "error" || eventType == "response.failed" {
 			if isOpenAIWorkspaceIPEvent(c.account, payload) {
 				payload = openAIWorkspaceIPClientEvent(payload)
-			} else if rejection := classifySIWCRejection(c.account, http.StatusOK, payload); rejection != nil {
+			} else if rejection := classifySIWCDispatchRejection(c.siwcContext, c.account, http.StatusOK, payload); rejection != nil {
 				learnSIWCCapabilityEvidence(c.siwcContext, c.account, rejection.evidence)
 				payload = rejection.clientEvent(payload)
 			} else {

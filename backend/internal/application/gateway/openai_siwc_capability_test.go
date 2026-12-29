@@ -61,9 +61,33 @@ func TestSIWCCapabilityTransportUsesCanonicalPlanMask(t *testing.T) {
 	putSIWCCapabilities(key, SIWCCapabilityMaxToolCalls|SIWCCapabilityUnsupportedInput)
 	require.False(t, siwcCapabilityVetoed(ctx, account, "gpt-5.4", false))
 
-	canonical := canonicalSIWCCapabilityBody(body, "http")
+	canonical := canonicalSIWCCapabilityBody(body, "http", siwcRequestOptions{})
 	require.Zero(t, ExtractSIWCCapabilities(canonical)&SIWCCapabilityMaxToolCalls)
 	require.Zero(t, ExtractSIWCCapabilities(canonical)&SIWCCapabilityUnsupportedInput)
+}
+
+func TestSIWCCapabilityPlanSharedOnlyForEquivalentCandidates(t *testing.T) {
+	resetSIWCCapabilityStoreForTest(t)
+	body := []byte(`{"model":"gpt-5.4","input":[{"type":"agent_message","encrypted_content":"fixture"}]}`)
+	ctx := WithSIWCCapabilityRequirements(t.Context(), body)
+	req := ctx.Value(siwcCapabilityContextKey{}).(siwcCapabilityRequest)
+	for i := range 3 {
+		_, a, _ := siwcForwardFixture(false)
+		a.ID += int64(i)
+		a.Extra[siwcAgentPlaintextCompatExtraKey] = i == 2
+		require.False(t, siwcCapabilityVetoed(ctx, a, "gpt-5.4", false))
+		key := siwcCapabilityKey{a.ID, "gpt-5.4", "http", siwcCredentialHash(a)}
+		putSIWCCapabilities(key, SIWCCapabilityUnsupportedInput)
+		require.Equal(t, i != 2, siwcCapabilityVetoed(ctx, a, "gpt-5.4", false))
+		if i < 2 {
+			require.Len(t, req.cache.masks, 1)
+		}
+	}
+	require.Len(t, req.cache.masks, 2)
+	ws := WithSIWCCapabilityTransport(ctx, "ws").Value(siwcCapabilityContextKey{}).(siwcCapabilityRequest)
+	require.Equal(t, "any", req.transport)
+	require.Zero(t, ws.canonicalMask(ws.transport, siwcRequestOptions{agentPlaintextCompat: true}))
+	require.Len(t, req.cache.masks, 3)
 }
 
 func TestCanonicalSIWCTransportAcceptsHTTPSSE(t *testing.T) {
@@ -118,6 +142,28 @@ func TestExtractSIWCCapabilitiesSupportsSingleInputAndChatText(t *testing.T) {
 	require.Zero(t, ExtractSIWCCapabilities(compactionTrigger)&SIWCCapabilityUnsupportedInput)
 }
 
+func TestExtractSIWCCapabilitiesScansPastLegacyItemLimit(t *testing.T) {
+	items := make([]string, 0, 4100)
+	for i := 0; i < 4097; i++ {
+		items = append(items, "{\"type\":\"message\",\"role\":\"user\",\"content\":\"plain text\"}")
+	}
+	items = append(items, "{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AA==\"}]}")
+	body := []byte("{\"model\":\"gpt-5.4\",\"input\":[" + strings.Join(items, ",") + "]}")
+
+	require.NotZero(t, ExtractSIWCCapabilities(body)&SIWCCapabilityMultimodal)
+}
+
+func TestExtractSIWCCapabilitiesScansPastLegacyContentLimit(t *testing.T) {
+	parts := make([]string, 0, 520)
+	for i := 0; i < 513; i++ {
+		parts = append(parts, "{\"type\":\"text\",\"text\":\"plain text\"}")
+	}
+	parts = append(parts, "{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,AA==\"}")
+	body := []byte("{\"model\":\"gpt-5.4\",\"input\":[{\"type\":\"message\",\"role\":\"user\",\"content\":[" + strings.Join(parts, ",") + "]}]}")
+
+	require.NotZero(t, ExtractSIWCCapabilities(body)&SIWCCapabilityMultimodal)
+}
+
 func TestExtractSIWCCapabilitiesRejectsUnsupportedAudioAndVideo(t *testing.T) {
 	for _, typ := range []string{"input_audio", "input_video"} {
 		body := []byte(`{"model":"gpt-5.4","input":[{"type":"` + typ + `"}]}`)
@@ -130,7 +176,7 @@ func TestExtractSIWCCapabilitiesRejectsUnsupportedAudioAndVideo(t *testing.T) {
 func TestExtractSIWCCapabilitiesSupportsAnthropicMessagesBlocks(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":[{"type":"text","text":"look"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"opaque"}},{"type":"tool_result","tool_use_id":"call-1","content":[{"type":"text","text":"` + strings.Repeat("tool output ", 600) + `"}]}]},{"role":"assistant","content":[{"type":"tool_use","id":"call-1","name":"lookup","input":{"type":"input_file","data":"opaque"}}]}]}`)
 	mask := ExtractSIWCCapabilities(body)
-	require.Equal(t, SIWCCapabilityMultimodal, mask)
+	require.Equal(t, SIWCCapabilityImage, mask)
 }
 
 func TestExtractSIWCCapabilitiesAnthropicToolBlocksDoNotInspectNestedTypes(t *testing.T) {
@@ -140,7 +186,7 @@ func TestExtractSIWCCapabilitiesAnthropicToolBlocksDoNotInspectNestedTypes(t *te
 
 func TestExtractSIWCCapabilitiesAnthropicDocumentAndResponsesDocumentSemantics(t *testing.T) {
 	anthropic := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"opaque"}}]}]}`)
-	require.Equal(t, SIWCCapabilityMultimodal, ExtractSIWCCapabilities(anthropic))
+	require.Equal(t, SIWCCapabilityFile, ExtractSIWCCapabilities(anthropic))
 
 	responses := []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"document","source":{"type":"base64","data":"opaque"}}]}]}`)
 	require.Equal(t, SIWCCapabilityUnsupportedInput, ExtractSIWCCapabilities(responses))
@@ -211,11 +257,11 @@ func TestSIWCCapabilityDispatchLearnsCapabilitiesPresentOnlyOnWire(t *testing.T)
 	wire := []byte(`{"model":"gpt-5.4","tools":[{"type":"web_search"}],"input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,opaque"}]}]}`)
 	WithSIWCCapabilityDispatch(c, account, wire, "http")
 	learnSIWCCapabilityEvidence(c, account, SIWCCapabilityHostedTools)
-	learnSIWCCapabilityEvidence(c, account, SIWCCapabilityMultimodal)
+	learnSIWCCapabilityEvidence(c, account, SIWCCapabilityImage)
 	key := siwcCapabilityKey{account.ID, "gpt-5.4", "http", siwcCredentialHash(account)}
 	mask, ok := getSIWCCapabilities(key)
 	require.True(t, ok)
-	require.Equal(t, SIWCCapabilityHostedTools|SIWCCapabilityMultimodal, mask)
+	require.Equal(t, SIWCCapabilityHostedTools|SIWCCapabilityImage, mask)
 }
 
 func TestSIWCCapabilityForwardSuccessClearsOnlyFinalWireMask(t *testing.T) {
@@ -236,7 +282,8 @@ func TestSIWCCapabilityForwardSuccessClearsOnlyFinalWireMask(t *testing.T) {
 				require.False(t, gjson.GetBytes(upstream.LastBody, `input.#(type=="agent_message")`).Exists())
 				mask, ok := getSIWCCapabilities(key)
 				require.True(t, ok)
-				require.Equal(t, SIWCCapabilityMaxToolCalls|SIWCCapabilityUnsupportedInput, mask)
+				// 图片成功只能清除图片，未发送的文件仍保留负缓存。
+				require.Equal(t, SIWCCapabilityMaxToolCalls|SIWCCapabilityUnsupportedInput|SIWCCapabilityFile, mask)
 			})
 		}
 	}
@@ -282,7 +329,7 @@ func TestSIWCCapabilityLearningRequiresDispatchAndSingleEvidence(t *testing.T) {
 
 	c.Request = c.Request.WithContext(WithSIWCCapabilityRequirements(c.Request.Context(), []byte(`{"model":"gpt-5.4","tools":[{"type":"image_generation"}]}`)))
 	WithSIWCCapabilityDispatch(c, account, []byte(`{"model":"gpt-5.4","tools":[{"type":"image_generation"}]}`), "http")
-	learnSIWCCapabilityEvidence(c, account, SIWCCapabilityHostedTools|SIWCCapabilityMultimodal)
+	learnSIWCCapabilityEvidence(c, account, SIWCCapabilityHostedTools|SIWCCapabilityImage)
 	_, ok = getSIWCCapabilities(key)
 	require.False(t, ok)
 }

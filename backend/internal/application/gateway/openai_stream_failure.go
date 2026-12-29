@@ -171,7 +171,7 @@ func (s *OpenAIGatewayService) handleOpenAIResponseFailedBeforeOutput(
 	if denied := openAIEventWorkspaceIPFailure(account, payload, responseHeaders); denied != nil {
 		return denied, true
 	}
-	if rejection := classifySIWCRejection(account, http.StatusOK, payload); rejection != nil {
+	if rejection := classifySIWCDispatchRejection(c, account, http.StatusOK, payload); rejection != nil {
 		if failover := siwcFailover(c, rejection); failover != nil {
 			learnSIWCCapabilityEvidence(c, account, rejection.evidence)
 			return failover, true

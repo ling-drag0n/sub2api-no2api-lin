@@ -26,8 +26,14 @@ const (
 	SIWCCapabilityHostedTools
 	SIWCCapabilityItemReference
 	SIWCCapabilityMaxToolCalls
-	SIWCCapabilityMultimodal
+	SIWCCapabilityImage
+	SIWCCapabilityFile
 )
+
+// SIWCCapabilityMultimodal is kept as a query mask for callers that need to
+// ask whether either media family is present. Cache entries store Image and
+// File separately so a failure for one family cannot veto the other.
+const SIWCCapabilityMultimodal = SIWCCapabilityImage | SIWCCapabilityFile
 
 const (
 	siwcCapabilityTTL        = time.Hour
@@ -43,6 +49,17 @@ type siwcCapabilityRequest struct {
 	mask      SIWCCapabilityMask
 	transport string
 	body      []byte
+	cache     *siwcCapabilityRequestCache
+}
+
+type siwcCapabilityRequestCache struct {
+	sync.Mutex
+	masks map[siwcCapabilityCacheKey]SIWCCapabilityMask
+}
+
+type siwcCapabilityCacheKey struct {
+	transport string
+	options   siwcRequestOptions
 }
 
 type siwcCapabilityDispatch struct {
@@ -83,11 +100,11 @@ func WithSIWCCapabilityRequirements(ctx context.Context, body []byte) context.Co
 	}
 	profile := inspectSIWCRequestProfile(body)
 	ctx = context.WithValue(ctx, siwcRequestRouteContextKey{}, profile.route)
-	return context.WithValue(ctx, siwcCapabilityContextKey{}, siwcCapabilityRequest{
-		// The request owns this immutable body for the duration of scheduling;
-		// avoid a second full-size allocation before normalization.
-		mask: profile.mask, transport: "any", body: body,
-	})
+	req := siwcCapabilityRequest{mask: profile.mask, transport: "any", body: body}
+	if req.mask != 0 {
+		req.cache = &siwcCapabilityRequestCache{}
+	}
+	return context.WithValue(ctx, siwcCapabilityContextKey{}, req)
 }
 
 // WithSIWCCapabilityTransport records the transport selected for scheduling.
@@ -105,7 +122,7 @@ func WithSIWCCapabilityTransport(ctx context.Context, transport string) context.
 // canonicalSIWCCapabilityBody uses the same request plan as the SIWC outbound
 // path. Scheduling must inspect the request that will actually be sent, not
 // fields removed or rewritten by the plan.
-func canonicalSIWCCapabilityBody(body []byte, transport string, accounts ...*domain.Account) []byte {
+func canonicalSIWCCapabilityBody(body []byte, transport string, options siwcRequestOptions) []byte {
 	planTransport := siwcTransportHTTP
 	switch canonicalSIWCTransport(transport) {
 	case "ws":
@@ -115,10 +132,6 @@ func canonicalSIWCCapabilityBody(body []byte, transport string, accounts ...*dom
 	}
 	continuation := planTransport == siwcTransportWebSocket &&
 		openAIResponseIDPattern.MatchString(gjson.GetBytes(body, "previous_response_id").Str)
-	options := siwcRequestOptions{}
-	if len(accounts) > 0 {
-		options = siwcRequestOptionsForAccount(accounts[0])
-	}
 	plan, err := prepareSIWCRequestPlanWithOptions(body, planTransport, continuation, nil, options)
 	if err != nil {
 		return body
@@ -207,13 +220,6 @@ func siwcCapabilityVetoed(ctx context.Context, account *domain.Account, requeste
 	if !ok || req.mask == 0 {
 		return false
 	}
-	requestedMask := req.mask
-	if len(req.body) > 0 {
-		requestedMask = ExtractSIWCCapabilities(canonicalSIWCCapabilityBody(req.body, req.transport, account))
-	}
-	if requestedMask == 0 {
-		return false
-	}
 	model := domain.ResolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)
 	if model == "" {
 		model = requestedModel
@@ -225,14 +231,36 @@ func siwcCapabilityVetoed(ctx context.Context, account *domain.Account, requeste
 		credHash:  siwcCredentialHash(account),
 	}
 	mask, ok := getSIWCCapabilities(key)
-	return ok && mask&requestedMask != 0
+	if !ok {
+		return false
+	}
+	return mask&req.canonicalMask(key.transport, siwcRequestOptionsForAccount(account)) != 0
+}
+
+// 仅命中账号负缓存后才计算。相同传输和转换选项共用结果，锁只属于本次请求。
+func (req siwcCapabilityRequest) canonicalMask(transport string, options siwcRequestOptions) SIWCCapabilityMask {
+	key := siwcCapabilityCacheKey{transport, options}
+	req.cache.Lock()
+	defer req.cache.Unlock()
+	if mask, ok := req.cache.masks[key]; ok {
+		return mask
+	}
+	if req.cache.masks == nil {
+		req.cache.masks = make(map[siwcCapabilityCacheKey]SIWCCapabilityMask)
+	}
+	mask := ExtractSIWCCapabilities(canonicalSIWCCapabilityBody(req.body, transport, options))
+	req.cache.masks[key] = mask
+	return mask
 }
 
 func learnSIWCCapabilityEvidence(c *gin.Context, account *domain.Account, evidence SIWCCapabilityMask) {
 	if c == nil || account == nil || !account.IsOpenAISIWC() {
 		return
 	}
-	if evidence == 0 || evidence&(evidence-1) != 0 {
+	// A clear "text only" rejection is the one intentional multi-bit
+	// observation: it disables both media families at once. Other ambiguous
+	// evidence must remain single-family so one failure cannot poison routing.
+	if evidence == 0 || (evidence&(evidence-1) != 0 && evidence != SIWCCapabilityMultimodal) {
 		return
 	}
 	value, exists := c.Get(siwcCapabilityDispatchKey)
@@ -351,9 +379,7 @@ func requestModelForSIWC(body []byte) string {
 	return jsonview.ParseRaw(body).Get("model").String()
 }
 
-// ExtractSIWCCapabilities is intentionally bounded and conservative: it only
-// inspects the request envelope, input item/content parts and tool declarations;
-// it never walks schemas, arguments, tool outputs, encrypted content or tokens.
+// 仅遍历协议字段，长历史也要检查末尾的媒体。参数、schema 和任意结果对象均不展开。
 func ExtractSIWCCapabilities(body []byte) SIWCCapabilityMask {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return 0
@@ -367,38 +393,22 @@ func ExtractSIWCCapabilities(body []byte) SIWCCapabilityMask {
 }
 
 const (
-	siwcCapabilityNodeBudget = 4096
-	siwcCapabilityItemLimit  = 512
 	siwcCapabilityToolLimit  = 512
 	siwcCapabilityDepthLimit = 8
 )
 
+const (
+	siwcContentBits = SIWCCapabilityUnsupportedInput | SIWCCapabilityMultimodal
+	siwcInputBits   = siwcContentBits | SIWCCapabilityItemReference | SIWCCapabilityHostedTools
+	siwcRequestBits = siwcInputBits | SIWCCapabilityMaxToolCalls
+)
+
 type siwcCapabilityScanner struct {
-	nodes        int
-	inputItems   int
-	toolDecls    int
-	contentParts int
-	exhausted    bool
+	toolDecls int
 }
 
-func (s *siwcCapabilityScanner) visit() bool {
-	if s.exhausted {
-		return false
-	}
-	s.nodes++
-	if s.nodes > siwcCapabilityNodeBudget {
-		s.exhausted = true
-		return false
-	}
-	return true
-}
-
-func (s *siwcCapabilityScanner) scanRequest(root gjson.Result) SIWCCapabilityMask {
-	var mask SIWCCapabilityMask
+func (s *siwcCapabilityScanner) scanRequest(root gjson.Result) (mask SIWCCapabilityMask) {
 	root.ForEach(func(key, value gjson.Result) bool {
-		if !s.visit() {
-			return false
-		}
 		switch key.Str {
 		case "max_tool_calls":
 			mask |= SIWCCapabilityMaxToolCalls
@@ -411,7 +421,7 @@ func (s *siwcCapabilityScanner) scanRequest(root gjson.Result) SIWCCapabilityMas
 		case "additional_tools":
 			mask |= s.scanToolDeclarations(value.Get("tools"), 0)
 		}
-		return !s.exhausted
+		return mask != siwcRequestBits
 	})
 	return mask
 }
@@ -419,20 +429,12 @@ func (s *siwcCapabilityScanner) scanRequest(root gjson.Result) SIWCCapabilityMas
 func (s *siwcCapabilityScanner) scanInput(input gjson.Result) (mask SIWCCapabilityMask) {
 	if input.IsArray() {
 		input.ForEach(func(_, item gjson.Result) bool {
-			if s.inputItems >= siwcCapabilityItemLimit || !s.visit() {
-				return false
-			}
-			s.inputItems++
 			mask |= s.scanInputItem(item)
-			return !s.exhausted
+			return mask != siwcInputBits
 		})
 		return mask
 	}
-	if input.IsObject() && s.inputItems < siwcCapabilityItemLimit && s.visit() {
-		s.inputItems++
-		mask |= s.scanInputItem(input)
-	}
-	return mask
+	return s.scanInputItem(input)
 }
 
 func (s *siwcCapabilityScanner) scanMessages(messages gjson.Result) (mask SIWCCapabilityMask) {
@@ -440,14 +442,10 @@ func (s *siwcCapabilityScanner) scanMessages(messages gjson.Result) (mask SIWCCa
 		return 0
 	}
 	messages.ForEach(func(_, message gjson.Result) bool {
-		if s.inputItems >= siwcCapabilityItemLimit || !s.visit() {
-			return false
-		}
-		s.inputItems++
 		if message.IsObject() {
 			mask |= s.scanSIWCContent(message.Get("content"), true)
 		}
-		return !s.exhausted
+		return mask != siwcContentBits
 	})
 	return mask
 }
@@ -463,8 +461,10 @@ func (s *siwcCapabilityScanner) scanInputItem(item gjson.Result) (mask SIWCCapab
 	switch typ {
 	case "item_reference":
 		mask |= SIWCCapabilityItemReference
-	case "input_image", "input_file":
-		mask |= SIWCCapabilityMultimodal
+	case "input_image":
+		mask |= SIWCCapabilityImage
+	case "input_file":
+		mask |= SIWCCapabilityFile
 	case "input_audio", "input_video":
 		// SIWC's subscription-sharing contract lists text, image and file
 		// messages only. Keep these items out of the multimodal capability
@@ -500,12 +500,8 @@ func (s *siwcCapabilityScanner) scanSIWCContent(content gjson.Result, anthropicM
 		return 0
 	}
 	content.ForEach(func(_, part gjson.Result) bool {
-		if s.contentParts >= siwcCapabilityItemLimit || !s.visit() {
-			return false
-		}
-		s.contentParts++
 		mask |= s.scanSIWCContentPart(part, anthropicMessages)
-		return !s.exhausted
+		return mask != siwcContentBits
 	})
 	return mask
 }
@@ -516,19 +512,21 @@ func (s *siwcCapabilityScanner) scanSIWCContentPart(part gjson.Result, anthropic
 	}
 	var mask SIWCCapabilityMask
 	switch part.Get("type").String() {
-	case "input_image", "input_file", "image_url", "file_url", "file":
-		mask |= SIWCCapabilityMultimodal
+	case "input_image", "image_url":
+		mask |= SIWCCapabilityImage
+	case "input_file", "file_url", "file":
+		mask |= SIWCCapabilityFile
 	case "input_audio", "input_video":
 		mask |= SIWCCapabilityUnsupportedInput
 	case "image":
 		if anthropicMessages {
-			mask |= SIWCCapabilityMultimodal
+			mask |= SIWCCapabilityImage
 		} else {
 			return SIWCCapabilityUnsupportedInput
 		}
 	case "document":
 		if anthropicMessages {
-			mask |= SIWCCapabilityMultimodal
+			mask |= SIWCCapabilityFile
 		} else {
 			return SIWCCapabilityUnsupportedInput
 		}
@@ -549,10 +547,12 @@ func (s *siwcCapabilityScanner) scanSIWCContentPart(part gjson.Result, anthropic
 		if content := part.Get("content"); content.IsArray() {
 			content.ForEach(func(_, child gjson.Result) bool {
 				switch child.Get("type").String() {
-				case "image", "document", "input_image", "input_file", "file":
-					mask |= SIWCCapabilityMultimodal
+				case "image", "input_image":
+					mask |= SIWCCapabilityImage
+				case "document", "input_file", "file":
+					mask |= SIWCCapabilityFile
 				}
-				return true
+				return mask != SIWCCapabilityMultimodal
 			})
 		}
 	default:
@@ -566,7 +566,7 @@ func (s *siwcCapabilityScanner) scanToolDeclarations(tools gjson.Result, depth i
 		return 0
 	}
 	tools.ForEach(func(_, tool gjson.Result) bool {
-		if s.toolDecls >= siwcCapabilityToolLimit || !s.visit() {
+		if s.toolDecls >= siwcCapabilityToolLimit {
 			return false
 		}
 		s.toolDecls++
@@ -585,7 +585,7 @@ func (s *siwcCapabilityScanner) scanToolDeclarations(tools gjson.Result, depth i
 				mask |= SIWCCapabilityHostedTools
 			}
 		}
-		return !s.exhausted
+		return mask == 0
 	})
 	return mask
 }

@@ -700,7 +700,21 @@ func recognizedTurnEffort(value string, astra bool) bool {
 	return domain.NormalizeMaxReasoningEffort(value) != "" || strings.EqualFold(value, "none") || (astra && isGPT63PersistentEffort(value))
 }
 
-func getOpenAIReasoningEffortFromReqBody(reqBody map[string]any, requestedModel string) (value string, present bool) {
+func getOpenAIReasoningEffortFromReqBody(reqBody map[string]any, requestedModel string) (string, bool) {
+	value, present := rawOpenAIReasoningEffort(reqBody, requestedModel)
+	if !present {
+		return value, present
+	}
+	if strings.TrimSpace(requestedModel) == "" {
+		requestedModel, _ = reqBody["model"].(string)
+	}
+	if value == "persistent" && openai.IsGPT63AstraModelSpelling(requestedModel) {
+		return value, true
+	}
+	return gatewayprotocol.NormalizeOpenAIReasoningEffortForModel(value, requestedModel), true
+}
+
+func rawOpenAIReasoningEffort(reqBody map[string]any, requestedModel string) (value string, present bool) {
 	if reqBody == nil {
 		return "", false
 	}
@@ -724,7 +738,7 @@ func getOpenAIReasoningEffortFromReqBody(reqBody map[string]any, requestedModel 
 				if astra && isGPT63PersistentEffort(effort) {
 					return "persistent", true
 				}
-				return gatewayprotocol.NormalizeOpenAIReasoningEffortForModel(effort, requestedModel), true
+				return strings.TrimSpace(effort), true
 			}
 		}
 	}
@@ -737,7 +751,7 @@ func getOpenAIReasoningEffortFromReqBody(reqBody map[string]any, requestedModel 
 			if openai.IsGPT63AstraModelSpelling(requestedModel) && isGPT63PersistentEffort(effort) {
 				return "persistent", true
 			}
-			return gatewayprotocol.NormalizeOpenAIReasoningEffortForModel(effort, requestedModel), true
+			return strings.TrimSpace(effort), true
 		}
 	}
 
@@ -746,7 +760,7 @@ func getOpenAIReasoningEffortFromReqBody(reqBody map[string]any, requestedModel 
 		if openai.IsGPT63AstraModelSpelling(requestedModel) && isGPT63PersistentEffort(effort) {
 			return "persistent", true
 		}
-		return gatewayprotocol.NormalizeOpenAIReasoningEffortForModel(effort, requestedModel), true
+		return strings.TrimSpace(effort), true
 	}
 
 	return "", false

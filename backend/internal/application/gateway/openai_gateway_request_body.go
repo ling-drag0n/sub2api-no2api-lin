@@ -1046,11 +1046,11 @@ func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string
 	return extractOpenAIReasoningEffortFromRequestBody(nil, false, body, modelCandidates...)
 }
 
-func extractOpenAIReasoningEffortFromRequestBody(c *gin.Context, siwc bool, body []byte, modelCandidates ...string) *string {
+func extractOpenAIReasoningEffortFromRequestBody(c *gin.Context, wireEffort bool, body []byte, modelCandidates ...string) *string {
 	reasoningEffort, model := gatewayprotocol.ResponseEffort(c, body, appsettings.FirstNonEmpty(modelCandidates...))
-	// SIWC 已按账号目录决定实际档位，记账时不再按静态型号改写。
-	if siwc && (reasoningEffort == "none" || reasoningEffort == "minimal") {
-		return &reasoningEffort
+	// 已完成出站适配，避免记账时再按旧型号规则改写。
+	if wireEffort && reasoningEffort != "" {
+		return wireReasoningEffortForUsage(reasoningEffort, model)
 	}
 	if reasoningEffort == "persistent" && openai.IsGPT63AstraModelSpelling(model) {
 		return &reasoningEffort
@@ -1063,11 +1063,7 @@ func extractOpenAIReasoningEffortFromRequestBody(c *gin.Context, siwc bool, body
 		return &normalized
 	}
 
-	value := deriveOpenAIReasoningEffortFromModelCandidates(modelCandidates)
-	if value == "" {
-		return nil
-	}
-	return &value
+	return inferredReasoningEffort(modelCandidates)
 }
 
 func extractOpenAIServiceTier(reqBody map[string]any) *string {
@@ -1691,14 +1687,41 @@ func isEmptyBase64DataURI(raw string) bool {
 	return strings.TrimSpace(strings.TrimPrefix(rest, "base64,")) == ""
 }
 
-func extractOpenAIWSReasoningEffort(account *domain.Account, reqBody map[string]any, models ...string) *string {
-	if account.IsOpenAISIWC() {
-		reasoning, _ := reqBody["reasoning"].(map[string]any)
-		if effort, _ := reasoning["effort"].(string); effort == "none" || effort == "minimal" {
-			return &effort
+func inferredReasoningEffort(models []string) *string {
+	value := deriveOpenAIReasoningEffortFromModelCandidates(models)
+	if value == "" {
+		return nil
+	}
+	return &value
+}
+
+func wireReasoningEffortForUsage(value, model string) *string {
+	normalized := domain.NormalizeMaxReasoningEffort(value)
+	if normalized == "" {
+		switch {
+		case strings.EqualFold(value, "none"):
+			normalized = "none"
+		case openai.IsGPT63AstraModelSpelling(model) && isGPT63PersistentEffort(value):
+			normalized = "persistent"
+		default:
+			return nil
 		}
 	}
-	return extractOpenAIReasoningEffort(reqBody, models...)
+	return &normalized
+}
+
+func extractOpenAIWSReasoningEffort(account *domain.Account, reqBody map[string]any, models ...string) *string {
+	if account == nil || !account.IsOpenAI() {
+		return extractOpenAIReasoningEffort(reqBody, models...)
+	}
+	model := appsettings.FirstNonEmpty(models...)
+	if model == "" {
+		model, _ = reqBody["model"].(string)
+	}
+	if value, present := rawOpenAIReasoningEffort(reqBody, model); present {
+		return wireReasoningEffortForUsage(value, model)
+	}
+	return inferredReasoningEffort(models)
 }
 
 // extractOpenAIReasoningEffort 的模型候选语义同 extractOpenAIReasoningEffortFromBody。
@@ -1710,20 +1733,5 @@ func extractOpenAIReasoningEffort(reqBody map[string]any, modelCandidates ...str
 		return &value
 	}
 
-	value := deriveOpenAIReasoningEffortFromModelCandidates(modelCandidates)
-	if value == "" {
-		return nil
-	}
-	return &value
-}
-
-func normalizeOpenAIReasoningEffortForUpstream(raw, model string) (string, bool) {
-	normalized := strings.ToLower(strings.TrimSpace(raw))
-	if (normalized == "none" || normalized == "minimal") && gatewayprotocol.IsOpenAIReasoningOnlyModel(model) {
-		return "low", true
-	}
-	if normalized == "minimal" {
-		return "none", true
-	}
-	return "", false
+	return inferredReasoningEffort(modelCandidates)
 }

@@ -137,9 +137,17 @@ func prepareSIWCInputWithOptions(body []byte, continuation bool, options siwcReq
 	if issue != "" {
 		return body, &siwcInputError{"input", string(issue), "send complete tool calls with unambiguous fields"}
 	}
-	body = normalized
-	input = jsonview.ParseRaw(body).Get("input")
+	prepared, problem := prepareNormalizedSIWCInput(normalized, continuation, options)
+	if problem != nil && problem.code == "invalid_tool_pair" {
+		if compact, changed := deduplicateToolHistory(normalized, jsonview.ParseRaw(normalized).Get("input")); changed {
+			return prepareNormalizedSIWCInput(compact, continuation, options)
+		}
+	}
+	return prepared, problem
+}
 
+func prepareNormalizedSIWCInput(body []byte, continuation bool, options siwcRequestOptions) ([]byte, *siwcInputError) {
+	input := jsonview.ParseRaw(body).Get("input")
 	owners := make(httpToolIDOwners)
 	consumed := make(map[string]bool)
 	// 键存在表示已提供原件，值表示 ID 唯一且能通过后续 OAuth 清洗。

@@ -202,57 +202,73 @@ func TestSIWCReasoningWireAndUsage(t *testing.T) {
 		{"future", "vendor-future", `[{"effort":"low"},"high"]`, "none", "low"},
 		{"preserve minimal", "vendor-future", `["minimal","low"]`, "minimal", "minimal"},
 		{"catalog overrides family", "gpt-6.2-sol", `["none","low"]`, "none", "none"},
+		{"catalog accepts max", "gpt-5.5", `["low","max"]`, "max", "max"},
+		{"catalog uses xhigh", "vendor-future", `["high","xhigh"]`, "max", "xhigh"},
 	} {
-		for _, mode := range []string{"responses", "passthrough", "chat", "mixed", "messages", "ws"} {
-			t.Run(tc.name+"/"+mode, func(t *testing.T) {
-				svc, account, upstream := siwcForwardFixture(mode == "passthrough")
-				c, _ := newOpenAIImageGenerationControlTestContext(false, "curl/8.0")
-				require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(
-					`{"upstream_model_metadata":{"version":1,"models":{%q:{"supported_reasoning_levels":%s}}}}`, tc.model, tc.levels)), &account.Extra))
-				if mode == "ws" {
-					frame := []byte(fmt.Sprintf(`{"type":"response.create","input":[{"type":"configuration_update","reasoning":{"effort":%q}},{"role":"user","content":"hi"}]}`, tc.effort))
-					session := openAIWSIngressSession{ctx: t.Context(), c: c, account: account, service: svc, originalModel: tc.model}
-					parsed, err := session.parseClientPayload(2, frame)
-					require.NoError(t, err)
-					require.Equal(t, tc.want, gjson.GetBytes(parsed.payloadRaw, "reasoning.effort").Str)
-					meta := newOpenAIWSPassthroughUsageMeta(tc.model, parsed.payloadRaw)
-					meta.siwc = true
-					meta.updateFromResponseCreate(parsed.payloadRaw, tc.model, tc.model, nil)
-					require.Equal(t, &tc.want, meta.reasoningEffort.Load())
-					var decoded map[string]any
-					require.NoError(t, json.Unmarshal(parsed.payloadRaw, &decoded))
-					require.Equal(t, &tc.want, extractOpenAIWSReasoningEffort(account, decoded, tc.model))
-					return
-				}
-				model := tc.model
-				if mode != "passthrough" {
-					account.Credentials["model_mapping"] = map[string]any{"public": tc.model}
-					model = "public"
-				}
-				body := []byte(fmt.Sprintf(`{"model":%q,"input":"hi","reasoning":{"effort":%q}}`, model, tc.effort))
-				var result *domain.OpenAIForwardResult
-				var err error
-				switch mode {
-				case "messages":
-					c.Request.URL.Path = "/v1/messages"
-					upstream.Resp = testOpenAICompatSSECompletedResponse("resp_siwc_effort", tc.model, "fixture answer", 29, 7)
-					body = []byte(fmt.Sprintf(`{"model":%q,"max_tokens":128,"messages":[{"role":"user","content":"hi"}],"output_config":{"effort":%q}}`, model, tc.effort))
-					result, err = svc.ForwardAsAnthropic(t.Context(), c, account, body, "", tc.model)
-				case "chat", "mixed":
-					c.Request.URL.Path = "/v1/chat/completions"
-					if mode == "chat" {
-						body = []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"reasoning_effort":%q}`, model, tc.effort))
+		for _, auth := range []string{"siwc", "oauth", "apikey"} {
+			for _, mode := range []string{"responses", "passthrough", "chat", "mixed", "messages", "ws"} {
+				t.Run(tc.name+"/"+auth+"/"+mode, func(t *testing.T) {
+					svc, account, upstream := siwcForwardFixture(mode == "passthrough")
+					switch auth {
+					case "oauth":
+						delete(account.Credentials, "auth_mode")
+					case "apikey":
+						account.Type = domain.AccountTypeAPIKey
+						account.Credentials = map[string]any{"api_key": "fixture"}
+						account.Extra["use_responses_api"] = true
 					}
-					result, err = svc.ForwardAsChatCompletions(t.Context(), c, account, body, "", "")
-				default:
-					result, err = svc.Forward(t.Context(), c, account, body)
-				}
-				require.NoError(t, err)
-				require.Len(t, upstream.Requests, 1)
-				require.Equal(t, tc.model, gjson.GetBytes(upstream.LastBody, "model").Str)
-				require.Equal(t, tc.want, gjson.GetBytes(upstream.LastBody, "reasoning.effort").Str)
-				require.Equal(t, &tc.want, result.ReasoningEffort)
-			})
+					c, _ := newOpenAIImageGenerationControlTestContext(false, "curl/8.0")
+					require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(
+						`{"upstream_model_metadata":{"version":1,"models":{%q:{"supported_reasoning_levels":%s}}}}`, tc.model, tc.levels)), &account.Extra))
+					if mode == "ws" {
+						frame := []byte(fmt.Sprintf(`{"type":"response.create","input":[{"type":"configuration_update","reasoning":{"effort":%q}},{"role":"user","content":"hi"}]}`, tc.effort))
+						session := openAIWSIngressSession{ctx: t.Context(), c: c, account: account, service: svc, originalModel: tc.model}
+						parsed, err := session.parseClientPayload(2, frame)
+						require.NoError(t, err)
+						path := "input.0.reasoning.effort"
+						if account.IsOpenAISIWC() {
+							path = "reasoning.effort"
+						}
+						require.Equal(t, tc.want, gjson.GetBytes(parsed.payloadRaw, path).Str)
+						meta := newOpenAIWSPassthroughUsageMeta(tc.model, parsed.payloadRaw)
+						meta.wireEffort = true
+						meta.updateFromResponseCreate(parsed.payloadRaw, tc.model, tc.model, nil)
+						require.Equal(t, &tc.want, meta.reasoningEffort.Load())
+						var decoded map[string]any
+						require.NoError(t, json.Unmarshal(parsed.payloadRaw, &decoded))
+						require.Equal(t, &tc.want, extractOpenAIWSReasoningEffort(account, decoded, tc.model))
+						return
+					}
+					model := tc.model
+					if mode != "passthrough" {
+						account.Credentials["model_mapping"] = map[string]any{"public": tc.model, tc.model: "wrong-second-target"}
+						model = "public"
+					}
+					body := []byte(fmt.Sprintf(`{"model":%q,"input":"hi","reasoning":{"effort":%q}}`, model, tc.effort))
+					var result *domain.OpenAIForwardResult
+					var err error
+					switch mode {
+					case "messages":
+						c.Request.URL.Path = "/v1/messages"
+						upstream.Resp = testOpenAICompatSSECompletedResponse("resp_siwc_effort", tc.model, "fixture answer", 29, 7)
+						body = []byte(fmt.Sprintf(`{"model":%q,"max_tokens":128,"messages":[{"role":"user","content":"hi"}],"output_config":{"effort":%q}}`, model, tc.effort))
+						result, err = svc.ForwardAsAnthropic(t.Context(), c, account, body, "", tc.model)
+					case "chat", "mixed":
+						c.Request.URL.Path = "/v1/chat/completions"
+						if mode == "chat" {
+							body = []byte(fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}],"reasoning_effort":%q}`, model, tc.effort))
+						}
+						result, err = svc.ForwardAsChatCompletions(t.Context(), c, account, body, "", "")
+					default:
+						result, err = svc.Forward(t.Context(), c, account, body)
+					}
+					require.NoError(t, err)
+					require.Len(t, upstream.Requests, 1)
+					require.Equal(t, tc.model, gjson.GetBytes(upstream.LastBody, "model").Str)
+					require.Equal(t, tc.want, gjson.GetBytes(upstream.LastBody, "reasoning.effort").Str)
+					require.Equal(t, &tc.want, result.ReasoningEffort)
+				})
+			}
 		}
 	}
 }
@@ -263,9 +279,9 @@ func TestSIWCReasoningCapabilityPrecedence(t *testing.T) {
 		"model_metadata_overrides":{"future":{"supported_reasoning_levels":["none","low"]}},
 		"upstream_model_metadata":{"version":1,"models":{"future":{"supported_reasoning_levels":["low"]}}}
 	}`), &account.Extra))
-	require.Equal(t, "none", normalizeSIWCReasoningEffortValue("none", "future", account))
+	require.Equal(t, "none", openAIWireEffort("none", "future", account))
 	delete(account.Extra, "model_metadata_overrides")
-	require.Equal(t, "low", normalizeSIWCReasoningEffortValue("none", "future", account))
+	require.Equal(t, "low", openAIWireEffort("none", "future", account))
 
 	for _, tc := range []struct{ name, model, fields, raw, want string }{
 		{"no metadata", "vendor-future", `{}`, "minimal", "minimal"},
@@ -280,9 +296,123 @@ func TestSIWCReasoningCapabilityPrecedence(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			_, account, _ := siwcForwardFixture(false)
 			require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(`{"model_metadata_overrides":{%q:%s}}`, tc.model, tc.fields)), &account.Extra))
-			require.Equal(t, tc.want, normalizeSIWCReasoningEffortValue(tc.raw, tc.model, account))
+			require.Equal(t, tc.want, openAIWireEffort(tc.raw, tc.model, account))
 		})
 	}
+}
+
+func TestOpenAIWireEffortUsesAccountCatalogForNonSIWC(t *testing.T) {
+	account := &domain.Account{
+		Platform:    domain.PlatformOpenAI,
+		Type:        domain.AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "fixture"},
+		Extra:       map[string]any{},
+	}
+	require.NoError(t, json.Unmarshal([]byte(`{"upstream_model_metadata":{"version":1,"models":{"vendor-future":{"supported_reasoning_levels":["low","high"]}}}}`), &account.Extra))
+
+	for _, tc := range []struct {
+		name, body, want string
+	}{
+		{"flat none falls to declared low", `{"model":"vendor-future","reasoning_effort":"none"}`, "low"},
+		{"flat minimal falls to declared low", `{"model":"vendor-future","reasoning_effort":"minimal"}`, "low"},
+		{"nested high remains declared", `{"model":"vendor-future","reasoning":{"effort":"high"}}`, "high"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := normalizeOpenAIWireEffort([]byte(tc.body), "vendor-future", account, "", "")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, gjson.GetBytes(out, "reasoning.effort").String()+gjson.GetBytes(out, "reasoning_effort").String())
+		})
+	}
+}
+
+func TestOpenAIAccountEffortRespectsGroupCeiling(t *testing.T) {
+	svc, account, upstream := siwcForwardFixture(false)
+	c, _ := newOpenAIImageGenerationControlTestContext(false, "curl/8.0")
+	require.NoError(t, json.Unmarshal([]byte(`{"model_metadata_overrides":{"future":{"supported_reasoning_levels":["low","high"]}}}`), &account.Extra))
+	body := []byte(`{"model":"future","input":"hello","reasoning":{"effort":"minimal"}}`)
+	ctx := WithOpenAIReasoningEffortPolicy(t.Context(), "minimal", nil, "")
+	_, err := svc.Forward(ctx, c, account, body)
+	require.ErrorContains(t, err, "above the group limit")
+	require.Equal(t, http.StatusBadRequest, c.Writer.Status())
+	require.Empty(t, upstream.Requests)
+	_, err = svc.prepareOpenAIWSModelParameters(account, body, "future", &openaiws.OpenAIWSIngressHooks{MaxReasoningEffort: "minimal"})
+	require.ErrorContains(t, err, "above the group limit")
+}
+
+func TestOpenAIAccountEffortCeilingHonorsOverLimitAction(t *testing.T) {
+	account := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey}
+	body := []byte(`{"model":"vendor-future","reasoning":{"effort":"high"}}`)
+	out, err := normalizeOpenAIWireEffort(body, "vendor-future", account, "low", "")
+	require.NoError(t, err)
+	require.Equal(t, "low", gjson.GetBytes(out, "reasoning.effort").String())
+
+	ctx := WithOpenAIReasoningEffortPolicy(t.Context(), "low", nil, ReasoningEffortOverLimitDeny)
+	c, _ := newOpenAIImageGenerationControlTestContext(false, "curl/8.0")
+	_, err = finalOpenAIEffort(ctx, c, account, body, "vendor-future", writeResponsesError)
+	require.True(t, IsReasoningEffortPolicyDenied(err))
+	require.Equal(t, http.StatusForbidden, c.Writer.Status())
+}
+
+func TestOpenAIAccountEffortCeilingUsesDeclaredSupportedLevel(t *testing.T) {
+	for _, tc := range []struct {
+		name, levels, body, ceiling, want string
+	}{
+		{"capped value uses lower declared level", `["low","high"]`, `{"model":"vendor-future","reasoning":{"effort":"high"}}`, "medium", "low"},
+		{"already capped value uses lower declared level", `["low","high"]`, `{"model":"vendor-future","reasoning":{"effort":"medium"}}`, "medium", "low"},
+		{"highest valid independent of order", `["high","low","minimal"]`, `{"reasoning":{"effort":"high"}}`, "medium", "low"},
+		{"unknown levels keep ceiling behavior", `["future-tier"]`, `{"reasoning":{"effort":"high"}}`, "medium", "medium"},
+		{"unranked input stays unchanged", `["low","high"]`, `{"reasoning":{"effort":"future-tier"}}`, "medium", "future-tier"},
+		{"missing metadata keeps ceiling behavior", "", `{"model":"vendor-future","reasoning":{"effort":"high"}}`, "medium", "medium"},
+		{"empty declared levels keep ceiling behavior", `[]`, `{"model":"vendor-future","reasoning":{"effort":"high"}}`, "medium", "medium"},
+		{"no ceiling keeps original value", `["low","high"]`, `{"model":"vendor-future","reasoning":{"effort":"medium"}}`, "", "medium"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &domain.Account{
+				Platform:    domain.PlatformOpenAI,
+				Type:        domain.AccountTypeAPIKey,
+				Credentials: map[string]any{"api_key": "fixture"},
+				Extra:       map[string]any{},
+			}
+			if tc.levels != "" {
+				require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(`{"upstream_model_metadata":{"version":1,"models":{"vendor-future":{"supported_reasoning_levels":%s}}}}`, tc.levels)), &account.Extra))
+			}
+			out, err := normalizeOpenAIWireEffort([]byte(tc.body), "vendor-future", account, tc.ceiling, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, gjson.GetBytes(out, "reasoning.effort").String())
+		})
+	}
+}
+
+func TestOpenAIAccountEffortCeilingRejectsUnsupportedMinimumBeforeLimit(t *testing.T) {
+	account := &domain.Account{
+		Platform:    domain.PlatformOpenAI,
+		Type:        domain.AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "fixture"},
+		Extra:       map[string]any{},
+	}
+	require.NoError(t, json.Unmarshal([]byte(`{"upstream_model_metadata":{"version":1,"models":{"vendor-future":{"supported_reasoning_levels":["medium","high"]}}}}`), &account.Extra))
+
+	_, err := normalizeOpenAIWireEffort([]byte(`{"model":"vendor-future","reasoning":{"effort":"high"}}`), "vendor-future", account, "low", "")
+	require.ErrorContains(t, err, "above the group limit")
+}
+
+func TestOpenAIAccountEffortCeilingDenyPrecedesCapabilityDowngrade(t *testing.T) {
+	account := &domain.Account{
+		Platform:    domain.PlatformOpenAI,
+		Type:        domain.AccountTypeAPIKey,
+		Credentials: map[string]any{"api_key": "fixture"},
+		Extra:       map[string]any{},
+	}
+	require.NoError(t, json.Unmarshal([]byte(`{"upstream_model_metadata":{"version":1,"models":{"vendor-future":{"supported_reasoning_levels":["low","high"]}}}}`), &account.Extra))
+
+	_, err := normalizeOpenAIWireEffort([]byte(`{"model":"vendor-future","reasoning":{"effort":"high"}}`), "vendor-future", account, "medium", ReasoningEffortOverLimitDeny)
+	var denied *ReasoningEffortOverLimitError
+	require.ErrorAs(t, err, &denied)
+	require.Equal(t, "high", denied.Requested)
+	require.NoError(t, json.Unmarshal([]byte(`{"model_metadata_overrides":{"vendor-future":{"supported_reasoning_levels":["xhigh"]}}}`), &account.Extra))
+	_, err = normalizeOpenAIWireEffort([]byte(`{"reasoning":{"effort":"max"}}`), "vendor-future", account, "xhigh", ReasoningEffortOverLimitDeny)
+	require.ErrorAs(t, err, &denied)
+	require.Equal(t, "max", denied.Requested)
 }
 
 func TestSIWCReasoningAtWSIngress(t *testing.T) {
@@ -432,4 +562,55 @@ func TestSIWCRequestPlanRejectsUnsupportedHostedToolBeforeDispatch(t *testing.T)
 	var problem *siwcInputError
 	require.ErrorAs(t, err, &problem)
 	require.Equal(t, "tools[0]", problem.param)
+}
+
+func TestSIWCMessagesApplyReasoningPolicyBeforeCapabilityNormalization(t *testing.T) {
+	for _, tc := range []struct {
+		name, request, from, to, want string
+	}{
+		{
+			name:    "deny sees none before low fallback",
+			request: `{"model":"vendor-future","max_tokens":128,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"disabled"}}`,
+			from:    "none",
+			to:      "deny",
+			want:    "reasoning effort \"none\" is denied by this group's mapping policy",
+		},
+		{
+			name:    "none maps to high before adaptation",
+			request: `{"model":"vendor-future","max_tokens":128,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"disabled"}}`,
+			from:    "none",
+			to:      "high",
+			want:    "high",
+		},
+		{
+			name:    "mapped minimal adapts to supported low",
+			request: `{"model":"vendor-future","max_tokens":128,"messages":[{"role":"user","content":"hi"}],"output_config":{"effort":"high"}}`,
+			from:    "high",
+			to:      "minimal",
+			want:    "low",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, account, upstream := siwcForwardFixture(false)
+			c, _ := newOpenAIImageGenerationControlTestContext(false, "curl/8.0")
+			c.Request.URL.Path = "/v1/messages"
+			upstream.Resp = testOpenAICompatSSECompletedResponse("resp_siwc_policy", "vendor-future", "fixture answer", 29, 7)
+			require.NoError(t, json.Unmarshal([]byte(`{"upstream_model_metadata":{"version":1,"models":{"vendor-future":{"supported_reasoning_levels":["low","high"]}}}}`), &account.Extra))
+			mappings, err := NormalizeReasoningEffortMappings(domain.PlatformOpenAI, []domain.ReasoningEffortMapping{{From: tc.from, To: tc.to}})
+			require.NoError(t, err)
+			ctx := WithOpenAIReasoningEffortPolicyForModel(t.Context(), "", mappings, "", "vendor-future")
+			result, err := svc.ForwardAsAnthropic(ctx, c, account, []byte(tc.request), "", "vendor-future")
+			if tc.to == "deny" {
+				require.ErrorContains(t, err, tc.want)
+				require.Equal(t, http.StatusForbidden, c.Writer.Status())
+				require.Empty(t, upstream.Requests)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, upstream.Requests, 1)
+			require.Equal(t, tc.want, gjson.GetBytes(upstream.LastBody, "reasoning.effort").String())
+			require.NotNil(t, result.ReasoningEffort)
+			require.Equal(t, tc.want, *result.ReasoningEffort)
+		})
+	}
 }

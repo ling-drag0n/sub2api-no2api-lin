@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/testutil"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
@@ -78,6 +81,29 @@ func TestSIWCMessagesPreservesInputAndClientStream(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestSIWCMessagesMultimodalFailureBeforeOutput(t *testing.T) {
+	resetSIWCCapabilityStoreForTest(t)
+	svc, account, upstream := siwcForwardFixture(false)
+	body := []byte(`{"model":"claude-sonnet-4-5","max_tokens":256,"stream":true,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}]}`)
+	upstream.Resp.StatusCode = http.StatusUnprocessableEntity
+	upstream.Resp.Body = io.NopCloser(strings.NewReader(`{"error":{"code":"image_input_not_supported"}}`))
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewReader(body))
+
+	_, err := svc.ForwardAsAnthropic(t.Context(), c, account, body, "", "gpt-5.5")
+	var failure *domain.UpstreamFailoverError
+	require.ErrorAs(t, err, &failure)
+	require.Equal(t, domain.GatewayFailureScopeRequest, failure.Scope)
+	require.Equal(t, domain.NextAccountRetry, failure.NextAccountAction)
+	require.False(t, c.Writer.Written())
+	require.Len(t, upstream.Requests, 1)
+	require.Contains(t, string(upstream.LastBody), "data:image/png;base64,AA==")
+	ctx := WithSIWCCapabilityRequirements(t.Context(), body)
+	require.True(t, siwcCapabilityVetoed(ctx, account, "gpt-5.5", false))
+	require.False(t, siwcCapabilityVetoed(ctx, account, "other-model", false))
 }
 
 func TestSIWCMessagesRejectsOrphanToolResultBeforeDispatch(t *testing.T) {

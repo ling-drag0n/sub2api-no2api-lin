@@ -318,6 +318,66 @@ func normalizeHTTPToolItems(body []byte, input gjson.Result) ([]byte, HTTPToolIn
 	return replaceOpenAIRawInput(body, input, items), ""
 }
 
+// 只在配对失败时处理完整历史的重复副本。比较原始 JSON，保留大整数、
+// 加密内容和扩展字段。缺一半或内容不同就交回原校验器，绝不补造结果。
+func deduplicateToolHistory(body []byte, input gjson.Result) ([]byte, bool) {
+	type pair struct {
+		call, result string
+		repeating    bool
+	}
+	pairs := make(map[httpToolIDOwner]pair)
+	var items []string
+	changed, valid := false, true
+	input.ForEach(func(_, item gjson.Result) bool {
+		id := item.Get("call_id").Str
+		if id != "" {
+			kind := item.Get("type").Str
+			key := httpToolIDOwner{id, strings.TrimSuffix(kind, "_output")}
+			p := pairs[key]
+			switch kind {
+			case "function_call", "custom_tool_call":
+				if p.call == "" {
+					pairs[key] = pair{call: item.Raw}
+				} else {
+					if p.result == "" || p.repeating || p.call != item.Raw {
+						valid = false
+						return false
+					}
+					p.repeating = true
+					pairs[key] = p
+					return true
+				}
+			case "function_call_output", "custom_tool_call_output":
+				if p.repeating {
+					if p.result != item.Raw {
+						valid = false
+						return false
+					}
+					p.repeating = false
+					pairs[key] = p
+					changed = true
+					return true
+				}
+				if p.call != "" && p.result == "" {
+					p.result = item.Raw
+					pairs[key] = p
+				}
+			}
+		}
+		items = append(items, item.Raw)
+		return true
+	})
+	if !valid || !changed {
+		return body, false
+	}
+	for _, p := range pairs {
+		if p.repeating {
+			return body, false
+		}
+	}
+	return replaceOpenAIRawInput(body, input, items), true
+}
+
 func prepareInlineHTTPToolInput(body []byte) ([]byte, []string, HTTPToolInputProblem) {
 	root := jsonview.ParseRaw(body)
 	var input gjson.Result
@@ -388,5 +448,11 @@ func prepareInlineHTTPToolInput(body []byte) ([]byte, []string, HTTPToolInputPro
 		input = jsonview.ParseRaw(body).Get("input")
 	}
 	ids, problem := checkHTTPToolPairs(input, false)
+	if problem == httpToolBadPair {
+		if compact, changed := deduplicateToolHistory(body, input); changed {
+			body = compact
+			ids, problem = checkHTTPToolPairs(jsonview.ParseRaw(body).Get("input"), false)
+		}
+	}
 	return body, ids, problem
 }

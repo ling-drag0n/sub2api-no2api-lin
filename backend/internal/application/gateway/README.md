@@ -19,6 +19,7 @@
 | Chat Completions 回程 | `openai_gateway_chat_completions.go` 处理流式事件，`openai_gateway_chat_completions_buffered.go` 聚合非流式 JSON，`openai_stream_rule.go` 按本次尝试的原始错误帧执行停调策略 |
 | WS 入口与逐轮编排 | `openai_ws_forwarder_ingress*.go`、`openai_ws_forwarder_v2*.go` |
 | App / 原生 Images | `openai_images*.go` |
+| OpenAI 推理能力 | `openai_reasoning_capability.go` 根据实际出站模型适配档位。`openai_codex_group_capabilities.go` 汇总分组内可用账号的推理档位和上下文窗口，保留来源清单的输入模态 |
 | Seedance 视频任务、计价与归属 | `multimodal_media*.go`、`multimodal_seedance.go`、`multimodal_ark*.go`、`multimodal_video_token_billing.go`、`video_balance_hold*.go` |
 | 方舟与第三方视频互转 | `multimodal_ark_native.go` 按客户端协议生成回执，`multimodal_media_native.go` 按任务原协议读取并交付成片。双向转换复用归属校验和结算，见[互转规则](../../../../docs/CUSTOM_MODELS_AND_MEDIA.md#方舟与第三方视频互转)。 |
 | 渠道视频模型规则 | `video_model_rules.go` 按目标平台与客户端公开名读取规则，`multimodal_video_catalog.go` 汇总账号可接受的参考素材并批量解析工坊组合路由。详见[规则和备注](../../../../docs/CUSTOM_MODELS_AND_MEDIA.md#渠道视频模型规则)。 |

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/modelcatalog"
 	"github.com/stretchr/testify/require"
 )
@@ -90,6 +91,57 @@ func TestModelCatalogPostgresRefreshAndLegacyWrites(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, loaded.Extra, modelcatalog.ExtraKey)
 	require.ErrorIs(t, repo.UpdateUpstreamModelCatalog(ctx, account, snapshot(time.Now(), "stale-identity")), service.ErrUpstreamModelCatalogChanged)
+}
+
+func TestOpenAIModelCatalogMetadataRefreshPreservesOAuthModelIDs(t *testing.T) {
+	ctx := context.Background()
+	client := testEntClient(t)
+	repo := newAccountRepositoryWithSQL(client, nil, nil)
+	account := &service.Account{
+		Name:     "catalog-metadata-only-fixture",
+		Platform: service.PlatformOpenAI,
+		Type:     service.AccountTypeOAuth,
+		Status:   service.StatusActive,
+		Credentials: map[string]any{"access_token": "fixture-only", "model_mapping": map[string]any{
+			"public": "vendor-future",
+		}},
+		Extra: map[string]any{
+			service.OAuthSupportedModelsExtraKey: []string{"public", "legacy-model"},
+			"keep":                               "unchanged",
+		},
+		Concurrency: 1,
+		Priority:    50,
+		Schedulable: true,
+	}
+	require.NoError(t, repo.Create(ctx, account))
+	t.Cleanup(func() { require.NoError(t, repo.Delete(ctx, account.ID)) })
+
+	catalog := &modelcatalog.Catalog{
+		Models: []string{"vendor-future"},
+		Metadata: map[string]modelcatalog.Descriptor{
+			"vendor-future": {
+				"supported_reasoning_levels": json.RawMessage([]byte("[\"low\",\"high\"]")),
+			},
+		},
+	}
+	snapshot, err := catalog.Snapshot(service.PlatformOpenAI, time.Now())
+	require.NoError(t, err)
+	require.NoError(t, repo.UpdateOpenAIModelCatalogMetadata(ctx, account, snapshot))
+
+	loaded, err := repo.GetByID(ctx, account.ID)
+	require.NoError(t, err)
+	require.Equal(t, []string{"legacy-model", "public"}, domain.NormalizeOAuthSupportedModelValues(loaded.Extra[service.OAuthSupportedModelsExtraKey]))
+	require.Equal(t, "unchanged", loaded.Extra["keep"])
+	loadedSnapshot := modelcatalog.ReadSnapshot(loaded.Extra)
+	require.NotNil(t, loadedSnapshot)
+	require.Equal(t, []string{"low", "high"}, mustCatalogReasoningLevels(t, loadedSnapshot.Models["vendor-future"]))
+}
+
+func mustCatalogReasoningLevels(t *testing.T, descriptor modelcatalog.Descriptor) []string {
+	t.Helper()
+	levels, ok := modelcatalog.ReasoningLevels(descriptor)
+	require.True(t, ok)
+	return levels
 }
 
 func TestMultimodalCatalogSurvivesMappingEditsAndClearsOnUpstreamChange(t *testing.T) {

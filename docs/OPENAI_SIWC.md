@@ -84,7 +84,9 @@ SIWC 账号会跳过 Codex 自动画图桥接。只上传图片不会附带 `ima
 `call_id` 配对，区分函数、自定义工具与客户端搜索，保留并行回执、密文和附件。
 只有独立出现的文本、图片、文件内容块会被包装为消息。工具参数对象转为字符串时保留
 JSON 数字原文。未被引用的消息、推理和工具回放 ID 会被清理。
-完整历史中的重复或错配回执、悬空引用会返回 `invalid_request_error`，例如
+同一请求内，已完整配对的 `function_call` 或 `custom_tool_call` 再次出现，只有在原始
+`call_id` 相同且归一后的调用和回执 JSON 分别逐字节相同时才合并。仅重复回执、
+内容不同、工具族冲突或悬空引用仍返回 `invalid_request_error`，例如
 `error.param=input[2].call_id`。WS 增量帧可以依赖上一轮，转 HTTP 后会复核合并历史。
 客户端搜索检查回执配对与结果结构，仍使用原生搜索协议。Chat Completions 转给
 Responses 时保留合法的工具 ID，避免 `call_x` 和 `fc_x` 被合并。
@@ -128,8 +130,9 @@ Responses 的 HTTP 错误和首次语义输出前的 SSE 错误按结构化错�
 - 顶层工具、历史 `additional_tools` 和本轮客户端搜索结果按同一规则比较。函数的 `inputSchema`、`input_schema` 统一为 `parameters`。同名工具仅说明、延迟加载标记或命名空间成员顺序不同，就保留一份，优先使用当前声明。工具类型、参数结构、`strict` 或自定义格式冲突时，网关在转发前返回 `invalid_tools`。原始搜索回执保持不变。
 - SIWC 在模型映射和严格校验后处理推理档位，WS 续接沿用已解析的会话模型。最后一次有效的 `configuration_update` 覆盖 `reasoning.effort`，再以 `reasoning_effort` 作为缺省值。用量记录取实际出站档位。
 - 请求 `none` 或 `minimal` 时，按上游模型 ID 依次查账号覆盖、已同步的 `supported_reasoning_levels`、内置 API 目录，缺失时沿用已知模型规则。支持原值就保留，否则依次尝试目录声明的 `none`、`minimal`、`low`。未声明可用低档、明确禁用推理或未知模型缺少能力信息时保留原值，上游仍可能拒绝。请求过程中不发探测或重试。
-- 后台 OAuth 模型同步跳过已配置显式模型映射或开启透传的账号。此类账号要使用最新上游能力，可通过管理端同步模型目录。仅返回模型 ID 的目录不包含档位信息。
-- 输入按原始 `call_id` 核对调用与回执，允许并行调用乱序返回。重复回执、工具族冲突、无从解析的引用在出站前报错。`agent_message` 的纯文本片段转为普通 user 消息，合法 `input_image`/`input_file` 按原顺序保留；`encrypted_content` 始终按原生 Codex opaque payload 处理，不解密、不猜测、不透传。存在可见文本或媒体时，在原位置替换为固定说明 marker；只有 opaque 内容的 agent 消息返回 `opaque_history`，避免静默丢失或把密文误当正文。
+- 账号目录明确支持 `max` 时保留原值。声明了 `xhigh` 且未列出 `max` 时使用 `xhigh`。没有档位声明时沿用协议的旧模型兼容规则。分组配置为超限拒绝时优先拒绝。有效档位到达分组上限时，按最终模型声明的已知档位选取不超过上限的最高档。比如模型只支持 `low/high`，上限为 `medium` 时选 `low`。上限低于全部已知档位时返回错误。缺少可识别的档位时保留分组策略结果。
+- 后台同步对普通 OAuth 账号仍更新支持模型 ID。OpenAI 显式映射或透传账号只刷新 `upstream_model_metadata`，保留管理员映射、支持模型 ID 和原 ID 同步时间。仅返回 ID 的上游目录没有提供推理档位。
+- 输入按原始 `call_id` 核对调用与回执，允许并行调用乱序返回。仅回执重复、工具族冲突、无从解析的引用在出站前报错。`agent_message` 的纯文本片段转为普通 user 消息，合法 `input_image`/`input_file` 按原顺序保留；`encrypted_content` 始终按原生 Codex opaque payload 处理，不解密、不猜测、不透传。存在可见文本或媒体时，在原位置替换为固定说明 marker；只有 opaque 内容的 agent 消息返回 `opaque_history`，避免静默丢失或把密文误当正文。
 - 账号 Extra 的 `openai_siwc_agent_plaintext_compat` 默认关闭。仅当上游明确约定 `agent_message.encrypted_content` 实际是明文时才开启；开启后只改写 `agent_message` 的 nested/top-level 字符串字段为 `input_text`，不影响普通 `message`、`reasoning` 或 `compaction` 的原生 opaque 字段。
 - 普通 HTTP 请求携带完整所需历史，未解析的 `previous_response_id` 返回明确错误，避免删除锚点后丢失上下文。WS→HTTP bridge 先合并本地完整历史，再按独立请求复核；原生 WS 的显式续接 ID 必须等于当前客户端连接成功交付的上一响应 ID，再由原有物理连接租约处理上游续接。仅格式正确的外部 ID 不构成证明。续接身份只校验终态协议对象，长正文或内容块较多不应使已成功交付的 ID 失效；帧大小仍受原有传输配置约束。
 - Codex prewarm continuation 的账号开关和全局 force 不作用于 SIWC，包括 HTTP 转上游 WS 与本地 429 调度豁免；SIWC 仍保留自己的 HTTP、原生 WS 和额度边界。
@@ -137,10 +140,13 @@ Responses 的 HTTP 错误和首次语义输出前的 SSE 错误按结构化错�
 - 工具结果中的结构化 `input_image`/`input_file` 数组会保留为工具结果后的用户媒体消息；对象型结果、参数和 schema 仍按 opaque 数据处理。Anthropic `tool_result` 中直接的 image/document 块同样随 Responses 转换保留。能力路由只记录最终出站实际包含的多模态能力，不把参数或工具结果内部的任意 `type` 当成能力。
 - 默认发送完整工具输出。请求头 `X-Sub2API-Tool-History: dedup` 显式启用精确去重，此头只供网关使用。请求至少 8 MiB、输入至多 16,384 项、单份输出至少 64 KiB 时才检查。仅替换已明确结束的旧轮次中完全相同的纯文本，第一份保留全文，后续标记指向它在出站 `input` 中的位置。当前轮、压缩边界之前的历史、带引用或附加字段的输出保留。compact、Lite、带续接 ID 或网关已补齐的 HTTP 工具历史跳过该处理。
 - 请求形状诊断统计输入、工具、附件及密文字节分布，仅输出已知类型和计数，不输出正文、URL、工具参数或凭据。统计预算耗尽时标记不完整，不把诊断预算当作请求或 token 上限。
-- 结构化资格拒绝映射为 403，明确的能力拒绝保留 400 分类。流已开始时使用对应协议错误事件，消息采用固定文本并保留错误码。仅在错误明确指向实际发送的单项能力时记录账号能力限制；后续选号避开已知不兼容账号，不重放本次被拒绝的请求。
-- 能力缓存按账号、实际出站模型、传输、凭据与出口摘要隔离，最多 4096 项、有效期 1 小时。缓存键仍保留 compact 类别隔离，不能绕过独立端点限制。完整成功且回程处理成功后才清除本次能力，旧请求成功不会覆盖较新的失败记录。所有候选被缓存挡住时只绕过能力缓存重选，原有分组、额度和排除规则仍生效。缓存仅在当前进程有效，不共享到其他副本。跨副本共享需要新增带凭据代际和版本合并的独立缓存协议，不能直接复用按账号分组的旧 Redis 键。
+- 结构化资格拒绝映射为 403，SIWC 专用能力拒绝保留 400 分类。流已开始时使用对应协议的错误格式，消息采用固定文本。只有输出前的能力拒绝才可交给现有调度换号。失败帧本身带有语义输出或正用量时，脱敏前读取用量，停止重放并跳过能力缓存写入。原生 WS 续接不增加跨账号重放。
+- 实际发送图片或文件的 SIWC 请求可识别 HTTP 400/422 和 SSE、WS 的 `error`、`response.failed` 中明确的多模态输入拒绝。普通增量帧不参与判断，显式 429 等其他状态不触发媒体能力分流。图片损坏、大小或 detail 限制、格式错误、下载失败、内容审核、上下文超限及生图工具错误不作为媒体能力依据。图片与文件分别记录。`image_input_not_supported` 只影响图片，`file_input_not_supported` 只影响文件。泛化的多模态拒绝仅在请求只含一种媒体时归因，明确声明仅支持文本才同时记录两类。纯文本和工具能力独立。长历史按协议字段扫描到末尾或收齐对应能力，工具声明仍单独限制数量和嵌套深度。
+- 候选账号命中负缓存后，同一请求按传输方式和转换选项复用规范化扫描结果。能力缓存按账号、实际出站模型、传输、凭据与出口摘要隔离，最多 4096 项、有效期 1 小时。缓存键仍保留 compact 类别隔离，不能绕过独立端点限制。完整成功且回程处理成功后才清除本次能力，旧请求成功不会覆盖较新的失败记录。所有候选被缓存挡住时只绕过能力缓存重选，原有分组、额度和排除规则仍生效。缓存仅在当前进程有效，不共享到其他副本。跨副本共享需要新增带凭据代际和版本合并的独立缓存协议，不能直接复用按账号分组的旧 Redis 键。
 
 ## 源码对应
+
+本次对照了 [kiss-kedaya 的媒体识别](https://github.com/kiss-kedaya/sub2api/blob/24b0972bf3ac2a67cd88159dd77b2d485a93c73e/backend/internal/service/openai_siwc_capability.go#L462-L553)和[流式失败处理](https://github.com/kiss-kedaya/sub2api/blob/24b0972bf3ac2a67cd88159dd77b2d485a93c73e/backend/internal/service/openai_gateway_passthrough.go#L2487-L2505)。[ranxi2001 的音视频路由](https://github.com/ranxi2001/sub2api/blob/61adbb70fdfae223c6b2ac1a3f1929131e90ab7e/backend/internal/service/openai_media_routing.go#L246-L261)提供了部分输出和用量的重放边界参考。[Wei-Shaw 仓库的 PR #9098](https://github.com/Wei-Shaw/sub2api/blob/cd1ddae2088de65520a07da53c6b73c72115cc44/backend/internal/service/openai_reasoning_effort_stepdown.go#L105-L127)提供了从支持列表向下选择的算法参考，本项目仅对已有分组上限执行这项校正。
 
 固定审阅版本与核查到的远程 HEAD 分别记录在[参考提交清单](reviews/siwc-compat-20261225/sources.json)。完整模块对应、改造边界和来源许可记录见[本轮传输重构](reviews/siwc-compat-20261225/transport-refactor.md)。以下路径均位于 `backend/internal/application/gateway/`。
 

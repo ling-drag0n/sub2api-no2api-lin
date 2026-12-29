@@ -516,7 +516,7 @@ func (r *openAIWSIngressRelay) completeResponse(upstreamMessage []byte) *domain.
 		OpenAITiming:                  r.timing.Snapshot(),
 		UpstreamResponseModelConflict: r.modelObserver.Conflict(),
 		ServiceTier:                   extractOpenAIServiceTierFromBody(r.payload.payloadRaw),
-		ReasoningEffort:               gatewayprotocol.ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromRequestBody(nil, r.account.IsOpenAISIWC(), r.payload.payloadRaw, r.mappedModel, r.payload.originalModel), r.payload.payloadRaw, r.mappedModel),
+		ReasoningEffort:               gatewayprotocol.ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromRequestBody(nil, r.account != nil && r.account.IsOpenAI(), r.payload.payloadRaw, r.mappedModel, r.payload.originalModel), r.payload.payloadRaw, r.mappedModel),
 		RequestedReasoningEffort:      r.payload.requestedReasoningEffort,
 		Stream:                        r.stream,
 		OpenAIWSMode:                  true,

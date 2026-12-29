@@ -204,7 +204,7 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 		line = "data: " + data
 		failureEnvelopeMessage, isFailureEnvelope = OpenAIWorkspaceIPDeniedMessage, true
 	} else if rejection := siwcRejection; rejection != nil {
-		rejection.captureStreamUsage(dataBytes, f.usage)
+		rejection.captureStreamUsage(f.usage)
 		dataBytes = rejection.clientEvent(dataBytes)
 		data, trimmedData = string(dataBytes), string(dataBytes)
 		line = "data: " + data
@@ -225,9 +225,9 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 	}
 
 	forceFlushFailedEvent := isFailureEnvelope
-	if siwcRejection.sharingLimit() {
+	if siwcRejection != nil {
 		// 已判定不能重放，避免通用错误处理再次分类脱敏后的帧。
-		siwcRejection.markLimitStreamFailure(f.c)
+		siwcRejection.markStreamFailure(f.c)
 		f.sawFailedEvent, f.sawTerminalEvent, f.sawResponseFailedEvent = true, true, true
 		f.failedMessage = siwcRejection.message
 	} else if isFailureEnvelope && f.handleFailureEnvelope(dataBytes, eventType, failureEnvelopeMessage) {

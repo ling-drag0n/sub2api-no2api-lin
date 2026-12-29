@@ -157,10 +157,11 @@ func descriptorStrings(raw json.RawMessage, reasoning bool) ([]string, bool) {
 		} else if json.Unmarshal(v, &s) != nil {
 			return nil, false
 		}
+		s = strings.ToLower(strings.TrimSpace(s))
 		if len(s) == 0 || len(s) > 64 {
 			return nil, false
 		}
-		out[i] = strings.ToLower(strings.TrimSpace(s))
+		out[i] = s
 	}
 	return out, true
 }

@@ -102,6 +102,28 @@ func TestSnapshotModelOnlyReadsSelectedID(t *testing.T) {
 	require.Nil(t, SnapshotModel(extra, "future"))
 }
 
+func TestSnapshotModelUsesMultimodalIDValidation(t *testing.T) {
+	catalog := &Catalog{Models: []string{"wan 3.0"}}
+	snapshot, err := catalog.Snapshot("multimodal", time.Now())
+	require.NoError(t, err)
+	extra := map[string]any{ExtraKey: snapshot}
+	require.Nil(t, LookupModel(snapshot.Models, "wan 3.0"))
+	require.NotNil(t, SnapshotModel(extra, "wan 3.0"))
+	extra[ExtraKey] = *snapshot
+	require.NotNil(t, SnapshotModel(extra, "wan 3.0"))
+
+	raw, err := json.Marshal(snapshot)
+	require.NoError(t, err)
+	var stored map[string]any
+	require.NoError(t, json.Unmarshal(raw, &stored))
+	extra[ExtraKey] = stored
+	require.NotNil(t, SnapshotModel(extra, "wan 3.0"))
+
+	ordinary, err := (&Catalog{Models: []string{"wan 3.0"}}).Snapshot("fixture", time.Now())
+	require.Error(t, err)
+	require.Nil(t, ordinary)
+}
+
 func TestReasoningLevelsPreserveExplicitCapability(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
@@ -124,6 +146,9 @@ func TestReasoningLevelsPreserveExplicitCapability(t *testing.T) {
 		{"missing", Descriptor{}, nil, false},
 		{"malformed", Descriptor{
 			"supported_reasoning_levels": json.RawMessage(`[{"description":"missing effort"}]`),
+		}, nil, false},
+		{"blank level", Descriptor{
+			"supported_reasoning_levels": json.RawMessage(`[" "]`),
 		}, nil, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

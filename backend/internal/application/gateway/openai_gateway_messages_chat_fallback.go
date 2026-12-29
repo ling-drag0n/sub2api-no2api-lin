@@ -96,7 +96,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 		return nil, err
 	}
 	chatReq.Model = upstreamModel
-	chatReq.ReasoningEffort = OpenAICompatAnthropicReasoningEffort(&anthropicReq, upstreamModel, chatReq.ReasoningEffort)
+	chatReq.ReasoningEffort = messagesReasoningEffort(account, &anthropicReq, upstreamModel, chatReq.ReasoningEffort)
 	chatReq.Stream = clientStream
 	if clientStream {
 		chatReq.StreamOptions = &apicompat.ChatStreamOptions{IncludeUsage: true}
@@ -114,7 +114,7 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 		chatBody = normalizedBody
 	}
 	if account.Platform == domain.PlatformOpenAI || account.IsCNProvider() {
-		policyBody, changed, policyErr := convertedMessagesEffort(ctx, c, account, chatBody, upstreamModel)
+		policyBody, _, policyErr := convertedMessagesEffort(ctx, c, account, chatBody, upstreamModel)
 		if policyErr != nil {
 			if IsReasoningEffortPolicyDenied(policyErr) {
 				ops.MarkOpsClientBusinessLimited(c, domain.OpsClientBusinessLimitedReasonLocalPolicyDenied)
@@ -124,11 +124,15 @@ func (s *OpenAIGatewayService) forwardAnthropicViaRawChatCompletions(
 			}
 			return nil, policyErr
 		}
-		if changed || account.IsCNProvider() {
-			chatBody = policyBody
-			if effectiveEffort := strings.TrimSpace(gjson.GetBytes(chatBody, "reasoning_effort").String()); effectiveEffort != "" {
-				reasoningEffort = &effectiveEffort
+		chatBody = policyBody
+		if account.IsOpenAI() {
+			chatBody, err = finalOpenAIEffort(ctx, c, account, chatBody, upstreamModel, writeAnthropicError)
+			if err != nil {
+				return nil, err
 			}
+			reasoningEffort = extractOpenAIReasoningEffortFromRequestBody(nil, true, chatBody, upstreamModel, billingModel, originalModel)
+		} else if effectiveEffort := strings.TrimSpace(gjson.GetBytes(chatBody, "reasoning_effort").String()); effectiveEffort != "" {
+			reasoningEffort = &effectiveEffort
 		}
 	}
 	// Anthropic Messages bodies carry no service_tier, but a group can still

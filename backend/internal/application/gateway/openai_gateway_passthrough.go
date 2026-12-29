@@ -99,7 +99,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthrough(
 			if retry {
 				body = retryBody
 				attemptImageIntentInvalidated = true
-				reasoningEffort = extractOpenAIReasoningEffortFromBody(body, fallbackModel, reqModel)
+				reasoningEffort = extractOpenAIReasoningEffortFromRequestBody(nil, account.IsOpenAI(), body, fallbackModel, reqModel)
 				compactModelFallbackRetried = true
 				logger.LegacyPrintf("service.openai_gateway", "[OpenAI passthrough] retrying compact request with fallback model: %s", fallbackModel)
 				continue
@@ -270,15 +270,15 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthroughOnce(
 	if policyErr != nil {
 		return nil, policyErr
 	}
-	if account.IsOpenAISIWC() {
-		checked, policyErr = normalizeSIWCReasoningEffort(checked, policyModel, account)
+	if account.IsOpenAI() {
+		checked, policyErr = finalOpenAIEffort(ctx, c, account, checked, policyModel, writeOpenAIResponsesFallbackError)
 		if policyErr != nil {
 			return nil, policyErr
 		}
 	}
-	if account.IsOpenAISIWC() || compactModelRewritten || (len(checked) > 0 && &checked[0] != &body[0]) {
+	if account.IsOpenAI() || compactModelRewritten || (len(checked) > 0 && &checked[0] != &body[0]) {
 		body = checked
-		reasoningEffort = gatewayprotocol.ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromRequestBody(c, account.IsOpenAISIWC(), body, policyModel, reqModel), body, policyModel)
+		reasoningEffort = gatewayprotocol.ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromRequestBody(c, account.IsOpenAI(), body, policyModel, reqModel), body, policyModel)
 	}
 	updatedBody, policyErr := s.ApplyOpenAIFastPolicyToBody(ctx, account, policyModel, body)
 	if policyErr != nil {
@@ -514,7 +514,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthroughOnce(
 			ctx, c, account, reqModel, body, resp.StatusCode, upstreamMsg, probeBody, *compactModelFallbackRetried || !complete,
 		); retry {
 			body = retryBody
-			reasoningEffort = extractOpenAIReasoningEffortFromBody(body, fallbackModel, reqModel)
+			reasoningEffort = extractOpenAIReasoningEffortFromRequestBody(nil, account.IsOpenAI(), body, fallbackModel, reqModel)
 			reasoningEffortValue = ""
 			if reasoningEffort != nil {
 				reasoningEffortValue = *reasoningEffort

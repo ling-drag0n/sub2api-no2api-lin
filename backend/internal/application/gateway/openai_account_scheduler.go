@@ -115,18 +115,8 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForImages(
 	requiredCapability domain.OpenAIImagesCapability,
 ) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
 	ctx = s.WithImageScheduling(WithOpenAIImagesEndpoint(ctx), requestedModel)
+	// 始终按请求的图片能力选号，Native 失败时不再按 Basic 重选。
 	selection, decision, err := s.selectAccountWithScheduler(ctx, groupID, "", sessionHash, requestedModel, excludedIDs, domain.OpenAIUpstreamTransportHTTPSSE, "", requiredCapability, false, domain.PlatformOpenAI, false, false)
-	if err == nil && selection != nil && selection.Account != nil {
-		s.recordOpenAIContentSessionCandidate(ctx, groupID, sessionHash, selection.Account.ID)
-		s.recordOpenAISessionIDGrowth(ctx, sessionHash, selection.Account)
-		return selection, decision, nil
-	}
-	// Forced API capability must never fall back to OAuth/basic accounts.
-	// The group-level Responses bridge relies on the account's configured
-	// /v1/images endpoint and records image-only billing against that account.
-	if requiredCapability == domain.OpenAIImagesCapabilityNative {
-		selection, decision, err = s.selectAccountWithScheduler(ctx, groupID, "", sessionHash, requestedModel, excludedIDs, domain.OpenAIUpstreamTransportHTTPSSE, "", domain.OpenAIImagesCapabilityBasic, false, domain.PlatformOpenAI, false, false)
-	}
 	if selection != nil && selection.Account != nil {
 		s.recordOpenAIContentSessionCandidate(ctx, groupID, sessionHash, selection.Account.ID)
 		s.recordOpenAISessionIDGrowth(ctx, sessionHash, selection.Account)

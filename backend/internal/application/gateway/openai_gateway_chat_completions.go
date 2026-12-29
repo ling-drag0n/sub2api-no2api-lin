@@ -272,18 +272,8 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			Model:       upstreamModel,
 			ServiceTier: normalizedServiceTier,
 		}
-		if effort := gjson.GetBytes(responsesBody, "reasoning.effort").String(); effort != "" && !account.IsOpenAISIWC() {
-			normalizedEffort := gatewayprotocol.NormalizeOpenAIReasoningEffortForModel(effort, upstreamModel)
-			if normalizedEffort == "" {
-				normalizedEffort = effort
-			}
-			responsesReq.Reasoning = &apicompat.ResponsesReasoning{Effort: normalizedEffort}
-			if normalizedEffort != effort {
-				responsesBody, err = sjson.SetBytes(responsesBody, "reasoning.effort", normalizedEffort)
-				if err != nil {
-					return nil, fmt.Errorf("normalize reasoning effort in responses-shape body: %w", err)
-				}
-			}
+		if effort := gjson.GetBytes(responsesBody, "reasoning.effort").String(); effort != "" && !account.IsOpenAI() {
+			responsesReq.Reasoning = &apicompat.ResponsesReasoning{Effort: effort}
 		}
 	} else {
 		// Normal path: convert Chat Completions → Responses.
@@ -295,7 +285,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 		responsesReq.Model = upstreamModel
 		if !account.IsOpenAISIWC() {
-			normalizeGPT6AstraResponsesRequest(responsesReq, upstreamModel)
+			stripUnsupportedResponsesSampling(responsesReq, upstreamModel)
 		}
 		normalizeResponsesRequestServiceTier(responsesReq)
 		responsesBody, err = jsonx.Marshal(responsesReq)
@@ -387,7 +377,12 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 	}
 
-	if account.IsCNProvider() {
+	if account.IsOpenAI() {
+		responsesBody, err = finalOpenAIEffort(ctx, c, account, responsesBody, upstreamModel, writeChatCompletionsError)
+		if err != nil {
+			return nil, err
+		}
+	} else if account.IsCNProvider() {
 		normalized, capErr := finalCNEffort(ctx, c, account, responsesBody, upstreamModel, false, writeChatCompletionsError)
 		if capErr != nil {
 			return nil, capErr
@@ -558,8 +553,8 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			st := responsesReq.ServiceTier
 			result.ServiceTier = &st
 		}
-		if account.IsOpenAISIWC() || openai.IsGPT63AstraModelSpelling(upstreamModel) {
-			result.ReasoningEffort = extractOpenAIReasoningEffortFromRequestBody(nil, account.IsOpenAISIWC(), responsesBody, upstreamModel, billingModel, originalModel)
+		if account.IsOpenAI() || openai.IsGPT63AstraModelSpelling(upstreamModel) {
+			result.ReasoningEffort = extractOpenAIReasoningEffortFromRequestBody(nil, account.IsOpenAI(), responsesBody, upstreamModel, billingModel, originalModel)
 		} else if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {
 			re := responsesReq.Reasoning.Effort
 			result.ReasoningEffort = &re
@@ -584,14 +579,9 @@ func normalizeResponsesRequestServiceTier(req *apicompat.ResponsesRequest) {
 	req.ServiceTier = normalizedOpenAIServiceTierValue(req.ServiceTier)
 }
 
-func normalizeGPT6AstraResponsesRequest(req *apicompat.ResponsesRequest, model string) {
+func stripUnsupportedResponsesSampling(req *apicompat.ResponsesRequest, model string) {
 	if req == nil || !gatewayprotocol.IsOpenAIReasoningOnlyModel(model) {
 		return
-	}
-	if req.Reasoning != nil {
-		if effort := gatewayprotocol.NormalizeOpenAIReasoningEffortForModel(req.Reasoning.Effort, model); effort != "" {
-			req.Reasoning.Effort = effort
-		}
 	}
 	// These models require reasoning and do not accept custom sampling values.
 	req.Temperature = nil

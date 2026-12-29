@@ -187,10 +187,13 @@ func convertedMessagesEffort(ctx context.Context, c *gin.Context, a *domain.Acco
 	if err != nil {
 		return body, false, err
 	}
-	if strings.EqualFold(model, "gpt-6.1-sol") {
+	// 保留旧桥对无目录 Sol 的显式拒绝。已声明能力的账号以目录为准。
+	if !a.IsOpenAISIWC() && strings.EqualFold(model, "gpt-6.1-sol") {
 		for _, path := range []string{"reasoning.effort", "reasoning_effort"} {
 			if effort := jsonview.ParseRaw(out).Get(path).Str; effort == "none" || effort == "minimal" {
-				return body, false, fmt.Errorf("%s does not support reasoning effort %q", model, effort)
+				if _, declared := accountReasoningLevels(a, model); !a.IsOpenAI() || !declared {
+					return body, false, fmt.Errorf("%s does not support reasoning effort %q", model, effort)
+				}
 			}
 		}
 	}

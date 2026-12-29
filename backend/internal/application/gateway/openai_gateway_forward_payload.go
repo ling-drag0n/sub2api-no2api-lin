@@ -138,12 +138,6 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesPayload(ctx context.Context
 		}
 	}
 	patchGPT62ResponsesParameters(p.body, upstreamModel, p.setPatch, p.deletePatch)
-	if rawEffort := gatewayprotocol.OpenAIRequestBodyField(c, p.body, "reasoning.effort").String(); rawEffort != "" && !account.IsOpenAISIWC() {
-		if normalizedEffort, changed := normalizeOpenAIReasoningEffortForUpstream(rawEffort, upstreamModel); changed {
-			p.setPatch("reasoning.effort", normalizedEffort)
-			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Normalized reasoning.effort: %s -> %s (model: %s, account: %s)", rawEffort, normalizedEffort, upstreamModel, account.Name)
-		}
-	}
 
 	upstreamModel, imageIntent, err = p.applyImageTools(c, account, upstreamModel, reqModel, billingModel, imageIntent, imageGenerationAllowed, isCompactRequest, codexImageGenerationBridgeEnabled)
 	if err != nil {
@@ -188,10 +182,10 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesPayload(ctx context.Context
 	if err := p.commit(c); err != nil {
 		return openAIResponsesForwardPayload{}, err
 	}
-	if account.IsOpenAISIWC() || account.IsCNProvider() {
+	if account.IsOpenAI() || account.IsCNProvider() {
 		var normalized []byte
-		if account.IsOpenAISIWC() {
-			normalized, err = normalizeSIWCReasoningEffort(p.body, upstreamModel, account)
+		if account.IsOpenAI() {
+			normalized, err = finalOpenAIEffort(ctx, c, account, p.body, upstreamModel, writeResponsesError)
 		} else {
 			normalized, err = finalCNEffort(ctx, c, account, p.body, upstreamModel, false, writeResponsesError)
 		}

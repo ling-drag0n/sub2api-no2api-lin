@@ -157,6 +157,9 @@ func TestSelectAccountWithSchedulerForImages_ExplicitSizeWithoutTierAccountFails
 			require.Error(t, err)
 			require.True(t, errors.Is(err, domain.ErrNoAvailableAccounts))
 			require.Nil(t, selection)
+			if mode.advanced {
+				require.Equal(t, int64(1), svc.SnapshotOpenAIAccountSchedulerMetrics().SelectTotal, "Native 选号失败不应按 Basic 再选一次")
+			}
 		})
 	}
 }

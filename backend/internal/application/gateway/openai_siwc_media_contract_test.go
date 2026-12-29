@@ -12,6 +12,8 @@ import (
 )
 
 func TestExtractSIWCCapabilitiesTracksProtocolMediaInToolResults(t *testing.T) {
+	mixed := []byte(`{"messages":[{"role":"user","content":[{"type":"tool_result","content":[{"type":"image"},{"type":"document"}]}]}]}`)
+	require.Equal(t, SIWCCapabilityImage|SIWCCapabilityFile, ExtractSIWCCapabilities(mixed))
 	for _, body := range []string{
 		`{"input":[{"type":"function_call_output","output":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]}`,
 		`{"input":[{"type":"custom_tool_call_output","output":[{"type":"input_file","file_data":"data:application/pdf;base64,AA=="}]}]}`,
@@ -19,7 +21,11 @@ func TestExtractSIWCCapabilitiesTracksProtocolMediaInToolResults(t *testing.T) {
 		`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[{"type":"document","source":{"type":"base64","data":"AA=="}}]}]}]}`,
 		`{"messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"file_fixture"}}]}]}`,
 	} {
-		require.Equal(t, SIWCCapabilityMultimodal, ExtractSIWCCapabilities([]byte(body)), body)
+		want := SIWCCapabilityImage
+		if strings.Contains(body, `"type":"input_file"`) || strings.Contains(body, `"type":"document"`) || strings.Contains(body, `"type":"file"`) {
+			want = SIWCCapabilityFile
+		}
+		require.Equal(t, want, ExtractSIWCCapabilities([]byte(body)), body)
 	}
 	for _, body := range []string{
 		`{"input":[{"type":"function_call_output","output":{"type":"input_image","data":"opaque"}}]}`,
@@ -28,7 +34,7 @@ func TestExtractSIWCCapabilitiesTracksProtocolMediaInToolResults(t *testing.T) {
 	} {
 		require.Zero(t, ExtractSIWCCapabilities([]byte(body)), body)
 	}
-	require.Equal(t, SIWCCapabilityMultimodal, ExtractSIWCCapabilities([]byte(`{"input":[{"role":"user","content":[{"type":"file"}]}]}`)))
+	require.Equal(t, SIWCCapabilityFile, ExtractSIWCCapabilities([]byte(`{"input":[{"role":"user","content":[{"type":"file"}]}]}`)))
 }
 
 func TestSIWCToolResultImageRejectionLearnsActualWireCapability(t *testing.T) {
@@ -52,7 +58,7 @@ func TestSIWCToolResultImageRejectionLearnsActualWireCapability(t *testing.T) {
 			require.True(t, ok)
 			mask, learned := getSIWCCapabilities(siwcCapabilityKey{account.ID, dispatch.model, dispatch.transport, dispatch.credHash})
 			require.True(t, learned)
-			require.Equal(t, SIWCCapabilityMultimodal, mask)
+			require.Equal(t, SIWCCapabilityImage, mask)
 			require.Equal(t, "input_image", gjson.GetBytes(upstream.LastBody, `input.#(type=="function_call_output").output.0.type`).Str)
 		})
 	}
