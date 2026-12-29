@@ -70,7 +70,5 @@ func TestNormalizeKnownOpenAICodexModel_GPT61SolAliases(t *testing.T) {
 	require.True(t, domain.IsOpenAIGPT6Model("gpt-6.1-sol"))
 	require.Equal(t, "low", gatewayprotocol.NormalizeOpenAIReasoningEffortForModel("none", "gpt-6.1-sol"))
 	require.Equal(t, "low", gatewayprotocol.NormalizeOpenAIReasoningEffortForModel("minimal", "gpt-6.1-sol"))
-	value, changed := normalizeOpenAIReasoningEffortForUpstream("minimal", "gpt-6.1-sol")
-	require.True(t, changed)
-	require.Equal(t, "low", value)
+	require.Equal(t, "low", openAIWireEffort("minimal", "gpt-6.1-sol", nil))
 }

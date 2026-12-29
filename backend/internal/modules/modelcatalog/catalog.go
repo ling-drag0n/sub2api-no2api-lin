@@ -96,6 +96,51 @@ func ReadSnapshot(extra map[string]any) *Snapshot {
 	return &snapshot
 }
 
+// SnapshotModel 只读取已选中的模型，避免在每个请求中重新编码整个目录。
+func SnapshotModel(extra map[string]any, id string) Descriptor {
+	switch snapshot := extra[ExtraKey].(type) {
+	case Snapshot:
+		if snapshot.Version == Version {
+			return lookupModel(snapshot.Models, id, snapshot.Source)
+		}
+	case *Snapshot:
+		if snapshot != nil && snapshot.Version == Version {
+			return lookupModel(snapshot.Models, id, snapshot.Source)
+		}
+	case map[string]any:
+		switch snapshot["version"] {
+		case Version, float64(Version):
+			source, _ := snapshot["source"].(string)
+			return lookupModel(snapshot["models"], id, source)
+		}
+	}
+	return nil
+}
+
+// LookupModel 同时支持内存目录与数据库和调度缓存解码后的 JSON 对象。
+func LookupModel(models any, id string) Descriptor {
+	return lookupModel(models, id, "")
+}
+
+func lookupModel(models any, id, source string) Descriptor {
+	switch entries := models.(type) {
+	case map[string]Descriptor:
+		if len(entries) <= MaxModels && entries[id] != nil && validSnapshotID(source, id) {
+			return Normalize(entries[id], id)
+		}
+	case map[string]any:
+		if len(entries) > MaxModels || entries[id] == nil || !validSnapshotID(source, id) {
+			return nil
+		}
+		raw, err := json.Marshal(entries[id])
+		var d Descriptor
+		if err == nil && len(raw) <= MaxSnapshotBytes && json.Unmarshal(raw, &d) == nil {
+			return Normalize(d, id)
+		}
+	}
+	return nil
+}
+
 func validSnapshotID(source, id string) bool {
 	if source == "multimodal" {
 		return ValidMediaID(id)

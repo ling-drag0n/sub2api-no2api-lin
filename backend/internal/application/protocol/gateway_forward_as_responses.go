@@ -65,6 +65,12 @@ func ActiveReasoningUpdate(input gjson.Result, astra bool, pending *bool) (int, 
 // ResponseEffort reads the effective raw value using the existing request
 // index when available. It never copies a large input array.
 func ResponseEffort(c *gin.Context, body []byte, model string) (string, string) {
+	field, model := ResponseEffortField(c, body, model)
+	return strings.TrimSpace(field.Str), model
+}
+
+// ResponseEffortField 让出站改写和用量采集共享同一套当前轮选择规则。
+func ResponseEffortField(c *gin.Context, body []byte, model string) (gjson.Result, string) {
 	root := jsonview.ParseRaw(body)
 	var input, reasoning, flat gjson.Result
 	if c != nil {
@@ -95,9 +101,12 @@ func ResponseEffort(c *gin.Context, body []byte, model string) (string, string) 
 		reasoning, flat = update, gjson.Result{}
 	}
 	if astra && HasPersistentReasoning(reasoning, flat) {
-		return "persistent", model
+		return gjson.Result{Type: gjson.String, Str: "persistent"}, model
 	}
-	return appsettings.FirstNonEmpty(reasoning.Get("effort").Str, flat.Str), model
+	if nested := reasoning.Get("effort"); strings.TrimSpace(nested.Str) != "" {
+		return nested, model
+	}
+	return flat, model
 }
 
 // ExtractResponsesReasoningEffortFromBody normalizes the effective effort

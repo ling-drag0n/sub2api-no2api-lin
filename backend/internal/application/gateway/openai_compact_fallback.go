@@ -156,9 +156,15 @@ func (s *OpenAIGatewayService) prepareOpenAICompactFallbackRetry(
 	}
 	// Preparation is speculative. A denied fallback must not write a second
 	// response over the original failure or bypass the target model's tier rules.
-	if account != nil && account.IsOpenAI() && openai.IsGPT63AstraModelSpelling(fallback) {
-		ceiling, overLimit := resolvedGPT63Ceiling(ctx, c)
-		retryBody, err = s.prepareGPT63(retryBody, fallback, ceiling, overLimit, true)
+	if account != nil && account.IsOpenAI() {
+		ceiling, overLimit := resolvedOpenAIEffortCeiling(ctx, c)
+		if openai.IsGPT63AstraModelSpelling(fallback) {
+			retryBody, err = s.prepareGPT63(retryBody, fallback, ceiling, overLimit, true)
+			if err != nil {
+				return body, "", false
+			}
+		}
+		retryBody, err = normalizeOpenAIWireEffort(retryBody, fallback, account, ceiling, overLimit)
 		if err != nil {
 			return body, "", false
 		}

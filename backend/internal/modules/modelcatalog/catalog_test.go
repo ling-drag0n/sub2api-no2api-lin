@@ -81,3 +81,82 @@ func TestEndpointModalitiesAndMediaIDValidation(t *testing.T) {
 		require.False(t, ValidMediaID(id))
 	}
 }
+
+func TestSnapshotModelOnlyReadsSelectedID(t *testing.T) {
+	snapshot := &Snapshot{Version: Version, Models: map[string]Descriptor{
+		"future": {"supported_reasoning_levels": json.RawMessage(`["low","high"]`)},
+	}}
+	extra := map[string]any{ExtraKey: snapshot}
+	want := Normalize(snapshot.Models["future"], "future")
+	require.Equal(t, want, SnapshotModel(extra, "future"))
+	raw, err := json.Marshal(snapshot)
+	require.NoError(t, err)
+	var stored map[string]any
+	require.NoError(t, json.Unmarshal(raw, &stored))
+	extra[ExtraKey] = stored
+	// 邻近条目不可编码时也不应影响当前模型。
+	storedModels, ok := stored["models"].(map[string]any)
+	require.True(t, ok)
+	storedModels["other"] = make(chan int)
+	require.Equal(t, want, SnapshotModel(extra, "future"))
+	require.Nil(t, SnapshotModel(extra, "unknown"))
+	stored["version"] = Version + 1
+	require.Nil(t, SnapshotModel(extra, "future"))
+}
+
+func TestSnapshotModelUsesMultimodalIDValidation(t *testing.T) {
+	catalog := &Catalog{Models: []string{"wan 3.0"}}
+	snapshot, err := catalog.Snapshot("multimodal", time.Now())
+	require.NoError(t, err)
+	extra := map[string]any{ExtraKey: snapshot}
+	require.Nil(t, LookupModel(snapshot.Models, "wan 3.0"))
+	require.NotNil(t, SnapshotModel(extra, "wan 3.0"))
+	extra[ExtraKey] = *snapshot
+	require.NotNil(t, SnapshotModel(extra, "wan 3.0"))
+
+	raw, err := json.Marshal(snapshot)
+	require.NoError(t, err)
+	var stored map[string]any
+	require.NoError(t, json.Unmarshal(raw, &stored))
+	extra[ExtraKey] = stored
+	require.NotNil(t, SnapshotModel(extra, "wan 3.0"))
+
+	ordinary, err := (&Catalog{Models: []string{"wan 3.0"}}).Snapshot("fixture", time.Now())
+	require.Error(t, err)
+	require.Nil(t, ordinary)
+}
+
+func TestReasoningLevelsPreserveExplicitCapability(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		descriptor Descriptor
+		want       []string
+		declared   bool
+	}{
+		{"none and low", Descriptor{
+			"supported_reasoning_levels": json.RawMessage(`["none","low","high"]`),
+		}, []string{"none", "low", "high"}, true},
+		{"object levels", Descriptor{
+			"supported_reasoning_levels": json.RawMessage(`[{"effort":"low","description":"fast"},{"effort":"medium"}]`),
+		}, []string{"low", "medium"}, true},
+		{"reasoning disabled", Descriptor{
+			"supports_reasoning": json.RawMessage(`false`),
+		}, nil, true},
+		{"explicit empty", Descriptor{
+			"supported_reasoning_levels": json.RawMessage(`[]`),
+		}, []string{}, true},
+		{"missing", Descriptor{}, nil, false},
+		{"malformed", Descriptor{
+			"supported_reasoning_levels": json.RawMessage(`[{"description":"missing effort"}]`),
+		}, nil, false},
+		{"blank level", Descriptor{
+			"supported_reasoning_levels": json.RawMessage(`[" "]`),
+		}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, declared := ReasoningLevels(tc.descriptor)
+			require.Equal(t, tc.declared, declared)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}

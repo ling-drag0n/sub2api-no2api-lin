@@ -40,6 +40,11 @@ type OAuthModelSyncFetcher interface {
 	FetchUpstreamSupportedModels(ctx context.Context, account *domain.Account) ([]string, error)
 }
 
+type openAIModelCatalogMetadataRepository interface {
+	UpstreamModelCatalogRepository
+	UpdateOpenAIModelCatalogMetadata(context.Context, *domain.Account, *modelcatalog.Snapshot) error
+}
+
 // OAuthModelSyncModelsCacheInvalidator lets a successful refresh immediately
 // invalidate the short-lived /v1/models aggregation cache. It is optional so
 // the worker remains usable in focused tests and minimal deployments.
@@ -68,9 +73,9 @@ type OAuthModelSyncStats struct {
 }
 
 // OAuthModelSyncService periodically refreshes live model capabilities for
-// OAuth accounts without an explicit model mapping. A successful probe
-// replaces only the hidden extra snapshot; explicit mappings and passthrough
-// accounts are never modified.
+// OAuth accounts. When both sides support the catalog port, a successful probe
+// replaces only the hidden extra snapshot, so explicit mappings and passthrough
+// behavior remain unchanged.
 type OAuthModelSyncService struct {
 	repo    ports.OAuthModelSyncAccountRepository
 	fetcher OAuthModelSyncFetcher
@@ -268,6 +273,8 @@ func (s *OAuthModelSyncService) runOnce(ctx context.Context) OAuthModelSyncStats
 		}
 	}
 
+	_, fetchesCatalog := s.fetcher.(upstreamModelCatalogFetcher)
+	_, persistsMetadata := s.repo.(openAIModelCatalogMetadataRepository)
 	candidates := make([]domain.Account, 0, len(accounts))
 	stats := OAuthModelSyncStats{}
 	for _, account := range accounts {
@@ -287,7 +294,9 @@ func (s *OAuthModelSyncService) runOnce(ctx context.Context) OAuthModelSyncStats
 			stats.SkippedRefresh++
 			continue
 		}
-		if account.HasExplicitModelMapping() || account.IsOpenAIPassthroughEnabled() {
+		// 显式映射和透传只同步能力，旧版 ID 列表接口无法区分两种写入。
+		if (account.HasExplicitModelMapping() || account.IsOpenAIPassthroughEnabled()) &&
+			(account.Platform != domain.PlatformOpenAI || !fetchesCatalog || !persistsMetadata) {
 			stats.SkippedExplicit++
 			continue
 		}
@@ -404,9 +413,15 @@ func (s *OAuthModelSyncService) SyncAccount(ctx context.Context, account domain.
 		return false
 	}
 	if repo, ok := s.repo.(UpstreamModelCatalogRepository); ok && catalog != nil {
+		save := repo.UpdateUpstreamModelCatalog
+		if account.Platform == domain.PlatformOpenAI && (account.HasExplicitModelMapping() || account.IsOpenAIPassthroughEnabled()) {
+			if metadata, ok := repo.(openAIModelCatalogMetadataRepository); ok {
+				save = metadata.UpdateOpenAIModelCatalogMetadata
+			}
+		}
 		snapshot, err := catalog.Snapshot(account.Platform, started)
 		if err == nil {
-			err = repo.UpdateUpstreamModelCatalog(accountCtx, &account, snapshot)
+			err = save(accountCtx, &account, snapshot)
 		}
 		if err != nil {
 			slog.Warn("oauth_model_sync.catalog_persist_failed", "account_id", account.ID, "error", err)

@@ -23,7 +23,7 @@ import (
 // Codex CLI and the Codex desktop app refresh their model picker from
 // GET {base_url}/models?client_version=... (custom provider mode) or
 // GET /backend-api/codex/models (chatgpt_base_url mode). Both routes land
-// here. ChatGPT manifests are proxied verbatim; custom API key manifests receive
+// here. The final manifest reflects group capabilities. API key manifests receive
 // provider-compatibility normalization and use a short-lived, asynchronously
 // revalidated cache to tolerate canceled client requests.
 func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
@@ -117,7 +117,7 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 			if accountRelease != nil {
 				defer accountRelease()
 			}
-			if filter != nil || apiKey.Group.ModelAllowlistEnabled() || gatewaycore.CodexManifestProjectionEnabled(account) {
+			if apiKey.Group.Platform == domain.PlatformOpenAI || filter != nil || apiKey.Group.ModelAllowlistEnabled() || gatewaycore.CodexManifestProjectionEnabled(account) {
 				return h.gatewayService.FetchCodexModelsManifest(c.Request.Context(), account, c.Query("client_version"), "")
 			}
 			return h.gatewayService.FetchCodexModelsManifest(c.Request.Context(), account, c.Query("client_version"), c.GetHeader("If-None-Match"))
@@ -147,16 +147,17 @@ func (h *OpenAIGatewayHandler) CodexModels(c *gin.Context) {
 			h.writeLocalCodexModelsFallback(c, apiKey.Group, errors.New("upstream returned an empty models manifest")) {
 			return
 		}
-		if gatewaycore.CodexManifestProjectionEnabled(account) {
-			ifNoneMatch := c.GetHeader("If-None-Match")
-			if filter != nil || apiKey.Group.ModelAllowlistEnabled() {
-				ifNoneMatch = ""
-			}
-			manifest, err = gatewaycore.ProjectCodexModelsManifestForAccount(manifest, account, apiKey.Group, ifNoneMatch)
-			if err != nil {
-				h.errorResponse(c, http.StatusBadGateway, "upstream_error", "invalid mapped Codex models manifest")
-				return
-			}
+		ifNoneMatch := c.GetHeader("If-None-Match")
+		if filter != nil || apiKey.Group.ModelAllowlistEnabled() {
+			ifNoneMatch = ""
+		}
+		manifest, err = gatewaycore.ProjectCodexModelsManifestForAccount(manifest, account, apiKey.Group, "")
+		if err == nil {
+			manifest, err = h.gatewayService.ProjectCodexGroupManifest(c.Request.Context(), manifest, apiKey.Group, account, ifNoneMatch)
+		}
+		if err != nil {
+			h.errorResponse(c, http.StatusBadGateway, "upstream_error", "failed to project Codex models manifest")
+			return
 		}
 		// Group filters must never mutate a shared cached response's metadata.
 		clientManifest := *manifest

@@ -26,7 +26,7 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 
 	eventType, eventResponseID, response := openaiws.ParseOpenAIWSEventEnvelope(message)
 	if rejection := r.service.siwcEventRejection(r.c, r.account, eventType, message); rejection != nil {
-		rejection.captureStreamUsage(message, r.usage)
+		rejection.captureStreamUsage(r.usage)
 		if r.responseID == "" {
 			r.responseID = eventResponseID
 		}

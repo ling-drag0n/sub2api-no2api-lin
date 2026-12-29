@@ -162,6 +162,46 @@ func TestSIWCImagesInBandSharingLimit(t *testing.T) {
 	}
 }
 
+func runSIWCNonStreamingTransport(s *OpenAIGatewayService, c *gin.Context, resp *http.Response, account *domain.Account, transport, body string) (*domain.OpenAIUsage, error) {
+	ctx := c.Request.Context()
+	var err error
+	switch transport {
+	case "sse":
+		result, err := s.handleStreamingResponse(ctx, resp, c, account, time.Now(), "model", "model")
+		if result != nil {
+			return result.usage, err
+		}
+		return nil, err
+	case "passthrough":
+		result, err := s.handleStreamingResponsePassthrough(ctx, resp, c, account, time.Now(), "model", "model")
+		if result != nil {
+			return result.usage, err
+		}
+		return nil, err
+	case "chat", "messages":
+		var result *domain.OpenAIForwardResult
+		if transport == "chat" {
+			c.Request.URL.Path = "/v1/chat/completions"
+			result, err = s.HandleChatStreamingResponse(resp, c, account, "model", "model", "model", time.Now(), 0)
+		} else {
+			c.Request.URL.Path = "/v1/messages"
+			result, err = s.handleAnthropicStreamingResponse(resp, c, account, "model", "model", "model", time.Now(), 0)
+		}
+		if result != nil {
+			return &result.Usage, err
+		}
+		return nil, err
+	case "buffered":
+		result, err := s.handleSSEToJSONWithAccount(resp, c, []byte(body), "model", "model", account, false)
+		if result != nil {
+			return result.usage, err
+		}
+		return nil, err
+	default:
+		panic("unsupported non-streaming transport: " + transport)
+	}
+}
+
 func TestSIWCSharingLimitTransport(t *testing.T) {
 	for _, transport := range []string{"sse", "passthrough", "chat", "messages", "buffered", "ws"} {
 		for _, scenario := range []string{"empty", "output", "usage"} {
@@ -183,45 +223,16 @@ func TestSIWCSharingLimitTransport(t *testing.T) {
 				}
 				body := prefix + "data: " + frame + "\n\n"
 				resp.Body = io.NopCloser(strings.NewReader(body))
-				var err error
 				var usage *domain.OpenAIUsage
-				switch transport {
-				case "sse":
-					var res *openaiStreamingResult
-					res, err = s.handleStreamingResponse(ctx, resp, c, account, time.Now(), "model", "model")
-					if res != nil {
-						usage = res.usage
-					}
-				case "passthrough":
-					var res *openaiStreamingResultPassthrough
-					res, err = s.handleStreamingResponsePassthrough(ctx, resp, c, account, time.Now(), "model", "model")
-					if res != nil {
-						usage = res.usage
-					}
-				case "chat", "messages":
-					var res *domain.OpenAIForwardResult
-					if transport == "chat" {
-						c.Request.URL.Path = "/v1/chat/completions"
-						res, err = s.HandleChatStreamingResponse(resp, c, account, "model", "model", "model", time.Now(), 0)
-					} else {
-						c.Request.URL.Path = "/v1/messages"
-						res, err = s.handleAnthropicStreamingResponse(resp, c, account, "model", "model", "model", time.Now(), 0)
-					}
-					if res != nil {
-						usage = &res.Usage
-					}
-				case "buffered":
-					var res *openaiNonStreamingResult
-					res, err = s.handleSSEToJSONWithAccount(resp, c, []byte(body), "model", "model", account, false)
-					if res != nil {
-						usage = res.usage
-					}
-				case "ws":
+				var err error
+				if transport == "ws" {
 					usage = &domain.OpenAIUsage{}
 					relay := openAIWSResponseRelay{openAIWSForwardAttempt: &openAIWSForwardAttempt{
 						service: s, ctx: ctx, c: c, account: account,
 					}, usage: usage, wroteDownstream: scenario == "output"}
 					_, err = relay.acceptEvent([]byte(frame))
+				} else {
+					usage, err = runSIWCNonStreamingTransport(s, c, resp, account, transport, body)
 				}
 				require.Error(t, err)
 				require.Equal(t, []int64{81}, repo.paused)
@@ -255,6 +266,77 @@ func TestSIWCSharingLimitTransport(t *testing.T) {
 				}
 				require.NotContains(t, rec.Body.String(), "Please try again later")
 			})
+		}
+	}
+}
+
+func TestSIWCCapabilityRejectionTransportReplayBoundary(t *testing.T) {
+	for _, kind := range []string{"native", "multimodal"} {
+		for _, transport := range []string{"sse", "passthrough", "chat", "messages", "buffered", "ws"} {
+			for _, scenario := range []string{"empty", "output", "usage"} {
+				t.Run(kind+"/"+transport+"/"+scenario, func(t *testing.T) {
+					repo := &siwcPauseRepo{}
+					s := newNonStreamingFailoverService()
+					s.accountRepo = repo
+					account := siwcRejectionTestAccount()
+					account.ID, account.Schedulable, account.Status = 82, true, domain.StatusActive
+					c, _ := newNonStreamingFailoverContext(t)
+					c.Set("ops_stream", transport != "buffered")
+					requestBody := []byte(`{"model":"gpt-5.4","input":[{"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AA=="}]}]}`)
+					WithSIWCCapabilityDispatch(c, account, requestBody, transport)
+
+					frame := `{"type":"response.failed","response":{"status":"failed","error":{"type":"invalid_request_error","code":"subscription_sharing_unsupported_capability","message":"unsupported capability"}}}`
+					if kind == "multimodal" {
+						frame = `{"type":"response.failed","response":{"status":"failed","error":{"type":"invalid_request_error","code":"image_input_not_supported","message":"image input is not supported"}}}`
+					}
+					if scenario == "usage" {
+						frame = strings.Replace(frame, `}}}`, `},"usage":{"input_tokens":17,"output_tokens":0}}}`, 1)
+					}
+					prefix := ""
+					if scenario == "output" {
+						prefix = `data: {"type":"response.output_text.delta","delta":"visible answer"}` + "\n\n"
+					}
+					body := prefix + "data: " + frame + "\n\n"
+					resp := newNonStreamingSSEResponse()
+					resp.Body = io.NopCloser(strings.NewReader(body))
+					ctx := c.Request.Context()
+					var err error
+					var usage *domain.OpenAIUsage
+					if transport == "ws" {
+						usage = &domain.OpenAIUsage{}
+						relay := openAIWSResponseRelay{openAIWSForwardAttempt: &openAIWSForwardAttempt{
+							service: s, ctx: ctx, c: c, account: account,
+						}, usage: usage}
+						if scenario == "output" {
+							_, outputErr := relay.acceptEvent([]byte(`{"type":"response.output_text.delta","delta":"visible answer"}`))
+							require.NoError(t, outputErr)
+						}
+						_, err = relay.acceptEvent([]byte(frame))
+					} else {
+						usage, err = runSIWCNonStreamingTransport(s, c, resp, account, transport, body)
+					}
+
+					require.Error(t, err)
+					require.Empty(t, repo.paused, "capability rejection must not pause the account")
+					var failover *domain.UpstreamFailoverError
+					if scenario == "empty" && transport != "ws" {
+						require.ErrorAs(t, err, &failover)
+						require.Equal(t, domain.GatewayFailureScopeRequest, failover.Scope)
+						require.True(t, failover.ShouldRetryNextAccount())
+					} else {
+						require.NotErrorAs(t, err, &failover)
+					}
+					if scenario == "usage" {
+						require.NotNil(t, usage)
+						require.EqualValues(t, 17, usage.InputTokens)
+					}
+					if transport == "ws" {
+						var rejection *siwcRejection
+						require.ErrorAs(t, err, &rejection)
+						require.Equal(t, http.StatusBadRequest, rejection.status)
+					}
+				})
+			}
 		}
 	}
 }

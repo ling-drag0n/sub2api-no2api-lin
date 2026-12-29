@@ -62,7 +62,15 @@ func openAIReasoningEffortToClaudeOutputEffort(effort string) string {
 	}
 }
 
-// openAICompatAnthropicReasoningEffort resolves the effort emitted by the
+// OpenAI 的 max 先交给分组策略，协议转换产生的 xhigh 留到选定账号后再决定。
+func messagesReasoningEffort(account *domain.Account, req *apicompat.AnthropicRequest, model, converted string) string {
+	if account.IsOpenAI() && converted != "none" && req.OutputConfig != nil && strings.EqualFold(strings.TrimSpace(req.OutputConfig.Effort), "max") {
+		return "max"
+	}
+	return OpenAICompatAnthropicReasoningEffort(req, model, converted)
+}
+
+// OpenAICompatAnthropicReasoningEffort resolves the effort emitted by the
 // Anthropic bridge after the final upstream model is known. Anthropic's max is
 // normally translated to OpenAI xhigh, but GPT-5.6 accepts the original max
 // value on Responses and Chat Completions. DeepSeek thinking uses low/high/max

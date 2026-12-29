@@ -105,9 +105,6 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(ctx cont
 		writeChatCompletionsError(c, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return nil, err
 	}
-	reasoningEffort := extractOpenAIReasoningEffortFromBody(body, upstreamModel, billingModel, originalModel)
-	// 国产模型默认 effort 补充：需要 mappedModel 判定，推迟到 billingModel 算出之后。
-	reasoningEffort = gatewayprotocol.ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
 
 	// 3. Rewrite model in body (no protocol conversion)
 	upstreamBody := body
@@ -123,17 +120,15 @@ func (s *OpenAIGatewayService) forwardAsRawChatCompletionsWithStartTime(ctx cont
 			}
 		}
 	}
-	if rawEffort := gjson.GetBytes(upstreamBody, "reasoning_effort").String(); rawEffort != "" {
-		if gatewayprotocol.IsOpenAIReasoningOnlyModel(upstreamModel) {
-			if normalizedEffort := gatewayprotocol.NormalizeOpenAIReasoningEffortForModel(rawEffort, upstreamModel); normalizedEffort != "" && normalizedEffort != rawEffort {
-				var normalizeErr error
-				upstreamBody, normalizeErr = sjson.SetBytes(upstreamBody, "reasoning_effort", normalizedEffort)
-				if normalizeErr != nil {
-					return nil, fmt.Errorf("normalize OpenAI reasoning effort: %w", normalizeErr)
-				}
-			}
+	if account.IsOpenAI() {
+		var err error
+		upstreamBody, err = finalOpenAIEffort(ctx, c, account, upstreamBody, upstreamModel, writeChatCompletionsError)
+		if err != nil {
+			return nil, err
 		}
 	}
+	reasoningEffort := extractOpenAIReasoningEffortFromRequestBody(nil, account.IsOpenAI(), upstreamBody, upstreamModel, billingModel, originalModel)
+	reasoningEffort = gatewayprotocol.ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
 	if normalizedBody, normalized := NormalizeGLMOpenAIReasoningEffort(upstreamBody, upstreamModel); normalized {
 		upstreamBody = normalizedBody
 	}

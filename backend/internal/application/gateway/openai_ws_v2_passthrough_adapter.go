@@ -112,7 +112,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		}
 	}
 	capturedSessionModel := openAIWSPassthroughPolicyModelForFrame(account, firstClientMessage)
-	firstClientMessage, frameErr = s.prepareGPT63WS(account, firstClientMessage, capturedSessionModel, hooks)
+	firstClientMessage, frameErr = s.prepareOpenAIWSModelParameters(account, firstClientMessage, capturedSessionModel, hooks)
 	if frameErr != nil {
 		return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, frameErr.Error(), frameErr)
 	}
@@ -120,6 +120,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		firstClientMessage = s.ReplaceModelInBody(firstClientMessage, capturedSessionModel)
 	}
 	usageMeta := newOpenAIWSPassthroughUsageMeta(initialRequestModel, firstClientMessage)
+	usageMeta.wireEffort = account.IsOpenAI()
 	updatedFirst, blocked, policyErr := s.ApplyOpenAIFastPolicyToWSResponseCreate(ctx, account, capturedSessionModel, firstClientMessage)
 	if policyErr != nil {
 		return fmt.Errorf("apply openai fast policy on first ws frame: %w", policyErr)
@@ -607,7 +608,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				model = capturedSessionModel
 			}
 			if isResponseCreate {
-				checked, effortErr := s.prepareGPT63WS(account, payload, model, hooks)
+				checked, effortErr := s.prepareOpenAIWSModelParameters(account, payload, model, hooks)
 				if effortErr != nil {
 					return payload, nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, effortErr.Error(), effortErr)
 				}

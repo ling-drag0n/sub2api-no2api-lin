@@ -1231,7 +1231,7 @@ func (s *OpenAIGatewayService) checkSIWCImageLimit(c *gin.Context, account *doma
 		return siwcFailover(c, rejection)
 	}
 	if gatewaySSEStarted(c) {
-		rejection.markLimitStreamFailure(c)
+		rejection.markStreamFailure(c)
 		_, _ = fmt.Fprintf(c.Writer, "data: %s\n\n", rejection.clientEvent(body))
 		c.Writer.Flush()
 		return rejection

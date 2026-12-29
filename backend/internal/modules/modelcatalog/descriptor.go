@@ -124,6 +124,48 @@ func OutputModalities(d Descriptor) ([]string, bool) {
 	return modes, true
 }
 
+// ReasoningLevels 区分未提供档位和明确禁用推理。仅有 supports_reasoning=true
+// 并不能说明支持哪些档位。
+func ReasoningLevels(d Descriptor) ([]string, bool) {
+	if string(d["supports_reasoning"]) == "false" {
+		return nil, true
+	}
+	raw, ok := d["supported_reasoning_levels"]
+	if !ok {
+		return nil, false
+	}
+	return descriptorStrings(raw, true)
+}
+
+// Codex 的推理档位还可以是带有 effort 和 description 的对象。
+func descriptorStrings(raw json.RawMessage, reasoning bool) ([]string, bool) {
+	var values []json.RawMessage
+	if json.Unmarshal(raw, &values) != nil || values == nil || len(values) > 16 {
+		return nil, false
+	}
+	out := make([]string, len(values))
+	for i, v := range values {
+		var s string
+		if reasoning && len(v) > 0 && v[0] == '{' {
+			var entry struct {
+				Effort string `json:"effort"`
+			}
+			if json.Unmarshal(v, &entry) != nil {
+				return nil, false
+			}
+			s = entry.Effort
+		} else if json.Unmarshal(v, &s) != nil {
+			return nil, false
+		}
+		s = strings.ToLower(strings.TrimSpace(s))
+		if len(s) == 0 || len(s) > 64 {
+			return nil, false
+		}
+		out[i] = s
+	}
+	return out, true
+}
+
 func normalizeInputModalities(raw json.RawMessage) json.RawMessage {
 	var modes []string
 	if json.Unmarshal(raw, &modes) != nil || modes == nil || len(modes) > 16 {
@@ -157,25 +199,8 @@ func validField(key string, raw json.RawMessage) bool {
 		var n int64
 		return json.Unmarshal(raw, &n) == nil && n > 0 && n <= 1<<31
 	case "input_modalities", "output_modalities", "supported_reasoning_levels", "supported_endpoint_types":
-		var values []json.RawMessage
-		if json.Unmarshal(raw, &values) != nil || values == nil || len(values) > 16 {
-			return false
-		}
-		for _, v := range values {
-			var s string
-			// Codex supplies reasoning entries as objects with effort and description.
-			if json.Unmarshal(v, &s) != nil && key == "supported_reasoning_levels" {
-				var entry map[string]json.RawMessage
-				if json.Unmarshal(v, &entry) != nil {
-					return false
-				}
-				_ = json.Unmarshal(entry["effort"], &s)
-			}
-			if len(s) == 0 || len(s) > 64 {
-				return false
-			}
-		}
-		return true
+		_, ok := descriptorStrings(raw, key == "supported_reasoning_levels")
+		return ok
 	}
 	if strings.HasPrefix(key, "supports_") {
 		var b bool

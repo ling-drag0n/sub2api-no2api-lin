@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/modules/modelcatalog"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,6 +77,66 @@ func TestOAuthModelSyncService_RunOnceUpdatesOnlyUnrestrictedOAuthAccounts(t *te
 	require.Equal(t, []string{"gpt-5.4", "gpt-5.5"}, repo.updates[1][domain.OAuthSupportedModelsExtraKey])
 	require.Equal(t, []string{"claude-sonnet-4-6"}, repo.updates[6][domain.OAuthSupportedModelsExtraKey])
 	require.Equal(t, len(oauthModelSyncPlatforms), cache.calls)
+}
+
+type oauthModelCatalogFetcherStub struct {
+	oauthModelSyncFetcherStub
+}
+
+func (f *oauthModelCatalogFetcherStub) FetchUpstreamModelCatalog(_ context.Context, account *domain.Account) (*modelcatalog.Catalog, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.accounts = append(f.accounts, account.ID)
+	models := append([]string(nil), f.models[account.ID]...)
+	if len(models) == 0 {
+		return nil, errors.New("missing catalog fixture")
+	}
+	return &modelcatalog.Catalog{
+		Models: models,
+		Metadata: map[string]modelcatalog.Descriptor{
+			models[0]: {
+				"supported_reasoning_levels": []byte("[\"low\",\"high\"]"),
+			},
+		},
+	}, nil
+}
+
+func TestOAuthModelSyncService_CatalogRefreshIncludesMappedAndPassthroughAccounts(t *testing.T) {
+	accounts := []domain.Account{
+		{ID: 10, Platform: domain.PlatformAnthropic, Type: domain.AccountTypeOAuth, Status: domain.StatusActive,
+			Credentials: map[string]any{"model_mapping": map[string]any{"public": "vendor-future"}}},
+		{ID: 11, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Credentials: map[string]any{
+			"model_mapping": map[string]any{"public": "vendor-future"},
+		}},
+		{ID: 12, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive, Extra: map[string]any{
+			"openai_passthrough": true,
+		}},
+	}
+	repo := &oauthModelCatalogRepoStub{oauthModelSyncRepoStub: oauthModelSyncRepoStub{accounts: accounts}}
+	fetcher := &oauthModelCatalogFetcherStub{oauthModelSyncFetcherStub{
+		models: map[int64][]string{
+			11: {"vendor-future"},
+			12: {"vendor-future"},
+		},
+	}}
+	service := NewOAuthModelSyncService(repo, fetcher, OAuthModelSyncOptions{
+		Enabled:        true,
+		AccountTimeout: time.Second,
+		MaxConcurrent:  2,
+		CycleTimeout:   5 * time.Second,
+	})
+
+	stats := service.RunOnce(context.Background())
+
+	require.Equal(t, 2, stats.Considered)
+	require.Equal(t, 2, stats.Updated)
+	require.Equal(t, 1, stats.SkippedExplicit)
+	require.Len(t, repo.catalogs, 2)
+	for _, snapshot := range repo.catalogs {
+		levels, ok := modelcatalog.ReasoningLevels(snapshot.Models["vendor-future"])
+		require.True(t, ok)
+		require.Equal(t, []string{"low", "high"}, levels)
+	}
 }
 
 func TestOAuthModelSyncService_RunOnceKeepsPreviousSnapshotAfterFailure(t *testing.T) {
@@ -151,6 +212,25 @@ type oauthModelSyncRepoStub struct {
 
 	mu      sync.Mutex
 	updates map[int64]map[string]any
+}
+
+type oauthModelCatalogRepoStub struct {
+	oauthModelSyncRepoStub
+	catalogs map[int64]*modelcatalog.Snapshot
+}
+
+func (r *oauthModelCatalogRepoStub) UpdateUpstreamModelCatalog(context.Context, *domain.Account, *modelcatalog.Snapshot) error {
+	return errors.New("mapped accounts must not overwrite supported model IDs")
+}
+
+func (r *oauthModelCatalogRepoStub) UpdateOpenAIModelCatalogMetadata(_ context.Context, account *domain.Account, snapshot *modelcatalog.Snapshot) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.catalogs == nil {
+		r.catalogs = make(map[int64]*modelcatalog.Snapshot)
+	}
+	r.catalogs[account.ID] = snapshot
+	return nil
 }
 
 func (r *oauthModelSyncRepoStub) UpdateExtra(_ context.Context, id int64, updates map[string]any) error {

@@ -114,19 +114,12 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForImages(
 	excludedIDs map[int64]struct{},
 	requiredCapability domain.OpenAIImagesCapability,
 ) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
-	ctx = s.WithImageScheduling(WithOpenAIImagesEndpoint(ctx), requestedModel)
-	selection, decision, err := SelectOpenAIAccountByGroup(ctx, groupID, func(attempt context.Context, id *int64, _ *domain.Group) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
-		selectImage := func(capability domain.OpenAIImagesCapability) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
-			return s.selectAccountWithSchedulerInGroup(attempt, id, "", sessionHash, requestedModel, excludedIDs, domain.OpenAIUpstreamTransportHTTPSSE, "", capability, false, domain.PlatformOpenAI, false, false)
-		}
-		result, decision, err := selectImage(requiredCapability)
-		// 只有当前组确实没有 Native 账号时才尝试 Basic。强制 API 和调度服务错误都不降级。
-		if requiredCapability == domain.OpenAIImagesCapabilityNative &&
-			(errors.Is(err, domain.ErrNoAvailableAccounts) || (err == nil && (result == nil || result.Account == nil))) {
-			return selectImage(domain.OpenAIImagesCapabilityBasic)
-		}
-		return result, decision, err
-	})
+	// 共用按组调度，保留原始图片能力要求，避免同一组再按 Basic 重选。
+	selection, decision, err := s.selectAccountWithScheduler(
+		WithOpenAIImagesEndpoint(ctx), groupID, "", sessionHash, requestedModel, excludedIDs,
+		domain.OpenAIUpstreamTransportHTTPSSE, "", requiredCapability,
+		false, domain.PlatformOpenAI, false, false,
+	)
 	if err == nil && selection != nil && selection.Account != nil {
 		s.recordOpenAIContentSessionCandidate(ctx, groupID, sessionHash, selection.Account.ID)
 		s.recordOpenAISessionIDGrowth(ctx, sessionHash, selection.Account)

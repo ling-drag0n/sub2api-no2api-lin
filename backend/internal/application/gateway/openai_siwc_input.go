@@ -26,6 +26,13 @@ func (e *siwcInputError) Error() string { return e.param + ": " + e.hint }
 
 func (e *siwcInputError) writeHTTP(c *gin.Context) {
 	ops.MarkClientRequestError(c)
+	// SSE 已经写出响应头时，保留请求级 400，避免业务错误码被归为 api_error。
+	if gatewaySSEStarted(c) {
+		ops.MarkOpsStreamErrorValue(c, ops.OpsStreamError{
+			ErrType: "invalid_request_error", Code: e.code, Message: e.Error(),
+			IntendedStatus: http.StatusBadRequest, RequestScoped: true,
+		})
+	}
 	writeSIWCError(c, http.StatusBadRequest, e.code, e.Error(), e.param)
 }
 
@@ -130,9 +137,17 @@ func prepareSIWCInputWithOptions(body []byte, continuation bool, options siwcReq
 	if issue != "" {
 		return body, &siwcInputError{"input", string(issue), "send complete tool calls with unambiguous fields"}
 	}
-	body = normalized
-	input = jsonview.ParseRaw(body).Get("input")
+	prepared, problem := prepareNormalizedSIWCInput(normalized, continuation, options)
+	if problem != nil && problem.code == "invalid_tool_pair" {
+		if compact, changed := deduplicateToolHistory(normalized, jsonview.ParseRaw(normalized).Get("input")); changed {
+			return prepareNormalizedSIWCInput(compact, continuation, options)
+		}
+	}
+	return prepared, problem
+}
 
+func prepareNormalizedSIWCInput(body []byte, continuation bool, options siwcRequestOptions) ([]byte, *siwcInputError) {
+	input := jsonview.ParseRaw(body).Get("input")
 	owners := make(httpToolIDOwners)
 	consumed := make(map[string]bool)
 	// 键存在表示已提供原件，值表示 ID 唯一且能通过后续 OAuth 清洗。

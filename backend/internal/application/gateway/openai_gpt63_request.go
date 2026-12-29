@@ -70,7 +70,7 @@ func (s *OpenAIGatewayService) prepareGPT63(body []byte, model, ceiling, overLim
 	return view.ApplyPatches()
 }
 
-func resolvedGPT63Ceiling(ctx context.Context, c *gin.Context) (string, string) {
+func resolvedOpenAIEffortCeiling(ctx context.Context, c *gin.Context) (string, string) {
 	if ctx != nil {
 		if policy, ok := ctx.Value(openAIReasoningEffortPolicyContextKey{}).(openAIReasoningEffortPolicy); ok {
 			return policy.maxEffort, policy.overLimit
@@ -104,7 +104,7 @@ func (s *OpenAIGatewayService) prepareGPT63HTTP(ctx context.Context, c *gin.Cont
 	if account == nil || !account.IsOpenAI() || !openai.IsGPT63AstraModelSpelling(model) {
 		return body, nil
 	}
-	ceiling, overLimit := resolvedGPT63Ceiling(ctx, c)
+	ceiling, overLimit := resolvedOpenAIEffortCeiling(ctx, c)
 	out, err := s.prepareGPT63(body, model, ceiling, overLimit, mode == gpt63Passthrough)
 	if err == nil && account.IsOpenAIApiKey() && !gatewayprotocol.InternalIsOpenAIResponsesCompactPath(c) {
 		switch mode {
@@ -134,6 +134,18 @@ func (s *OpenAIGatewayService) prepareGPT63HTTP(ctx context.Context, c *gin.Cont
 	}
 	writeError(c, code, kind, err.Error())
 	return body, err
+}
+
+func (s *OpenAIGatewayService) prepareOpenAIWSModelParameters(account *domain.Account, payload []byte, model string, hooks *openaiws.OpenAIWSIngressHooks) ([]byte, error) {
+	out, err := s.prepareGPT63WS(account, payload, model, hooks)
+	if err != nil {
+		return out, err
+	}
+	var ceiling, overLimit string
+	if hooks != nil {
+		ceiling, overLimit = hooks.MaxReasoningEffort, hooks.MaxReasoningEffortOverLimit
+	}
+	return normalizeOpenAIWireEffort(out, model, account, ceiling, overLimit)
 }
 
 func (s *OpenAIGatewayService) prepareGPT63WS(account *domain.Account, payload []byte, model string, hooks *openaiws.OpenAIWSIngressHooks) ([]byte, error) {

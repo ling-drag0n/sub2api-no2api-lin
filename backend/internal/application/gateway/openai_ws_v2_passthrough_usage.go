@@ -12,6 +12,7 @@ import (
 )
 
 type openAIWSPassthroughUsageMeta struct {
+	wireEffort      bool
 	serviceTier     atomic.Pointer[string]
 	reasoningEffort atomic.Pointer[string]
 	// requestedReasoningEffort is the client effort when group policy rewrote it.
@@ -39,7 +40,7 @@ func (m *openAIWSPassthroughUsageMeta) initFromFirstFrame(policyOutput []byte, m
 	}
 	m.requestedReasoningEffort.Store(requestedReasoningEffort)
 	m.serviceTier.Store(extractOpenAIServiceTierFromBody(policyOutput))
-	m.reasoningEffort.Store(extractOpenAIReasoningEffortFromBody(policyOutput, mappedModel, m.sessionRequestModel))
+	m.reasoningEffort.Store(extractOpenAIReasoningEffortFromRequestBody(nil, m.wireEffort, policyOutput, mappedModel, m.sessionRequestModel))
 	m.storeTurnModels(m.sessionRequestModel, policyOutput)
 }
 
@@ -68,7 +69,7 @@ func (m *openAIWSPassthroughUsageMeta) updateFromResponseCreate(policyOutput []b
 	}
 	m.requestedReasoningEffort.Store(requestedReasoningEffort)
 	m.serviceTier.Store(extractOpenAIServiceTierFromBody(policyOutput))
-	m.reasoningEffort.Store(extractOpenAIReasoningEffortFromBody(policyOutput, mappedModel, requestModelForFrame))
+	m.reasoningEffort.Store(extractOpenAIReasoningEffortFromRequestBody(nil, m.wireEffort, policyOutput, mappedModel, requestModelForFrame))
 	m.storeTurnModels(requestModelForFrame, policyOutput)
 }
 

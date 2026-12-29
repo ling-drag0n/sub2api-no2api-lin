@@ -47,6 +47,42 @@ func (r *errTailReader) Read(p []byte) (int, error) {
 
 func (r *errTailReader) Close() error { return nil }
 
+func TestOpenAICatalogEffortOnRawChat(t *testing.T) {
+	for path, payload := range map[string]string{
+		"/v1/messages":         `{"model":"public","max_tokens":16,"messages":[{"role":"user","content":"hello"}],"thinking":{"type":"disabled"}}`,
+		"/v1/responses":        `{"model":"public","input":"hello","reasoning":{"effort":"none"}}`,
+		"/v1/chat/completions": `{"model":"public","messages":[{"role":"user","content":"hello"}],"reasoning_effort":"none"}`,
+	} {
+		t.Run(path, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(payload))
+			svc, _, upstream := siwcForwardFixture(false)
+			svc.cfg = rawChatCompletionsTestConfig()
+			upstream.Resp = &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/json"}},
+				Body: io.NopCloser(strings.NewReader(`{"id":"cmpl","object":"chat.completion","model":"future","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}`))}
+			account := forceChatMessagesFallbackAccount()
+			account.Credentials["model_mapping"] = map[string]any{"public": "future", "future": "wrong"}
+			account.Extra["model_metadata_overrides"] = map[string]any{"future": map[string]any{"supported_reasoning_levels": []string{"low", "high"}}}
+			var result *domain.OpenAIForwardResult
+			var err error
+			switch path {
+			case "/v1/messages":
+				result, err = svc.ForwardAsAnthropic(t.Context(), c, account, []byte(payload), "", "")
+			case "/v1/responses":
+				result, err = svc.Forward(t.Context(), c, account, []byte(payload))
+			default:
+				result, err = svc.ForwardAsChatCompletions(t.Context(), c, account, []byte(payload), "", "")
+			}
+			require.NoError(t, err)
+			require.Equal(t, "/v1/chat/completions", upstream.LastReq.URL.Path)
+			require.Equal(t, "future", gjson.GetBytes(upstream.LastBody, "model").Str)
+			require.Equal(t, "low", gjson.GetBytes(upstream.LastBody, "reasoning_effort").Str)
+			require.NotNil(t, result.ReasoningEffort)
+			require.Equal(t, "low", *result.ReasoningEffort)
+		})
+	}
+}
+
 func TestForwardAsAnthropic_ForceChatCompletionsPreservesFinalModelReasoningEffort(t *testing.T) {
 
 	tests := []struct {

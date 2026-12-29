@@ -24,7 +24,6 @@ const (
 type siwcRejection struct {
 	status        int
 	code, message string
-	account       *domain.Account
 	evidence      SIWCCapabilityMask
 	usage         *domain.OpenAIUsage
 	replayUnsafe  bool
@@ -33,7 +32,7 @@ type siwcRejection struct {
 func (e *siwcRejection) Error() string { return "SIWC upstream rejection: " + e.code }
 
 func (e *siwcRejection) capabilityMismatch() bool {
-	return e != nil && (e.code == openAISIWCCapabilityCode || e.code == "codex_unsupported_capability")
+	return e != nil && (e.code == openAISIWCCapabilityCode || e.code == "codex_unsupported_capability" || e.evidence&SIWCCapabilityMultimodal != 0)
 }
 
 func (e *siwcRejection) sharingLimit() bool {
@@ -41,7 +40,19 @@ func (e *siwcRejection) sharingLimit() bool {
 }
 
 func (e *siwcRejection) maySwitch() bool {
-	return e.capabilityMismatch() || (e.sharingLimit() && !e.replayUnsafe)
+	return e != nil && !e.replayUnsafe && (e.capabilityMismatch() || e.sharingLimit())
+}
+
+// 在脱敏前保存上游用量。已经执行过的请求不重放，也不据此更新能力缓存。
+func (e *siwcRejection) withExecutionState(body []byte) *siwcRejection {
+	if usage, ok := gatewayprotocol.ExtractOpenAIUsageFromJSONBytes(body); ok && openAIResponseHasReportedUsage(&usage) {
+		e.usage = &usage
+	}
+	e.replayUnsafe = e.usage != nil || openAIResponseFailureReportsUsage(body) || openAIJSONFailureHasSemanticOutput(body)
+	if e.replayUnsafe {
+		e.evidence = 0
+	}
+	return e
 }
 
 // 能力不匹配只影响本次请求。共享额度耗尽属于账号，不得在原账号重放。
@@ -79,7 +90,7 @@ func siwcFailover(c *gin.Context, e *siwcRejection) *domain.UpstreamFailoverErro
 
 // 先处理账号级状态，是否能换号由各传输路径按下游是否已有输出决定。
 func (s *OpenAIGatewayService) observeSIWCRejection(c *gin.Context, account *domain.Account, status int, body []byte) *siwcRejection {
-	rejection := classifySIWCRejection(account, status, body)
+	rejection := classifySIWCDispatchRejection(c, account, status, body)
 	if !rejection.sharingLimit() {
 		return rejection
 	}
@@ -104,24 +115,23 @@ func (s *OpenAIGatewayService) observeSIWCRejection(c *gin.Context, account *dom
 // 资格、额度和能力拒绝只读取已知错误字段。流内错误
 // 可以没有 HTTP 状态，显式状态优先。普通 delta 和自由文本不参与判断。
 func classifySIWCRejection(account *domain.Account, status int, body []byte) *siwcRejection {
+	return classifySIWCDispatchRejection(nil, account, status, body)
+}
+
+func classifySIWCDispatchRejection(c *gin.Context, account *domain.Account, status int, body []byte) *siwcRejection {
 	if account == nil || !account.IsOpenAISIWC() {
 		return nil
 	}
 	if gatewayprotocol.IsSIWCUsageLimitError(body) {
-		rejection := &siwcRejection{
+		return (&siwcRejection{
 			status: http.StatusTooManyRequests, code: gatewayprotocol.SIWCUsageLimitCode,
-			message: "Subscription sharing usage limit reached.", account: account,
-			replayUnsafe: openAIJSONFailureHasSemanticOutput(body) || openAIResponseFailureReportsUsage(body),
-		}
-		// 终态本身也可能携带已计费用量。即使首字还未写出也不重放。
-		if usage, ok := gatewayprotocol.ExtractOpenAIUsageFromJSONBytes(body); ok && openAIResponseHasReportedUsage(&usage) {
-			rejection.usage = &usage
-			rejection.replayUnsafe = true
-		}
-		return rejection
+			message: "Subscription sharing usage limit reached.",
+		}).withExecutionState(body)
 	}
+	var eventType string
 	if status == http.StatusOK {
-		if typ := gjson.GetBytes(body, "type").Str; typ != "" && typ != "error" && typ != "response.failed" {
+		eventType = gjson.GetBytes(body, "type").Str
+		if eventType != "" && eventType != "error" && eventType != "response.failed" {
 			return nil
 		}
 		if _, failed := extractOpenAIJSONFailureEnvelope(body); !failed {
@@ -133,20 +143,92 @@ func classifySIWCRejection(account *domain.Account, status int, body []byte) *si
 	}
 	code := firstSIWCJSONCode(body)
 	if (status == 0 || status == http.StatusForbidden || status == http.StatusBadGateway) && code == openAISIWCPermissionCode {
-		return &siwcRejection{
+		return (&siwcRejection{
 			status: http.StatusForbidden, code: openAISIWCPermissionCode,
-			message: "Subscription sharing is unavailable for this account.", account: account,
-		}
+			message: "Subscription sharing is unavailable for this account.",
+		}).withExecutionState(body)
 	}
 	if (status == 0 || status == http.StatusBadRequest) &&
 		(code == openAISIWCCapabilityCode || code == "codex_unsupported_capability") {
-		return &siwcRejection{
+		return (&siwcRejection{
 			status: http.StatusBadRequest, code: code,
-			message: "This account does not support the requested capability.", account: account,
+			message:  "This account does not support the requested capability.",
 			evidence: inferSIWCCapabilityEvidence(body),
-		}
+		}).withExecutionState(body)
+	}
+	// 只有明确的失败事件才可补足缺失状态，保留上游显式状态。
+	if status == 0 && eventType != "" {
+		status = http.StatusBadRequest
+	}
+	if c != nil && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
+		return siwcMultimodalRejection(c, account, status, body)
 	}
 	return nil
+}
+
+// 参考 kiss-kedaya/sub2api #1170、#1192，只处理实际发送图片或文件的请求。
+// 上游通用错误不能污染纯文本请求，也不把原始错误内容回显给客户端。
+func siwcMultimodalRejection(c *gin.Context, account *domain.Account, status int, body []byte) *siwcRejection {
+	value, _ := c.Get(siwcCapabilityDispatchKey)
+	dispatch, _ := value.(siwcCapabilityDispatch)
+	if dispatch.accountID != account.ID || dispatch.mask&SIWCCapabilityMultimodal == 0 {
+		return nil
+	}
+	requested := dispatch.mask & SIWCCapabilityMultimodal
+	code := strings.ToLower(strings.TrimSpace(firstSIWCJSONField(body, "error.code", "response.error.code", "detail.code", "code")))
+	var evidence SIWCCapabilityMask
+	switch code {
+	case "image_input_not_supported", "vision_not_supported":
+		evidence = SIWCCapabilityImage
+	case "file_input_not_supported":
+		evidence = SIWCCapabilityFile
+	case "multimodal_not_supported":
+		if requested != SIWCCapabilityMultimodal {
+			evidence = requested
+		}
+	case "", "invalid_request_error", "invalid_parameter", "unsupported_parameter", "unsupported_value":
+		message := firstSIWCJSONField(body, "error.message", "response.error.message", "detail.message", "message")
+		evidence = siwcMediaMessageEvidence(message, requested)
+		code = "multimodal_not_supported"
+	}
+	if evidence&requested == 0 {
+		return nil
+	}
+	return (&siwcRejection{
+		status: status, code: code, evidence: evidence,
+		message: "This account does not support image or file input.",
+	}).withExecutionState(body)
+}
+
+// 只匹配完整的拒绝语句。后面带尺寸、格式、detail 等限定条件时不推断账号能力。
+func siwcMediaMessageEvidence(message string, requested SIWCCapabilityMask) SIWCCapabilityMask {
+	message = strings.TrimRight(strings.ToLower(strings.TrimSpace(message)), ".。!")
+	endsWith := func(phrases ...string) bool {
+		for _, phrase := range phrases {
+			if strings.HasSuffix(message, phrase) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case endsWith("only supports text input", "supports only text input", "仅支持纯文本"):
+		return SIWCCapabilityMultimodal
+	case endsWith("does not support image input", "does not support images", "does not support input_image",
+		"image input is not supported", "image input not supported", "images are not supported",
+		"does not support image_url", "image_url is not supported", "input_image is not supported",
+		"image input is unsupported", "input_image is unsupported", "image content is not supported",
+		"does not support vision", "vision is not supported", "vision not supported",
+		"not a vision model", "不支持视觉输入", "不支持图片输入", "不支持图像输入"):
+		return SIWCCapabilityImage
+	case endsWith("does not support file input", "file input is not supported", "input_file is not supported",
+		"file input is unsupported", "input_file is unsupported", "不支持文件输入"):
+		return SIWCCapabilityFile
+	case requested != SIWCCapabilityMultimodal && endsWith("does not support multimodal", "multimodal input is not supported",
+		"multimodal is not supported", "multimodal not supported", "model is not multimodal", "不支持多模态"):
+		return requested
+	}
+	return 0
 }
 
 // firstSIWCJSONCode reads only provider-defined machine-code fields. Free-form
@@ -206,13 +288,8 @@ func inferSIWCCapabilityEvidence(body []byte) SIWCCapabilityMask {
 		{SIWCCapabilityUnsupportedInput, "agent_message"},
 		{SIWCCapabilityUnsupportedInput, "configuration_update"},
 		{SIWCCapabilityUnsupportedInput, "unsupported input"},
-		{SIWCCapabilityMultimodal, "input_image"},
-		{SIWCCapabilityMultimodal, "input_file"},
-		{SIWCCapabilityMultimodal, "image input"},
-		{SIWCCapabilityMultimodal, "file input"},
-		{SIWCCapabilityMultimodal, "multimodal"},
 	}
-	var evidence SIWCCapabilityMask
+	evidence := siwcMediaMessageEvidence(message, 0)
 	for _, marker := range markers {
 		if strings.Contains(message, marker.text) {
 			if evidence != 0 && evidence != marker.mask {
@@ -248,30 +325,40 @@ func (s *OpenAIGatewayService) siwcEventRejection(c *gin.Context, account *domai
 	return s.observeSIWCRejection(c, account, http.StatusOK, body)
 }
 
-// 共享额度拒绝在判定能否重放时已经读过用量，脱敏帧不再携带这些字段。
-func (e *siwcRejection) captureStreamUsage(body []byte, dst *domain.OpenAIUsage) {
-	if e.sharingLimit() {
-		if e.usage != nil {
-			*dst = *e.usage
-		}
-	} else if usage, ok := gatewayprotocol.ExtractOpenAIUsageFromJSONBytes(body); ok {
-		*dst = usage
+func (e *siwcRejection) captureStreamUsage(dst *domain.OpenAIUsage) {
+	if e.usage != nil {
+		*dst = *e.usage
 	}
 }
 
-func (e *siwcRejection) markLimitStreamFailure(c *gin.Context) {
-	ops.MarkOpsStreamFailure(c, "rate_limit_error", e.code, e.message, e.status)
+func (e *siwcRejection) errorType() string {
+	switch e.status {
+	case http.StatusForbidden:
+		return "permission_error"
+	case http.StatusTooManyRequests:
+		return "rate_limit_error"
+	default:
+		return "invalid_request_error"
+	}
+}
+
+func (e *siwcRejection) markStreamFailure(c *gin.Context) {
+	ops.MarkOpsStreamFailure(c, e.errorType(), e.code, e.message, e.status)
+}
+
+func (e *siwcRejection) writeAnthropic(c *gin.Context) {
+	if gatewaySSEStarted(c) {
+		e.markStreamFailure(c)
+	}
+	writeAnthropicError(c, e.status, e.errorType(), e.message)
 }
 
 func (e *siwcRejection) writeHTTP(c *gin.Context, upstreamStatus int) error {
-	if e != nil && e.code == openAISIWCCapabilityCode && e.account != nil {
-		learnSIWCCapabilityEvidence(c, e.account, e.evidence)
-	}
 	if c != nil && c.Writer != nil {
 		if e.sharingLimit() {
 			upstreamStatus = e.status
 			if gatewaySSEStarted(c) {
-				e.markLimitStreamFailure(c)
+				e.markStreamFailure(c)
 			}
 		}
 		ops.InternalSetOpsUpstreamError(c, upstreamStatus, e.code, "")

@@ -48,7 +48,7 @@ type openAIResponsesHTTPForward struct {
 }
 
 func (s *OpenAIGatewayService) forwardOpenAIResponsesHTTP(ctx context.Context, c *gin.Context, account *domain.Account, route *openAIResponsesRoute, protocol openAIResponsesProtocol, p *openAIResponsesForwardPayload, token string) (*domain.OpenAIForwardResult, error) {
-	reasoningEffort := extractOpenAIReasoningEffortFromRequestBody(c, p.body, p.upstreamModel, p.billingModel, route.clientModel)
+	reasoningEffort := extractOpenAIReasoningEffortFromRequestBody(c, account.IsOpenAI(), p.body, p.upstreamModel, p.billingModel, route.clientModel)
 	reasoningEffort = gatewayprotocol.ApplyThinkingEnabledFallbackForRequest(c, reasoningEffort, p.body, p.requestModel)
 	reasoningEffortValue := ""
 	if reasoningEffort != nil {
@@ -416,7 +416,7 @@ func (f *openAIResponsesHTTPForward) retryCompactModelFallback(status int, messa
 	f.payload.decoded = nil
 	f.payload.upstreamModel = fallbackModel
 	f.payload.requestModel = fallbackModel
-	f.reasoningEffort = extractOpenAIReasoningEffortFromBody(retryBody, fallbackModel, f.payload.billingModel, f.clientModel)
+	f.reasoningEffort = extractOpenAIReasoningEffortFromRequestBody(nil, f.account.IsOpenAI(), retryBody, fallbackModel, f.payload.billingModel, f.clientModel)
 	f.reasoningEffortValue = ""
 	if f.reasoningEffort != nil {
 		f.reasoningEffortValue = *f.reasoningEffort

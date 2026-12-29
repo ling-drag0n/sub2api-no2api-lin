@@ -28,6 +28,15 @@ func requireContinuationStatus(t *testing.T, err error, status int) {
 	require.Equal(t, status, terminal.HTTPStatus)
 }
 
+func TestPrepareInlineHTTPToolInputRepeatedHistory(t *testing.T) {
+	const pair = `{"type":"function_call","call_id":"call_a","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"call_a","output":{"count":9007199254740993}}`
+	body := []byte(`{"input":[` + pair + "," + pair + `]}`)
+	out, ids, problem := prepareInlineHTTPToolInput(body)
+	require.Empty(t, problem)
+	require.Equal(t, []string{"call_a"}, ids)
+	require.Equal(t, "["+pair+"]", gjson.GetBytes(out, "input").Raw)
+}
+
 func TestPrepareInlineHTTPToolInputChatCompatibility(t *testing.T) {
 	tests := []struct {
 		name     string

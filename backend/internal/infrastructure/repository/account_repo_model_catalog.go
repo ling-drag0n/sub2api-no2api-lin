@@ -17,6 +17,17 @@ import (
 // and OAuth ID list. Identity and refresh generation prevent late refreshes from
 // overwriting newer results or attaching one account's metadata to another.
 func (r *accountRepository) UpdateUpstreamModelCatalog(ctx context.Context, account *domain.Account, snapshot *modelcatalog.Snapshot) error {
+	return r.updateUpstreamModelCatalog(ctx, account, snapshot, true)
+}
+
+// UpdateOpenAIModelCatalogMetadata refreshes only the hidden capability
+// snapshot. It deliberately leaves the OAuth supported-model ID list untouched
+// because explicit mappings and passthrough accounts own that list separately.
+func (r *accountRepository) UpdateOpenAIModelCatalogMetadata(ctx context.Context, account *domain.Account, snapshot *modelcatalog.Snapshot) error {
+	return r.updateUpstreamModelCatalog(ctx, account, snapshot, false)
+}
+
+func (r *accountRepository) updateUpstreamModelCatalog(ctx context.Context, account *domain.Account, snapshot *modelcatalog.Snapshot, updateSupportedModels bool) error {
 	if account == nil || snapshot == nil || snapshot.Version != modelcatalog.Version {
 		return domain.ErrAccountNilInput
 	}
@@ -28,7 +39,7 @@ func (r *accountRepository) UpdateUpstreamModelCatalog(ctx context.Context, acco
 		return errors.New("invalid model catalog snapshot")
 	}
 	updates := map[string]any{modelcatalog.ExtraKey: snapshot}
-	if account.IsOAuth() {
+	if updateSupportedModels && account.IsOAuth() {
 		ids := make([]string, 0, len(snapshot.Models))
 		for id := range snapshot.Models {
 			ids = append(ids, id)

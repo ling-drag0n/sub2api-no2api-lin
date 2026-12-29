@@ -293,14 +293,24 @@ func TestSIWCChatRejections(t *testing.T) {
 			body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","stream":%v,"messages":[{"role":"user","content":"test"}]}`, stream))
 			result, err := svc.ForwardAsChatCompletions(t.Context(), c, account, body, "", "")
 			var failover *domain.UpstreamFailoverError
-			require.ErrorAsf(t, err, &failover, "status=%d stream=%v", status, stream)
-			require.Equal(t, domain.GatewayFailureScopeRequest, failover.Scope)
-			if result != nil {
-				require.False(t, result.ClientOutputStarted)
+			if status == http.StatusOK {
+				var rejection *siwcRejection
+				require.ErrorAs(t, err, &rejection)
+				require.NotErrorAs(t, err, &failover)
+				require.NotNil(t, result)
+				require.Equal(t, 11, result.Usage.InputTokens)
+				require.Equal(t, 2, result.Usage.OutputTokens)
+				require.Contains(t, rec.Body.String(), openAISIWCCapabilityCode)
+			} else {
+				require.ErrorAsf(t, err, &failover, "status=%d stream=%v", status, stream)
+				require.Equal(t, domain.GatewayFailureScopeRequest, failover.Scope)
+				if result != nil {
+					require.False(t, result.ClientOutputStarted)
+				}
+				require.Empty(t, rec.Body.String())
 			}
-			require.Empty(t, rec.Body.String())
 			require.Len(t, upstream.Requests, 1)
-			require.NotContains(t, err.Error(), "private_value")
+			require.NotContains(t, rec.Body.String()+err.Error(), "private_value")
 		}
 	}
 }
@@ -344,14 +354,16 @@ func TestSIWCWSHTTPBridgeRejectsStreamErrorOnce(t *testing.T) {
 	var events [][]byte
 	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(context.Background(), c, account, "fixture-token", frame, len(frame), "gpt-5.4", "", "", "", "", 1,
 		func(b []byte) error { events = append(events, b); return nil })
-	var failover *domain.UpstreamFailoverError
-	require.ErrorAs(t, err, &failover)
-	require.Equal(t, domain.GatewayFailureScopeRequest, failover.Scope)
+	var rejection *siwcRejection
+	require.ErrorAs(t, err, &rejection)
+	require.False(t, rejection.maySwitch())
 	require.NotNil(t, result)
 	require.Equal(t, 11, result.Usage.InputTokens)
+	require.Equal(t, 2, result.Usage.OutputTokens)
 	require.Equal(t, "response.failed", result.UpstreamTerminalEvent)
 	require.Empty(t, result.ResponseID)
 	require.Len(t, upstream.Requests, 1)
-	require.Empty(t, events)
-	require.NotContains(t, err.Error(), "private_value")
+	require.Len(t, events, 1)
+	require.Equal(t, openAISIWCCapabilityCode, gjson.GetBytes(events[0], "response.error.code").Str)
+	require.NotContains(t, string(events[0])+err.Error(), "private_value")
 }

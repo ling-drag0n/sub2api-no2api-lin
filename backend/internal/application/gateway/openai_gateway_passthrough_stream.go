@@ -425,7 +425,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				line = "data: " + trimmedData
 				failureEnvelopeMessage, isFailureEnvelope = OpenAIWorkspaceIPDeniedMessage, true
 			} else if rejection := siwcRejection; rejection != nil {
-				rejection.captureStreamUsage(dataBytes, usage)
+				rejection.captureStreamUsage(usage)
 				dataBytes = rejection.clientEvent(dataBytes)
 				trimmedData = string(dataBytes)
 				line = "data: " + trimmedData
@@ -437,8 +437,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					failureRules.apply(s, c, account, dataBytes, mappedModel)
 				}
 			}
-			if siwcRejection.sharingLimit() {
-				siwcRejection.markLimitStreamFailure(c)
+			if siwcRejection != nil {
+				siwcRejection.markStreamFailure(c)
 				sawFailedEvent, sawTerminalEvent, sawResponseFailedEvent = true, true, true
 				forceFlushFailedEvent, failedMessage = true, siwcRejection.message
 			} else if isFailureEnvelope {

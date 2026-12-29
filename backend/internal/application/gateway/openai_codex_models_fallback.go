@@ -236,6 +236,7 @@ func buildLocalCodexModelsManifestBody(ids []string, accounts []domain.Account, 
 		group = groups[0]
 	}
 	serviceTiers := localCodexServiceTiers(ids, accounts, group)
+	fallbacks := make(codexCapabilityFallbacks)
 	models := make([]modelcatalog.Descriptor, 0, len(ids))
 	for _, id := range ids {
 		if !modelcatalog.ValidID(id) {
@@ -264,6 +265,9 @@ func buildLocalCodexModelsManifestBody(ids []string, accounts []domain.Account, 
 			} else {
 				entry["input_modalities"] = json.RawMessage(`["text"]`)
 			}
+		}
+		if projected := fallbacks.project(entry, id, accounts, group, nil); projected != nil {
+			entry = projected
 		}
 		delete(entry, "id")
 		if tiers, declared := serviceTiers[id]; declared {

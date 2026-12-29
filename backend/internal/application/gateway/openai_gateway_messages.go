@@ -248,10 +248,10 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 
 	responsesReq.Model = upstreamModel
 	if responsesReq.Reasoning != nil {
-		responsesReq.Reasoning.Effort = OpenAICompatAnthropicReasoningEffort(&anthropicReq, upstreamModel, responsesReq.Reasoning.Effort)
+		responsesReq.Reasoning.Effort = messagesReasoningEffort(account, &anthropicReq, upstreamModel, responsesReq.Reasoning.Effort)
 	}
-	if domain.IsOpenAIGPT62Model(upstreamModel) || domain.IsOpenAIGPT63Model(upstreamModel) {
-		normalizeGPT6AstraResponsesRequest(responsesReq, upstreamModel)
+	if !account.IsOpenAISIWC() && (domain.IsOpenAIGPT62Model(upstreamModel) || domain.IsOpenAIGPT63Model(upstreamModel)) {
+		stripUnsupportedResponsesSampling(responsesReq, upstreamModel)
 	}
 	if previousResponseID != "" {
 		responsesReq.PreviousResponseID = previousResponseID
@@ -416,9 +416,15 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 		}
 		if changed {
 			responsesBody = policyBody
-			if responsesReq.Reasoning != nil {
+			if !account.IsOpenAI() && responsesReq.Reasoning != nil {
 				responsesReq.Reasoning.Effort = gjson.GetBytes(responsesBody, "reasoning.effort").String()
 			}
+		}
+	}
+	if account.IsOpenAI() {
+		responsesBody, err = finalOpenAIEffort(ctx, c, account, responsesBody, upstreamModel, writeAnthropicError)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -583,11 +589,13 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	// 8. Handle error response with failover
 	if resp.StatusCode >= 400 {
 		respBody, upstreamMsg := s.readOpenAIUpstreamError(resp)
-		if rejection := s.observeSIWCRejection(c, account, resp.StatusCode, respBody); rejection.sharingLimit() {
-			if failover := siwcFailover(c, rejection); failover != nil {
-				return nil, failover
-			}
-			writeAnthropicError(c, rejection.status, "rate_limit_error", rejection.message)
+		rejection := s.observeSIWCRejection(c, account, resp.StatusCode, respBody)
+		if failover := siwcFailover(c, rejection); failover != nil {
+			learnSIWCCapabilityEvidence(c, account, rejection.evidence)
+			return nil, failover
+		}
+		if rejection != nil {
+			rejection.writeAnthropic(c)
 			return nil, rejection
 		}
 		if !distillation && !AgentIdentityTaskRecoveryWasTried(ctx) && s.isAgentIdentityAccount(ctx, account) && openaiupstream.IsAgentIdentityTaskInvalidHTTPResponse(resp.StatusCode, respBody) {
@@ -710,7 +718,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			st := responsesReq.ServiceTier
 			result.ServiceTier = &st
 		}
-		if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {
+		if account.IsOpenAI() {
+			result.ReasoningEffort = extractOpenAIReasoningEffortFromRequestBody(nil, true, responsesBody, upstreamModel)
+		} else if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {
 			re := responsesReq.Reasoning.Effort
 			result.ReasoningEffort = &re
 		}
@@ -879,11 +889,8 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 				learnSIWCCapabilityEvidence(c, account, rejection.evidence)
 				return nil, failover
 			}
-			if rejection.sharingLimit() {
-				writeAnthropicError(c, rejection.status, "rate_limit_error", rejection.message)
-				return &domain.OpenAIForwardResult{RequestID: requestID, Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Usage: usage}, rejection
-			}
-			return nil, rejection.writeHTTP(c, http.StatusOK)
+			rejection.writeAnthropic(c)
+			return &domain.OpenAIForwardResult{RequestID: requestID, Model: originalModel, BillingModel: billingModel, UpstreamModel: upstreamModel, Usage: usage}, rejection
 		}
 		if hit, code, msg := detectOpenAICyberPolicy(payload); hit {
 			MarkOpsCyberPolicy(c, CyberPolicyMark{
@@ -2512,16 +2519,14 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			// 回写让客户端感知并停止重试（F4），丢弃后续转换输出。
 			if eventType == "response.failed" || isBareErrorEvent {
 				payloadBytes := []byte(payload)
-				if rejection := s.observeSIWCRejection(c, account, http.StatusOK, payloadBytes); rejection.sharingLimit() {
+				if rejection := s.observeSIWCRejection(c, account, http.StatusOK, payloadBytes); rejection != nil {
 					if !clientOutputStarted && !clientDisconnected && rejection.maySwitch() {
+						learnSIWCCapabilityEvidence(c, account, rejection.evidence)
 						streamFailoverErr = siwcFailover(c, rejection)
 						return true
 					}
 					if !clientDisconnected {
-						if gatewaySSEStarted(c) {
-							rejection.markLimitStreamFailure(c)
-						}
-						writeAnthropicError(c, rejection.status, "rate_limit_error", rejection.message)
+						rejection.writeAnthropic(c)
 					}
 					streamNonFailoverErr = rejection
 					return true

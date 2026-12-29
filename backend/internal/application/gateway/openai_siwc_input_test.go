@@ -261,6 +261,71 @@ func TestSIWCChatKeepsDistinctParallelIDs(t *testing.T) {
 	require.JSONEq(t, `["call_x","fc_x","fc_x","call_x"]`, gjson.GetBytes(upstream.LastBody, "input.#.call_id").Raw)
 }
 
+func TestSIWCEquivalentHistoricalToolPairDedup(t *testing.T) {
+	call := `{"type":"function_call","call_id":"call_dup","name":"lookup","arguments":"{}"}`
+	out := `{"type":"function_call_output","call_id":"call_dup","output":"ok"}`
+	body := []byte(`{"input":[` + call + `,` + out + `,` + call + `,` + out + `]}`)
+	prepared, issue := prepareSIWCInput(body, false)
+	require.Nil(t, issue)
+	require.Len(t, gjson.GetBytes(prepared, "input").Array(), 2)
+	require.Equal(t, "function_call", gjson.GetBytes(prepared, "input.0.type").String())
+	require.Equal(t, "function_call_output", gjson.GetBytes(prepared, "input.1.type").String())
+
+	for _, invalid := range []struct {
+		name string
+		body []byte
+	}{
+		{"duplicate_call_before_result", []byte(`{"input":[` + call + `,` + call + `,` + out + `,` + out + `]}`)},
+		{"different_result", []byte(`{"input":[` + call + `,` + out + `,` + call + `,` + strings.Replace(out, "ok", "changed", 1) + `]}`)},
+		{"unmatched_repeat", []byte(`{"input":[` + call + `,` + out + `,` + call + `,` + out + `,` + call + `]}`)},
+		{"different_family", []byte(`{"input":[` + call + `,` + out + `,` + strings.ReplaceAll(call+","+out, "function_call", "custom_tool_call") + `]}`)},
+		{"different_call_body", []byte(`{"input":[` + call + `,` + out + `,{"type":"function_call","call_id":"call_dup","name":"other","arguments":"{}"},` + out + `]}`)},
+		{"result_only_continuation", []byte(`{"input":[` + out + `,` + out + `]}`)},
+	} {
+		t.Run(invalid.name, func(t *testing.T) {
+			_, issue := prepareSIWCInput(invalid.body, true)
+			require.NotNil(t, issue)
+			require.Equal(t, "invalid_tool_pair", issue.code)
+		})
+	}
+}
+
+func TestSIWCEquivalentHistoricalToolPairDedupPreservesParallelOrderAndLongIDs(t *testing.T) {
+	longID := "call_" + strings.Repeat("x", 82)
+	callA := `{"type":"function_call","call_id":"call_a","name":"a","arguments":"{}"}`
+	callB := fmt.Sprintf(`{"type":"function_call","call_id":%q,"name":"b","arguments":"{}"}`, longID)
+	outA := `{"type":"function_call_output","call_id":"call_a","output":"a"}`
+	outB := fmt.Sprintf(`{"type":"function_call_output","call_id":%q,"output":"b"}`, longID)
+	body := []byte(`{"input":[` + callA + `,` + callB + `,` + outB + `,` + outA + `,` + callA + `,` + outA + `,` + callB + `,` + outB + `]}`)
+	prepared, issue := prepareSIWCInput(body, false)
+	require.Nil(t, issue)
+	require.Len(t, gjson.GetBytes(prepared, "input").Array(), 4)
+	require.Equal(t, "call_a", gjson.GetBytes(prepared, "input.0.call_id").String())
+	require.Equal(t, longID, gjson.GetBytes(prepared, "input.1.call_id").String())
+	require.Equal(t, longID, gjson.GetBytes(prepared, "input.2.call_id").String())
+	require.Equal(t, "call_a", gjson.GetBytes(prepared, "input.3.call_id").String())
+}
+
+func TestSIWCEquivalentHistoricalToolPairDedupHTTPAndWS(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","input":[` +
+		strings.Repeat(`{"type":"message","role":"user","content":"hello"},`, 275) +
+		`{"type":"function_call","call_id":"call_http","name":"lookup","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"call_http","output":"ok"},` +
+		`{"type":"function_call","call_id":"call_http","name":"lookup","arguments":"{}"},` +
+		`{"type":"function_call_output","call_id":"call_http","output":"ok"}]}`)
+	svc, account, upstream := siwcForwardFixture(false)
+	c, _ := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+	_, err := svc.Forward(context.Background(), c, account, body)
+	require.NoError(t, err)
+	require.Len(t, upstream.Requests, 1)
+	require.Len(t, gjson.GetBytes(upstream.LastBody, "input").Array(), 277)
+	require.JSONEq(t, `["call_http","call_http"]`, gjson.GetBytes(upstream.LastBody, "input.#.call_id").Raw)
+
+	wsPrepared, wsErr := prepareSIWCWSInput(account, append([]byte(`{"type":"response.create",`), body[1:]...), false)
+	require.NoError(t, wsErr)
+	require.Len(t, gjson.GetBytes(wsPrepared, "input").Array(), 277)
+}
+
 func TestSIWCChatCompactsOverlongToolCallIDsAndPreservesShortIDs(t *testing.T) {
 	longID := "call_" + strings.Repeat("x", 82)
 	expectedLongID := sanitizeOpenAIResponsesCallID(longID)

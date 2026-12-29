@@ -113,7 +113,7 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 		}
 	}
 	reasoningEffort := ""
-	if effort := extractOpenAIReasoningEffort(reqBody, a.mappedModel, a.originalModel); effort != nil {
+	if effort := extractOpenAIWSReasoningEffort(a.account, reqBody, a.mappedModel, a.originalModel); effort != nil {
 		reasoningEffort = strings.TrimSpace(*effort)
 	}
 	firstOutputTimeout := time.Duration(0)

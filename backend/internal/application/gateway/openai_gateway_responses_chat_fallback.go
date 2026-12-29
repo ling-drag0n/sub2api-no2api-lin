@@ -147,6 +147,12 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 		}
 		chatBody = normalized
 	}
+	if account.IsOpenAI() {
+		chatBody, err = finalOpenAIEffort(ctx, c, account, chatBody, upstreamModel, writeOpenAIResponsesFallbackError)
+		if err != nil {
+			return nil, err
+		}
+	}
 	chatBody = stripDeepSeekUnsupportedChatResponseFormat(account, chatBody)
 	chatBody, err = s.ApplyOpenAIFastPolicyToBody(ctx, account, upstreamModel, chatBody)
 	if err != nil {
@@ -203,7 +209,7 @@ func (s *OpenAIGatewayService) forwardResponsesViaRawChatCompletions(
 	defer func() { _ = resp.Body.Close() }()
 
 	// Only serialized Chat fields survive Responses conversion and fallback.
-	reasoningEffort := extractOpenAIReasoningEffortFromBody(chatBody, upstreamModel, billingModel, originalModel)
+	reasoningEffort := extractOpenAIReasoningEffortFromRequestBody(nil, account.IsOpenAI(), chatBody, upstreamModel, billingModel, originalModel)
 	reasoningEffort = gatewayprotocol.ApplyThinkingEnabledFallback(reasoningEffort, body, billingModel)
 
 	if compactRequest {
