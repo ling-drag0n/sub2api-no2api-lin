@@ -5,8 +5,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func mustRawJSON(t *testing.T, s string) json.RawMessage {
@@ -26,61 +28,99 @@ func TestShouldAutoInjectPromptCacheKeyForCompat(t *testing.T) {
 	require.False(t, ShouldAutoInjectPromptCacheKeyForCompat("gpt-4o"))
 }
 
-func TestDeriveCompatPromptCacheKey_StableAcrossLaterTurns(t *testing.T) {
-	base := &apicompat.ChatCompletionsRequest{
-		Model: "gpt-5.4",
-		Messages: []apicompat.ChatMessage{
-			{Role: "system", Content: mustRawJSON(t, `"You are helpful."`)},
-			{Role: "user", Content: mustRawJSON(t, `"Hello"`)},
-		},
+func TestDeriveCompatPromptCacheKey(t *testing.T) {
+	const model = "gpt-5.3-codex-spark"
+	keyForModel := func(body, mappedModel string) string {
+		t.Helper()
+		var chat apicompat.ChatCompletionsRequest
+		require.NoError(t, json.Unmarshal([]byte(body), &chat))
+		req, err := apicompat.ChatCompletionsToResponses(&chat)
+		require.NoError(t, err)
+		req.Model = mappedModel
+		return deriveCompatPromptCacheKeyFromResponsesRequest(nil, []byte(body), req)
 	}
-	extended := &apicompat.ChatCompletionsRequest{
-		Model: "gpt-5.4",
-		Messages: []apicompat.ChatMessage{
-			{Role: "system", Content: mustRawJSON(t, `"You are helpful."`)},
-			{Role: "user", Content: mustRawJSON(t, `"Hello"`)},
-			{Role: "assistant", Content: mustRawJSON(t, `"Hi there!"`)},
-			{Role: "user", Content: mustRawJSON(t, `"How are you?"`)},
-		},
+	cacheKey := func(body string) string {
+		return keyForModel(body, model)
 	}
-
-	k1 := deriveCompatPromptCacheKey(base, "gpt-5.4")
-	k2 := deriveCompatPromptCacheKey(extended, "gpt-5.4")
-	require.Equal(t, k1, k2, "cache key should be stable across later turns")
-	require.NotEmpty(t, k1)
+	const first = `{"model":"alias","messages":[{"role":"system","content":"rules"},{"role":"user","content":"hello"}]}`
+	key := cacheKey(first)
+	require.NotEmpty(t, key)
+	require.Equal(t, key, keyForModel(first, " openai/gpt-5.3-codex-spark "))
+	require.NotEqual(t, key, keyForModel(first, "gpt-5.4"))
+	require.NotEqual(t, key, cacheKey(`{"messages":[{"role":"developer","content":"rules"},{"role":"user","content":"hello"}]}`))
+	require.Equal(t, key, cacheKey(`{"reasoning_effort":"high","tool_choice":"auto","messages":[{"role":"system","content":"rules"},{"role":"user","content":"hello"},{"role":"system","content":"dynamic"}]}`))
+	require.NotEqual(t, key, cacheKey(`{"messages":[{"role":"system","content":"rules"},{"role":"user","content":"different"}]}`))
+	userOnly := cacheKey(`{"messages":[{"role":"user","content":"hello"}]}`)
+	require.NotEmpty(t, userOnly)
+	require.NotEqual(t, userOnly, cacheKey(`{"messages":[{"role":"user","content":"different"}]}`))
+	require.Equal(t, userOnly, cacheKey(`{"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"continue"}]}`))
+	require.NotEqual(t, userOnly, cacheKey(`{"messages":[{"role":"developer","content":"rules"},{"role":"user","content":"hello"}]}`))
+	withTools := cacheKey(`{"tools":[{"type":"function","function":{"name":"lookup"}}],"messages":[{"role":"user","content":"hello"}]}`)
+	require.NotEqual(t, userOnly, withTools)
+	require.Equal(t, withTools, cacheKey(`{"tools":[{"function":{"name":"lookup"},"type":"function"}],"messages":[{"role":"user","content":"hello"}]}`))
+	require.NotEqual(t, withTools, cacheKey(`{"tools":[{"type":"function","function":{"name":"lookup","strict":true}}],"messages":[{"role":"user","content":"hello"}]}`))
+	require.Empty(t, cacheKey(`{"model":"alias","messages":[]}`))
 }
 
-func TestDeriveCompatPromptCacheKey_DiffersAcrossSessions(t *testing.T) {
-	req1 := &apicompat.ChatCompletionsRequest{
-		Model: "gpt-5.4",
-		Messages: []apicompat.ChatMessage{
-			{Role: "user", Content: mustRawJSON(t, `"Question A"`)},
-		},
+func BenchmarkChatCacheKeyHistory(b *testing.B) {
+	for _, size := range []int{0, 1 << 20} {
+		name := "short"
+		if size != 0 {
+			name = "1MiB"
+		}
+		b.Run(name, func(b *testing.B) {
+			req := &apicompat.ResponsesRequest{
+				Model: "gpt-5.4",
+				Input: json.RawMessage(`[{"role":"user","content":"first"},{"role":"assistant","content":"` + strings.Repeat("x", size) + `"}]`),
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				deriveCompatPromptCacheKeyFromResponsesRequest(nil, nil, req)
+			}
+		})
 	}
-	req2 := &apicompat.ChatCompletionsRequest{
-		Model: "gpt-5.4",
-		Messages: []apicompat.ChatMessage{
-			{Role: "user", Content: mustRawJSON(t, `"Question B"`)},
-		},
-	}
-
-	k1 := deriveCompatPromptCacheKey(req1, "gpt-5.4")
-	k2 := deriveCompatPromptCacheKey(req2, "gpt-5.4")
-	require.NotEqual(t, k1, k2, "different first user messages should yield different keys")
 }
 
-func TestDeriveCompatPromptCacheKey_UsesResolvedSparkFamily(t *testing.T) {
-	req := &apicompat.ChatCompletionsRequest{
-		Model: "gpt-5.3-codex-spark",
-		Messages: []apicompat.ChatMessage{
-			{Role: "user", Content: mustRawJSON(t, `"Question A"`)},
-		},
+func TestChatCacheUsesConvertedTools(t *testing.T) {
+	const lookup = `"tools":[{"type":"function","function":{"name":"lookup"}}]`
+	for _, kind := range []string{domain.AccountTypeAPIKey, domain.AccountTypeOAuth} {
+		send := func(t *testing.T, fields string) (string, string) {
+			t.Helper()
+			body := `{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}],` + fields + `}`
+			up := forwardChatCacheRequest(t, kind, body, "", false)
+			require.NotEmpty(t, gjson.GetBytes(up.LastBody, "prompt_cache_key").String())
+			return string(up.LastBody), up.LastReq.Header.Get("session_id")
+		}
+		for _, tc := range []struct{ name, a, b string }{
+			{"empty", `"tools":[]`, `"tools":[ ]`},
+			{"default strict", lookup, `"tools":[{"type":"function","function":{"name":"lookup","strict":false}}]`},
+			{"discarded field", lookup, `"tools":[{"type":"function","function":{"name":"lookup","extra":2}}]`},
+			{"legacy functions", lookup, `"functions":[{"name":"lookup"}]`},
+			{"stream", lookup, lookup + `,"stream":true`},
+		} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				a, sa := send(t, tc.a)
+				b, sb := send(t, tc.b)
+				require.JSONEq(t, a, b)
+				require.NotEmpty(t, sa)
+				require.Equal(t, sa, sb)
+			})
+		}
+		t.Run(kind+"/derived search tool", func(t *testing.T) {
+			a, _ := send(t, lookup)
+			b, _ := send(t, lookup+`,"web_search_options":{}`)
+			require.Equal(t, "web_search", gjson.Get(b, "tools.1.type").Str)
+			require.NotEqual(t, gjson.Get(a, "prompt_cache_key").Str, gjson.Get(b, "prompt_cache_key").Str)
+		})
 	}
+}
 
-	k1 := deriveCompatPromptCacheKey(req, "gpt-5.3-codex-spark")
-	k2 := deriveCompatPromptCacheKey(req, " openai/gpt-5.3-codex-spark ")
-	require.NotEmpty(t, k1)
-	require.Equal(t, k1, k2, "resolved spark family should derive a stable compat cache key")
+func TestChatCacheKeyUsesSameMetadataAsResponses(t *testing.T) {
+	body := []byte(`{"model":"gpt-5.4","metadata":{"session_id":"shared"},"messages":[{"role":"user","content":"hello"}]}`)
+	key := deriveClaudeCodeOpenAIPromptCacheKey(body)
+	require.NotEmpty(t, key)
+	up := forwardChatCacheRequest(t, domain.AccountTypeOAuth, string(body), "", true)
+	require.Equal(t, key, gjson.GetBytes(up.LastBody, "prompt_cache_key").Str)
 }
 
 func TestDeriveAnthropicCompatPromptCacheKey_StableAcrossLaterTurns(t *testing.T) {

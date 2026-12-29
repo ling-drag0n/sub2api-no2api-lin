@@ -1055,7 +1055,7 @@ func extractTextFromContent(content any) string {
 }
 
 // extractSystemMessagesFromInput scans system/developer input messages and
-// mirrors system text into reqBody["instructions"]. By default it maps system
+// mirrors only leading system text into reqBody["instructions"]. It maps system
 // items to developer so Responses JSON mode can still see JSON instructions
 // in input.
 // When omitPromoted is true, text-only items are removed after their content is
@@ -1078,16 +1078,20 @@ func extractSystemMessagesFromInputWithOptions(reqBody map[string]any, omitPromo
 	for _, item := range input {
 		m, ok := item.(map[string]any)
 		if !ok {
+			keepSystemInInput = true
 			filteredInput = append(filteredInput, item)
 			continue
 		}
 		role, _ := m["role"].(string)
 		role = strings.TrimSpace(role)
-		if role != "system" && role != "developer" {
-			filteredInput = append(filteredInput, item)
-			continue
-		}
-		if role == "system" && keepSystemInInput {
+		if role != "system" {
+			// 只提升开头连续的 system，避免越过已有的 developer 或对话内容。
+			keepSystemInInput = true
+			if role != "developer" {
+				filteredInput = append(filteredInput, item)
+				continue
+			}
+		} else if keepSystemInInput {
 			// The role changes, but mixed text/image content still needs the
 			// same split as a caller-provided developer message.
 			role = "developer"
@@ -1132,6 +1136,7 @@ func extractSystemMessagesFromInputWithOptions(reqBody map[string]any, omitPromo
 				delete(imageItem, "id")
 			}
 			filteredInput = append(filteredInput, imageItem)
+			keepSystemInInput = true
 			modified = true
 			continue
 		}

@@ -81,6 +81,16 @@ OpenAI OAuth 和 Setup Token 通过 `/backend-api/codex/responses` 或其 `compa
 入口阶段只清理内部消息元数据，断点处理只作用于确定实际出口后的请求副本，
 不增加重试或覆盖换号所用的原始请求。
 
+OpenAI Chat 转 Responses 时，普通入口和混合池委托都优先使用客户端会话头
+标识出站会话，正文的 `prompt_cache_key` 优先用于缓存。仅提供其中一项时
+沿用原有回退规则。两者都缺失时，支持自动补键的路径优先使用 Claude 会话元数据，
+否则按映射后的模型、转换后生效的工具、开头的指令和首条用户消息派生。
+API Key 账号按调用方 Key 隔离自动键，SIWC 只用派生值稳定会话头。
+选账号仍使用入站请求。缓存键不作为 HTTP 转 WS 的历史续接凭据。
+
+Codex 仅将开头连续的 system 文本提升到 `instructions`。遇到 developer、
+拆出的用户图片或对话内容之后，后续 system 在原位置转为 developer。
+
 GPT-6.2 的请求参数与推理强度在最终账号模型映射后规范化；Ultrafast 优惠按计费时间自动切换，
 并保留动态/渠道基础价及既有长上下文规则。价卡和协议边界见 [GPT-6 模型说明](GPT6_MODELS.md)。
 

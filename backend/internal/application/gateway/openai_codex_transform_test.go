@@ -1622,7 +1622,7 @@ func TestExtractSystemMessagesFromInput(t *testing.T) {
 		require.Equal(t, "First.\n\nSecond.", reqBody["instructions"])
 	})
 
-	t.Run("mixed system and non-system preserves non-system", func(t *testing.T) {
+	t.Run("later system stays in place without changing the prefix", func(t *testing.T) {
 		reqBody := map[string]any{
 			"input": []any{
 				map[string]any{"role": "user", "content": "hello"},
@@ -1644,7 +1644,24 @@ func TestExtractSystemMessagesFromInput(t *testing.T) {
 		third, ok := input[2].(map[string]any)
 		require.True(t, ok)
 		require.Equal(t, "assistant", third["role"])
-		require.Equal(t, "Sys prompt.", reqBody["instructions"])
+		require.Equal(t, "Sys prompt.", second["content"])
+		require.NotContains(t, reqBody, "instructions")
+	})
+
+	t.Run("system after developer keeps its position even when omitting promoted text", func(t *testing.T) {
+		reqBody := map[string]any{"input": []any{
+			map[string]any{"role": "developer", "content": "A"},
+			map[string]any{"role": "system", "content": "B"},
+			map[string]any{"role": "user", "content": "C"},
+		}}
+
+		require.True(t, extractSystemMessagesFromInput(reqBody, true))
+		require.NotContains(t, reqBody, "instructions")
+		require.Equal(t, []any{
+			map[string]any{"role": "developer", "content": "A"},
+			map[string]any{"role": "developer", "content": "B"},
+			map[string]any{"role": "user", "content": "C"},
+		}, reqBody["input"])
 	})
 
 	t.Run("existing instructions prepended", func(t *testing.T) {
@@ -1704,6 +1721,7 @@ func TestExtractSystemMessagesFromInput(t *testing.T) {
 						map[string]any{"type": "input_image", "image_url": "https://example.com/image.png"},
 					},
 				},
+				map[string]any{"role": "system", "content": "After the image."},
 				map[string]any{"role": "user", "content": "hi"},
 			},
 		}
@@ -1714,14 +1732,15 @@ func TestExtractSystemMessagesFromInput(t *testing.T) {
 		require.Equal(t, "Inspect this image.", reqBody["instructions"])
 		input, ok := reqBody["input"].([]any)
 		require.True(t, ok)
-		require.Len(t, input, 2)
+		require.Len(t, input, 3)
 		image, ok := input[0].(map[string]any)
 		require.True(t, ok)
 		require.Equal(t, "user", image["role"])
 		require.Equal(t, []any{
 			map[string]any{"type": "input_image", "image_url": "https://example.com/image.png"},
 		}, image["content"])
-		user, ok := input[1].(map[string]any)
+		require.Equal(t, map[string]any{"role": "developer", "content": "After the image."}, input[1])
+		user, ok := input[2].(map[string]any)
 		require.True(t, ok)
 		require.Equal(t, "user", user["role"])
 	})

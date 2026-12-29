@@ -427,7 +427,7 @@ func TestDeriveOpenAIStablePrefixSessionSeed_IgnoresUserContent(t *testing.T) {
 		"model": "grok",
 		"instructions": "Be concise.",
 		"tools": [{"parameters":{"type":"object"},"name":"lookup","type":"function"}],
-		"input": [{"role":"user","content":"Question B"}]
+		"input": [{"role":"user","content":"Question B"},{"role":"system","content":"dynamic"}]
 	}`)
 
 	firstSeed := gatewayprotocol.DeriveOpenAIStablePrefixSessionSeed(first)
@@ -479,7 +479,8 @@ func TestDeriveOpenAIStablePrefixSessionSeed_ChatSystemAndDeveloper(t *testing.T
 		"messages":[
 			{"role":"system","content":"System prompt"},
 			{"role":"developer","content":[{"text":"Developer prompt","type":"text"}]},
-			{"role":"user","content":"Question B"}
+			{"role":"user","content":"Question B"},
+			{"role":"developer","content":"dynamic"}
 		]
 	}`)
 
