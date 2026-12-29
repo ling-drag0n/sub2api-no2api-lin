@@ -29,6 +29,14 @@ import (
 
 const imageDiagnosticLogMaxBytes = 64
 
+// filterMediaGenerationGroups evaluates media permission per routed group.
+// The Media Studio exception is checked against a copy bound to that group.
+func filterMediaGenerationGroups(c *gin.Context, apiKey *domain.APIKey, mediaType string) bool {
+	return middleware2.FilterAPIKeyRoutingGroups(c, apiKey, func(group *domain.Group) bool {
+		return gatewayprotocol.GroupAllowsMediaStudioGeneration(cloneAPIKeyWithGroup(apiKey, group), mediaType)
+	})
+}
+
 func imageDiagnosticLogValue(value string) string {
 	return truncateString(value, imageDiagnosticLogMaxBytes)
 }
@@ -119,7 +127,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		zap.String("img_size", imageDiagnosticLogValue(parsed.Size)),
 	)
 
-	if !gatewayprotocol.GroupAllowsMediaStudioGeneration(apiKey, "image") {
+	if !filterMediaGenerationGroups(c, apiKey, "image") {
 		h.errorResponse(c, http.StatusForbidden, "permission_error", gatewayprotocol.ImageGenerationPermissionMessage())
 		return
 	}
@@ -144,7 +152,8 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 	setOpsRequestContext(c, clientRequestModel, parsed.Stream)
 	setOpsEndpointContext(c, "", int16(domain.RequestTypeFromLegacy(parsed.Stream, false)))
 
-	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, routingModel)
+	resolveMapping := h.groupChannelMappings(routingModel)
+	channelMapping := resolveMapping(c.Request.Context(), apiKey.GroupID)
 
 	if h.errorPassthroughService != nil {
 		errorpolicy.BindErrorPassthroughService(c, h.errorPassthroughService)
@@ -163,7 +172,8 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		defer userReleaseFunc()
 	}
 
-	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
+	billingCtx := withDeferredGroupRPM(c, apiKey)
+	if err := h.billingCacheService.CheckBillingEligibility(billingCtx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(billingCtx, apiKey)); err != nil {
 		reqLog.Info("openai.images.billing_eligibility_check_failed", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
 		if retryAfter > 0 {
@@ -203,14 +213,12 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 
 	for {
 		reqLog.Debug("openai.images.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
-		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForImages(
-			requestCtx,
-			apiKey.GroupID,
-			sessionHash,
-			routingModel,
-			failedAccountIDs,
-			parsed.RequiredCapabilityForModel(channelMapping.MappedModel),
-		)
+		selection, scheduleDecision, err := gatewaycore.SelectOpenAIAccountByGroup(requestCtx, apiKey.GroupID,
+			func(attempt context.Context, id *int64, _ *domain.Group) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
+				mapping := resolveMapping(attempt, id)
+				return h.gatewayService.SelectAccountWithSchedulerForImages(attempt, id, sessionHash,
+					routingModel, failedAccountIDs, parsed.RequiredCapabilityForModel(mapping.MappedModel))
+			})
 		if err != nil {
 			if failoverClientGone(c) {
 				reqLog.Info("openai.images.account_select_aborted_client_disconnected", zap.Error(err))
@@ -272,6 +280,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 
 		account := selection.Account
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
+		channelMapping = resolveMapping(c.Request.Context(), apiKey.GroupID)
 		reqLog.Debug("openai.images.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 		c.Request = c.Request.WithContext(accounttransport.WithAccountEgressContext(c.Request.Context(), account, h.cfg))
@@ -284,6 +293,8 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 		if acquireOutcome != accountSlotAcquireReady {
 			return
 		}
+		requestCtx = c.Request.Context()
+		account = selection.Account
 
 		ops.SetOpsLatencyMs(c, ops.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		if parsed.Stream {

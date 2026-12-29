@@ -144,7 +144,7 @@ func TestOpenAIResponsesWebSocket_GroupRateChangeReachesProfitGateOnNextTurn(t *
 	})
 }
 
-func TestOpenAIResponsesWebSocket_KeyMovedToAnotherGroupKeepsConnectionGroup(t *testing.T) {
+func TestOpenAIResponsesWebSocket_KeyMovedToAnotherGroupClosesConnection(t *testing.T) {
 	repo := newWSGroupPricingAPIKeyRepoStub(3.0)
 	apiKeyService := newWSGroupPricingAPIKeyService(repo)
 	got := runOpenAIResponsesWebSocketUsageLogCase(t, openAIResponsesWSUsageLogCase{
@@ -160,11 +160,12 @@ func TestOpenAIResponsesWebSocket_KeyMovedToAnotherGroupKeepsConnectionGroup(t *
 				group.RateMultiplier = 0.3
 			})
 		},
+		secondTurnCloseExpected: true,
+		closeStatus:             coderws.StatusTryAgainLater,
+		closeReason:             "API key or routing group changed",
 	})
-
-	require.Len(t, got.logs, 2)
-	require.InDelta(t, 3.0, got.logs[1].RateMultiplier, 1e-12,
-		"a key moved to another group keeps the connection's group: the connection was scheduled from it")
+	require.Len(t, got.logs, 1)
+	require.Len(t, got.upstreamPayloads, 1)
 }
 
 func TestOpenAIResponsesWebSocket_FailedKeyRefreshKeepsConnectionGroup(t *testing.T) {
@@ -207,10 +208,11 @@ func TestRefreshOpenAIWSTurnBillingAPIKey(t *testing.T) {
 		gid := groupID
 		k := &service.APIKey{
 			ID:      5,
+			Status:  service.StatusActive,
 			Key:     "sk-conn",
 			GroupID: &gid,
-			User:    &service.User{ID: 9, Balance: 123},
-			Group:   &service.Group{ID: groupID, Platform: service.PlatformOpenAI, SubscriptionType: service.SubscriptionTypeStandard, RateMultiplier: 0.3},
+			User:    &service.User{ID: 9, Status: service.StatusActive, Balance: 123},
+			Group:   &service.Group{ID: groupID, Status: service.StatusActive, Platform: service.PlatformOpenAI, SubscriptionType: service.SubscriptionTypeStandard, RateMultiplier: 0.3},
 		}
 		if mutate != nil {
 			mutate(k)
@@ -228,7 +230,7 @@ func TestRefreshOpenAIWSTurnBillingAPIKey(t *testing.T) {
 			return latestWith(func(k *service.APIKey) {
 				k.UserID = 9
 				k.GroupBindings = []domain.APIKeyRuntimeGroupBinding{{
-					APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: groupID}, BillingRateKnown: true, EffectiveRateMultiplier: 2.5,
+					APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: groupID}, Group: k.Group, BillingRateKnown: true, EffectiveRateMultiplier: 2.5,
 				}}
 			}), nil
 		}), &previous)
@@ -242,24 +244,30 @@ func TestRefreshOpenAIWSTurnBillingAPIKey(t *testing.T) {
 		require.False(t, ok)
 	})
 
-	t.Run("same group adopts the latest group and spending caps only", func(t *testing.T) {
+	t.Run("same group adopts current user limits and pricing", func(t *testing.T) {
 		got := refreshOpenAIWSTurnBillingAPIKey(context.Background(), wsTurnAPIKeyLookupFunc(func(ctx context.Context, key string) (*service.APIKey, error) {
 			require.Equal(t, "sk-conn", key)
 			return latestWith(func(k *service.APIKey) { k.RateLimit1d = 4; k.Quota = 99 }), nil
 		}), conn)
 		require.InDelta(t, 4.0, got.RateLimit1d, 1e-12, "a cap added mid-connection applies to the next turn")
-		require.Zero(t, got.Quota)
+		require.Equal(t, 99.0, got.Quota)
 		require.Zero(t, conn.RateLimit1d)
 		require.NotSame(t, conn, got)
 		require.InDelta(t, 0.3, got.Group.RateMultiplier, 1e-12)
-		require.Same(t, conn.User, got.User, "only the group snapshot is refreshed")
+		require.EqualValues(t, 123, got.User.Balance)
 		require.Equal(t, conn.ID, got.ID)
 		require.InDelta(t, 3.0, conn.Group.RateMultiplier, 1e-12, "the connection snapshot is never mutated")
 	})
 
-	keep := map[string]wsTurnAPIKeyLookupFunc{
-		"lookup error": func(ctx context.Context, key string) (*service.APIKey, error) {
-			return nil, errors.New("boom")
+	revoke := map[string]wsTurnAPIKeyLookupFunc{
+		"disabled": func(context.Context, string) (*service.APIKey, error) {
+			return latestWith(func(k *service.APIKey) { k.Status = "disabled" }), nil
+		},
+		"user disabled": func(context.Context, string) (*service.APIKey, error) {
+			return latestWith(func(k *service.APIKey) { k.User.Status = "disabled" }), nil
+		},
+		"access revoked": func(context.Context, string) (*service.APIKey, error) {
+			return latestWith(func(k *service.APIKey) { k.Group.IsExclusive = true }), nil
 		},
 		"not found": func(ctx context.Context, key string) (*service.APIKey, error) {
 			return nil, service.ErrAPIKeyNotFound
@@ -281,9 +289,9 @@ func TestRefreshOpenAIWSTurnBillingAPIKey(t *testing.T) {
 			return latestWith(func(k *service.APIKey) { k.Group.SubscriptionType = service.SubscriptionTypeSubscription }), nil
 		},
 	}
-	for name, lookup := range keep {
-		t.Run(name+" keeps the connection snapshot", func(t *testing.T) {
-			require.Same(t, conn, refreshOpenAIWSTurnBillingAPIKey(context.Background(), lookup, conn))
+	for name, lookup := range revoke {
+		t.Run(name+" closes the connection", func(t *testing.T) {
+			require.Nil(t, refreshOpenAIWSTurnBillingAPIKey(context.Background(), lookup, conn))
 		})
 	}
 

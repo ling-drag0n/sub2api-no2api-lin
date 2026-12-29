@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -8,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
@@ -61,4 +63,66 @@ func TestGroupModelAllowlistChecksGeminiPathAndQuery(t *testing.T) {
 	blocked := httptest.NewRecorder()
 	router.ServeHTTP(blocked, httptest.NewRequest(http.MethodGet, "/v1/realtime?model=grok-4.1", nil))
 	require.Equal(t, http.StatusNotFound, blocked.Code)
+}
+
+func TestGroupModelAllowlistUsesAllowedFallbackGroup(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	primary := &service.Group{ID: 1, Platform: service.PlatformOpenAI, Status: service.StatusActive,
+		ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"gpt-4.1"}}}
+	fallback := &service.Group{ID: 2, Platform: service.PlatformOpenAI, Status: service.StatusActive,
+		ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"gpt-5.4"}}}
+	key := &service.APIKey{
+		GroupID: &primary.ID,
+		Group:   primary,
+		GroupBindings: []service.APIKeyGroupBinding{
+			{APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: primary.ID}, Group: primary},
+			{APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: fallback.ID}, Group: fallback},
+		},
+	}
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(string(ContextKeyAPIKey), key)
+		c.Request = c.Request.WithContext(service.WithAPIKeyGroupRouting(context.Background(), key))
+		c.Next()
+	})
+	router.Use(GroupModelAllowlist())
+	router.POST("/v1/responses", func(c *gin.Context) {
+		got, _ := GetAPIKeyFromContext(c)
+		require.Equal(t, int64(2), *got.GroupID)
+		require.Equal(t, int64(2), got.Group.ID)
+		require.Len(t, got.GroupBindings, 1)
+		c.Status(http.StatusOK)
+	})
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.4"}`)))
+	require.Equal(t, http.StatusOK, recorder.Code)
+}
+
+func TestGroupModelAllowlistRejectsWhenNoRoutingCandidateAllowsModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	primary := &service.Group{ID: 1, Platform: service.PlatformOpenAI, Status: service.StatusActive,
+		ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"gpt-4.1"}}}
+	fallback := &service.Group{ID: 2, Platform: service.PlatformOpenAI, Status: service.StatusActive,
+		ModelAllowlist: service.GroupModelAllowlist{Enabled: true, Models: []string{"gpt-5.4"}}}
+	key := &service.APIKey{
+		GroupID: &primary.ID,
+		Group:   primary,
+		GroupBindings: []service.APIKeyGroupBinding{
+			{APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: primary.ID}, Group: primary},
+			{APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: fallback.ID}, Group: fallback},
+		},
+	}
+	router := gin.New()
+	router.Use(func(c *gin.Context) {
+		c.Set(string(ContextKeyAPIKey), key)
+		c.Request = c.Request.WithContext(service.WithAPIKeyGroupRouting(context.Background(), key))
+		c.Next()
+	})
+	router.Use(GroupModelAllowlist())
+	router.POST("/v1/responses", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(`{"model":"gpt-5.5"}`)))
+	require.Equal(t, http.StatusNotFound, recorder.Code)
 }

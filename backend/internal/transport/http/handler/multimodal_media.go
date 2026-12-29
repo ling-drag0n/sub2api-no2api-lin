@@ -196,7 +196,7 @@ func (h *OpenAIGatewayHandler) handleMultimodalMedia(c *gin.Context, endpoint me
 		if endpoint.IsImageRequest() {
 			mediaType = "image"
 		}
-		if !gatewayprotocol.GroupAllowsMediaStudioGeneration(apiKey, mediaType) {
+		if !filterMediaGenerationGroups(c, apiKey, mediaType) {
 			writeError(http.StatusForbidden, "permission_error", gatewayprotocol.ImageGenerationPermissionMessage())
 			return
 		}
@@ -249,7 +249,8 @@ func (h *OpenAIGatewayHandler) handleMultimodalMedia(c *gin.Context, endpoint me
 	// reservation can consume the last available dollar without invalidating the
 	// accepted task; only new generation needs another billing admission check.
 	if endpoint.IsGenerationRequest() {
-		if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
+		billingCtx := withDeferredGroupRPM(c, apiKey)
+		if err := h.billingCacheService.CheckBillingEligibility(billingCtx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(billingCtx, apiKey)); err != nil {
 			reqLog.Info("multimodal_media.billing_eligibility_check_failed", zap.Error(err))
 			status, code, message, retryAfter := billingErrorDetails(err)
 			if retryAfter > 0 {
@@ -539,6 +540,7 @@ func (h *OpenAIGatewayHandler) handleMultimodalMedia(c *gin.Context, endpoint me
 		if acquireOutcome != accountSlotAcquireReady {
 			return
 		}
+		requestCtx = c.Request.Context()
 
 		// A wait may have refreshed the account. Use that same snapshot for
 		// protocol checks, model mapping, reservation and forwarding.

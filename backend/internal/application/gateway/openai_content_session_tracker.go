@@ -22,6 +22,20 @@ type openAIContentSessionTrackerKey struct {
 	sessionHash string
 }
 
+// openAIContentSessionGroupIDKey stores the immutable group used when request
+// tracking began. API-key routing may advance the request to another group
+// later, so release must not dereference the mutable APIKey.GroupID pointer.
+type openAIContentSessionGroupIDKey struct{}
+
+func trackedOpenAIContentSessionGroupID(ctx context.Context, groupID *int64) int64 {
+	if ctx != nil {
+		if snapshot, ok := ctx.Value(openAIContentSessionGroupIDKey{}).(int64); ok {
+			return snapshot
+		}
+	}
+	return gatewayprotocol.DerefGroupID(groupID)
+}
+
 type openAIContentSessionTrackerShard struct {
 	mu     sync.Mutex
 	active map[openAIContentSessionTrackerKey]*openAIContentSessionTrackerState
@@ -219,7 +233,7 @@ func (s *OpenAIGatewayService) recordOpenAIContentSessionCandidate(ctx context.C
 		return
 	}
 	if tracker := s.openaiContentSessions; tracker != nil {
-		tracker.recordCandidate(gatewayprotocol.DerefGroupID(groupID), sessionHash, accountID)
+		tracker.recordCandidate(trackedOpenAIContentSessionGroupID(ctx, groupID), sessionHash, accountID)
 	}
 }
 
@@ -229,7 +243,7 @@ func (s *OpenAIGatewayService) NextOpenAIContentSessionBurstCandidates(ctx conte
 		return candidates, 0
 	}
 	if tracker := s.openaiContentSessions; tracker != nil {
-		return tracker.nextCandidates(gatewayprotocol.DerefGroupID(groupID), sessionHash)
+		return tracker.nextCandidates(trackedOpenAIContentSessionGroupID(ctx, groupID), sessionHash)
 	}
 	return candidates, 0
 }
@@ -239,7 +253,7 @@ func (s *OpenAIGatewayService) DropOpenAIContentSessionCandidate(ctx context.Con
 		return
 	}
 	if tracker := s.openaiContentSessions; tracker != nil {
-		tracker.dropCandidate(gatewayprotocol.DerefGroupID(groupID), sessionHash, accountID)
+		tracker.dropCandidate(trackedOpenAIContentSessionGroupID(ctx, groupID), sessionHash, accountID)
 	}
 }
 
@@ -254,6 +268,6 @@ func (s *OpenAIGatewayService) ReleaseOpenAIContentSessionRequest(
 		return
 	}
 	if tracker := s.openaiContentSessions; tracker != nil {
-		tracker.release(gatewayprotocol.DerefGroupID(groupID), sessionHash)
+		tracker.release(trackedOpenAIContentSessionGroupID(ctx, groupID), sessionHash)
 	}
 }

@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"math"
 	"net/http"
@@ -10,9 +11,32 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	pkgerrors "github.com/DR-lin-eng/sub2api-no2api/internal/shared/errors"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/logger"
+	"github.com/gin-gonic/gin"
 
 	"go.uber.org/zap"
 )
+
+// withDeferredGroupRPM enables actual-group RPM admission for ordered API-key
+// routing without changing single-group requests. The context is written back
+// to Gin so selection, failover and the final check share one request state.
+func withDeferredGroupRPM(c *gin.Context, apiKey *domain.APIKey) context.Context {
+	if c == nil || c.Request == nil {
+		return context.Background()
+	}
+	ctx := c.Request.Context()
+	if apiKey != nil && len(apiKey.GroupBindings) > 1 {
+		ctx = appbilling.WithDeferredGroupRPM(ctx)
+		c.Request = c.Request.WithContext(ctx)
+	}
+	return ctx
+}
+
+func checkSelectedGroupRPM(ctx context.Context, service *appbilling.BillingCacheService, apiKey *domain.APIKey) error {
+	if service == nil || apiKey == nil || apiKey.User == nil || apiKey.Group == nil {
+		return nil
+	}
+	return service.CheckSelectedGroupRPM(ctx, apiKey.User, apiKey.Group)
+}
 
 // extractQuotaResetSeconds 从 quota 错误的 metadata 中提取 window_resets_at 并计算
 // 距重置剩余秒数。fallback 路径必须返回 ≥1 秒，避免客户端立即重试无限循环。

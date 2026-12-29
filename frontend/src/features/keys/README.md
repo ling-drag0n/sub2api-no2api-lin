@@ -5,6 +5,7 @@ API Key feature 负责密钥列表、创建编辑、用量刷新和客户端导�
 - `data/datasources/`: API Key CRUD、用量与待结算查询协议。
 - `presentation/pages/`: 列表请求、用量小批次有界并发与失败批次的单 Key 降级、5s/60s 刷新调度、visibility 和弹窗编排。
 - `presentation/widgets/`: 表格、创建编辑器、可排序分组绑定、端点说明和使用说明。
+- `presentation/composables/useKeyGroupCatalog.ts` 单独刷新可用分组和用户倍率。用户回到标签页或打开创建、编辑、管理分组、批量编辑弹窗时更新选项，保留编辑草稿和原版本。每个接口只采用最新响应，失败时保留上次结果并显示重试入口。
 - `presentation/resolvers/`: 客户端配置的纯序列化逻辑与 feature-private 静态模型目录。
 - `presentation/keysPageContext.ts`: 表格与编辑器消费的有界类型契约。
 

@@ -236,6 +236,13 @@ func (h *OpenAIGatewayHandler) runForcedOpenAIImageChild(
 	index int,
 	events chan<- openAIForcedImageChildEvent,
 ) openAIForcedImageChildResult {
+	// 并行子图共用父请求的计费、历史和凭据范围，不能并发改写父 Key 的选组。
+	if input.apiKey.GroupID != nil && len(input.apiKey.GroupBindings) > 1 {
+		ctx = domain.WithAPIKeyGroupRoutingAttempt(ctx, domain.APIKeyRuntimeGroupBinding{
+			APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: *input.apiKey.GroupID},
+			Group:              input.apiKey.Group,
+		})
+	}
 	var failedAccountIDs map[int64]struct{}
 	maxSwitches := h.maxAccountSwitches
 	for switchCount := 0; ; switchCount++ {

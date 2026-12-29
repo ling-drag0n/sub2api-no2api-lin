@@ -121,7 +121,8 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 	if userRelease != nil {
 		defer userRelease()
 	}
-	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
+	billingCtx := withDeferredGroupRPM(c, apiKey)
+	if err := h.billingCacheService.CheckBillingEligibility(billingCtx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(billingCtx, apiKey)); err != nil {
 		reqLog.Info("systemone.billing_eligibility_check_failed", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
 		if retryAfter > 0 {
@@ -207,6 +208,20 @@ func (h *GatewayHandler) SystemOne(c *gin.Context) {
 		}
 		account = latest
 		accountRelease = wrapReleaseOnDone(c.Request.Context(), accountRelease)
+		selectedRPMCtx := domain.WithSelectedAPIKeyGroup(c.Request.Context(), apiKey.GroupID)
+		c.Request = c.Request.WithContext(selectedRPMCtx)
+		selectionCtx = domain.WithSelectedAPIKeyGroup(selectionCtx, apiKey.GroupID)
+		if err := checkSelectedGroupRPM(selectedRPMCtx, h.billingCacheService, apiKey); err != nil {
+			if accountRelease != nil {
+				accountRelease()
+			}
+			status, _, message, retryAfter := billingErrorDetails(err)
+			if retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+			}
+			h.errorResponse(c, status, "rate_limit_error", message)
+			return
+		}
 		// Group selection can fall through to another binding. Recheck its
 		// public allowlist and platform quota without charging RPM twice.
 		if apiKey.Group != originalGroup && apiKey.Group.ModelAllowlistEnabled() && !apiKey.Group.ModelAllowlist.Allows(clientRequestedModel(c, model)) {

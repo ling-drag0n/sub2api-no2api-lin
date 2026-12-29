@@ -145,7 +145,7 @@ func (h *OpenAIGatewayHandler) handleAgnesVideo(c *gin.Context, endpoint gateway
 	setOpsEndpointContext(c, "", int16(domain.RequestTypeSync))
 
 	if endpoint == gatewaycore.AgnesVideoEndpointGenerations {
-		if !gatewayprotocol.GroupAllowsMediaStudioGeneration(apiKey, "video") {
+		if !filterMediaGenerationGroups(c, apiKey, "video") {
 			h.errorResponse(c, http.StatusForbidden, "permission_error", gatewayprotocol.ImageGenerationPermissionMessage())
 			return
 		}
@@ -180,7 +180,8 @@ func (h *OpenAIGatewayHandler) handleAgnesVideo(c *gin.Context, endpoint gateway
 		defer userReleaseFunc()
 	}
 
-	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
+	billingCtx := withDeferredGroupRPM(c, apiKey)
+	if err := h.billingCacheService.CheckBillingEligibility(billingCtx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(billingCtx, apiKey)); err != nil {
 		reqLog.Info("agnes_video.billing_eligibility_check_failed", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
 		if retryAfter > 0 {
@@ -297,6 +298,7 @@ func (h *OpenAIGatewayHandler) handleAgnesVideo(c *gin.Context, endpoint gateway
 		if acquireOutcome != accountSlotAcquireReady {
 			return
 		}
+		requestCtx = c.Request.Context()
 
 		ops.SetOpsLatencyMs(c, ops.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		forwardStart := time.Now()

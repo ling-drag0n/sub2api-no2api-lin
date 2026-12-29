@@ -14,7 +14,8 @@ const {
   getBatchUsersUsage,
   getBatchPlatformQuotas,
   listEnabledDefinitions,
-  getBatchUserAttributes
+  getBatchUserAttributes,
+  showError
 } = vi.hoisted(() => ({
   listUsers: vi.fn(),
   getAllGroups: vi.fn(),
@@ -22,7 +23,8 @@ const {
   getBatchUsersUsage: vi.fn(),
   getBatchPlatformQuotas: vi.fn(),
   listEnabledDefinitions: vi.fn(),
-  getBatchUserAttributes: vi.fn()
+  getBatchUserAttributes: vi.fn(),
+  showError: vi.fn()
 }))
 
 vi.mock('@/features/admin-users/data/datasources/adminUsersDatasource', () => ({
@@ -57,7 +59,7 @@ vi.mock('@/features/admin-users/data/datasources/userAttributesDatasource', () =
 
 vi.mock('@/core/stores/appStore', () => ({
   useAppStore: () => ({
-    showError: vi.fn(),
+    showError,
     showSuccess: vi.fn()
   })
 }))
@@ -121,6 +123,16 @@ const DataTableStub = {
   `
 }
 
+const UsersTableGroupsStub = {
+  props: ['allGroups'],
+  template: '<div data-test="admin-group-directory">{{ allGroups.map(group => group.name).join(",") }}</div>'
+}
+
+const GroupLoadingToolbarStub = {
+  emits: ['refresh'],
+  template: '<button data-test="refresh-admin-groups" @click="$emit(\'refresh\')">refresh</button>'
+}
+
 const PaginationStub = {
   emits: ['update:page'],
   template: '<button data-test="next-page" @click="$emit(\'update:page\', 2)">next</button>'
@@ -150,6 +162,7 @@ describe('admin UsersView', () => {
     getBatchPlatformQuotas.mockReset()
     listEnabledDefinitions.mockReset()
     getBatchUserAttributes.mockReset()
+    showError.mockReset()
 
     listUsers.mockResolvedValue({
       items: [createAdminUser()],
@@ -531,6 +544,105 @@ describe('admin UsersView', () => {
     expect(openRow.text()).toContain('PubB')
     expect(openRow.text()).not.toContain('OldExclusive')
     expect(openRow.text()).not.toContain('OldPublic')
+  })
+
+  it('keeps the newest group directory when an older request resolves later', async () => {
+    localStorage.setItem('user-column-settings-version', '3')
+    localStorage.setItem('user-hidden-columns', JSON.stringify([]))
+
+    let resolveFirst!: (groups: unknown[]) => void
+    let resolveSecond!: (groups: unknown[]) => void
+    getAllGroupsIncludingInactive
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve }))
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveSecond = resolve }))
+
+    const wrapper = mount(UsersView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          TablePageLayout: {
+            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
+          },
+          UsersTableToolbar: GroupLoadingToolbarStub,
+          UsersTable: UsersTableGroupsStub,
+          Pagination: true,
+          ConfirmDialog: true,
+          UserAttributesConfigModal: true,
+          UserCreateModal: true,
+          UserEditModal: true,
+          BulkEditUserModal: true,
+          UserPlatformQuotaModal: true,
+          UserApiKeysModal: true,
+          UserAllowedGroupsModal: true,
+          UserBalanceModal: true,
+          UserBalanceHistoryModal: true,
+          GroupReplaceModal: true,
+          Icon: true,
+          Teleport: true
+        }
+      }
+    })
+
+    await flushPromises()
+    expect(getAllGroupsIncludingInactive).toHaveBeenCalledTimes(1)
+
+    await wrapper.get('[data-test="refresh-admin-groups"]').trigger('click')
+    await flushPromises()
+    expect(getAllGroupsIncludingInactive).toHaveBeenCalledTimes(2)
+
+    resolveSecond([{ id: 2, name: 'new-directory', is_exclusive: false, status: 'active' }])
+    await flushPromises()
+    expect(wrapper.get('[data-test="admin-group-directory"]').text()).toBe('new-directory')
+
+    resolveFirst([{ id: 1, name: 'old-directory', is_exclusive: false, status: 'active' }])
+    await flushPromises()
+    expect(wrapper.get('[data-test="admin-group-directory"]').text()).toBe('new-directory')
+  })
+
+  it('shows a visible error and recovers after retrying the group directory request', async () => {
+    localStorage.setItem('user-column-settings-version', '3')
+    localStorage.setItem('user-hidden-columns', JSON.stringify([]))
+    getAllGroupsIncludingInactive.mockRejectedValueOnce(new Error('group directory unavailable'))
+
+    const wrapper = mount(UsersView, {
+      global: {
+        stubs: {
+          AppLayout: { template: '<div><slot /></div>' },
+          TablePageLayout: {
+            template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
+          },
+          UsersTableToolbar: GroupLoadingToolbarStub,
+          UsersTable: UsersTableGroupsStub,
+          Pagination: true,
+          ConfirmDialog: true,
+          UserAttributesConfigModal: true,
+          UserCreateModal: true,
+          UserEditModal: true,
+          BulkEditUserModal: true,
+          UserPlatformQuotaModal: true,
+          UserApiKeysModal: true,
+          UserAllowedGroupsModal: true,
+          UserBalanceModal: true,
+          UserBalanceHistoryModal: true,
+          GroupReplaceModal: true,
+          Icon: true,
+          Teleport: true
+        }
+      }
+    })
+
+    await flushPromises()
+    expect(wrapper.get('[data-test="admin-group-data-load-error"]').text()).toContain('admin.users.failedToLoadGroups')
+    expect(showError).toHaveBeenCalledWith('group directory unavailable')
+
+    getAllGroupsIncludingInactive.mockResolvedValueOnce([
+      { id: 9, name: 'recovered-directory', is_exclusive: false, status: 'active' }
+    ])
+    await wrapper.get('[data-test="admin-group-data-load-error"] button').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-test="admin-group-data-load-error"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="admin-group-directory"]').text()).toBe('recovered-directory')
   })
 
   it('starts loading users immediately without waiting for attribute definitions', async () => {

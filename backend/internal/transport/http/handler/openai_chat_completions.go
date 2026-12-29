@@ -133,10 +133,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	}
 
 	// 解析渠道级模型映射
-	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
-	if compositePoolAttemptPolicyApplies(c, apiKey) {
-		channelMapping = appbilling.ChannelMappingResult{MappedModel: reqModel}
-	}
+	resolveMapping := h.groupChannelMappings(reqModel)
 
 	if h.errorPassthroughService != nil {
 		errorpolicy.BindErrorPassthroughService(c, h.errorPassthroughService)
@@ -156,7 +153,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		defer userReleaseFunc()
 	}
 
-	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
+	billingCtx := withDeferredGroupRPM(c, apiKey)
+	if err := h.billingCacheService.CheckBillingEligibility(billingCtx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(billingCtx, apiKey)); err != nil {
 		reqLog.Info("openai_chat_completions.billing_eligibility_check_failed", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
 		if retryAfter > 0 {
@@ -264,7 +262,6 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		reqLog.Debug("openai_chat_completions.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		_ = scheduleDecision
 		setOpsSelectedAccount(c, account.ID, account.Platform)
-
 		accountReleaseFunc, acquireOutcome := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
 		if acquireOutcome == accountSlotAcquireProfitVeto {
 			if !recordOpenAIProfitVeto(&failedAccountIDs, account.ID, &profitVetoCount) {
@@ -282,7 +279,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		}
 		account = selection.Account
 		attemptCtx := c.Request.Context()
-		attemptChannelMapping := channelMapping
+		attemptChannelMapping := resolveMapping(attemptCtx, apiKey.GroupID)
 		if compositePoolAttemptPolicyApplies(c, apiKey) {
 			policy := evaluateCompositePoolAttemptPolicy(attemptCtx, h.billingCacheService, h.gatewayService, apiKey, subscription, account, reqModel, false)
 			if policy.Failure.denied() {

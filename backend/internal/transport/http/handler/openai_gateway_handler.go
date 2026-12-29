@@ -90,6 +90,27 @@ func isMultiProtocolAPIKeyPlatform(platform string) bool {
 	return domain.IsMultiProtocolAPIKeyProvider(strings.ToLower(strings.TrimSpace(platform)))
 }
 
+// 同一请求的账号重试复用本组映射；回退到下一组时用新组的渠道重新解析。
+func (h *OpenAIGatewayHandler) groupChannelMappings(model string) func(context.Context, *int64) appbilling.ChannelMappingResult {
+	var lastID int64
+	var mapping appbilling.ChannelMappingResult
+	resolved := false
+	return func(ctx context.Context, id *int64) appbilling.ChannelMappingResult {
+		if approuting.CompositePoolActive(ctx) {
+			return appbilling.ChannelMappingResult{MappedModel: model}
+		}
+		var groupID int64
+		if id != nil {
+			groupID = *id
+		}
+		if !resolved || lastID != groupID {
+			mapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(ctx, id, model)
+			lastID, resolved = groupID, true
+		}
+		return mapping
+	}
+}
+
 type openAIModelBodyReplaceFunc func([]byte, string) []byte
 
 func openAIModelMappedBody(body []byte, mapped bool, mappedModel string, replace openAIModelBodyReplaceFunc) []byte {

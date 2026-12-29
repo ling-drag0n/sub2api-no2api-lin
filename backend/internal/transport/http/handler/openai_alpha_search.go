@@ -110,8 +110,10 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		return
 	}
 
-	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, requestedModel)
-	forwardBody := openAIModelMappedBody(body, channelMapping.Mapped, channelMapping.MappedModel, h.gatewayService.ReplaceModelInBody)
+	resolveMapping := h.groupChannelMappings(requestedModel)
+	channelMapping := resolveMapping(c.Request.Context(), apiKey.GroupID)
+	mappedBody := newOpenAIModelMappedBodyCache(body, h.gatewayService.ReplaceModelInBody)
+	forwardBody := mappedBody(channelMapping.Mapped, channelMapping.MappedModel)
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	ops.SetOpsLatencyMs(c, ops.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 
@@ -123,7 +125,8 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		defer userRelease()
 	}
 
-	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
+	billingCtx := withDeferredGroupRPM(c, apiKey)
+	if err := h.billingCacheService.CheckBillingEligibility(billingCtx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(billingCtx, apiKey)); err != nil {
 		status, code, message, retryAfter := billingErrorDetails(err)
 		if retryAfter > 0 {
 			c.Header("Retry-After", strconv.Itoa(retryAfter))
@@ -211,6 +214,8 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 		if acquireOutcome != accountSlotAcquireReady {
 			return
 		}
+		channelMapping = resolveMapping(c.Request.Context(), apiKey.GroupID)
+		forwardBody = mappedBody(channelMapping.Mapped, channelMapping.MappedModel)
 		account = selection.Account
 		ops.SetOpsLatencyMs(c, ops.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		writerSizeBeforeForward := c.Writer.Size()

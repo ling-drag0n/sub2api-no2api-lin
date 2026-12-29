@@ -250,7 +250,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// Codex 在所有请求中被动声明 image_gen namespace，宽泛检测会导致禁了生图的
 	// 分组中所有 Codex 请求被 403（#4447），并误占生图并发槽位。
 	imageIntent := forceImageTool || gatewaycore.IsExplicitImageGenerationIntent("/v1/responses", reqModel, body)
-	if imageIntent && !gatewayprotocol.GroupAllowsImageGeneration(apiKey.Group) {
+	if imageIntent && !middleware2.FilterAPIKeyRoutingGroups(c, apiKey, gatewayprotocol.GroupAllowsImageGeneration) {
 		h.errorResponse(c, http.StatusForbidden, "permission_error", gatewayprotocol.ImageGenerationPermissionMessage())
 		return
 	}
@@ -279,11 +279,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	}
 
 	// 解析渠道级模型映射
-	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
-	if compositePoolAttemptPolicyApplies(c, apiKey) {
-		channelMapping = appbilling.ChannelMappingResult{MappedModel: reqModel}
-	}
-	forwardBody := openAIModelMappedBody(body, channelMapping.Mapped, channelMapping.MappedModel, h.gatewayService.ReplaceModelInBody)
+	resolveMapping := h.groupChannelMappings(reqModel)
+	channelMapping := resolveMapping(c.Request.Context(), apiKey.GroupID)
+	mappedBody := newOpenAIModelMappedBodyCache(body, h.gatewayService.ReplaceModelInBody)
+	forwardBody := mappedBody(channelMapping.Mapped, channelMapping.MappedModel)
 	h.gatewayService.PrepareCodexSimulationRequest(c, apiKey.ID, apiKey.GroupID, forwardBody)
 	// Forced image bridging performs a separate Images-account selection and does
 	// not forward the Responses continuation to that account. Keep its API-key
@@ -302,13 +301,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		c.Request = c.Request.WithContext(toolTurn.WithAffinity(continuationSchedulingCtx))
 	}
 	seedOpenAIForwardImageIntentHint(c, channelMapping.Mapped, imageIntent)
-	if channelMapping.Mapped {
-		c.Request = c.Request.WithContext(gatewaycore.WithOpenAIForwardModel(
-			c.Request.Context(),
-			channelMapping.MappedModel,
-			compactionRoute.legacyCompact,
-		))
-	}
 
 	// 关闭、仅观察和未命中范围的请求在原位置执行原校验。
 	if !forceImageTool && toolTurn == nil && !h.validateFunctionCallOutputRequest(c, body, reqLog) {
@@ -343,7 +335,11 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	}
 
 	// 2. Re-check billing eligibility after wait
-	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
+	billingCtx := c.Request.Context()
+	if !forceImageTool {
+		billingCtx = withDeferredGroupRPM(c, apiKey)
+	}
+	if err := h.billingCacheService.CheckBillingEligibility(billingCtx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(billingCtx, apiKey)); err != nil {
 		reqLog.Info("openai.billing_eligibility_check_failed", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
 		if retryAfter > 0 {
@@ -467,20 +463,21 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		// Select account supporting the requested model
 		reqLog.Debug("openai.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
-		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			accounttransport.WithOpenAIStreamScheduling(poolDenials.context(c.Request.Context()), llmStream),
-			apiKey.GroupID,
-			previousResponseID,
-			sessionHash,
-			reqModel,
-			failedAccountIDs,
-			requiredTransport,
-			requiredCapability,
-			requireCompact,
-			false,
-			!imageIntent,
-			requestPlatform,
-		)
+		selection, scheduleDecision, err := gatewaycore.SelectOpenAIAccountByGroup(
+			accounttransport.WithOpenAIStreamScheduling(poolDenials.context(c.Request.Context()), llmStream), apiKey.GroupID,
+			func(attempt context.Context, id *int64, _ *domain.Group) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
+				mapping := resolveMapping(attempt, id)
+				if mapping.Mapped {
+					attempt = gatewaycore.WithOpenAIForwardModel(attempt, mapping.MappedModel, compactionRoute.legacyCompact)
+				}
+				if !clientVideo && !videoRead {
+					requiredCapability = openAIResponsesRequiredCapabilityForRequest(imageIntent,
+						compactionRoute.requiresResponses(), requestPlatform, reqModel, mapping.Mapped, mapping.MappedModel)
+				}
+				return h.gatewayService.SelectAccountWithSchedulerForCapability(attempt, id, previousResponseID,
+					sessionHash, reqModel, failedAccountIDs, requiredTransport, requiredCapability, requireCompact,
+					false, !imageIntent, requestPlatform)
+			})
 		if err != nil {
 			if poolDenials.last.denied() && len(poolDenials.denied) > 0 {
 				respondCompositePoolAttemptPolicyFailure(c, poolDenials.last, func(c *gin.Context, status int, code, message string) {
@@ -613,7 +610,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		reqLog.Debug("openai.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		setOpsSelectedAccount(c, account.ID, account.Platform)
-
 		accountReleaseFunc, acquireOutcome := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
 		if acquireOutcome == accountSlotAcquireProfitVeto {
 			if !recordOpenAIProfitVeto(&failedAccountIDs, account.ID, &profitVetoCount) {
@@ -638,7 +634,10 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 		account = selection.Account
 		attemptCtx := c.Request.Context()
-		attemptChannelMapping := channelMapping
+		attemptChannelMapping := resolveMapping(attemptCtx, apiKey.GroupID)
+		if attemptChannelMapping.Mapped {
+			attemptCtx = gatewaycore.WithOpenAIForwardModel(attemptCtx, attemptChannelMapping.MappedModel, compactionRoute.legacyCompact)
+		}
 		if compositePoolAttemptPolicyApplies(c, apiKey) {
 			policy := evaluateCompositePoolAttemptPolicy(attemptCtx, h.billingCacheService, h.gatewayService, apiKey, subscription, account, reqModel, compactionRoute.legacyCompact)
 			if policy.Failure.denied() {
@@ -664,10 +663,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		// 用扣除 compact 心跳字节的口径快照：心跳注释不构成语义响应，
 		// 不能因心跳字节变化而放弃 failover 换号（#3887）。
 		writerSizeBeforeForward := gatewaycore.OpenAICompactKeepaliveAdjustedWrittenSize(c)
-		attemptForwardBody := forwardBody
-		if compositePoolAttemptPolicyApplies(c, apiKey) {
-			attemptForwardBody = openAIModelMappedBody(body, attemptChannelMapping.Mapped, attemptChannelMapping.MappedModel, h.gatewayService.ReplaceModelInBody)
-		}
+		attemptForwardBody := mappedBody(attemptChannelMapping.Mapped, attemptChannelMapping.MappedModel)
 		if policyBody, changed, policyErr := applyCompositePoolReasoningPolicy(c, c.Request.Context(), apiKey, account, attemptForwardBody); policyErr != nil {
 			if accountReleaseFunc != nil {
 				accountReleaseFunc()

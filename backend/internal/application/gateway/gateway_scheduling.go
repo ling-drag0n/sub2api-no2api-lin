@@ -159,22 +159,21 @@ func (s *GatewayService) selectAccountForModelWithExclusionsInGroup(ctx context.
 // sub2apiUserID: 系统用户 ID，用于二维亲和调度
 func (s *GatewayService) SelectAccountWithLoadAwareness(ctx context.Context, groupID *int64, sessionHash string, requestedModel string, excludedIDs map[int64]struct{}, metadataUserID string, sub2apiUserID int64) (*scheduler.AccountSelectionResult, error) {
 	ctx = s.WithImageScheduling(ctx, requestedModel)
+	return SelectAccountByGroup(ctx, groupID, func(attempt context.Context, id *int64) (*scheduler.AccountSelectionResult, error) {
+		return s.selectAccountWithLoadAwarenessInGroup(attempt, id, sessionHash, requestedModel, excludedIDs, metadataUserID, sub2apiUserID)
+	})
+}
+
+// SelectAccountByGroup 在各组独立执行选号，成功才提交当前请求的分组。
+func SelectAccountByGroup(ctx context.Context, groupID *int64, selectGroup func(context.Context, *int64) (*scheduler.AccountSelectionResult, error)) (*scheduler.AccountSelectionResult, error) {
 	candidates, routed := domain.ApiKeyGroupRoutingCandidates(ctx, groupID)
 	if !routed {
-		return s.selectAccountWithLoadAwarenessInGroup(ctx, groupID, sessionHash, requestedModel, excludedIDs, metadataUserID, sub2apiUserID)
+		return selectGroup(ctx, groupID)
 	}
 	var lastErr = domain.ErrNoAvailableAccounts
 	for i := range candidates {
 		candidateID := candidates[i].GroupID
-		selection, err := s.selectAccountWithLoadAwarenessInGroup(
-			domain.WithAPIKeyGroupRoutingAttempt(ctx, candidates[i]),
-			&candidateID,
-			sessionHash,
-			requestedModel,
-			excludedIDs,
-			metadataUserID,
-			sub2apiUserID,
-		)
+		selection, err := selectGroup(domain.WithAPIKeyGroupRoutingAttempt(ctx, candidates[i]), &candidateID)
 		if err == nil && selection != nil && selection.Account != nil {
 			domain.MarkAPIKeyGroupRoutingSelected(ctx, candidateID)
 			return selection, nil

@@ -135,7 +135,14 @@ func (h *GatewayHandler) GeminiCachedContentsCreate(c *gin.Context) {
 		return
 	}
 	start := time.Now()
-	record, account, err := h.geminiCachedContentService.Create(c.Request.Context(), geminiupstream.GeminiCachedContentCreateInput{
+	// 显式缓存的查询和续期按 Key 与当前组隔离。创建时固定同一组，避免生成跨组不可读的缓存。
+	createCtx := c.Request.Context()
+	if apiKey.GroupID != nil && len(apiKey.GroupBindings) > 1 {
+		createCtx = domain.WithAPIKeyGroupRoutingAttempt(createCtx, domain.APIKeyRuntimeGroupBinding{
+			APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: *apiKey.GroupID}, Group: apiKey.Group,
+		})
+	}
+	record, account, err := h.geminiCachedContentService.Create(createCtx, geminiupstream.GeminiCachedContentCreateInput{
 		APIKey: apiKey, Request: req, RoutedModel: routedModel,
 	})
 	if err != nil {

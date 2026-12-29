@@ -29,6 +29,17 @@
             :custom-endpoints="publicSettings?.custom_endpoints || []"
           />
           <div
+            v-if="groupsLoadError || ratesLoadError"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-200 bg-warning-50 px-3 py-2 text-sm text-warning-800 dark:border-warning-800/60 dark:bg-warning-950/30 dark:text-warning-200"
+            data-test="group-data-load-error"
+            role="alert"
+          >
+            <span>{{ groupsLoadError ? t('keys.failedToLoadGroups') : t('keys.failedToLoadGroupRates') }}</span>
+            <button type="button" class="btn btn-secondary btn-sm" @click="refreshKeyData">
+              {{ t('common.retry') }}
+            </button>
+          </div>
+          <div
             v-if="selectedKeyIds.length > 0"
             data-test="bulk-selection-bar"
             class="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-primary-200 bg-primary-50/70 px-4 py-2.5 dark:border-primary-800/50 dark:bg-primary-900/20"
@@ -263,7 +274,7 @@ const { t } = useI18n()
 const route = inject(routeLocationKey, null)
 const router = inject(routerKey, null)
 import { getPublicSettings } from '@/features/auth/data/datasources/authQueries'
-import { userGroupsAPI } from '@/features/groups-user/data/datasources/groupsUserDatasource'
+import { useKeyGroupCatalog } from '../composables/useKeyGroupCatalog'
 import { keysAPI } from '@/features/keys/data/datasources/keysDatasource'
 import { usageAPI } from '@/features/usage/data/datasources/usageDatasource'
 import AppLayout from '@/common/widgets/layout/AppLayout.vue'
@@ -414,7 +425,8 @@ const columns = computed<Column[]>(() =>
 )
 
 const apiKeys = ref<ApiKey[]>([])
-const groups = ref<Group[]>([])
+const { groups, userGroupRates, groupsLoadError, ratesLoadError, loadGroups, loadUserGroupRates } =
+  useKeyGroupCatalog()
 const loading = ref(false)
 const submitting = ref(false)
 const now = ref(new Date())
@@ -426,7 +438,6 @@ const usageStats = ref<Record<string, BatchApiKeyUsageStats>>({})
 const usageStatsLoadingKeyIds = ref<Set<number>>(new Set())
 const usageStatsErrorKeyIds = ref<Set<number>>(new Set())
 const pendingUsageAvailable = ref(true)
-const userGroupRates = ref<Record<number, number>>({})
 
 const isManagedWebKey = (key: ApiKey): boolean =>
   Boolean(key.is_managed || !key.key || key.name?.trim().toLowerCase() === 'media studio')
@@ -538,6 +549,7 @@ const filterGroupId = ref<string | number>('')
 
 const showCreateModal = ref(false)
 const showEditModal = ref(false)
+const showBulkEditModal = ref(false)
 const showDeleteDialog = ref(false)
 const showDiscardChangesDialog = ref(false)
 const showResetQuotaDialog = ref(false)
@@ -565,8 +577,6 @@ const groupEditorSaving = ref(false)
 const publicSettings = ref<PublicSettings | null>(null)
 const columnDropdownRef = ref<HTMLElement | null>(null)
 let abortController: AbortController | null = null
-let groupsLoadGeneration = 0
-let ratesLoadGeneration = 0
 
 const ACTIVE_PENDING_REFRESH_MS = 5000
 const IDLE_PENDING_REFRESH_MS = 60000
@@ -580,12 +590,21 @@ const initialFormSnapshot = ref(serializeKeyFormState(formData.value))
 const openUseKeyAfterCreate = ref(
   safeLocalStorage.getItem(OPEN_USE_KEY_AFTER_CREATE_STORAGE_KEY) !== 'false'
 )
+
+const refreshGroupCatalog = () => Promise.all([loadGroups(), loadUserGroupRates()])
+
 watch(openUseKeyAfterCreate, (enabled) => {
   safeLocalStorage.setItem(OPEN_USE_KEY_AFTER_CREATE_STORAGE_KEY, enabled ? 'true' : 'false')
 })
 watch(showCreateModal, (open) => {
   if (open) {
     initialFormSnapshot.value = serializeKeyFormState(formData.value)
+  }
+})
+// 用户留在当前页时管理员也能改授权。只更新选项和倍率，保留编辑草稿及原版本。
+watch([showCreateModal, showEditModal, showGroupEditor, showBulkEditModal], (current, previous) => {
+  if (current.some((open, index) => open && !previous[index])) {
+    void refreshGroupCatalog()
   }
 })
 const isFormDirty = computed(
@@ -930,19 +949,8 @@ const loadApiKeys = async () => {
   }
 }
 
-const loadGroups = async () => {
-  const generation = ++groupsLoadGeneration
-  try {
-    const nextGroups = await userGroupsAPI.getAvailable()
-    if (generation !== groupsLoadGeneration || !Array.isArray(nextGroups)) return
-    groups.value = nextGroups
-  } catch (error) {
-    console.error('Failed to load groups:', error)
-  }
-}
-
 const refreshKeyData = () => {
-  void Promise.all([loadGroups(), loadUserGroupRates(), loadApiKeys()])
+  void Promise.all([refreshGroupCatalog(), loadApiKeys()])
 }
 
 const applyQuickCreateQuery = () => {
@@ -967,16 +975,6 @@ const applyQuickCreateQuery = () => {
     delete rest.action
     delete rest.group_id
     void router.replace({ query: rest })
-  }
-}
-
-const loadUserGroupRates = async () => {
-  const generation = ++ratesLoadGeneration
-  try {
-    const rates = await userGroupsAPI.getUserGroupRates()
-    if (generation === ratesLoadGeneration) userGroupRates.value = rates ?? {}
-  } catch (error) {
-    console.error('Failed to load user group rates:', error)
   }
 }
 
@@ -1038,7 +1036,6 @@ const toggleKeyStatus = async (key: ApiKey) => {
   }
 }
 
-const showBulkEditModal = ref(false)
 const { selectedKeysForBulkEdit, selectedKeyIds, updateSelectedKeyIds, deselectKeys } =
   useKeySelection(apiKeys, isManagedWebKey)
 
@@ -1121,8 +1118,11 @@ const handleSubmit = async () => {
 
   const groupBindings = formData.value.group_bindings.map(binding => ({ ...binding }))
   const groupID = groupBindings[0]?.group_id ?? null
+  const wasEdit = showEditModal.value
+  const existingBindings = selectedKey.value?.group_bindings ?? []
+  const existingGroupID = selectedKey.value?.group_id ?? null
 
-  if (groupBindings.length === 0) {
+  if (groupBindings.length === 0 && (!wasEdit || existingBindings.length > 0 || existingGroupID !== null)) {
     appStore.showError(t('keys.groupRequired'))
     return
   }
@@ -1162,7 +1162,6 @@ const handleSubmit = async () => {
   // Calculate quota value (null/empty/0 = unlimited, stored as 0)
   const quota = formData.value.quota && formData.value.quota > 0 ? formData.value.quota : 0
 
-  const wasEdit = showEditModal.value
   const { expiresInDays, expiresAt } = buildKeyExpirationPayload(
     formData.value, wasEdit, selectedKey.value?.expires_at
   )
@@ -1311,14 +1310,15 @@ const setExpirationDays = (days: number) => {
 
 // Reset quota used for an API key
 const resetQuotaUsed = async () => {
-  if (!selectedKey.value) return
+  const key = selectedKey.value
+  if (!key) return
   showResetQuotaDialog.value = false
   try {
-    await keysAPI.update(selectedKey.value.id, { reset_quota: true })
+    await keysAPI.update(key.id, { reset_quota: true })
     appStore.showSuccess(t('keys.quotaResetSuccess'))
     // Update local state
-    if (selectedKey.value) {
-      selectedKey.value.quota_used = 0
+    if (selectedKey.value === key) {
+      key.quota_used = 0
     }
   } catch (error: any) {
     const errorMsg = error.response?.data?.detail || t('keys.failedToResetQuota')
@@ -1478,7 +1478,7 @@ onMounted(() => {
   void loadGroups().then(() => {
     applyQuickCreateQuery()
   })
-  loadUserGroupRates()
+  void loadUserGroupRates()
   loadPublicSettings()
   document.addEventListener('click', closeColumnDropdown)
   document.addEventListener('visibilitychange', handleUsageVisibilityChange)

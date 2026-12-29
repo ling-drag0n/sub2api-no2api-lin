@@ -1,13 +1,13 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
-	appbilling "github.com/DR-lin-eng/sub2api-no2api/internal/application/billing"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/errorpolicy"
 	gatewaycore "github.com/DR-lin-eng/sub2api-no2api/internal/application/gateway"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
@@ -81,7 +81,8 @@ func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
 		return
 	}
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
+	billingCtx := withDeferredGroupRPM(c, apiKey)
+	if err := h.billingCacheService.CheckBillingEligibility(billingCtx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(billingCtx, apiKey)); err != nil {
 		reqLog.Info("openai_input_tokens.billing_eligibility_check_failed", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
 		if retryAfter > 0 {
@@ -91,16 +92,9 @@ func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
 		return
 	}
 
-	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
-	if compositePoolAttemptPolicyApplies(c, apiKey) {
-		channelMapping = appbilling.ChannelMappingResult{MappedModel: reqModel}
-	}
+	resolveMapping := h.groupChannelMappings(reqModel)
 	routingModel := reqModel
-	forwardBody := body
-	if channelMapping.Mapped {
-		routingModel = channelMapping.MappedModel
-		forwardBody = h.gatewayService.ReplaceModelInBody(body, routingModel)
-	}
+	mappedBody := newOpenAIModelMappedBodyCache(body, h.gatewayService.ReplaceModelInBody)
 	c.Request = c.Request.WithContext(appscheduler.WithOpenAIProfitControlSuppressed(c.Request.Context()))
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
 	sessionHash := h.gatewayService.GenerateSessionHash(c, body)
@@ -109,11 +103,17 @@ func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
 	switchCount := 0
 	for {
 		routingStart := time.Now()
-		selection, _, selectErr := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			c.Request.Context(), apiKey.GroupID, "", sessionHash, routingModel, failedAccountIDs,
-			openaiws.OpenAIUpstreamTransportAny, domain.OpenAIEndpointCapabilityChatCompletions,
-			false, false, false, requestPlatform,
-		)
+		selection, _, selectErr := gatewaycore.SelectOpenAIAccountByGroup(c.Request.Context(), apiKey.GroupID,
+			func(attempt context.Context, id *int64, _ *domain.Group) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
+				mapping := resolveMapping(attempt, id)
+				routingModel = reqModel
+				if mapping.Mapped {
+					routingModel = mapping.MappedModel
+				}
+				return h.gatewayService.SelectAccountWithSchedulerForCapability(attempt, id, "", sessionHash,
+					routingModel, failedAccountIDs, openaiws.OpenAIUpstreamTransportAny,
+					domain.OpenAIEndpointCapabilityChatCompletions, false, false, false, requestPlatform)
+			})
 		ops.SetOpsLatencyMs(c, ops.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		if selectErr != nil || selection == nil || selection.Account == nil {
 			if lastFailoverErr != nil {
@@ -139,8 +139,22 @@ func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
 
 		account := selection.Account
 		setOpsSelectedAccount(c, account.ID, account.Platform)
-		attemptCtx := compositePoolAttemptContext(c.Request.Context(), account)
-		attemptBody := forwardBody
+		selectedRPMCtx := domain.WithSelectedAPIKeyGroup(c.Request.Context(), apiKey.GroupID)
+		c.Request = c.Request.WithContext(selectedRPMCtx)
+		if err := checkSelectedGroupRPM(selectedRPMCtx, h.billingCacheService, apiKey); err != nil {
+			if selection.Acquired && selection.ReleaseFunc != nil {
+				selection.ReleaseFunc()
+			}
+			status, code, message, retryAfter := billingErrorDetails(err)
+			if retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+			}
+			h.errorResponse(c, status, code, message)
+			return
+		}
+		attemptCtx := compositePoolAttemptContext(selectedRPMCtx, account)
+		mapping := resolveMapping(attemptCtx, apiKey.GroupID)
+		attemptBody := mappedBody(mapping.Mapped, mapping.MappedModel)
 		if compositePoolAttemptPolicyApplies(c, apiKey) {
 			mapping := h.gatewayService.CompositePoolAttemptChannelMapping(attemptCtx, apiKey.GroupID, reqModel)
 			attemptBody = openAIModelMappedBody(body, mapping.Mapped, mapping.MappedModel, h.gatewayService.ReplaceModelInBody)
@@ -273,7 +287,9 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 		zap.Any("group_id", apiKey.GroupID),
 	)
 
-	if apiKey.Group != nil && !apiKey.Group.AllowMessagesDispatch {
+	if !middleware2.FilterAPIKeyRoutingGroups(c, apiKey, func(group *domain.Group) bool {
+		return group == nil || group.AllowMessagesDispatch
+	}) {
 		h.anthropicErrorResponse(c, http.StatusForbidden, "permission_error",
 			"This group does not allow /v1/messages dispatch")
 		return
@@ -327,7 +343,6 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 		return
 	}
 	routingModel := domain.NormalizeOpenAICompatRequestedModel(reqModel)
-	preferredMappedModel := resolveOpenAIMessagesDispatchMappedModelForContext(c, apiKey, reqModel)
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", parsedReq.Stream))
 
 	setOpsRequestContext(c, reqModel, false)
@@ -349,14 +364,12 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 		}
 	}
 
-	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
-	if compositePoolAttemptPolicyApplies(c, apiKey) {
-		channelMapping = appbilling.ChannelMappingResult{MappedModel: reqModel}
-	}
+	resolveMapping := h.groupChannelMappings(reqModel)
 	mappedBodyForMessages := newOpenAIModelMappedBodyCache(body, h.gatewayService.ReplaceModelInBody)
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
-	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
+	billingCtx := withDeferredGroupRPM(c, apiKey)
+	if err := h.billingCacheService.CheckBillingEligibility(billingCtx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(billingCtx, apiKey)); err != nil {
 		reqLog.Info("openai_count_tokens.billing_eligibility_check_failed", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
 		if retryAfter > 0 {
@@ -369,11 +382,7 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 	sessionHash := h.gatewayService.GenerateSessionHashForRequest(c, apiKey.GroupID, body)
 	defer h.gatewayService.ReleaseOpenAIContentSessionRequest(c.Request.Context(), apiKey.GroupID, sessionHash)
 	currentRoutingModel := routingModel
-	if preferredMappedModel != "" {
-		currentRoutingModel = preferredMappedModel
-	}
-	forwardBody := mappedBodyForMessages(channelMapping.Mapped, channelMapping.MappedModel)
-	defaultMappedModel := preferredMappedModel
+	var defaultMappedModel string
 	requestPlatform := openAICompatibleRequestPlatform(c.Request.Context(), apiKey)
 	var failedAccountIDs map[int64]struct{}
 	var lastFailoverErr *domain.UpstreamFailoverError
@@ -381,20 +390,23 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 
 	for {
 		requestStart := time.Now()
-		selection, _, selectErr := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			c.Request.Context(),
-			apiKey.GroupID,
-			"",
-			sessionHash,
-			currentRoutingModel,
-			failedAccountIDs,
-			openaiws.OpenAIUpstreamTransportAny,
-			domain.OpenAIEndpointCapabilityChatCompletions,
-			false,
-			false,
-			false,
-			requestPlatform,
-		)
+		selection, _, selectErr := gatewaycore.SelectOpenAIAccountByGroup(c.Request.Context(), apiKey.GroupID,
+			func(attempt context.Context, id *int64, group *domain.Group) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
+				candidate := *apiKey
+				if group != nil {
+					candidate.Group, candidate.GroupID = group, id
+				}
+				defaultMappedModel = resolveOpenAIMessagesDispatchMappedModelForContext(c, &candidate, reqModel)
+				currentRoutingModel = routingModel
+				if defaultMappedModel != "" {
+					currentRoutingModel = defaultMappedModel
+				} else if mapping := resolveMapping(attempt, id); mapping.Mapped {
+					currentRoutingModel = domain.NormalizeOpenAICompatRequestedModel(mapping.MappedModel)
+				}
+				return h.gatewayService.SelectAccountWithSchedulerForCapability(attempt, id, "", sessionHash,
+					currentRoutingModel, failedAccountIDs, openaiws.OpenAIUpstreamTransportAny,
+					domain.OpenAIEndpointCapabilityChatCompletions, false, false, false, requestPlatform)
+			})
 		ops.SetOpsLatencyMs(c, ops.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 		if selectErr != nil || selection == nil || selection.Account == nil {
 			if priorityAdmissionEnabled && errors.Is(selectErr, appscheduler.ErrPriorityAdmissionUnavailable) {
@@ -426,8 +438,9 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 
 		account := selection.Account
 		setOpsSelectedAccount(c, account.ID, account.Platform)
-		attemptCtx := compositePoolAttemptContext(c.Request.Context(), account)
-		attemptBody := forwardBody
+		attemptCtx := compositePoolAttemptContext(domain.WithSelectedAPIKeyGroup(c.Request.Context(), apiKey.GroupID), account)
+		mapping := resolveMapping(attemptCtx, apiKey.GroupID)
+		attemptBody := mappedBodyForMessages(mapping.Mapped, mapping.MappedModel)
 		if compositePoolAttemptPolicyApplies(c, apiKey) {
 			mapping := h.gatewayService.CompositePoolAttemptChannelMapping(attemptCtx, apiKey.GroupID, reqModel)
 			attemptBody = openAIModelMappedBody(body, mapping.Mapped, mapping.MappedModel, h.gatewayService.ReplaceModelInBody)
@@ -456,6 +469,19 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 			}
 		} else if selection.Acquired {
 			accountRelease = selection.ReleaseFunc
+		}
+		selectedRPMCtx := domain.WithSelectedAPIKeyGroup(c.Request.Context(), apiKey.GroupID)
+		c.Request = c.Request.WithContext(selectedRPMCtx)
+		if err := checkSelectedGroupRPM(selectedRPMCtx, h.billingCacheService, apiKey); err != nil {
+			if accountRelease != nil {
+				accountRelease()
+			}
+			status, code, message, retryAfter := billingErrorDetails(err)
+			if retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+			}
+			h.anthropicErrorResponse(c, status, code, message)
+			return
 		}
 		forwardErr := func() error {
 			if accountRelease != nil {

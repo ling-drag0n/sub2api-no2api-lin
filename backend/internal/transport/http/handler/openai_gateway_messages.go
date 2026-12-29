@@ -59,7 +59,11 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	)
 
 	// 检查分组是否允许 /v1/messages 调度
-	if !allowOpenAICompatibleMessagesDispatch(c, apiKey) {
+	if !middleware2.FilterAPIKeyRoutingGroups(c, apiKey, func(group *domain.Group) bool {
+		candidate := *apiKey
+		candidate.Group = group
+		return allowOpenAICompatibleMessagesDispatch(c, &candidate)
+	}) {
 		h.anthropicErrorResponse(c, http.StatusForbidden, "permission_error",
 			"This group does not allow /v1/messages dispatch")
 		return
@@ -106,7 +110,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		return
 	}
 	bindOpenAIReasoningEffortPolicyForMessagesRequest(c, apiKey, body)
-	preferredMappedModel := resolveOpenAIMessagesDispatchMappedModelForContext(c, apiKey, reqModel)
 	reqStream := gjson.GetBytes(body, "stream").Bool()
 	// 让 /v1/messages 在首次账号选择前携带具体 SIWC 能力要求；否则
 	// 已学习的账号能力失败缓存不会参与 Messages 路由。
@@ -125,14 +128,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	}
 
 	// 解析渠道级模型映射
-	channelMappingMsg, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, reqModel)
-	if compositePoolAttemptPolicyApplies(c, apiKey) {
-		channelMappingMsg = appbilling.ChannelMappingResult{MappedModel: reqModel}
-	}
-	routingModel := domain.NormalizeOpenAICompatRequestedModel(reqModel)
-	if channelMappingMsg.Mapped {
-		routingModel = domain.NormalizeOpenAICompatRequestedModel(channelMappingMsg.MappedModel)
-	}
+	resolveMapping := h.groupChannelMappings(reqModel)
 	mappedBodyForMessages := newOpenAIModelMappedBodyCache(body, h.gatewayService.ReplaceModelInBody)
 
 	// 绑定错误透传服务，允许 service 层在非 failover 错误场景复用规则。
@@ -154,7 +150,8 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		defer userReleaseFunc()
 	}
 
-	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
+	billingCtx := withDeferredGroupRPM(c, apiKey)
+	if err := h.billingCacheService.CheckBillingEligibility(billingCtx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(billingCtx, apiKey)); err != nil {
 		reqLog.Info("openai_messages.billing_eligibility_check_failed", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
 		if retryAfter > 0 {
@@ -193,32 +190,34 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 	var sameAccountRetryCount map[int64]int
 	var lastFailoverErr *domain.UpstreamFailoverError
 	var oauth429FailoverState gatewaycore.OpenAIOAuth429FailoverState
-	effectiveMappedModel := preferredMappedModel
 	poolDenials := newCompositePoolPlatformDenials()
 
 	for {
 		if failoverClientGone(c) {
 			return
 		}
-		currentRoutingModel := routingModel
-		if effectiveMappedModel != "" {
-			currentRoutingModel = effectiveMappedModel
-		}
+		currentRoutingModel := domain.NormalizeOpenAICompatRequestedModel(reqModel)
+		var effectiveMappedModel string
 		reqLog.Debug("openai_messages.account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
-		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			accounttransport.WithOpenAIStreamScheduling(poolDenials.context(c.Request.Context()), reqStream),
-			apiKey.GroupID,
-			"", // no previous_response_id
-			sessionHash,
-			currentRoutingModel,
-			failedAccountIDs,
-			openaiws.OpenAIUpstreamTransportAny,
-			domain.OpenAIEndpointCapabilityChatCompletions,
-			false,
-			false,
-			true,
-			requestPlatform,
-		)
+		selection, scheduleDecision, err := gatewaycore.SelectOpenAIAccountByGroup(
+			accounttransport.WithOpenAIStreamScheduling(poolDenials.context(c.Request.Context()), reqStream), apiKey.GroupID,
+			func(attempt context.Context, id *int64, group *domain.Group) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
+				candidate := *apiKey
+				if group != nil {
+					candidate.Group, candidate.GroupID = group, id
+				}
+				mapping := resolveMapping(attempt, id)
+				effectiveMappedModel = resolveOpenAIMessagesDispatchMappedModelForContext(c, &candidate, reqModel)
+				currentRoutingModel = domain.NormalizeOpenAICompatRequestedModel(reqModel)
+				if effectiveMappedModel != "" {
+					currentRoutingModel = effectiveMappedModel
+				} else if mapping.Mapped {
+					currentRoutingModel = domain.NormalizeOpenAICompatRequestedModel(mapping.MappedModel)
+				}
+				return h.gatewayService.SelectAccountWithSchedulerForCapability(attempt, id, "", sessionHash,
+					currentRoutingModel, failedAccountIDs, openaiws.OpenAIUpstreamTransportAny,
+					domain.OpenAIEndpointCapabilityChatCompletions, false, false, true, requestPlatform)
+			})
 		if err != nil {
 			if poolDenials.last.denied() && len(poolDenials.denied) > 0 {
 				respondCompositePoolAttemptPolicyFailure(c, poolDenials.last, func(c *gin.Context, status int, code, message string) {
@@ -271,7 +270,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		reqLog.Debug("openai_messages.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
 		_ = scheduleDecision
 		setOpsSelectedAccount(c, account.ID, account.Platform)
-
 		accountReleaseFunc, acquireOutcome := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
 		if acquireOutcome == accountSlotAcquireProfitVeto {
 			if !recordOpenAIProfitVeto(&failedAccountIDs, account.ID, &profitVetoCount) {
@@ -289,7 +287,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 		}
 		account = selection.Account
 		attemptCtx := c.Request.Context()
-		attemptChannelMapping := channelMappingMsg
+		attemptChannelMapping := resolveMapping(attemptCtx, apiKey.GroupID)
 		if compositePoolAttemptPolicyApplies(c, apiKey) {
 			policy := evaluateCompositePoolAttemptPolicy(attemptCtx, h.billingCacheService, h.gatewayService, apiKey, subscription, account, reqModel, false)
 			if account.Platform == domain.PlatformOpenAI && !apiKey.Group.AllowMessagesDispatch {

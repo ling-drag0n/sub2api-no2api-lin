@@ -17,6 +17,8 @@ import (
 	dbpredicate "github.com/DR-lin-eng/sub2api-no2api/ent/predicate"
 	"github.com/DR-lin-eng/sub2api-no2api/ent/schema/mixins"
 	"github.com/DR-lin-eng/sub2api-no2api/ent/user"
+	"github.com/DR-lin-eng/sub2api-no2api/ent/userallowedgroup"
+	"github.com/DR-lin-eng/sub2api-no2api/ent/usersubscription"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/identity"
 	appscheduler "github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
 	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
@@ -80,19 +82,26 @@ func (r *apiKeyRepository) CreateWithinUserLimit(ctx context.Context, key *domai
 }
 
 func (r *apiKeyRepository) createWithinUserLimitTx(ctx context.Context, client *dbent.Client, key *domain.APIKey, maxActive int, admit func(context.Context) error) error {
-	if _, err := client.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('sub2api:apikey-create:'||$1::text, 0))", key.UserID); err != nil {
-		return err
+	if maxActive > 0 {
+		if client.Driver().Dialect() != dialect.SQLite {
+			if _, err := client.ExecContext(ctx, "SELECT pg_advisory_xact_lock(hashtextextended('sub2api:apikey-create:'||$1::text, 0))", key.UserID); err != nil {
+				return err
+			}
+		}
+		count, err := client.APIKey.Query().Where(
+			apikey.DeletedAtIsNil(),
+			apikey.UserIDEQ(key.UserID),
+			apikey.Not(apikey.NameEqualFold(domain.MediaStudioAPIKeyName)),
+		).Count(ctx)
+		if err != nil {
+			return err
+		}
+		if count >= maxActive {
+			return domain.ErrAPIKeyCountExceeded
+		}
 	}
-	count, err := client.APIKey.Query().Where(
-		apikey.DeletedAtIsNil(),
-		apikey.UserIDEQ(key.UserID),
-		apikey.Not(apikey.NameEqualFold(domain.MediaStudioAPIKeyName)),
-	).Count(ctx)
-	if err != nil {
+	if err := checkAPIKeyGroupAdmission(ctx, client, key); err != nil {
 		return err
-	}
-	if count >= maxActive {
-		return domain.ErrAPIKeyCountExceeded
 	}
 	if admit != nil {
 		if err := admit(ctx); err != nil {
@@ -103,6 +112,75 @@ func (r *apiKeyRepository) createWithinUserLimitTx(ctx context.Context, client *
 		return r.createWithAuthBloom(ctx, key)
 	}
 	return r.createAPIKey(ctx, client, key)
+}
+
+// 创建、改组都在同一事务重新确认授权，避免写回预检后已经撤销的绑定。
+// 锁顺序为用户、分组、授权或订阅、Key。分组行共享锁允许其他用户并发选组。
+func checkAPIKeyGroupAdmission(ctx context.Context, client *dbent.Client, key *domain.APIKey) error {
+	if len(key.GroupBindings) == 0 && key.GroupID == nil {
+		return nil
+	}
+	ownerQuery := client.User.Query().Where(user.IDEQ(key.UserID))
+	if client.Driver().Dialect() != dialect.SQLite {
+		ownerQuery.ForUpdate()
+	}
+	owner, err := ownerQuery.Select(user.FieldRestrictPublicGroups).Only(ctx)
+	if err != nil {
+		return translatePersistenceError(err, domain.ErrUserNotFound, nil)
+	}
+	ids := make([]int64, 0, len(key.GroupBindings))
+	for _, binding := range key.GroupBindings {
+		ids = append(ids, binding.GroupID)
+	}
+	if len(ids) == 0 {
+		ids = append(ids, *key.GroupID)
+	}
+	groups, err := lockGroupRows(ctx, client, ids)
+	if err != nil {
+		return err
+	}
+	if len(groups) != len(ids) {
+		return domain.ErrGroupNotAllowed
+	}
+	var restricted []int64
+	for _, g := range groups {
+		if g.Status != domain.StatusActive {
+			return domain.ErrGroupNotAllowed
+		}
+		if len(groups) > 1 && (g.Platform != groups[0].Platform || g.SubscriptionType == domain.SubscriptionTypeSubscription) {
+			return domain.ErrAPIKeyGroupBindingsInvalid
+		}
+		if g.SubscriptionType == domain.SubscriptionTypeSubscription {
+			sub := client.UserSubscription.Query().Where(
+				usersubscription.UserIDEQ(key.UserID), usersubscription.GroupIDEQ(g.ID),
+				usersubscription.StatusEQ(domain.SubscriptionStatusActive), usersubscription.ExpiresAtGT(time.Now()),
+			)
+			if client.Driver().Dialect() != dialect.SQLite {
+				sub.ForShare()
+			}
+			if _, err := sub.FirstID(ctx); err != nil {
+				return translatePersistenceError(err, domain.ErrGroupNotAllowed, nil)
+			}
+		} else if owner.RestrictPublicGroups || g.IsExclusive {
+			restricted = append(restricted, g.ID)
+		}
+	}
+	if len(restricted) > 0 {
+		grants := client.UserAllowedGroup.Query().Where(
+			userallowedgroup.UserIDEQ(key.UserID), userallowedgroup.GroupIDIn(restricted...),
+		).Order(userallowedgroup.ByGroupID())
+		if client.Driver().Dialect() != dialect.SQLite {
+			grants.ForShare()
+		}
+		rows, err := grants.Select(userallowedgroup.FieldGroupID).All(ctx)
+		if err != nil {
+			return err
+		}
+		if len(rows) != len(restricted) {
+			return domain.ErrGroupNotAllowed
+		}
+	}
+	return nil
 }
 
 func (r *apiKeyRepository) createAPIKey(ctx context.Context, client *dbent.Client, key *domain.APIKey) error {
@@ -143,7 +221,8 @@ func (r *apiKeyRepository) createAPIKey(ctx context.Context, client *dbent.Clien
 }
 
 func (r *apiKeyRepository) GetByID(ctx context.Context, id int64) (*domain.APIKey, error) {
-	m, err := r.activeQuery().
+	client := clientFromContext(ctx, r.client)
+	m, err := client.APIKey.Query().Where(apikey.DeletedAtIsNil()).
 		Where(apikey.IDEQ(id)).
 		WithUser().
 		WithGroup().
@@ -317,7 +396,7 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*do
 
 func (r *apiKeyRepository) Update(ctx context.Context, key *domain.APIKey, fields domain.APIKeyUpdateFields) error {
 	client := clientFromContext(ctx, r.client)
-	if !(fields.GroupID || fields.GroupBindings) || key.GroupWriteVersion == "" {
+	if !fields.GroupID && !fields.GroupBindings {
 		return r.updateWithClient(ctx, client, key, fields)
 	}
 
@@ -331,7 +410,13 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *domain.APIKey, field
 		client = tx.Client()
 	}
 
-	query := client.APIKey.Query().Where(apikey.IDEQ(key.ID), apikey.DeletedAtIsNil())
+	if err := prepareAPIKeyGroupsForWrite(key, fields.GroupID, fields.GroupBindings); err != nil {
+		return err
+	}
+	if err := checkAPIKeyGroupAdmission(ctx, client, key); err != nil {
+		return err
+	}
+	query := client.APIKey.Query().Where(apikey.IDEQ(key.ID), apikey.UserIDEQ(key.UserID), apikey.DeletedAtIsNil())
 	if client.Driver().Dialect() != dialect.SQLite {
 		query.ForUpdate()
 	}
@@ -342,7 +427,7 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *domain.APIKey, field
 		}
 		return err
 	}
-	if key.GroupWriteVersion != apiKeyEntityToService(current).GroupVersion() {
+	if key.GroupWriteVersion != "" && key.GroupWriteVersion != apiKeyEntityToService(current).GroupVersion() {
 		return domain.ErrAPIKeyGroupConflict
 	}
 	if err := r.updateWithClient(ctx, client, key, fields); err != nil {
@@ -804,12 +889,13 @@ func (r *apiKeyRepository) SearchAPIKeys(ctx context.Context, userID int64, keyw
 // ClearGroupIDByGroupID removes the group from every ordered binding list and
 // promotes the next candidate into the legacy group_id column.
 func (r *apiKeyRepository) ClearGroupIDByGroupID(ctx context.Context, groupID int64) (int64, error) {
-	return clearAPIKeyGroupBindings(ctx, clientFromContext(ctx, r.client), groupID)
+	return clearAPIKeyGroupBindings(ctx, clientFromContext(ctx, r.client), groupID, false)
 }
 
 // 两个删除入口在分组事务内调用。先锁定受影响的 Key，避免用旧快照覆盖并发改组。
-func clearAPIKeyGroupBindings(ctx context.Context, client *dbent.Client, groupID int64) (int64, error) {
-	result, err := client.ExecContext(ctx, `
+// 管理端级联删除时，若没有备选则保留已删除组的 ID，防止该 Key 意外获得无分组调度权限。
+func clearAPIKeyGroupBindings(ctx context.Context, client *dbent.Client, groupID int64, keepLastBinding bool) (int64, error) {
+	query := `
 		WITH candidates AS (
 			SELECT id, group_bindings FROM api_keys
 			WHERE deleted_at IS NULL
@@ -824,8 +910,47 @@ func clearAPIKeyGroupBindings(ctx context.Context, client *dbent.Client, groupID
 			FROM candidates c
 		)
 		UPDATE api_keys k
-		SET group_bindings = f.bindings, group_id = (f.bindings->0->>'group_id')::bigint, updated_at = NOW()
-		FROM filtered f WHERE k.id = f.id`, groupID)
+		SET group_bindings = f.bindings,
+		    group_id = CASE WHEN jsonb_array_length(f.bindings) > 0
+		                    THEN (f.bindings->0->>'group_id')::bigint
+		                    WHEN $2::boolean THEN k.group_id
+		                    ELSE NULL END,
+		    updated_at = NOW()
+		FROM filtered f WHERE k.id = f.id`
+	args := []any{groupID, keepLastBinding}
+	if client.Driver().Dialect() == dialect.SQLite {
+		query = `
+		WITH candidates AS (
+			SELECT id, group_bindings FROM api_keys
+			WHERE deleted_at IS NULL
+			  AND (group_id = ? OR EXISTS (
+				SELECT 1 FROM json_each(COALESCE(group_bindings, '[]'))
+				WHERE CAST(json_extract(value, '$.group_id') AS INTEGER) = ?
+			  ))
+			ORDER BY id
+		), filtered AS (
+			SELECT c.id, COALESCE((
+				SELECT json_group_array(json(ordered.value))
+				FROM (
+					SELECT e.value
+					FROM json_each(COALESCE(c.group_bindings, '[]')) AS e
+					WHERE CAST(json_extract(e.value, '$.group_id') AS INTEGER) <> ?
+					ORDER BY CAST(e.key AS INTEGER)
+				) AS ordered
+			), '[]') AS bindings
+			FROM candidates c
+		)
+		UPDATE api_keys AS k
+		SET group_bindings = f.bindings,
+			group_id = CASE WHEN json_array_length(f.bindings) > 0
+				THEN CAST(json_extract(f.bindings, '$[0].group_id') AS INTEGER)
+				WHEN ? THEN k.group_id
+				ELSE NULL END,
+			updated_at = CURRENT_TIMESTAMP
+		FROM filtered AS f WHERE k.id = f.id`
+		args = []any{groupID, groupID, groupID, keepLastBinding}
+	}
+	result, err := client.ExecContext(ctx, query, args...)
 	if err != nil {
 		return 0, err
 	}
@@ -1161,14 +1286,42 @@ func apiKeyGroupBindingsToDomain(bindings []domain.APIKeyRuntimeGroupBinding) []
 }
 
 func apiKeyGroupBindingsFromDomain(bindings []domain.APIKeyGroupBinding, legacyGroupID *int64) []domain.APIKeyRuntimeGroupBinding {
-	if len(bindings) == 0 && legacyGroupID != nil && *legacyGroupID > 0 {
-		bindings = []domain.APIKeyGroupBinding{{GroupID: *legacyGroupID}}
+	// 兼容迁移 394 之前的旧写端：group_id 是权威主组，冲突时禁止把
+	// 旧 JSON 候选继续暴露给鉴权。若目标已在候选中，保留目标的倍率保护；
+	// 单候选切换时沿用旧候选的倍率上限；解绑不恢复历史候选。
+	if legacyGroupID == nil || *legacyGroupID <= 0 {
+		return nil
+	}
+	primaryID := *legacyGroupID
+	if len(bindings) == 0 {
+		bindings = []domain.APIKeyGroupBinding{{GroupID: primaryID}}
+	} else if bindings[0].GroupID != primaryID {
+		var target *domain.APIKeyGroupBinding
+		for i := range bindings {
+			if bindings[i].GroupID == primaryID {
+				copy := bindings[i]
+				target = &copy
+				break
+			}
+		}
+		if target == nil && len(bindings) == 1 {
+			target = &domain.APIKeyGroupBinding{GroupID: primaryID, MaxRateMultiplier: bindings[0].MaxRateMultiplier}
+		}
+		if target == nil {
+			target = &domain.APIKeyGroupBinding{GroupID: primaryID}
+		}
+		bindings = []domain.APIKeyGroupBinding{*target}
 	}
 	out := make([]domain.APIKeyRuntimeGroupBinding, 0, len(bindings))
+	seen := make(map[int64]struct{}, len(bindings))
 	for i := range bindings {
 		if bindings[i].GroupID <= 0 {
 			continue
 		}
+		if _, ok := seen[bindings[i].GroupID]; ok {
+			continue
+		}
+		seen[bindings[i].GroupID] = struct{}{}
 		out = append(out, domain.APIKeyRuntimeGroupBinding{APIKeyGroupBinding: bindings[i]})
 	}
 	return out

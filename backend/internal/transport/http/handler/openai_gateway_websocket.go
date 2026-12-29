@@ -221,10 +221,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "model is required in first response.create payload")
 		return
 	}
-	if apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() && !apiKey.Group.ModelAllowlist.Allows(reqModel) {
+	if blocked := middleware2.FilterAPIKeyRoutingModels(c, apiKey, []string{reqModel}); blocked != "" {
 		ops.MarkOpsClientBusinessLimited(c, ops.OpsClientBusinessLimitedReasonLocalModelConfiguration)
 		middleware2.MarkIngressRejected(c, middleware2.IngressRejectModelNotAllowed)
-		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, fmt.Sprintf("Model %q is not available for this group", reqModel))
+		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, fmt.Sprintf("Model %q is not available for this group", blocked))
 		return
 	}
 	firstMessage = normalizeOpenAIWSBootstrapBeforeScheduling(reqLog, firstMessage)
@@ -305,7 +305,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 
 	forceImageTool := groupForcesOpenAIImageTool(c, apiKey)
 	imageIntent := forceImageTool || gatewaycore.IsExplicitImageGenerationIntent("/v1/responses", reqModel, firstMessage)
-	if imageIntent && !gatewayprotocol.GroupAllowsImageGeneration(apiKey.Group) {
+	if imageIntent && !middleware2.FilterAPIKeyRoutingGroups(c, apiKey, gatewayprotocol.GroupAllowsImageGeneration) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, gatewayprotocol.ImageGenerationPermissionMessage())
 		return
 	}
@@ -321,6 +321,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	cyberBlockPendingAfterFailover := false
 
 	// 解析渠道级模型映射
+	ctx = domain.WithSelectedAPIKeyGroup(c.Request.Context(), apiKey.GroupID)
+	c.Request = c.Request.WithContext(ctx)
 	channelMappingWS, _ := h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, reqModel)
 	requestPlatform := openAICompatibleRequestPlatform(ctx, apiKey)
 	codexSchedulingBody := openAIModelMappedBody(firstMessage, channelMappingWS.Mapped, channelMappingWS.MappedModel, h.gatewayService.ReplaceModelInBody)
@@ -423,7 +425,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	if requestPlatform == domain.PlatformGrok {
 		requiredTransport = openaiws.OpenAIUpstreamTransportHTTPSSE
 	}
-	if err := h.billingCacheService.CheckBillingEligibility(ctx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
+	billingCtx := c.Request.Context()
+	// 首轮延后计数状态只属于本次握手，不带入后续轮次。
+	if !forceImageTool && len(apiKey.GroupBindings) > 1 {
+		billingCtx = appbilling.WithDeferredGroupRPM(billingCtx)
+	}
+	if err := h.billingCacheService.CheckBillingEligibility(billingCtx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(billingCtx, apiKey)); err != nil {
 		reqLog.Info("openai.websocket_billing_eligibility_check_failed", zap.Error(err))
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "billing check failed")
 		return
@@ -616,7 +623,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			accountMaxWaiting = h.cfg.Gateway.Scheduling.StickySessionMaxWaiting
 			accountWaitTimeout = h.cfg.Gateway.Scheduling.StickySessionWaitTimeout
 		}
-		admissionCtx := appscheduler.ContextWithSelectionProfitGate(ctx, selection)
+		selectedCtx := domain.WithSelectedAPIKeyGroup(ctx, apiKey.GroupID)
+		admissionCtx := appscheduler.ContextWithSelectionProfitGate(selectedCtx, selection)
 		accountReleaseFunc := selection.ReleaseFunc
 		if !selection.Acquired {
 			if selection.WaitPlan == nil {
@@ -701,6 +709,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		account = latest
 		selection.Account = latest
 		ctx = admissionCtx
+		c.Request = c.Request.WithContext(ctx)
+		attemptMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, attemptModel)
 		wsAttemptCtx := compositePoolAttemptContext(ctx, account)
 		if routing.CompositePoolActive(ctx) {
 			policy := evaluateCompositePoolAttemptPolicy(ctx, h.billingCacheService, h.gatewayService, apiKey, subscription, account, attemptModel, false)
@@ -714,8 +724,15 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				continue
 			}
-			wsAttemptCtx = policy.AttemptCtx
+			wsAttemptCtx, attemptMapping = policy.AttemptCtx, policy.Mapping
 			wsAttemptCtx, _ = h.gatewayService.WithOpenAIRequestPricingContext(wsAttemptCtx, apiKey.GroupID)
+		}
+		if err := checkSelectedGroupRPM(billingCtx, h.billingCacheService, apiKey); err != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "group rate limit exceeded")
+			return
 		}
 
 		currentAccountRelease = wrapReleaseOnDone(ctx, accountReleaseFunc)
@@ -786,15 +803,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				}
 				c.Request = c.Request.WithContext(h.gatewayService.WithImageScheduling(c.Request.Context(), model))
 				c.Request = c.Request.WithContext(gatewaycore.WithSIWCCapabilityRequirements(c.Request.Context(), payload))
-				admissionModel := model
-				if model == reqModel {
-					admissionModel = publicModel
-				}
-				if apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() && !apiKey.Group.ModelAllowlist.Allows(admissionModel) {
-					ops.MarkOpsClientBusinessLimited(c, ops.OpsClientBusinessLimitedReasonLocalModelConfiguration)
-					middleware2.MarkIngressRejected(c, middleware2.IngressRejectModelNotAllowed)
-					return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, fmt.Sprintf("Model %q is not available for this group", model), nil)
-				}
 				if decision := h.checkSecurityAuditStage(c, reqLog, apiKey, subject, domain.ContentModerationProtocolOpenAIResponses, model, payload, "subsequent_turn"); decision != nil && !decision.AllowNextStage {
 					writeSecurityAuditWSError(ctx, wsConn, decision)
 					return openaiws.NewOpenAIWSClientCloseError(securityAuditWSCloseStatus(decision), securityAuditWSCloseReason(decision), nil)
@@ -825,7 +833,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if cyberBlockedThisConn {
 					return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, cyberSessionBlockedClientMsg, nil)
 				}
-				turnBillingCtx := turnBillingAPIKeys.begin(wsAttemptCtx, h.apiKeyService, turn, apiKey)
+				turnBillingCtx, turnKey := turnBillingAPIKeys.begin(wsAttemptCtx, h.apiKeyService, turn, apiKey)
+				if turnKey == nil {
+					return openaiws.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "API key or routing group changed; please reconnect", nil)
+				}
 				turnCtx, turnAt := h.gatewayService.WithOpenAITurnPricingContext(turnBillingCtx, apiKey.GroupID)
 				if _, vetoed, reason := h.gatewayService.ProfitControlVetoLatest(turnCtx, account); vetoed {
 					reqLog.Info("openai.websocket_turn_profit_vetoed", zap.Int("turn", turn), zap.Int64("account_id", account.ID), zap.String("reason", reason))
@@ -835,13 +846,29 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				if turn == 1 {
 					return nil
 				}
-				// A long-lived connection can outlive a simple-mode key's spending
-				// window; standard mode keeps its per-connection check unchanged.
+				// 已建连接只复核本组，禁止白名单过滤将当前轮悄悄切换到其他组。
+				payload := *auditPayload.Load()
+				model := strings.TrimSpace(gjson.GetBytes(payload, "model").String())
+				if model == "" || model == reqModel {
+					model = publicModel
+				}
+				if turnKey.Group != nil && turnKey.Group.ModelAllowlistEnabled() && !turnKey.Group.ModelAllowlist.Allows(model) {
+					ops.MarkOpsClientBusinessLimited(c, ops.OpsClientBusinessLimitedReasonLocalModelConfiguration)
+					middleware2.MarkIngressRejected(c, middleware2.IngressRejectModelNotAllowed)
+					return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, fmt.Sprintf("Model %q is not available for this group", model), nil)
+				}
+				if gatewaycore.IsExplicitImageGenerationIntent("/v1/responses", model, payload) && !gatewayprotocol.GroupAllowsImageGeneration(turnKey.Group) {
+					return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, gatewayprotocol.ImageGenerationPermissionMessage(), nil)
+				}
+				if h.cfg == nil || h.cfg.RunMode != config.RunModeSimple {
+					if err := h.billingCacheService.CheckRPM(turnCtx, turnKey.User, turnKey.Group); err != nil {
+						return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "rate limit exceeded", err)
+					}
+				}
 				checkSimpleModeTurnBilling := func() error {
 					if h.cfg == nil || h.cfg.RunMode != config.RunModeSimple || !h.cfg.SimpleMode.KeyRateLimitEnabled {
 						return nil
 					}
-					turnKey := turnBillingAPIKeys.forTurn(turn, apiKey)
 					if err := h.billingCacheService.CheckBillingEligibility(ctx, turnKey.User, turnKey, turnKey.Group, subscription, gatewaycore.QuotaPlatform(ctx, turnKey)); err != nil {
 						return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "billing check failed", err)
 					}

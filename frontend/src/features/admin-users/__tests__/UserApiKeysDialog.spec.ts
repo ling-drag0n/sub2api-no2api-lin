@@ -215,6 +215,18 @@ describe('UserApiKeysDialog group binding behavior', () => {
     expect(showError).not.toHaveBeenCalled()
   })
 
+  it('notifies the parent when a save succeeds after the dialog switched users', async () => {
+    const wrapper = await mountDialog(createKey())
+    let finish!: (value: unknown) => void
+    updateApiKeyGroup.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    await selectGroup(wrapper, 'g2')
+    await wrapper.setProps({ user: { ...user, id: 40 } })
+    finish({ api_key: createKey({ id: 1, group_id: 2 }) })
+    await flushPromises()
+
+    expect(wrapper.emitted('success')).toHaveLength(1)
+  })
+
   it('distinguishes refresh failure from an empty list and allows retrying the read', async () => {
     getUserApiKeys.mockRejectedValueOnce(new Error('offline'))
     const wrapper = await mountDialog(createKey())

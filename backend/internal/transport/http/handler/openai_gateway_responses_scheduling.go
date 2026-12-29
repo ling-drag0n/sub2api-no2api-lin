@@ -4,9 +4,12 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strconv"
 
 	gatewaycore "github.com/DR-lin-eng/sub2api-no2api/internal/application/gateway"
 	appscheduler "github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	middleware2 "github.com/DR-lin-eng/sub2api-no2api/internal/transport/http/server/middleware"
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -69,7 +72,30 @@ func (h *OpenAIGatewayHandler) acquireResponsesAccountSlot(
 		return nil, accountSlotAcquireFailed
 	}
 
+	apiKey, _ := middleware2.GetAPIKeyFromContext(c)
+	if apiKey != nil && len(apiKey.GroupBindings) > 1 {
+		c.Request = c.Request.WithContext(domain.WithSelectedAPIKeyGroup(c.Request.Context(), groupID))
+	}
 	ctx := appscheduler.ContextWithSelectionProfitGate(c.Request.Context(), selection)
+	admitGroup := func(release func()) bool {
+		err := checkSelectedGroupRPM(ctx, h.billingCacheService, apiKey)
+		if err == nil {
+			return true
+		}
+		if release != nil {
+			release()
+		}
+		status, code, message, retryAfter := billingErrorDetails(err)
+		if retryAfter > 0 {
+			c.Header("Retry-After", strconv.Itoa(retryAfter))
+		}
+		if GetInboundEndpoint(c) == EndpointMessages {
+			h.anthropicStreamingAwareError(c, status, code, message, *streamStarted)
+		} else {
+			h.handleStreamingAwareError(c, status, code, message, *streamStarted)
+		}
+		return false
+	}
 	account := selection.Account
 	if selection.Acquired {
 		latest, err := h.gatewayService.RefreshCodexContinuationSchedulingAccount(ctx, account)
@@ -95,6 +121,9 @@ func (h *OpenAIGatewayHandler) acquireResponsesAccountSlot(
 		}
 		account = latest
 		selection.Account = latest
+		if !admitGroup(selection.ReleaseFunc) {
+			return nil, accountSlotAcquireFailed
+		}
 		if selection.ProfitGateActive() && !selection.PreserveStickyBinding() {
 			if err := h.gatewayService.BindStickySessionAfterProfitAdmission(ctx, groupID, sessionHash, account.ID); err != nil {
 				reqLog.Warn("openai.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
@@ -215,6 +244,9 @@ func (h *OpenAIGatewayHandler) acquireResponsesAccountSlot(
 	}
 	account = latest
 	selection.Account = latest
+	if !admitGroup(accountReleaseFunc) {
+		return nil, accountSlotAcquireFailed
+	}
 	if err := h.bindOpenAISelectionSticky(ctx, selection, groupID, sessionHash, account.ID); err != nil {
 		reqLog.Warn("openai.bind_sticky_session_after_profit_admission_failed", zap.Int64("account_id", account.ID), zap.Error(err))
 	}

@@ -1,17 +1,42 @@
 package handler
 
 import (
+	appbilling "github.com/DR-lin-eng/sub2api-no2api/internal/application/billing"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	middleware2 "github.com/DR-lin-eng/sub2api-no2api/internal/transport/http/server/middleware"
 	"github.com/gin-gonic/gin"
 )
 
-// geminiImageGenerationRejected 在选号之前按客户端请求名、渠道映射名与请求体
-// 执行 Gemini 系分组的生图门禁。命中时把请求标记为本地功能门禁并返回 true，
-// 调用方按入口协议写出 400；账号级模型映射之后的判定由转发层负责。
-func geminiImageGenerationRejected(c *gin.Context, apiKey *domain.APIKey, body []byte, models ...string) bool {
-	if apiKey == nil || gatewayprotocol.GroupAllowsMediaStudioGeneration(apiKey, "image") || !gatewayprotocol.GeminiImageGenerationDenied(apiKey.Group, body, models...) {
+// 每个组独立解析渠道映射，避免用首组的映射判断其他组的生图权限。
+func (h *GatewayHandler) geminiImageGenerationRejected(c *gin.Context, apiKey *domain.APIKey, body []byte, model string, mapping *appbilling.ChannelMappingResult, urlModel string) bool {
+	if apiKey == nil || apiKey.Group == nil {
+		return false
+	}
+	switch apiKey.Group.Platform {
+	case domain.PlatformGemini, domain.PlatformAntigravity, domain.PlatformComposite:
+	default:
+		return false
+	}
+	primary := apiKey.Group.ID
+	firstAllowed := false
+	pool := compositePoolAttemptPolicyApplies(c, apiKey)
+	allowed := middleware2.FilterAPIKeyRoutingGroups(c, apiKey, func(group *domain.Group) bool {
+		current := *mapping
+		if group != nil && group.ID != primary && !pool {
+			current, _ = h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), &group.ID, model)
+		}
+		if gatewayprotocol.GeminiImageGenerationDenied(group, body, urlModel, model, current.MappedModel) &&
+			!gatewayprotocol.GroupAllowsMediaStudioGeneration(cloneAPIKeyWithGroup(apiKey, group), "image") {
+			return false
+		}
+		if !firstAllowed {
+			*mapping, firstAllowed = current, true
+		}
+		return true
+	})
+	if allowed {
 		return false
 	}
 	ops.MarkOpsClientBusinessLimited(c, ops.OpsClientBusinessLimitedReasonLocalFeatureGate)

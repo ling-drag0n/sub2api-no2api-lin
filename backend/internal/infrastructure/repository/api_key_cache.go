@@ -2,10 +2,13 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/identity"
@@ -19,6 +22,7 @@ const (
 	apiKeyRateLimitDuration    = 24 * time.Hour
 	apiKeyCreateCountKeyPrefix = "apikey:create_count:"
 	apiKeyAuthCachePrefix      = "apikey:auth:"
+	apiKeyAuthRevisionPrefix   = "apikey:auth-rev:"
 	authCacheInvalidateChannel = "auth:cache:invalidate"
 )
 
@@ -43,7 +47,15 @@ return n
 `)
 
 func apiKeyAuthCacheKey(key string) string {
-	return fmt.Sprintf("%s%s", apiKeyAuthCachePrefix, key)
+	name, _ := apiKeyAuthCacheNames(key)
+	return name
+}
+
+func apiKeyAuthCacheNames(key string) (string, string) {
+	if len(key) != 2*sha256.Size || strings.Trim(key, "0123456789abcdef") != "" {
+		key = fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
+	}
+	return apiKeyAuthCachePrefix + key, apiKeyAuthRevisionPrefix + key[:3]
 }
 
 type apiKeyCache struct {
@@ -107,8 +119,70 @@ func (c *apiKeyCache) SetAuthCache(ctx context.Context, key string, entry *domai
 	return c.rdb.Set(ctx, apiKeyAuthCacheKey(key), payload, ttl).Err()
 }
 
+func (c *apiKeyCache) GetAuthCacheForFill(ctx context.Context, key string) (*domain.APIKeyAuthCacheEntry, string, error) {
+	name, revisionKey := apiKeyAuthCacheNames(key)
+	values, err := c.rdb.MGet(ctx, name, revisionKey).Result()
+	if err != nil {
+		return nil, "", err
+	}
+	if len(values) != 2 {
+		return nil, "", errors.New("unexpected auth cache MGET response")
+	}
+	revision := "0"
+	if values[1] != nil {
+		raw, ok := values[1].(string)
+		n, parseErr := strconv.ParseUint(raw, 10, 63)
+		if !ok || parseErr != nil || strconv.FormatUint(n, 10) != raw {
+			return nil, "", errors.New("invalid auth cache revision")
+		}
+		revision = raw
+	}
+	if values[0] == nil {
+		return nil, revision, nil
+	}
+	raw, ok := values[0].(string)
+	if !ok {
+		return nil, "", errors.New("invalid auth cache value")
+	}
+	var entry domain.APIKeyAuthCacheEntry
+	if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+		return nil, "", err
+	}
+	return &entry, revision, nil
+}
+
+var setAuthCacheIfCurrentScript = redis.NewScript(`
+local revision = redis.call("GET", KEYS[2]) or "0"
+if revision ~= ARGV[1] then return 0 end
+local kind = redis.call("TYPE", KEYS[1])
+if type(kind) == "table" then kind = kind.ok end
+if kind ~= "none" and kind ~= "string" then
+  return redis.error_reply("unexpected auth cache type")
+end
+redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
+return 1
+`)
+
+func (c *apiKeyCache) SetAuthCacheIfCurrent(ctx context.Context, key string, entry *domain.APIKeyAuthCacheEntry, ttl time.Duration, revision string) (bool, error) {
+	if entry == nil || revision == "" || ttl <= 0 {
+		return false, nil
+	}
+	payload, err := json.Marshal(entry)
+	if err != nil {
+		return false, err
+	}
+	name, revisionKey := apiKeyAuthCacheNames(key)
+	written, err := setAuthCacheIfCurrentScript.Run(ctx, c.rdb, []string{name, revisionKey}, revision, payload, max(ttl.Milliseconds(), int64(1))).Int64()
+	return written == 1, err
+}
+
 func (c *apiKeyCache) DeleteAuthCache(ctx context.Context, key string) error {
-	return c.rdb.Del(ctx, apiKeyAuthCacheKey(key)).Err()
+	name, revisionKey := apiKeyAuthCacheNames(key)
+	pipe := c.rdb.TxPipeline()
+	pipe.Incr(ctx, revisionKey)
+	pipe.Del(ctx, name)
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 // PublishAuthCacheInvalidation publishes a cache invalidation message to all instances
@@ -121,10 +195,15 @@ func (c *apiKeyCache) SubscribeAuthCacheInvalidation(ctx context.Context, handle
 	pubsub := c.rdb.Subscribe(ctx, authCacheInvalidateChannel)
 
 	// Verify subscription is working
-	_, err := pubsub.Receive(ctx)
+	first, err := pubsub.Receive(ctx)
 	if err != nil {
 		_ = pubsub.Close()
 		return fmt.Errorf("subscribe to auth cache invalidation: %w", err)
+	}
+	ack, ok := first.(*redis.Subscription)
+	if !ok || ack.Kind != "subscribe" || ack.Channel != authCacheInvalidateChannel {
+		_ = pubsub.Close()
+		return errors.New("auth cache subscription not acknowledged")
 	}
 
 	defer func() {
@@ -134,17 +213,25 @@ func (c *apiKeyCache) SubscribeAuthCacheInvalidation(ctx context.Context, handle
 	}()
 	identity.NotifyAuthCacheSubscriptionReady(ctx)
 
-	ch := pubsub.Channel()
+	ch := pubsub.ChannelWithSubscriptions()
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case msg, ok := <-ch:
+		case event, ok := <-ch:
 			if !ok {
 				return errors.New("auth cache invalidation pubsub channel closed")
 			}
-			if msg != nil {
-				handler(msg.Payload)
+			switch msg := event.(type) {
+			case *redis.Subscription:
+				if msg.Kind != "subscribe" || msg.Channel != authCacheInvalidateChannel {
+					return errors.New("auth cache invalidation subscription lost")
+				}
+				identity.NotifyAuthCacheSubscriptionReady(ctx)
+			case *redis.Message:
+				if msg.Channel == authCacheInvalidateChannel {
+					handler(msg.Payload)
+				}
 			}
 		}
 	}

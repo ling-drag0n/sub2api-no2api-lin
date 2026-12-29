@@ -294,7 +294,11 @@ const changeGroup = async (key: ApiKey, newGroupId: number | null) => {
   updatingKeyId.value = key.id
   try {
     const result = await updateApiKeyGroup(key.id, newGroupId, key.group_version)
-    if (version !== requestVersion) return
+    // 迟到成功也要让父列表重新读取；当前弹窗仍有效时再更新本地行。
+    if (version !== requestVersion) {
+      emit('success')
+      return
+    }
     // Update local data
     const idx = apiKeys.value.findIndex((k) => k.id === key.id)
     if (idx !== -1) {
@@ -305,7 +309,6 @@ const changeGroup = async (key: ApiKey, newGroupId: number | null) => {
     } else {
       appStore.showSuccess(t('admin.users.groupChangedSuccess'))
     }
-    // API Key 改组可能触发用户授权自动补全，通知用户列表立即重新读取后端事实。
     emit('success')
   } catch (error: any) {
     if (version !== requestVersion) return

@@ -157,7 +157,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint grokupst
 		if endpoint == grokupstream.GrokMediaEndpointImagesGenerations || endpoint == grokupstream.GrokMediaEndpointImagesEdits {
 			mediaType = "image"
 		}
-		if !gatewayprotocol.GroupAllowsMediaStudioGeneration(apiKey, mediaType) {
+		if !filterMediaGenerationGroups(c, apiKey, mediaType) {
 			h.errorResponse(c, http.StatusForbidden, "permission_error", gatewayprotocol.ImageGenerationPermissionMessage())
 			return
 		}
@@ -192,7 +192,8 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint grokupst
 		defer userReleaseFunc()
 	}
 
-	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
+	billingCtx := withDeferredGroupRPM(c, apiKey)
+	if err := h.billingCacheService.CheckBillingEligibility(billingCtx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(billingCtx, apiKey)); err != nil {
 		reqLog.Info("grok_media.billing_eligibility_check_failed", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
 		if retryAfter > 0 {
@@ -399,6 +400,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint grokupst
 		if acquireOutcome != accountSlotAcquireReady {
 			return
 		}
+		requestCtx = c.Request.Context()
 
 		ops.SetOpsLatencyMs(c, ops.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		forwardStart := time.Now()

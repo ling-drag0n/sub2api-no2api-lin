@@ -36,11 +36,13 @@ type lockedCreateRepoStub struct {
 
 func (r *lockedCreateRepoStub) CreateWithinUserLimit(ctx context.Context, _ *domain.APIKey, maxActive int, admit func(context.Context) error) error {
 	r.limits = append(r.limits, maxActive)
-	if r.active >= int64(maxActive) {
+	if maxActive > 0 && r.active >= int64(maxActive) {
 		return domain.ErrAPIKeyCountExceeded
 	}
-	if err := admit(ctx); err != nil {
-		return err
+	if admit != nil {
+		if err := admit(ctx); err != nil {
+			return err
+		}
 	}
 	r.created++
 	return nil
@@ -67,6 +69,7 @@ func TestPersistNewAPIKeyActiveLimit(t *testing.T) {
 	require.ErrorIs(t, svc.persistNewAPIKey(context.Background(), &domain.APIKey{UserID: 1}, false), domain.ErrAPIKeyCountExceeded)
 	require.Equal(t, []int{2}, locked.limits, "the repository enforces the limit under its lock")
 	require.NoError(t, svc.persistNewAPIKey(context.Background(), &domain.APIKey{UserID: 1}, true), "Media Studio keys are exempt")
+	require.Equal(t, []int{2, 0}, locked.limits, "内部密钥仍通过事务校验分组")
 	require.Equal(t, 1, locked.created)
 
 	fallback := &createLimitRepoStub{active: 2}

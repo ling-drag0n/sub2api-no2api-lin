@@ -485,6 +485,9 @@ func abortIfAPIKeyGroupNotAllowed(c *gin.Context, apiKey *domain.APIKey) bool {
 }
 
 func validateAPIKeyGroupAllowed(apiKey *domain.APIKey) bool {
+	if apiKey != nil && len(apiKey.GroupBindings) > 0 && len(domain.EligibleAPIKeyGroupBindings(apiKey)) == 0 {
+		return false
+	}
 	if apiKey == nil || apiKey.GroupID == nil || apiKey.User == nil || apiKey.Group == nil {
 		return true
 	}

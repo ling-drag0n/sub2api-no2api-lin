@@ -284,6 +284,9 @@ type userRateUpdateTx interface {
 }
 
 func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *UpdateUserInput) (*domain.User, error) {
+	if input == nil {
+		return nil, infraerrors.BadRequest("INVALID_USER_UPDATE", "update payload is required")
+	}
 	// 校验用户专属分组倍率：必须 > 0（nil 合法，表示清除专属倍率）
 	if input.GroupRates != nil {
 		for groupID, rate := range input.GroupRates {
@@ -292,7 +295,6 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 			}
 		}
 	}
-
 	user, err := s.userRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
@@ -310,6 +312,19 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 	oldSchedulingTier := user.SchedulingTier
 	oldAllowedGroups := append([]int64(nil), user.AllowedGroups...)
 	oldRestrictPublicGroups := user.RestrictPublicGroups
+
+	if input.AllowedGroups != nil {
+		seen := make(map[int64]struct{}, len(*input.AllowedGroups))
+		for _, groupID := range *input.AllowedGroups {
+			if groupID <= 0 {
+				return nil, infraerrors.BadRequest("INVALID_GROUP_ID", "allowed group IDs must be positive")
+			}
+			if _, ok := seen[groupID]; ok {
+				return nil, infraerrors.BadRequest("DUPLICATE_GROUP_ID", "allowed group IDs must be unique")
+			}
+			seen[groupID] = struct{}{}
+		}
+	}
 
 	// fields 与下面的 input.X 判空条件一一对应：管理员没提交的列不写回，
 	// 避免这份快照回滚并发的扣费、状态变更或批量限额调整。

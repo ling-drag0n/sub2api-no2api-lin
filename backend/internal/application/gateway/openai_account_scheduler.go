@@ -115,19 +115,19 @@ func (s *OpenAIGatewayService) SelectAccountWithSchedulerForImages(
 	requiredCapability domain.OpenAIImagesCapability,
 ) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
 	ctx = s.WithImageScheduling(WithOpenAIImagesEndpoint(ctx), requestedModel)
-	selection, decision, err := s.selectAccountWithScheduler(ctx, groupID, "", sessionHash, requestedModel, excludedIDs, domain.OpenAIUpstreamTransportHTTPSSE, "", requiredCapability, false, domain.PlatformOpenAI, false, false)
+	selection, decision, err := SelectOpenAIAccountByGroup(ctx, groupID, func(attempt context.Context, id *int64, _ *domain.Group) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
+		selectImage := func(capability domain.OpenAIImagesCapability) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
+			return s.selectAccountWithSchedulerInGroup(attempt, id, "", sessionHash, requestedModel, excludedIDs, domain.OpenAIUpstreamTransportHTTPSSE, "", capability, false, domain.PlatformOpenAI, false, false)
+		}
+		result, decision, err := selectImage(requiredCapability)
+		// 只有当前组确实没有 Native 账号时才尝试 Basic。强制 API 和调度服务错误都不降级。
+		if requiredCapability == domain.OpenAIImagesCapabilityNative &&
+			(errors.Is(err, domain.ErrNoAvailableAccounts) || (err == nil && (result == nil || result.Account == nil))) {
+			return selectImage(domain.OpenAIImagesCapabilityBasic)
+		}
+		return result, decision, err
+	})
 	if err == nil && selection != nil && selection.Account != nil {
-		s.recordOpenAIContentSessionCandidate(ctx, groupID, sessionHash, selection.Account.ID)
-		s.recordOpenAISessionIDGrowth(ctx, sessionHash, selection.Account)
-		return selection, decision, nil
-	}
-	// Forced API capability must never fall back to OAuth/basic accounts.
-	// The group-level Responses bridge relies on the account's configured
-	// /v1/images endpoint and records image-only billing against that account.
-	if requiredCapability == domain.OpenAIImagesCapabilityNative {
-		selection, decision, err = s.selectAccountWithScheduler(ctx, groupID, "", sessionHash, requestedModel, excludedIDs, domain.OpenAIUpstreamTransportHTTPSSE, "", domain.OpenAIImagesCapabilityBasic, false, domain.PlatformOpenAI, false, false)
-	}
-	if selection != nil && selection.Account != nil {
 		s.recordOpenAIContentSessionCandidate(ctx, groupID, sessionHash, selection.Account.ID)
 		s.recordOpenAISessionIDGrowth(ctx, sessionHash, selection.Account)
 	}
@@ -164,31 +164,27 @@ func (s *OpenAIGatewayService) selectAccountWithScheduler(
 	useUpstreamTokenCost bool,
 ) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
 	ctx = s.WithImageScheduling(ctx, requestedModel)
+	return SelectOpenAIAccountByGroup(ctx, groupID, func(attempt context.Context, id *int64, _ *domain.Group) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
+		return s.selectAccountWithSchedulerInGroup(attempt, id, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+	})
+}
+
+// SelectOpenAIAccountByGroup 按绑定顺序选择账号。回调可按候选组解析模型和能力，
+// 组内选择不会再次展开候选，只有成功选中账号才更新请求的实际分组。
+func SelectOpenAIAccountByGroup(
+	ctx context.Context,
+	groupID *int64,
+	selectGroup func(context.Context, *int64, *domain.Group) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error),
+) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
 	candidates, routed := domain.ApiKeyGroupRoutingCandidates(ctx, groupID)
 	if !routed {
-		return s.selectAccountWithSchedulerInGroup(ctx, groupID, previousResponseID, sessionHash, requestedModel, excludedIDs, requiredTransport, requiredCapability, requiredImageCapability, requireCompact, platform, previousResponseCanMove, useUpstreamTokenCost)
+		return selectGroup(ctx, groupID, nil)
 	}
-	var (
-		lastDecision domain.OpenAIAccountScheduleDecision
-		lastErr      = domain.ErrNoAvailableAccounts
-	)
+	var lastDecision domain.OpenAIAccountScheduleDecision
+	lastErr := domain.ErrNoAvailableAccounts
 	for i := range candidates {
 		candidateID := candidates[i].GroupID
-		selection, decision, err := s.selectAccountWithSchedulerInGroup(
-			domain.WithAPIKeyGroupRoutingAttempt(ctx, candidates[i]),
-			&candidateID,
-			previousResponseID,
-			sessionHash,
-			requestedModel,
-			excludedIDs,
-			requiredTransport,
-			requiredCapability,
-			requiredImageCapability,
-			requireCompact,
-			platform,
-			previousResponseCanMove,
-			useUpstreamTokenCost,
-		)
+		selection, decision, err := selectGroup(domain.WithAPIKeyGroupRoutingAttempt(ctx, candidates[i]), &candidateID, candidates[i].Group)
 		lastDecision = decision
 		if err == nil && selection != nil && selection.Account != nil {
 			domain.MarkAPIKeyGroupRoutingSelected(ctx, candidateID)

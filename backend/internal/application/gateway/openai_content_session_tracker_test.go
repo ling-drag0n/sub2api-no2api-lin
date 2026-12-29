@@ -3,8 +3,14 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
+
+	appscheduler "github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/nilcontract"
+	"github.com/gin-gonic/gin"
 )
 
 func BenchmarkOpenAIContentSessionTracker(b *testing.B) {
@@ -124,4 +130,33 @@ func TestOpenAIContentSessionTrackerBoundsParallelLoadBalance(t *testing.T) {
 	for _, release := range releases[1:] {
 		release()
 	}
+}
+
+func TestReleaseOpenAIContentSessionRequestUsesBeginGroupSnapshot(t *testing.T) {
+	appscheduler.ResetOpenAIAdvancedSchedulerSettingCacheForTest()
+	defer appscheduler.ResetOpenAIAdvancedSchedulerSettingCacheForTest()
+
+	svc := &OpenAIGatewayService{
+		rateLimitService: nilcontract.Normalize[GatewayRateLimitPolicy](newOpenAIAdvancedSchedulerRateLimitService("", "", "", "true")),
+	}
+	groupID := int64(42)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	body := []byte(`{"model":"gpt-5.1","input":"same request"}`)
+	hash := svc.GenerateSessionHashForRequest(c, &groupID, body)
+	if !appscheduler.OpenAIContentSessionRequestTracked(c.Request.Context()) {
+		t.Fatal("content session request was not tracked")
+	}
+
+	// Simulate routing advancing the mutable API-key group before the deferred
+	// release callback runs.
+	advancedGroupID := int64(99)
+	svc.ReleaseOpenAIContentSessionRequest(c.Request.Context(), &advancedGroupID, hash)
+
+	tracker := svc.openAIContentSessionTracker()
+	concurrent, overflow := tracker.begin(groupID, hash)
+	if concurrent || overflow {
+		t.Fatalf("begin group state was not released: concurrent=%v overflow=%v", concurrent, overflow)
+	}
+	tracker.release(groupID, hash)
 }

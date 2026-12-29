@@ -382,7 +382,7 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	// 解析渠道级模型映射
 	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, modelName)
 	reqModel := modelName // 保存映射前的原始模型名
-	if action != "countTokens" && geminiImageGenerationRejected(c, apiKey, body, urlModel, reqModel, channelMapping.MappedModel) {
+	if action != "countTokens" && h.geminiImageGenerationRejected(c, apiKey, body, reqModel, &channelMapping, urlModel) {
 		googleError(c, http.StatusBadRequest, gatewayprotocol.ImageGenerationPermissionMessage())
 		return
 	}
@@ -417,7 +417,8 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 	}
 
 	// 2) billing eligibility check (after wait)
-	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
+	billingCtx := withDeferredGroupRPM(c, apiKey)
+	if err := h.billingCacheService.CheckBillingEligibility(billingCtx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(billingCtx, apiKey)); err != nil {
 		reqLog.Info("gemini.billing_eligibility_check_failed", zap.Error(err))
 		status, _, message, retryAfter := billingErrorDetails(err)
 		if retryAfter > 0 {
@@ -594,7 +595,17 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		if cacheBinding != nil {
 			selection = h.geminiBoundCacheSelection(c.Request.Context(), cacheBinding.Account)
 		} else {
-			selection, err = h.gatewayService.SelectAccountWithLoadAwareness(sticky.SelectionContext(c.Request.Context()), apiKey.GroupID, sessionKey, modelName, fs.FailedAccountIDs, "", int64(0)) // Gemini 不使用会话限制
+			selection, err = gatewaycore.SelectAccountByGroup(sticky.SelectionContext(c.Request.Context()), apiKey.GroupID,
+				func(attempt context.Context, id *int64) (*appscheduler.AccountSelectionResult, error) {
+					if len(apiKey.GroupBindings) > 1 {
+						channelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(attempt, id, reqModel)
+						modelName = reqModel
+						if channelMapping.Mapped {
+							modelName = channelMapping.MappedModel
+						}
+					}
+					return h.gatewayService.SelectAccountWithLoadAwareness(attempt, id, sessionKey, modelName, fs.FailedAccountIDs, "", 0)
+				})
 		}
 		if err != nil {
 			if failoverClientGone(c) {
@@ -785,6 +796,22 @@ func (h *GatewayHandler) GeminiV1BetaModels(c *gin.Context) {
 		selection.Account = latest
 		// 账号槽位/等待计数需要在超时或断开时安全回收
 		accountReleaseFunc = wrapReleaseOnDone(c.Request.Context(), accountReleaseFunc)
+
+		// 多分组 API Key 的组级 RPM 只在实际分组完成账号准入后扣除，
+		// 避免因候选账号不兼容或利润门拒绝而错误消耗目标分组额度。
+		selectedRPMCtx := domain.WithSelectedAPIKeyGroup(c.Request.Context(), apiKey.GroupID)
+		c.Request = c.Request.WithContext(selectedRPMCtx)
+		if err := checkSelectedGroupRPM(selectedRPMCtx, h.billingCacheService, apiKey); err != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			status, _, message, retryAfter := billingErrorDetails(err)
+			if retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+			}
+			googleError(c, status, message)
+			return
+		}
 
 		if cacheBinding == nil {
 			sticky.Admit(c.Request.Context(), selection)

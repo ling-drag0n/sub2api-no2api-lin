@@ -11,12 +11,12 @@ import (
 
 func TestWSTurnRefreshKeepsSelectedGroupInMultipleBindings(t *testing.T) {
 	selectedID, primaryID := int64(2), int64(1)
-	selected := &service.Group{ID: selectedID, Platform: service.PlatformOpenAI, RateMultiplier: 3}
+	selected := &service.Group{ID: selectedID, Status: service.StatusActive, Platform: service.PlatformOpenAI, RateMultiplier: 3}
 	conn := &service.APIKey{ID: 7, Key: "fixture", GroupID: &selectedID, Group: selected}
 	updated := *selected
 	updated.RateMultiplier = 0.3
 	lookup := wsTurnAPIKeyLookupFunc(func(context.Context, string) (*service.APIKey, error) {
-		return &service.APIKey{ID: conn.ID, GroupID: &primaryID,
+		return &service.APIKey{ID: conn.ID, Status: service.StatusActive, GroupID: &primaryID,
 			Group:         &service.Group{ID: primaryID, Platform: service.PlatformOpenAI},
 			GroupBindings: []service.APIKeyGroupBinding{{APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: selectedID}, Group: &updated}},
 		}, nil

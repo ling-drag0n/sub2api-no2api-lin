@@ -7,8 +7,9 @@ import (
 
 	dbent "github.com/DR-lin-eng/sub2api-no2api/ent"
 	"github.com/DR-lin-eng/sub2api-no2api/ent/apikey"
-	"github.com/DR-lin-eng/sub2api-no2api/ent/group"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+
+	"entgo.io/ent/dialect"
 )
 
 // UpdateGroupIDByUserAndGroup 与用户授权共用事务。独立调用时也保证整批迁移原子提交。
@@ -32,8 +33,11 @@ func (r *apiKeyRepository) UpdateGroupIDByUserAndGroup(ctx context.Context, user
 	if err != nil {
 		return 0, err
 	}
-	keys, err := query.Order(apikey.ByID()).ForUpdate().
-		Select(apikey.FieldID, apikey.FieldGroupID, apikey.FieldGroupBindings).All(ctx)
+	keyQuery := query.Order(apikey.ByID())
+	if client.Driver().Dialect() != dialect.SQLite {
+		keyQuery.ForUpdate()
+	}
+	keys, err := keyQuery.Select(apikey.FieldID, apikey.FieldGroupID, apikey.FieldGroupBindings).All(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -94,9 +98,7 @@ func lockAPIKeyReplacementGroups(ctx context.Context, client *dbent.Client, quer
 	for id := range ids {
 		groupIDs = append(groupIDs, id)
 	}
-	rows, err := client.Group.Query().Where(group.IDIn(groupIDs...), group.DeletedAtIsNil()).
-		Order(group.ByID()).ForShare().
-		Select(group.FieldID, group.FieldPlatform, group.FieldStatus, group.FieldSubscriptionType, group.FieldIsExclusive).All(ctx)
+	rows, err := lockGroupRows(ctx, client, groupIDs)
 	if err != nil {
 		return nil, err
 	}

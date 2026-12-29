@@ -54,6 +54,7 @@ const messages: Record<string, string> = {
   'common.name': 'Name',
   'common.loading': 'Loading...',
   'common.refresh': 'Refresh',
+  'common.retry': 'Retry',
   'common.status': 'Status',
   'keys.apiKey': 'API Key',
   'keys.allGroups': 'All Groups',
@@ -338,6 +339,16 @@ const getButtonByText = (wrapper: VueWrapper, text: string) => {
   return button
 }
 
+const createDeferred = <T,>() => {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise
+    reject = rejectPromise
+  })
+  return { promise, resolve, reject }
+}
+
 describe('user KeysView column settings', () => {
   beforeEach(() => {
     localStorage.clear()
@@ -404,6 +415,64 @@ describe('user KeysView column settings', () => {
       wrapper.unmount()
       open.mockRestore()
     }
+  })
+
+  it('keeps group load failures visible and retries without presenting an empty catalog as success', async () => {
+    getAvailableGroups.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce([
+      { id: 42, name: 'Recovered', platform: 'openai', status: 'active' },
+    ])
+    const wrapper = await mountView()
+
+    expect(wrapper.get('[data-test="group-data-load-error"]').text()).toContain('keys.failedToLoadGroups')
+    await getButtonByText(wrapper, 'Retry').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-test="group-data-load-error"]').exists()).toBe(false)
+    expect(getAvailableGroups).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not clear a normally bound key when an edit draft has no groups', async () => {
+    const key = { ...createApiKey(), group_id: 42, group_bindings: [{ group_id: 42, max_rate_multiplier: null }] }
+    listKeys.mockResolvedValueOnce({ items: [key], total: 1, page: 1, pages: 1 })
+    const wrapper = await mountView()
+    const vm = wrapper.vm as any
+    vm.editKey(key)
+    vm.formData.group_bindings = []
+    await vm.handleSubmit()
+
+    expect(showError).toHaveBeenCalledWith('keys.groupRequired')
+    expect(updateKey).not.toHaveBeenCalled()
+  })
+
+  it('allows non-group fields to be edited on an already unbound key', async () => {
+    const key = createApiKey()
+    listKeys.mockResolvedValueOnce({ items: [key], total: 1, page: 1, pages: 1 })
+    const wrapper = await mountView()
+    const vm = wrapper.vm as any
+    vm.editKey(key)
+    vm.formData.concurrency_limit = 4
+    await vm.handleSubmit()
+
+    expect(updateKey).toHaveBeenCalledWith(1, expect.objectContaining({ concurrency_limit: 4 }))
+    expect(updateKey.mock.calls[0][1]).not.toHaveProperty('group_bindings')
+  })
+
+  it('does not apply a late quota reset to a different selected key', async () => {
+    const first = { ...createApiKey(), quota_used: 3 }
+    listKeys.mockResolvedValueOnce({ items: [first], total: 1, page: 1, pages: 1 })
+    let finish!: (value: ApiKey) => void
+    updateKey.mockReturnValueOnce(new Promise<ApiKey>(resolve => { finish = resolve }))
+    const wrapper = await mountView()
+    const vm = wrapper.vm as any
+    vm.editKey(first)
+    vm.confirmResetQuota()
+    const pending = vm.resetQuotaUsed()
+    const second = { ...createApiKey(), id: 2, quota_used: 7 }
+    vm.editKey(second)
+    finish({ ...first, quota_used: 0 })
+    await pending
+
+    expect(first.quota_used).toBe(3)
+    expect(second.quota_used).toBe(7)
   })
 
   it('uses the default API key columns with low-frequency columns hidden', async () => {
@@ -520,8 +589,8 @@ describe('user KeysView column settings', () => {
     expect(wrapper.find('[data-test="key-group-bindings-dialog"]').exists()).toBe(false)
     expect(wrapper.get('[data-test="key-groups-summary-1"]').text()).toContain('New primary')
     expect(listKeys).toHaveBeenCalledTimes(3)
-    expect(getAvailableGroups).toHaveBeenCalledTimes(3)
-    expect(getUserGroupRates).toHaveBeenCalledTimes(3)
+    expect(getAvailableGroups).toHaveBeenCalledTimes(4)
+    expect(getUserGroupRates).toHaveBeenCalledTimes(4)
     wrapper.unmount()
   })
 
@@ -566,7 +635,7 @@ describe('user KeysView column settings', () => {
     listKeys.mockResolvedValue({ items: [key], total: 1, page: 1, page_size: 20, pages: 1 })
     getAvailableGroups
       .mockResolvedValueOnce([{ id: 42, name: 'Old Group Name', platform: 'openai', rate_multiplier: 1 }])
-      .mockResolvedValueOnce([{ id: 42, name: 'Renamed Group', platform: 'openai', rate_multiplier: 1 }])
+      .mockResolvedValue([{ id: 42, name: 'Renamed Group', platform: 'openai', rate_multiplier: 1 }])
 
     const wrapper = await mountView()
     expect(wrapper.get('[data-test="key-groups-summary-1"]').text()).toContain('Old Group Name')
@@ -642,6 +711,103 @@ describe('user KeysView column settings', () => {
     expect(getAvailableGroups.mock.calls.length).toBeGreaterThanOrEqual(2)
     expect(listKeys.mock.calls.length).toBeGreaterThanOrEqual(2)
     expect(wrapper.get('[data-test="key-groups-summary-1"]').text()).toContain('After Switch')
+    wrapper.unmount()
+  })
+
+  it('refreshes the catalog and rates when creating a key after admin authorization changes', async () => {
+    getAvailableGroups.mockResolvedValueOnce([
+      { id: 42, name: 'Before Grant', platform: 'openai', rate_multiplier: 1 },
+    ])
+    getUserGroupRates.mockResolvedValueOnce({ 42: 1 })
+    const wrapper = await mountView()
+
+    getAvailableGroups.mockResolvedValueOnce([
+      { id: 77, name: 'Granted While Tab Stayed Open', platform: 'openai', rate_multiplier: 0.8 },
+    ])
+    getUserGroupRates.mockResolvedValueOnce({ 77: 1.25 })
+    await wrapper.get('[data-tour="keys-create-btn"]').trigger('click')
+    await flushPromises()
+
+    const options = wrapper.findComponent({ name: 'KeyGroupBindingsEditor' }).props('groupOptions') as Array<{
+      value: number
+      label: string
+      userRate: number | null
+    }>
+    expect(options.find(option => option.value === 77)).toMatchObject({
+      label: 'Granted While Tab Stayed Open',
+      userRate: 1.25,
+    })
+    wrapper.unmount()
+  })
+
+  it('marks a revoked authorized group unavailable without changing the edit draft', async () => {
+    const key = {
+      ...createApiKey(),
+      group_id: 42,
+      group_bindings: [{ group_id: 42, max_rate_multiplier: null }],
+      group: { id: 42, name: 'Revoked Later', platform: 'openai' },
+    }
+    listKeys.mockResolvedValue({ items: [key], total: 1, page: 1, page_size: 20, pages: 1 })
+    getAvailableGroups.mockResolvedValueOnce([
+      { id: 42, name: 'Revoked Later', platform: 'openai', rate_multiplier: 1 },
+    ])
+    const wrapper = await mountView()
+    const vm = wrapper.vm as any
+    vm.editKey(key)
+
+    getAvailableGroups.mockResolvedValueOnce([])
+    getUserGroupRates.mockResolvedValueOnce({})
+    await nextTick()
+    await flushPromises()
+
+    const options = wrapper.findComponent({ name: 'KeyGroupBindingsEditor' }).props('groupOptions') as Array<{
+      value: number
+      label: string
+      isAvailable?: boolean
+    }>
+    expect(options.find(option => option.value === 42)).toMatchObject({
+      label: 'Revoked Later',
+      isAvailable: false,
+    })
+    expect(vm.formData.group_bindings).toEqual([{ group_id: 42, max_rate_multiplier: null }])
+    wrapper.unmount()
+  })
+
+  it('ignores late catalog and rate responses from an older active-tab refresh', async () => {
+    getAvailableGroups.mockResolvedValueOnce([
+      { id: 42, name: 'Initial Group', platform: 'openai', rate_multiplier: 1 },
+    ])
+    getUserGroupRates.mockResolvedValueOnce({ 42: 1 })
+    const wrapper = await mountView()
+    const oldGroups = createDeferred<Array<{ id: number; name: string; platform: string; rate_multiplier: number }>>()
+    const newGroups = createDeferred<Array<{ id: number; name: string; platform: string; rate_multiplier: number }>>()
+    const oldRates = createDeferred<Record<number, number>>()
+    const newRates = createDeferred<Record<number, number>>()
+    getAvailableGroups
+      .mockImplementationOnce(() => oldGroups.promise)
+      .mockImplementationOnce(() => newGroups.promise)
+    getUserGroupRates
+      .mockImplementationOnce(() => oldRates.promise)
+      .mockImplementationOnce(() => newRates.promise)
+
+    const vm = wrapper.vm as any
+    vm.refreshKeyData()
+    vm.refreshKeyData()
+    newGroups.resolve([{ id: 42, name: 'Newest Group', platform: 'openai', rate_multiplier: 0.9 }])
+    newRates.resolve({ 42: 2.5 })
+    await flushPromises()
+    expect(vm.groupOptions.find((option: { value: number }) => option.value === 42)).toMatchObject({
+      label: 'Newest Group',
+      userRate: 2.5,
+    })
+
+    oldGroups.resolve([{ id: 42, name: 'Stale Group', platform: 'openai', rate_multiplier: 0.1 }])
+    oldRates.resolve({ 42: 0.2 })
+    await flushPromises()
+    expect(vm.groupOptions.find((option: { value: number }) => option.value === 42)).toMatchObject({
+      label: 'Newest Group',
+      userRate: 2.5,
+    })
     wrapper.unmount()
   })
 

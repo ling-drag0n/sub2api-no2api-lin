@@ -139,6 +139,13 @@ func (s *OpenAIGatewayService) generateSessionHash(c *gin.Context, groupID *int6
 	if trackContentRequest && contentDerived && c.Request != nil {
 		metadata.ContentRequestTracked, metadata.ContentRequestConcurrent, metadata.ContentRequestOverflow =
 			s.beginOpenAIContentSessionRequest(c.Request.Context(), groupID, currentHash)
+		if metadata.ContentRequestTracked {
+			// Group routing mutates the request-local API key when a later
+			// candidate succeeds. Keep the begin group immutable for release.
+			trackedGroupID := gatewayprotocol.DerefGroupID(groupID)
+			requestCtx := context.WithValue(c.Request.Context(), openAIContentSessionGroupIDKey{}, trackedGroupID)
+			c.Request = c.Request.WithContext(requestCtx)
+		}
 	}
 	attachOpenAISessionHashMetadataToGin(c, metadata)
 	return currentHash

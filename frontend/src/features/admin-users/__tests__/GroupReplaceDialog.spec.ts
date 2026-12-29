@@ -98,4 +98,16 @@ describe('GroupReplaceDialog', () => {
     expect(showSuccess).not.toHaveBeenCalled()
     expect(wrapper.get('button.btn-primary').attributes('disabled')).toBeDefined()
   })
+
+  it('refreshes and closes after a group access conflict', async () => {
+    replaceGroup.mockRejectedValueOnce({ status: 409, reason: 'GROUP_ACCESS_CHANGED' })
+    const wrapper = mountDialog()
+    await wrapper.get('input[value="2"]').setValue()
+    await wrapper.get('button.btn-primary').trigger('click')
+    await flushPromises()
+
+    expect(showError).toHaveBeenCalled()
+    expect(wrapper.emitted('refresh')).toHaveLength(1)
+    expect(wrapper.emitted('close')).toHaveLength(1)
+  })
 })

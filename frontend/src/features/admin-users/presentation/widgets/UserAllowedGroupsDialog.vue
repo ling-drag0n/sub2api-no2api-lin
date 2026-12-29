@@ -358,7 +358,11 @@ const handleSave = async () => {
   submitting.value = true
   try {
     await updateAdminUser(props.user.id, updates.value)
-    if (version !== requestVersion) return
+    // 弹窗已关闭或切换用户时，仍必须刷新父列表；正常路径由 success 统一刷新一次。
+    if (version !== requestVersion) {
+      emit('refresh')
+      return
+    }
     appStore.showSuccess(t('admin.users.groupConfigUpdated'))
     emit('success')
     emit('close')

@@ -170,7 +170,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		channelMapping = appbilling.ChannelMappingResult{MappedModel: reqModel}
 	}
 
-	if geminiImageGenerationRejected(c, apiKey, nil, reqModel, channelMapping.MappedModel) {
+	if h.geminiImageGenerationRejected(c, apiKey, nil, reqModel, &channelMapping, "") {
 		h.responsesErrorResponse(c, http.StatusBadRequest, "invalid_request_error", gatewayprotocol.ImageGenerationPermissionMessage())
 		return
 	}
@@ -205,6 +205,7 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 	}
 
 	// 2. Re-check billing
+	requestCtx = withDeferredGroupRPM(c, apiKey)
 	if err := h.billingCacheService.CheckBillingEligibility(requestCtx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(requestCtx, apiKey)); err != nil {
 		reqLog.Info("gateway.responses.billing_check_failed", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
@@ -376,9 +377,28 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 		selection.Account = latest
 		accountReleaseFunc = wrapReleaseOnDone(slotCtx, accountReleaseFunc)
 
+		// 组级 RPM 延后到实际分组完成账号准入后检查，避免为失败候选计数。
+		selectedRPMCtx := domain.WithSelectedAPIKeyGroup(c.Request.Context(), apiKey.GroupID)
+		c.Request = c.Request.WithContext(selectedRPMCtx)
+		if err := checkSelectedGroupRPM(selectedRPMCtx, h.billingCacheService, apiKey); err != nil {
+			if accountReleaseFunc != nil {
+				accountReleaseFunc()
+			}
+			status, code, message, retryAfter := billingErrorDetails(err)
+			if retryAfter > 0 {
+				c.Header("Retry-After", strconv.Itoa(retryAfter))
+			}
+			h.responsesErrorResponse(c, status, code, message)
+			return
+		}
+
+		selectionCtx = domain.WithSelectedAPIKeyGroup(selectionCtx, apiKey.GroupID)
 		attemptCtx := selectionCtx
 		attemptChannelMapping := channelMapping
-		billingChannelMapping := channelMapping
+		if len(apiKey.GroupBindings) > 1 && !routing.CompositePoolActive(selectionCtx) {
+			attemptChannelMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(selectionCtx, apiKey.GroupID, reqModel)
+		}
+		billingChannelMapping := attemptChannelMapping
 		delegatedForward := false
 		var delegatedResult *domain.OpenAIForwardResult
 		if routing.CompositePoolActive(attemptCtx) {

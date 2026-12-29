@@ -94,7 +94,7 @@ interface Props {
 }
 
 const props = defineProps<Props>()
-const emit = defineEmits(['close', 'success'])
+const emit = defineEmits(['close', 'success', 'refresh'])
 const { t } = useI18n()
 const appStore = useAppStore()
 
@@ -137,7 +137,16 @@ const handleReplace = async () => {
     appStore.showSuccess(t('admin.users.replaceGroupSuccess', { count: result.migrated_keys }))
     emit('close')
   } catch (error) {
-    if (version === dialogVersion) appStore.showError(extractApiErrorMessage(error, t('common.error')))
+    if (version === dialogVersion) {
+      const failure = error as { status?: number; reason?: string; code?: string }
+      if (failure.status === 409 && (failure.reason === 'GROUP_ACCESS_CHANGED' || failure.code === 'GROUP_ACCESS_CHANGED')) {
+        appStore.showError(extractApiErrorMessage(error, t('common.error')))
+        emit('refresh')
+        emit('close')
+        return
+      }
+      appStore.showError(extractApiErrorMessage(error, t('common.error')))
+    }
   } finally {
     if (version === dialogVersion) submitting.value = false
   }

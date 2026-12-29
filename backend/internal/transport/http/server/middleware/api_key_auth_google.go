@@ -85,8 +85,6 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *identity.APIKeyService, sub
 		// Gemini request's API key and routing context.
 		apiKey = apiKey.CloneForRequest()
 		c.Request = c.Request.WithContext(domain.WithAPIKeyGroupRouting(c.Request.Context(), apiKey))
-		c.Request = c.Request.WithContext(domain.WithHeaderOverrideRequestScope(
-			c.Request.Context(), apiKey.User.ID, apiKey.ID, apiKey.GroupID))
 
 		// 同 api_key_auth.go：早退中断前也写入 Ops 回退 key，便于错误日志展示
 		// user/group/platform。
@@ -121,6 +119,8 @@ func APIKeyAuthWithSubscriptionGoogle(apiKeyService *identity.APIKeyService, sub
 			abortWithGoogleError(c, 401, "User associated with API key not found")
 			return
 		}
+		c.Request = c.Request.WithContext(domain.WithHeaderOverrideRequestScope(
+			c.Request.Context(), apiKey.User.ID, apiKey.ID, apiKey.GroupID))
 		if !apiKey.User.IsActive() {
 			MarkIngressRejected(c, IngressRejectUserInactive)
 			abortWithGoogleError(c, 401, "User account is not active")

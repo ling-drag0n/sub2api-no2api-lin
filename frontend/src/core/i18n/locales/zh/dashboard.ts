@@ -209,6 +209,8 @@ export default {
     keyEnabledSuccess: 'API 密钥已启用',
     keyDisabledSuccess: 'API 密钥已禁用',
     failedToLoad: '加载 API 密钥失败',
+    failedToLoadGroups: '加载可用分组失败，请重试',
+    failedToLoadGroupRates: '加载分组倍率失败，请重试',
     usageLoadFailed: '用量加载失败',
     pendingSettlement: '其中待结算',
     pendingUsageUnavailable: '待结算同步中',

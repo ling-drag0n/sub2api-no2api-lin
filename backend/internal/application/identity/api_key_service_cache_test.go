@@ -793,10 +793,35 @@ func TestAuthLateLookupCannotRefillAfterPriceChange(t *testing.T) {
 	require.Equal(t, 2., next.Group.RateMultiplier)
 	previous := <-old
 	require.NotNil(t, previous)
-	require.Equal(t, 1., previous.Group.RateMultiplier)
+	// The in-flight pre-invalidation lookup must not be returned as an
+	// authenticated snapshot after the epoch changed. GetByKey performs one
+	// authoritative retry, so this request observes the post-invalidation
+	// value instead of repopulating/returning the stale rate=1 snapshot.
+	require.Equal(t, 3., previous.Group.RateMultiplier)
 	require.Len(t, cache.setAuthKeys, 1)
 	latest, err := svc.GetByKey(t.Context(), "rate-change")
 	require.NoError(t, err)
 	require.Equal(t, 2., latest.Group.RateMultiplier)
-	require.EqualValues(t, 2, reads.Load())
+	require.EqualValues(t, 3, reads.Load())
+}
+
+func TestAPIKeyAuthCacheRejectsLegacyNegativeEntryWithoutEpoch(t *testing.T) {
+	cfg := &config.Config{APIKeyAuth: config.APIKeyAuthCacheConfig{
+		L1Size:             16,
+		L1TTLSeconds:       60,
+		NegativeTTLSeconds: 60,
+	}}
+	svc := NewAPIKeyService(&authRepoStub{}, nil, nil, nil, nil, nil, cfg)
+	if svc.authNegativeCacheL1 == nil {
+		t.Fatal("negative auth cache was not initialized")
+	}
+	defer svc.authNegativeCacheL1.Close()
+
+	cacheKey := svc.authCacheKey("legacy-negative")
+	svc.authNegativeCacheL1.Set(cacheKey, &domain.APIKeyAuthCacheEntry{NotFound: true}, 1)
+	svc.authNegativeCacheL1.Wait()
+
+	entry, ok := svc.getLocalAuthCacheEntry(cacheKey, 0)
+	require.False(t, ok)
+	require.Nil(t, entry)
 }

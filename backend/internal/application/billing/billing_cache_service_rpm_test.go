@@ -189,6 +189,63 @@ func TestBillingCacheService_CheckRPM_NilUserIsNoop(t *testing.T) {
 	require.EqualValues(t, 0, atomic.LoadInt32(&repo.Calls))
 }
 
+func TestBillingCacheService_DeferredGroupRPMCountsOnlySelectedGroup(t *testing.T) {
+	cache := &testutil.UserRPMCacheStub{}
+	svc := newBillingServiceForRPM(t, cache, &testutil.RpmOverrideRepoStub{})
+	ctx := WithDeferredGroupRPM(context.Background())
+	user := &domain.User{ID: 1, RPMLimit: 100}
+	groupA := &domain.Group{ID: 10, RPMLimit: 100}
+	groupB := &domain.Group{ID: 11, RPMLimit: 100}
+
+	// Admission consumes only the user-wide counter; the first candidate is
+	// not charged while routing is still undecided.
+	require.NoError(t, svc.CheckRPM(ctx, user, groupA))
+	require.NoError(t, svc.CheckRPM(WithDeferredGroupRPM(ctx), user, groupB), "切换候选时复核计费不能重复计入用户 RPM")
+	require.EqualValues(t, 0, atomic.LoadInt32(&cache.UserGroupCalls))
+	require.EqualValues(t, 1, atomic.LoadInt32(&cache.UserCalls))
+
+	require.NoError(t, svc.CheckSelectedGroupRPM(ctx, user, groupB))
+	require.NoError(t, svc.CheckSelectedGroupRPM(ctx, user, groupB))
+	require.EqualValues(t, 1, atomic.LoadInt32(&cache.UserGroupCalls), "same selected group must be idempotent")
+
+	// A different selected group is a distinct request routing outcome and is
+	// counted independently (useful for explicit retry paths).
+	require.NoError(t, svc.CheckSelectedGroupRPM(ctx, user, groupA))
+	require.EqualValues(t, 2, atomic.LoadInt32(&cache.UserGroupCalls))
+}
+
+func TestBillingCacheService_CheckSelectedGroupRPMRequiresDeferredMarker(t *testing.T) {
+	cache := &testutil.UserRPMCacheStub{}
+	svc := newBillingServiceForRPM(t, cache, &testutil.RpmOverrideRepoStub{})
+	err := svc.CheckSelectedGroupRPM(context.Background(), &domain.User{ID: 1}, &domain.Group{ID: 10, RPMLimit: 1})
+	require.NoError(t, err)
+	require.Zero(t, atomic.LoadInt32(&cache.UserGroupCalls), "unmarked single-group admission must not double count")
+}
+
+func TestBillingCacheService_DeferredGroupRPMRepeatsTheSameError(t *testing.T) {
+	override := 1
+	cache := &testutil.UserRPMCacheStub{UserGroupCounts: []int{2}}
+	svc := newBillingServiceForRPM(t, cache, &testutil.RpmOverrideRepoStub{Override: &override})
+	ctx := WithDeferredGroupRPM(context.Background())
+	user := &domain.User{ID: 1}
+	group := &domain.Group{ID: 10, RPMLimit: 100}
+
+	first := svc.CheckSelectedGroupRPM(ctx, user, group)
+	second := svc.CheckSelectedGroupRPM(ctx, user, group)
+	require.ErrorIs(t, first, ErrGroupRPMExceeded)
+	require.ErrorIs(t, second, ErrGroupRPMExceeded, "a repeated same-group admission must not be allowed after failure")
+	require.EqualValues(t, 1, atomic.LoadInt32(&cache.UserGroupCalls))
+}
+
+func TestBillingCacheService_DeferredGroupRPMSkipsSimpleMode(t *testing.T) {
+	cache := &testutil.UserRPMCacheStub{}
+	svc := newBillingServiceForRPM(t, cache, &testutil.RpmOverrideRepoStub{})
+	svc.cfg.RunMode = config.RunModeSimple
+	ctx := WithDeferredGroupRPM(context.Background())
+	require.NoError(t, svc.CheckSelectedGroupRPM(ctx, &domain.User{ID: 1}, &domain.Group{ID: 10, RPMLimit: 1}))
+	require.Zero(t, atomic.LoadInt32(&cache.UserGroupCalls))
+}
+
 func TestBillingCacheService_CheckRPM_SnapshotConfirmedNoOverrideSkipsLookup(t *testing.T) {
 	cache := &testutil.UserRPMCacheStub{UserGroupCounts: []int{5, 6}}
 	repo := &testutil.RpmOverrideRepoStub{Err: errors.New("must not be queried")}

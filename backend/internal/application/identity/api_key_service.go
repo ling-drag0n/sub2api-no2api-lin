@@ -650,18 +650,22 @@ func (s *APIKeyService) checkAPIKeyCreateRate(ctx context.Context, userID int64)
 // provisions its own internal key and is exempt from both limits.
 func (s *APIKeyService) persistNewAPIKey(ctx context.Context, apiKey *domain.APIKey, exempt bool) error {
 	if exempt {
+		// 内部密钥只豁免数量和频率限制，绑定仍须在事务内复核授权。
+		if creator, ok := s.apiKeyRepo.(apiKeyUserLimitedCreator); ok {
+			return creator.CreateWithinUserLimit(ctx, apiKey, 0, nil)
+		}
 		return s.apiKeyRepo.Create(ctx, apiKey)
 	}
 	admit := func(ctx context.Context) error { return s.checkAPIKeyCreateRate(ctx, apiKey.UserID) }
 	maxActive := s.apiKeyCreateLimits().MaxActivePerUser
+	if creator, ok := s.apiKeyRepo.(apiKeyUserLimitedCreator); ok {
+		return creator.CreateWithinUserLimit(ctx, apiKey, maxActive, admit)
+	}
 	if maxActive <= 0 {
 		if err := admit(ctx); err != nil {
 			return err
 		}
 		return s.apiKeyRepo.Create(ctx, apiKey)
-	}
-	if creator, ok := s.apiKeyRepo.(apiKeyUserLimitedCreator); ok {
-		return creator.CreateWithinUserLimit(ctx, apiKey, maxActive, admit)
 	}
 	count, err := s.apiKeyRepo.CountByUserID(ctx, apiKey.UserID)
 	if err != nil {

@@ -38,49 +38,60 @@ func (s *APIKeyService) GetByKey(ctx context.Context, key string) (*domain.APIKe
 		}
 	}
 
-	entry, cached := s.getLocalAuthCacheEntry(cacheKey)
+	var revision string
+	entry, cached := s.getLocalAuthCacheEntry(cacheKey, generation)
 	if !cached {
 		if s.authBloomRejects(ctx, digest) {
 			return nil, fmt.Errorf("get api key: %w", domain.ErrAPIKeyNotFound)
 		}
-		entry, cached = s.getAuthCacheEntry(ctx, cacheKey, generation)
+		entry, revision = s.getAuthCacheEntry(ctx, cacheKey, generation)
+		cached = entry != nil
+		if epoch.Load() != generation {
+			entry, revision, cached = nil, "", false
+		}
 	}
 	if cached {
 		promote(entry)
-		if apiKey, used, err := s.ApplyAuthCacheEntry(key, entry); used {
-			if err != nil {
-				return nil, fmt.Errorf("get api key: %w", err)
+		if epoch.Load() == generation {
+			if apiKey, used, err := s.ApplyAuthCacheEntry(key, entry); used {
+				if err != nil {
+					return nil, fmt.Errorf("get api key: %w", err)
+				}
+				return apiKey, nil
 			}
-			return apiKey, nil
 		}
 	}
 
 	if s.authCfg.singleflight {
-		value, err, _ := s.authGroup.Do(fmt.Sprintf("%s:%d", cacheKey, generation), func() (any, error) {
-			return s.loadAuthCacheEntry(ctx, key, cacheKey, generation)
+		value, err, _ := s.authGroup.Do(fmt.Sprintf("%s:%d:%s", cacheKey, generation, revision), func() (any, error) {
+			return s.loadAuthCacheEntry(ctx, key, cacheKey, generation, revision)
 		})
 		if err != nil {
 			return nil, err
 		}
 		entry, _ := value.(*domain.APIKeyAuthCacheEntry)
-		promote(entry)
-		if apiKey, used, err := s.ApplyAuthCacheEntry(key, entry); used {
-			if err != nil {
-				return nil, fmt.Errorf("get api key: %w", err)
+		if epoch.Load() == generation {
+			promote(entry)
+			if apiKey, used, err := s.ApplyAuthCacheEntry(key, entry); used {
+				if err != nil {
+					return nil, fmt.Errorf("get api key: %w", err)
+				}
+				return apiKey, nil
 			}
-			return apiKey, nil
 		}
 	} else {
-		entry, err := s.loadAuthCacheEntry(ctx, key, cacheKey, generation)
+		entry, err := s.loadAuthCacheEntry(ctx, key, cacheKey, generation, revision)
 		if err != nil {
 			return nil, err
 		}
-		promote(entry)
-		if apiKey, used, err := s.ApplyAuthCacheEntry(key, entry); used {
-			if err != nil {
-				return nil, fmt.Errorf("get api key: %w", err)
+		if epoch.Load() == generation {
+			promote(entry)
+			if apiKey, used, err := s.ApplyAuthCacheEntry(key, entry); used {
+				if err != nil {
+					return nil, fmt.Errorf("get api key: %w", err)
+				}
+				return apiKey, nil
 			}
-			return apiKey, nil
 		}
 	}
 

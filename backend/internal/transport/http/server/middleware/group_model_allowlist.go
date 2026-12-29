@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/httputil"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/requestmodel"
 
@@ -31,11 +32,10 @@ import (
 func GroupModelAllowlist() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		apiKey, ok := GetAPIKeyFromContext(c)
-		if !ok || apiKey == nil || apiKey.Group == nil || !apiKey.Group.ModelAllowlistEnabled() {
+		if !ok || apiKey == nil || !apiKeyHasModelAllowlist(apiKey) {
 			c.Next()
 			return
 		}
-		allowlist := apiKey.Group.ModelAllowlist
 		if c.Request == nil {
 			c.Next()
 			return
@@ -69,16 +69,17 @@ func GroupModelAllowlist() gin.HandlerFunc {
 			}
 		}
 
-		blocked := ""
+		normalizedModels := make([]string, 0, len(models))
 		for _, candidate := range models {
 			if c.FullPath() == "/v1beta/interactions" {
 				candidate = strings.TrimPrefix(strings.TrimSpace(candidate), "models/")
 			}
-			if !allowlist.Allows(candidate) {
-				blocked = candidate
-				break
+			candidate = strings.TrimSpace(candidate)
+			if candidate != "" {
+				normalizedModels = append(normalizedModels, candidate)
 			}
 		}
+		blocked := FilterAPIKeyRoutingModels(c, apiKey, normalizedModels)
 		if blocked == "" {
 			c.Next()
 			return
@@ -89,6 +90,73 @@ func GroupModelAllowlist() gin.HandlerFunc {
 		groupModelAllowlistErrorWriter(c)(c, http.StatusNotFound, fmt.Sprintf("Model %q is not available for this group", blocked))
 		c.Abort()
 	}
+}
+
+func apiKeyHasModelAllowlist(apiKey *domain.APIKey) bool {
+	if apiKey == nil {
+		return false
+	}
+	if apiKey.Group != nil && apiKey.Group.ModelAllowlistEnabled() {
+		return true
+	}
+	for _, binding := range apiKey.GroupBindings {
+		if binding.Group != nil && binding.Group.ModelAllowlistEnabled() {
+			return true
+		}
+	}
+	return false
+}
+
+// FilterAPIKeyRoutingModels 在 HTTP 请求和 WS 首帧上按客户端原始模型名求交集。
+// 任意一个候选组必须同时允许所有可解析的值，避免重复字段让校验和转发选择不同模型。
+func FilterAPIKeyRoutingModels(c *gin.Context, apiKey *domain.APIKey, models []string) string {
+	if c == nil || apiKey == nil || len(models) == 0 {
+		return ""
+	}
+	if !apiKeyHasModelAllowlist(apiKey) {
+		return ""
+	}
+	for _, model := range models {
+		if !FilterAPIKeyRoutingGroups(c, apiKey, func(group *domain.Group) bool {
+			return group == nil || !group.ModelAllowlistEnabled() || group.ModelAllowlist.Allows(model)
+		}) {
+			return model
+		}
+	}
+	return ""
+}
+
+// FilterAPIKeyRoutingGroups 仅在调度前对请求副本筛选，保持原顺序并同步请求上下文。
+func FilterAPIKeyRoutingGroups(c *gin.Context, apiKey *domain.APIKey, allow func(*domain.Group) bool) bool {
+	if apiKey == nil {
+		return false
+	}
+	if c == nil || c.Request == nil {
+		return allow(apiKey.Group)
+	}
+	ctx := c.Request.Context()
+	candidates, routed := domain.ApiKeyGroupRoutingCandidates(ctx, apiKey.GroupID)
+	if !routed {
+		return allow(apiKey.Group)
+	}
+	allowed := candidates[:0]
+	for _, binding := range candidates {
+		if allow(binding.Group) {
+			allowed = append(allowed, binding)
+		}
+	}
+	if len(allowed) == 0 {
+		return false
+	}
+	if len(allowed) == len(apiKey.GroupBindings) {
+		return true
+	}
+	apiKey.SetGroupBindings(allowed)
+	domain.MarkAPIKeyGroupRoutingSelected(ctx, allowed[0].GroupID)
+	setGroupContext(c, apiKey.Group)
+	ctx = domain.WithSelectedAPIKeyGroup(c.Request.Context(), apiKey.GroupID)
+	c.Request = c.Request.WithContext(domain.WithHeaderOverrideRequestScope(ctx, apiKey.UserID, apiKey.ID, apiKey.GroupID))
+	return true
 }
 
 // isResponsesWebSocketRoute 判断当前请求是否命中 OpenAI Responses WebSocket

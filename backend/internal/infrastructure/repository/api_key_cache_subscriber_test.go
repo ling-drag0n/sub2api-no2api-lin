@@ -6,10 +6,32 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 )
+
+func TestAPIKeyCacheVersionedFillRejectsStaleRevision(t *testing.T) {
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	defer func() { _ = client.Close() }()
+	cache := NewAPIKeyCache(client).(*apiKeyCache)
+	ctx := context.Background()
+	entry := &domain.APIKeyAuthCacheEntry{NotFound: true}
+
+	key := "key-versioned"
+	_, revision, err := cache.GetAuthCacheForFill(ctx, key)
+	require.NoError(t, err)
+	require.Equal(t, "0", revision)
+	require.NoError(t, cache.DeleteAuthCache(ctx, key))
+	written, err := cache.SetAuthCacheIfCurrent(ctx, key, entry, time.Minute, revision)
+	require.NoError(t, err)
+	require.False(t, written)
+	_, err = cache.GetAuthCache(ctx, key)
+	require.ErrorIs(t, err, redis.Nil)
+
+}
 
 func TestAPIKeyCacheSubscriber_BlocksUntilContextCancellation(t *testing.T) {
 	server := miniredis.RunT(t)

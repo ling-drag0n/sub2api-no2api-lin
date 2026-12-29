@@ -37,8 +37,22 @@ func WithAPIKeyGroupRouting(ctx context.Context, apiKey *APIKey) context.Context
 }
 
 func apiKeyGroupBindingEligible(apiKey *APIKey, binding *APIKeyRuntimeGroupBinding) bool {
-	if apiKey == nil || binding == nil || binding.Group == nil || !binding.Group.IsActive() {
+	if apiKey == nil || binding == nil || binding.Group == nil || binding.Group.ID != binding.GroupID || !binding.Group.IsActive() {
 		return false
+	}
+	// 管理员可在绑定后修改分组属性。订阅校验只覆盖单组，跨平台也不能复用同一个网关。
+	if len(apiKey.GroupBindings) > 1 {
+		if binding.Group.IsSubscriptionType() {
+			return false
+		}
+		for i := range apiKey.GroupBindings {
+			if first := apiKey.GroupBindings[i].Group; first != nil {
+				if first.Platform != binding.Group.Platform {
+					return false
+				}
+				break
+			}
+		}
 	}
 	if apiKey.User != nil && !binding.Group.IsSubscriptionType() &&
 		!apiKey.User.CanBindGroup(binding.GroupID, binding.Group.IsExclusive) {
@@ -130,12 +144,27 @@ func MarkAPIKeyGroupRoutingSelected(ctx context.Context, groupID int64) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	for i := range state.ApiKey.GroupBindings {
-		if state.ApiKey.GroupBindings[i].GroupID == groupID {
+		if state.ApiKey.GroupBindings[i].GroupID == groupID && apiKeyGroupBindingEligible(state.ApiKey, &state.ApiKey.GroupBindings[i]) {
 			state.selectedIndex = i
 			applyAPIKeyRoutingBinding(state.ApiKey, &state.ApiKey.GroupBindings[i])
 			return
 		}
 	}
+}
+
+// WithSelectedAPIKeyGroup 同步调度后的实际分组和计费分组，不改变请求开始时的定价时间。
+func WithSelectedAPIKeyGroup(ctx context.Context, groupID *int64) context.Context {
+	if groupID == nil {
+		return ctx
+	}
+	group := SelectedAPIKeyRoutingGroup(ctx, *groupID)
+	if !IsGroupContextValid(group) {
+		return ctx
+	}
+	if _, ok := TokenRequestPricingAtFromContext(ctx); ok {
+		ctx = context.WithValue(ctx, TokenRequestBillingGroupCtxKey{}, group)
+	}
+	return context.WithValue(ctx, ctxkey.Group, group)
 }
 
 func SelectedAPIKeyRoutingGroup(ctx context.Context, groupID int64) *Group {

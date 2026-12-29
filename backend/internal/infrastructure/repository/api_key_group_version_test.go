@@ -41,6 +41,9 @@ func TestAPIKeyGroupVersionSQLite(t *testing.T) {
 	limit := 1.2
 	key.GroupBindings[1].MaxRateMultiplier = &limit
 	fields := domain.APIKeyUpdateFields{GroupID: true, GroupBindings: true}
+	// 历史停用绑定仍可读，实质修改该绑定时必须重新满足授权条件。
+	require.ErrorIs(t, repo.Update(ctx, key, fields), domain.ErrGroupNotAllowed)
+	require.NoError(t, client.Group.UpdateOneID(fallback.ID).SetStatus(domain.StatusActive).Exec(ctx))
 	require.NoError(t, repo.Update(ctx, key, fields))
 	stale.AssignGroup(nil)
 	stale.Name = "stale"

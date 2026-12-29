@@ -116,8 +116,10 @@ func (h *OpenAIGatewayHandler) XSearch(c *gin.Context) {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "Failed to build x_search request")
 		return
 	}
-	channelMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(c.Request.Context(), apiKey.GroupID, requestedModel)
-	forwardBody := openAIModelMappedBody(searchBody, channelMapping.Mapped, channelMapping.MappedModel, h.gatewayService.ReplaceModelInBody)
+	resolveMapping := h.groupChannelMappings(requestedModel)
+	channelMapping := resolveMapping(c.Request.Context(), apiKey.GroupID)
+	mappedBody := newOpenAIModelMappedBodyCache(searchBody, h.gatewayService.ReplaceModelInBody)
+	forwardBody := mappedBody(channelMapping.Mapped, channelMapping.MappedModel)
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	ops.SetOpsLatencyMs(c, ops.OpsAuthLatencyMsKey, time.Since(requestStart).Milliseconds())
 
@@ -128,7 +130,8 @@ func (h *OpenAIGatewayHandler) XSearch(c *gin.Context) {
 	if userRelease != nil {
 		defer userRelease()
 	}
-	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(c.Request.Context(), apiKey)); err != nil {
+	billingCtx := withDeferredGroupRPM(c, apiKey)
+	if err := h.billingCacheService.CheckBillingEligibility(billingCtx, apiKey.User, apiKey, apiKey.Group, subscription, gatewaycore.QuotaPlatform(billingCtx, apiKey)); err != nil {
 		status, code, message, retryAfter := billingErrorDetails(err)
 		if retryAfter > 0 {
 			c.Header("Retry-After", strconv.Itoa(retryAfter))
@@ -208,6 +211,8 @@ func (h *OpenAIGatewayHandler) XSearch(c *gin.Context) {
 		if acquireOutcome != accountSlotAcquireReady {
 			return
 		}
+		channelMapping = resolveMapping(c.Request.Context(), apiKey.GroupID)
+		forwardBody = mappedBody(channelMapping.Mapped, channelMapping.MappedModel)
 		account = selection.Account
 		ops.SetOpsLatencyMs(c, ops.OpsRoutingLatencyMsKey, time.Since(routingStart).Milliseconds())
 		forwardStart := time.Now()

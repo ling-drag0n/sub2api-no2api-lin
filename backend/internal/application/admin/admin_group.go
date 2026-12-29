@@ -9,6 +9,7 @@ import (
 	"time"
 
 	dbent "github.com/DR-lin-eng/sub2api-no2api/ent"
+	dbgroup "github.com/DR-lin-eng/sub2api-no2api/ent/group"
 	dbuser "github.com/DR-lin-eng/sub2api-no2api/ent/user"
 	"github.com/DR-lin-eng/sub2api-no2api/ent/userallowedgroup"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/batchimage"
@@ -21,6 +22,8 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/logger"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/nilcontract"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/pagination"
+
+	"entgo.io/ent/dialect"
 )
 
 // Group management implementations
@@ -1245,6 +1248,40 @@ func (s *adminServiceImpl) AdminUpdateAPIKey(ctx context.Context, keyID int64, i
 	if err != nil {
 		return nil, err
 	}
+
+	// 分组变更必须在用户行锁下重新读取 Key。否则管理员撤销授权或替换分组时，
+	// 已经通过事务外预检的旧请求仍可能把失效目标写回数据库。
+	opCtx := ctx
+	var tx *dbent.Tx
+	if input.GroupID != nil && s.entClient != nil {
+		tx, err = s.entClient.Tx(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("begin transaction: %w", err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		opCtx = dbent.NewTxContext(ctx, tx)
+		if tx.Client().Driver().Dialect() != dialect.SQLite {
+			if _, err := tx.User.Query().Where(dbuser.IDEQ(key.UserID)).ForUpdate().OnlyID(opCtx); err != nil {
+				if dbent.IsNotFound(err) {
+					return nil, domain.ErrUserNotFound
+				}
+				return nil, fmt.Errorf("lock key owner: %w", err)
+			}
+		}
+		if *input.GroupID > 0 && tx.Client().Driver().Dialect() != dialect.SQLite {
+			if _, err := tx.Group.Query().Where(dbgroup.IDEQ(*input.GroupID)).ForShare().OnlyID(opCtx); err != nil {
+				if dbent.IsNotFound(err) {
+					return nil, domain.ErrGroupNotFound
+				}
+				return nil, err
+			}
+		}
+		key, err = s.apiKeyRepo.GetByID(opCtx, keyID)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	result := &AdminUpdateAPIKeyGroupIDResult{APIKey: key}
 	fields := domain.APIKeyUpdateFields{RateLimitUsage: input.ResetRateLimitUsage}
 	if input.GroupID != nil {
@@ -1257,7 +1294,7 @@ func (s *adminServiceImpl) AdminUpdateAPIKey(ctx context.Context, keyID int64, i
 		if *input.GroupID == 0 {
 			key.AssignGroup(nil)
 		} else {
-			group, grant, err := s.resolveAdminKeyGroup(ctx, key.UserID, *input.GroupID)
+			group, grant, err := s.resolveAdminKeyGroup(opCtx, key.UserID, *input.GroupID)
 			if err != nil {
 				return nil, err
 			}
@@ -1279,18 +1316,10 @@ func (s *adminServiceImpl) AdminUpdateAPIKey(ctx context.Context, keyID int64, i
 	}
 
 	// 受限公开组和专属组的授权与 Key 更新共用事务，失败时不能单独留下授权。
-	opCtx := ctx
-	var tx *dbent.Tx
 	if result.AutoGrantedGroupAccess {
 		if s.entClient == nil || s.userRepo == nil {
 			return nil, infraerrors.InternalServer("GROUP_GRANT_UNAVAILABLE", "group grant transaction unavailable")
 		}
-		tx, err = s.entClient.Tx(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("begin transaction: %w", err)
-		}
-		defer func() { _ = tx.Rollback() }()
-		opCtx = dbent.NewTxContext(ctx, tx)
 		if err := s.userRepo.AddGroupToAllowedGroups(opCtx, key.UserID, *key.GroupID); err != nil {
 			return nil, fmt.Errorf("add group to user allowed groups: %w", err)
 		}
@@ -1346,6 +1375,26 @@ func (s *adminServiceImpl) resolveAdminKeyGroup(ctx context.Context, userID, gro
 	return group, !owner.CanBindGroup(groupID, group.IsExclusive), nil
 }
 
+// 历史停用组允许迁出，目标必须是同平台已启用的专属标准组。
+func validateGroupReplacement(oldGroup, newGroup *domain.Group) error {
+	if oldGroup == nil || newGroup == nil {
+		return domain.ErrGroupNotFound
+	}
+	if newGroup.Status != domain.StatusActive {
+		return infraerrors.BadRequest("GROUP_NOT_ACTIVE", "target group is not active")
+	}
+	if !oldGroup.IsExclusive || !newGroup.IsExclusive {
+		return infraerrors.BadRequest("GROUP_NOT_EXCLUSIVE", "both groups must be exclusive")
+	}
+	if oldGroup.SubscriptionType != domain.SubscriptionTypeStandard || newGroup.SubscriptionType != domain.SubscriptionTypeStandard {
+		return infraerrors.BadRequest("GROUP_IS_SUBSCRIPTION", "subscription groups are not supported for replacement")
+	}
+	if oldGroup.Platform == "" || oldGroup.Platform != newGroup.Platform {
+		return infraerrors.BadRequest("GROUP_PLATFORM_MISMATCH", "both groups must use the same platform")
+	}
+	return nil
+}
+
 // ReplaceUserGroup 替换用户的专属分组
 func (s *adminServiceImpl) ReplaceUserGroup(ctx context.Context, userID, oldGroupID, newGroupID int64) (*ReplaceUserGroupResult, error) {
 	if userID <= 0 || oldGroupID <= 0 || newGroupID <= 0 {
@@ -1364,17 +1413,8 @@ func (s *adminServiceImpl) ReplaceUserGroup(ctx context.Context, userID, oldGrou
 	if err != nil {
 		return nil, err
 	}
-	if newGroup.Status != domain.StatusActive {
-		return nil, infraerrors.BadRequest("GROUP_NOT_ACTIVE", "target group is not active")
-	}
-	if !oldGroup.IsExclusive || !newGroup.IsExclusive {
-		return nil, infraerrors.BadRequest("GROUP_NOT_EXCLUSIVE", "both groups must be exclusive")
-	}
-	if oldGroup.SubscriptionType != domain.SubscriptionTypeStandard || newGroup.SubscriptionType != domain.SubscriptionTypeStandard {
-		return nil, infraerrors.BadRequest("GROUP_IS_SUBSCRIPTION", "subscription groups are not supported for replacement")
-	}
-	if oldGroup.Platform == "" || oldGroup.Platform != newGroup.Platform {
-		return nil, infraerrors.BadRequest("GROUP_PLATFORM_MISMATCH", "both groups must use the same platform")
+	if err := validateGroupReplacement(oldGroup, newGroup); err != nil {
+		return nil, err
 	}
 
 	// 事务保证原子性
@@ -1388,17 +1428,43 @@ func (s *adminServiceImpl) ReplaceUserGroup(ctx context.Context, userID, oldGrou
 	defer func() { _ = tx.Rollback() }()
 	opCtx := dbent.NewTxContext(ctx, tx)
 
-	// 与更新用户分组的加锁顺序一致，先锁用户再锁旧授权。
-	_, err = tx.User.Query().Where(dbuser.IDEQ(userID)).ForUpdate().OnlyID(opCtx)
+	// 用户行锁串行化同一用户的授权保存，再按 ID 升序锁分组；所有用户
+	// 授权路径统一使用用户→分组→授权，避免与分组删除形成环路。
+	ownerQuery := tx.User.Query().Where(dbuser.IDEQ(userID))
+	if tx.Client().Driver().Dialect() != dialect.SQLite {
+		ownerQuery.ForUpdate()
+	}
+	_, err = ownerQuery.OnlyID(opCtx)
 	if dbent.IsNotFound(err) {
 		return nil, domain.ErrUserNotFound
 	}
 	if err != nil {
 		return nil, fmt.Errorf("lock group owner: %w", err)
 	}
-	_, err = tx.UserAllowedGroup.Query().Where(
+	// 直接使用事务内锁定的字段，避免普通仓储读取落到另一个数据库连接。
+	query := tx.Group.Query().Where(dbgroup.IDIn(oldGroupID, newGroupID), dbgroup.DeletedAtIsNil()).Order(dbgroup.ByID())
+	if tx.Client().Driver().Dialect() != dialect.SQLite {
+		query.ForShare()
+	}
+	rows, err := query.Select(dbgroup.FieldID, dbgroup.FieldStatus, dbgroup.FieldPlatform, dbgroup.FieldSubscriptionType, dbgroup.FieldIsExclusive).All(opCtx)
+	if err != nil {
+		return nil, err
+	}
+	locked := make(map[int64]*domain.Group, 2)
+	for _, row := range rows {
+		locked[row.ID] = &domain.Group{
+			ID: row.ID, Status: row.Status, Platform: row.Platform,
+			SubscriptionType: row.SubscriptionType, IsExclusive: row.IsExclusive,
+		}
+	}
+	if err := validateGroupReplacement(locked[oldGroupID], locked[newGroupID]); err != nil {
+		return nil, err
+	}
+
+	grantQuery := tx.UserAllowedGroup.Query().Where(
 		userallowedgroup.UserIDEQ(userID), userallowedgroup.GroupIDEQ(oldGroupID),
-	).ForUpdate().Only(opCtx)
+	)
+	_, err = grantQuery.Only(opCtx)
 	if dbent.IsNotFound(err) {
 		return nil, domain.ErrGroupAccessChanged
 	}

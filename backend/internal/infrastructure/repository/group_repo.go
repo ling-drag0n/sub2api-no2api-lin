@@ -18,6 +18,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/pagination"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/pgsql"
 
+	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
 )
 
@@ -243,7 +244,7 @@ func (r *groupRepository) GetByID(ctx context.Context, id int64) (*domain.Group,
 
 func (r *groupRepository) GetByIDLite(ctx context.Context, id int64) (*domain.Group, error) {
 	// AccountCount is intentionally not loaded here; use GetByID when needed.
-	m, err := r.client.Group.Query().
+	m, err := clientFromContext(ctx, r.client).Group.Query().
 		Where(group.IDEQ(id)).
 		Only(ctx)
 	if err != nil {
@@ -430,10 +431,14 @@ func (r *groupRepository) Delete(ctx context.Context, id int64) error {
 	}
 	// Deleters acquire the write lock directly. Upgrading shared locks can
 	// deadlock when two nodes delete the same group concurrently.
-	if _, err := client.Group.Query().Where(group.IDEQ(id)).ForUpdate().Only(ctx); err != nil {
+	groupQuery := client.Group.Query().Where(group.IDEQ(id))
+	if client.Driver().Dialect() != dialect.SQLite {
+		groupQuery.ForUpdate()
+	}
+	if _, err := groupQuery.Only(ctx); err != nil {
 		return translatePersistenceError(err, domain.ErrGroupNotFound, nil)
 	}
-	if _, err := clearAPIKeyGroupBindings(ctx, client, id); err != nil {
+	if _, err := clearAPIKeyGroupBindings(ctx, client, id, false); err != nil {
 		return err
 	}
 	if _, err := client.Group.Delete().Where(group.IDEQ(id)).Exec(ctx); err != nil {
@@ -851,12 +856,6 @@ func (r *groupRepository) DeleteAccountGroupsByGroupID(ctx context.Context, grou
 }
 
 func (r *groupRepository) DeleteCascade(ctx context.Context, id int64) ([]int64, error) {
-	g, err := r.client.Group.Query().Where(group.IDEQ(id)).Only(ctx)
-	if err != nil {
-		return nil, translatePersistenceError(err, domain.ErrGroupNotFound, nil)
-	}
-	groupSvc := groupEntityToService(g)
-
 	// 使用 ent 事务统一包裹：避免手工基于 *sql.Tx 构造 ent client 带来的驱动断言问题，
 	// 同时保证级联删除的原子性。
 	tx, err := r.client.Tx(ctx)
@@ -872,31 +871,18 @@ func (r *groupRepository) DeleteCascade(ctx context.Context, id int64) ([]int64,
 	}
 	// err 为 dbent.ErrTxStarted 时，复用当前 client 参与同一事务。
 
-	// Lock the group row to avoid concurrent writes while we cascade.
-	// 这里使用 exec.QueryContext 手动扫描，确保同一事务内加锁并能区分"未找到"与其他错误。
-	rows, err := exec.QueryContext(ctx, "SELECT id FROM groups WHERE id = $1 AND deleted_at IS NULL FOR UPDATE", id)
+	// 锁住分组后再判断订阅类型，避免用事务外的旧值决定是否清理订阅。
+	locked := exec.Group.Query().Where(group.IDEQ(id), group.DeletedAtIsNil())
+	if exec.Driver().Dialect() != dialect.SQLite {
+		locked.ForUpdate()
+	}
+	g, err := locked.Select(group.FieldSubscriptionType).Only(ctx)
 	if err != nil {
-		return nil, err
-	}
-	var lockedID int64
-	if rows.Next() {
-		if err := rows.Scan(&lockedID); err != nil {
-			_ = rows.Close()
-			return nil, err
-		}
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if lockedID == 0 {
-		return nil, domain.ErrGroupNotFound
+		return nil, translatePersistenceError(err, domain.ErrGroupNotFound, nil)
 	}
 
 	var affectedUserIDs []int64
-	if groupSvc.IsSubscriptionType() {
+	if g.SubscriptionType == domain.SubscriptionTypeSubscription {
 		// 只查询未软删除的订阅，避免通知已取消订阅的用户
 		rows, err := exec.QueryContext(ctx, "SELECT user_id FROM user_subscriptions WHERE group_id = $1 AND deleted_at IS NULL", id)
 		if err != nil {
@@ -925,7 +911,7 @@ func (r *groupRepository) DeleteCascade(ctx context.Context, id int64) ([]int64,
 
 	// 2. Remove the group id from user_allowed_groups join table.
 	// Legacy users.allowed_groups 列已弃用，不再同步。
-	if _, err := clearAPIKeyGroupBindings(ctx, exec, id); err != nil {
+	if _, err := clearAPIKeyGroupBindings(ctx, exec, id, true); err != nil {
 		return nil, err
 	}
 

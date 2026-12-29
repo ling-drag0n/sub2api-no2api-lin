@@ -152,7 +152,7 @@ func (r *userRepository) create(ctx context.Context, userIn *domain.User, guardE
 }
 
 func (r *userRepository) GetByID(ctx context.Context, id int64) (*domain.User, error) {
-	m, err := r.client.User.Query().Where(dbuser.IDEQ(id)).Only(ctx)
+	m, err := clientFromContext(ctx, r.client).User.Query().Where(dbuser.IDEQ(id)).Only(ctx)
 	if err != nil {
 		return nil, translatePersistenceError(err, domain.ErrUserNotFound, nil)
 	}
@@ -271,7 +271,7 @@ func (r *userRepository) Update(ctx context.Context, userIn *domain.User, fields
 	}
 
 	if expected := fields.ExpectedGroupAccess; expected != nil && (fields.AllowedGroups || fields.RestrictPublicGroups) {
-		if err := checkUserGroupAccess(txCtx, txClient, userIn.ID, expected); err != nil {
+		if err := checkUserGroupAccess(txCtx, txClient, userIn.ID, expected, userIn.AllowedGroups); err != nil {
 			return err
 		}
 	}
@@ -1460,7 +1460,7 @@ func (r *userRepository) loadAllowedGroups(ctx context.Context, userIDs []int64)
 		return out, nil
 	}
 
-	rows, err := r.client.UserAllowedGroup.Query().
+	rows, err := clientFromContext(ctx, r.client).UserAllowedGroup.Query().
 		Where(userallowedgroup.UserIDIn(userIDs...)).
 		All(ctx)
 	if err != nil {
@@ -1479,7 +1479,7 @@ func (r *userRepository) loadAllowedGroups(ctx context.Context, userIDs []int64)
 }
 
 // 在写入前锁住用户及其当前授权。PostgreSQL 的用户行锁也会阻止并发外键插入。
-func checkUserGroupAccess(ctx context.Context, client *dbent.Client, userID int64, expected *domain.UserGroupAccess) error {
+func checkUserGroupAccess(ctx context.Context, client *dbent.Client, userID int64, expected *domain.UserGroupAccess, desired []int64) error {
 	owner := client.User.Query().Where(dbuser.IDEQ(userID))
 	grants := client.UserAllowedGroup.Query().Where(userallowedgroup.UserIDEQ(userID)).Order(userallowedgroup.ByGroupID())
 	if client.Driver().Dialect() != dialect.SQLite {
@@ -1492,6 +1492,10 @@ func checkUserGroupAccess(ctx context.Context, client *dbent.Client, userID int6
 	}
 	if current.RestrictPublicGroups != expected.RestrictPublicGroups {
 		return domain.ErrGroupAccessChanged
+	}
+	// 与替换和分组删除保持一致，先锁涉及的分组，再锁授权关系。
+	if _, err := lockGroupRows(ctx, client, append(slices.Clone(expected.AllowedGroups), desired...)); err != nil {
+		return err
 	}
 	rows, err := grants.Select(userallowedgroup.FieldGroupID).All(ctx)
 	if err != nil {
@@ -1510,11 +1514,32 @@ func checkUserGroupAccess(ctx context.Context, client *dbent.Client, userID int6
 	return nil
 }
 
+// 只锁定涉及的分组，按 ID 排序并共享读锁，互不阻塞其他用户创建 Key。
+func lockGroupRows(ctx context.Context, client *dbent.Client, ids []int64) ([]*dbent.Group, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	query := client.Group.Query().Where(dbgroup.IDIn(ids...), dbgroup.DeletedAtIsNil()).Order(dbgroup.ByID())
+	if client.Driver().Dialect() != dialect.SQLite {
+		query.ForShare()
+	}
+	return query.Select(dbgroup.FieldID, dbgroup.FieldStatus, dbgroup.FieldPlatform, dbgroup.FieldIsExclusive, dbgroup.FieldSubscriptionType).All(ctx)
+}
+
 // syncUserAllowedGroupsWithClient 在 ent client/事务内同步用户允许分组：
 // 仅操作 user_allowed_groups 联接表，legacy users.allowed_groups 列已弃用。
 func (r *userRepository) syncUserAllowedGroupsWithClient(ctx context.Context, client *dbent.Client, userID int64, groupIDs []int64) error {
 	if client == nil {
 		return nil
+	}
+	// 旧客户端可能不带 expected_group_access；仍需先锁用户，避免授权快照
+	// 与并发撤权/改组交错。锁序为用户→分组→授权。
+	ownerQuery := client.User.Query().Where(dbuser.IDEQ(userID))
+	if client.Driver().Dialect() != dialect.SQLite {
+		ownerQuery.ForUpdate()
+	}
+	if _, err := ownerQuery.OnlyID(ctx); err != nil {
+		return translatePersistenceError(err, domain.ErrUserNotFound, nil)
 	}
 
 	existingRows, err := client.UserAllowedGroup.Query().
@@ -1540,6 +1565,36 @@ func (r *userRepository) syncUserAllowedGroupsWithClient(ctx context.Context, cl
 			removed = append(removed, row.GroupID)
 		}
 	}
+
+	added := make([]int64, 0, len(desired))
+	for groupID := range desired {
+		if _, present := existing[groupID]; !present {
+			added = append(added, groupID)
+		}
+	}
+	// 先锁定所有涉及的分组，再删除/插入授权行，避免与“组→Key→授权”的
+	// 分组删除流程形成反向等待。已停用的历史组也必须参与锁序。
+	involved := append(slices.Clone(removed), added...)
+	if len(involved) > 0 {
+		rows, err := lockGroupRows(ctx, client, involved)
+		if err != nil {
+			return err
+		}
+		statuses := make(map[int64]string, len(rows))
+		for _, row := range rows {
+			statuses[row.ID] = row.Status
+		}
+		// 历史停用组可保留或移除，仅校验新增授权。先验证全部目标再删除旧授权。
+		for _, groupID := range added {
+			status, ok := statuses[groupID]
+			if !ok {
+				return domain.ErrGroupNotFound
+			}
+			if status != domain.StatusActive {
+				return domain.ErrGroupNotAllowed
+			}
+		}
+	}
 	if len(removed) > 0 {
 		if _, err := client.UserAllowedGroup.Delete().
 			Where(userallowedgroup.UserIDEQ(userID), userallowedgroup.GroupIDIn(removed...)).
@@ -1547,14 +1602,12 @@ func (r *userRepository) syncUserAllowedGroupsWithClient(ctx context.Context, cl
 			return err
 		}
 	}
-
-	creates := make([]*dbent.UserAllowedGroupCreate, 0, len(desired))
-	for groupID := range desired {
-		if _, present := existing[groupID]; !present {
-			creates = append(creates, client.UserAllowedGroup.Create().SetUserID(userID).SetGroupID(groupID))
+	if len(added) > 0 {
+		slices.Sort(added)
+		creates := make([]*dbent.UserAllowedGroupCreate, 0, len(added))
+		for _, id := range added {
+			creates = append(creates, client.UserAllowedGroup.Create().SetUserID(userID).SetGroupID(id))
 		}
-	}
-	if len(creates) > 0 {
 		if err := client.UserAllowedGroup.
 			CreateBulk(creates...).
 			OnConflictColumns(userallowedgroup.FieldUserID, userallowedgroup.FieldGroupID).

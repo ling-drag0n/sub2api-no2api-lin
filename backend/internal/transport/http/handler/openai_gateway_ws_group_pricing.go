@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/identity"
@@ -25,9 +26,7 @@ type openAIWSTurnAPIKeyLookup interface {
 // 因此后续 turn 在 BeforeTurn（与 HTTP 请求进入认证中间件同位）经同一认证缓存
 // 重取快照，采用其中的分组，作为该 turn 利润门准入与用量计费共同的分组；同时采用
 // Key 的 5h/1d/7d 金额窗口上限，使新加或调整的上限像 HTTP 一样在下一 turn 生效。
-// 用户、其他 Key 限额、订阅仍沿用建连快照。只在同一把 Key、同一分组且平台与订阅类型未变时
-// 采用：Key 换组或分组改平台/订阅类型不是调价，该连接按建连分组调度，继续按建连
-// 快照计费；重取失败同样保留建连快照，不断连。
+// 连接固定在已调度的组。撤销、停用和换组都要求重连，只有查询服务临时故障沿用连接快照。
 //
 // 首轮沿用刚经认证中间件取得的建连快照；没有经过 BeforeTurn 的 turn 回退建连
 // 快照。只保留当前与上一个 turn：下一 turn 的 BeforeTurn 先于上一 turn 的
@@ -39,13 +38,16 @@ type openAIWSTurnBillingAPIKeys struct {
 
 // begin 在 BeforeTurn 重装利润门前调用：后续 turn 重取计费分组并按 turn 记下，
 // 返回换入该分组的上下文供本 turn 的利润门使用。
-func (k *openAIWSTurnBillingAPIKeys) begin(ctx context.Context, apiKeyService *identity.APIKeyService, turn int, conn *domain.APIKey) context.Context {
+func (k *openAIWSTurnBillingAPIKeys) begin(ctx context.Context, apiKeyService *identity.APIKeyService, turn int, conn *domain.APIKey) (context.Context, *domain.APIKey) {
 	turnKey := conn
 	if turn > 1 && apiKeyService != nil {
 		turnKey = refreshOpenAIWSTurnBillingAPIKey(ctx, apiKeyService, conn)
+		if turnKey == nil {
+			return ctx, nil
+		}
 	}
 	k.set(turn, turnKey)
-	return domain.WithTurnBillingRate(withOpenAIWSTurnBillingGroup(ctx, turnKey), turnKey)
+	return domain.WithTurnBillingRate(withOpenAIWSTurnBillingGroup(ctx, turnKey), turnKey), turnKey
 }
 
 func (k *openAIWSTurnBillingAPIKeys) set(turn int, key *domain.APIKey) {
@@ -71,35 +73,44 @@ func (k *openAIWSTurnBillingAPIKeys) forTurn(turn int, conn *domain.APIKey) *dom
 	return conn
 }
 
-// refreshOpenAIWSTurnBillingAPIKey 返回本 turn 计费用的 API Key：分组与金额窗口
-// 上限取当前认证快照，其余字段与建连快照共享。不满足采用条件时原样返回建连快照。
+// 已确认的撤权返回 nil。保留仍在候选列表且符合授权、倍率上限的原连接组，不转移已建立的上游连接。
 func refreshOpenAIWSTurnBillingAPIKey(ctx context.Context, lookup openAIWSTurnAPIKeyLookup, conn *domain.APIKey) *domain.APIKey {
 	if lookup == nil || conn == nil || conn.Key == "" || conn.GroupID == nil || conn.Group == nil {
 		return conn
 	}
 	latest, err := lookup.GetByKey(ctx, conn.Key)
-	if err != nil || latest == nil || latest.ID != conn.ID || latest.UserID != conn.UserID {
+	if err != nil {
+		if errors.Is(err, domain.ErrAPIKeyNotFound) {
+			return nil
+		}
 		return conn
 	}
-	group := latest.Group
-	if latest.GroupID == nil || *latest.GroupID != *conn.GroupID {
-		group = nil
-		for _, binding := range latest.GroupBindings {
+	if latest == nil || latest.ID != conn.ID || latest.UserID != conn.UserID || !latest.IsActive() ||
+		latest.IsExpired() || latest.IsQuotaExhausted() || (latest.User != nil && !latest.User.IsActive()) {
+		return nil
+	}
+	var group *domain.Group
+	if len(latest.GroupBindings) != 0 {
+		for _, binding := range domain.EligibleAPIKeyGroupBindings(latest) {
 			if binding.GroupID == *conn.GroupID {
 				group = binding.Group
 				break
 			}
 		}
+	} else if latest.GroupID != nil && *latest.GroupID == *conn.GroupID {
+		group = latest.Group
 	}
-	if group == nil || group.ID != conn.Group.ID ||
-		group.Platform != conn.Group.Platform ||
-		group.SubscriptionType != conn.Group.SubscriptionType {
-		return conn
+	if group == nil || !group.IsActive() || group.ID != *conn.GroupID || group.Platform != conn.Group.Platform ||
+		group.SubscriptionType != conn.Group.SubscriptionType ||
+		(latest.User != nil && !group.IsSubscriptionType() && !latest.User.CanBindGroup(group.ID, group.IsExclusive)) {
+		return nil
 	}
-	turnKey := *conn
-	turnKey.Group = group
-	turnKey.GroupBindings = latest.GroupBindings
-	turnKey.RateLimit5h, turnKey.RateLimit1d, turnKey.RateLimit7d = latest.RateLimit5h, latest.RateLimit1d, latest.RateLimit7d
+	turnKey := *latest
+	id := group.ID
+	turnKey.GroupID, turnKey.Group = &id, group
+	if turnKey.User == nil {
+		turnKey.User = conn.User
+	}
 	return &turnKey
 }
 

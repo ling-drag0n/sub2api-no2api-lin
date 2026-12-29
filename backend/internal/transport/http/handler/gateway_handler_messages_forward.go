@@ -115,7 +115,7 @@ func (h *GatewayHandler) forwardMessagesInGroup(c *gin.Context, req *messagesReq
 		if h.interceptMessages(c, req, selection) {
 			return nil
 		}
-		accountRelease, admission := h.acquireMessagesAccount(c, req, session, schedulingKey.GroupID, selection, fs, sessionLeases)
+		accountRelease, admission := h.acquireMessagesAccount(c, req, session, schedulingKey.GroupID, schedulingKey.Group, selection, fs, sessionLeases)
 		switch admission {
 		case messagesAccountReselect:
 			continue
@@ -125,7 +125,11 @@ func (h *GatewayHandler) forwardMessagesInGroup(c *gin.Context, req *messagesReq
 		account = selection.Account
 		attemptReq := *req
 		attemptReq.poolAttempt = approuting.GenericCompositePoolActive(selectionCtx) || fallbackSelected
+		selectionCtx = domain.WithSelectedAPIKeyGroup(selectionCtx, group.key.GroupID)
 		attemptReq.forwardCtx = selectionCtx
+		if len(group.key.GroupBindings) > 1 && !attemptReq.poolAttempt {
+			attemptReq.mapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(selectionCtx, group.key.GroupID, req.model)
+		}
 		if fallbackSelected {
 			attemptReq.billingMapping = &req.mapping
 		}
@@ -292,7 +296,7 @@ func (h *GatewayHandler) forwardGeminiMessages(c *gin.Context, req *messagesRequ
 		if h.interceptMessages(c, req, selection) {
 			return
 		}
-		accountReleaseFunc, admission := h.acquireMessagesAccount(c, req, session, req.key.GroupID, selection, fs, nil)
+		accountReleaseFunc, admission := h.acquireMessagesAccount(c, req, session, req.key.GroupID, req.key.Group, selection, fs, nil)
 		switch admission {
 		case messagesAccountReselect:
 			continue
@@ -308,8 +312,14 @@ func (h *GatewayHandler) forwardGeminiMessages(c *gin.Context, req *messagesRequ
 			requestCtx = domain.WithAccountSwitchCount(requestCtx, fs.SwitchCount, h.metadataBridgeEnabled())
 		}
 		// 记录 Forward 前已写入字节数，Forward 后若增加则说明 SSE 内容已发，禁止 failover
+		if len(req.key.GroupBindings) > 1 {
+			req.mapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(requestCtx, req.key.GroupID, req.model)
+		}
+		forwardModel, forwardBody := req.model, req.body
 		if req.mapping.Mapped {
 			requestCtx = appscheduler.WithGatewaySchedulingModel(requestCtx, req.model)
+			forwardModel = req.mapping.MappedModel
+			forwardBody = h.gatewayService.ReplaceModelInBody(req.body, forwardModel)
 		}
 		writerSizeBeforeForward := gatewaycore.OpenAICompactKeepaliveAdjustedWrittenSize(c)
 		if account.Platform == domain.PlatformAntigravity {
@@ -317,15 +327,15 @@ func (h *GatewayHandler) forwardGeminiMessages(c *gin.Context, req *messagesRequ
 				requestCtx,
 				c,
 				account,
-				req.model,
+				forwardModel,
 				"generateContent",
 				req.stream,
-				req.body,
+				forwardBody,
 				session.bound,
 				antigravityupstream.WithForwardGeminiSession(derefGroupID(req.key.GroupID), session.key),
 			)
 		} else {
-			result, err = h.geminiCompatService.Forward(requestCtx, c, account, req.body)
+			result, err = h.geminiCompatService.Forward(requestCtx, c, account, forwardBody)
 		}
 		if accountReleaseFunc != nil {
 			accountReleaseFunc()

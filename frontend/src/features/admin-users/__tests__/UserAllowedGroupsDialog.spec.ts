@@ -185,6 +185,7 @@ describe('UserAllowedGroupsDialog public group restriction', () => {
     await flushPromises()
     expect(wrapper.emitted('close')).toBeUndefined()
     expect(wrapper.emitted('success')).toBeUndefined()
+    expect(wrapper.emitted('refresh')).toHaveLength(1)
     expect(showSuccess).not.toHaveBeenCalled()
     await wrapper.get('[data-testid="exclusive-group-1"]').trigger('change')
     await save(wrapper)

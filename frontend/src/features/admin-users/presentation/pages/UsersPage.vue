@@ -3,37 +3,49 @@
     <TablePageLayout>
       <!-- Single Row: Search, Filters, and Actions -->
       <template #filters>
-        <UsersTableToolbar
-          ref="toolbarRef"
-          :search-query="searchQuery"
-          :loading="loading"
-          :selected-count="selectedCount"
-          :filters="filters"
-          :visible-filters="visibleFilters"
-          :active-attribute-filters="activeAttributeFilters"
-          :attribute-definitions="attributeDefinitions"
-          :group-filter-options="groupFilterOptions"
-          :api-key-group-filter-options="apiKeyGroupFilterOptions"
-          :toggleable-columns="toggleableColumns"
-          :hidden-columns="hiddenColumns"
-          :forced-visible-columns="FORCED_VISIBLE_COLUMNS"
-          @update-search-query="searchQuery = $event"
-          @update-role="filters.role = $event"
-          @update-scheduling-tier="filters.schedulingTier = $event"
-          @update-status="handleStatusFilterUpdate"
-          @update-group="filters.group = $event"
-          @update-api-key-group="filters.apiKeyGroup = $event"
-          @update-attribute-filter="updateAttributeFilter"
-          @search="handleSearch"
-          @apply-filter="applyFilter"
-          @refresh="loadUsers"
-          @toggle-built-in-filter="toggleBuiltInFilter"
-          @toggle-attribute-filter="toggleAttributeFilter"
-          @toggle-column="toggleColumn"
-          @open-attributes="showAttributesModal = true"
-          @open-bulk-edit="showBulkEditModal = true"
-          @open-create="showCreateModal = true"
-        />
+        <div class="flex flex-col gap-3">
+          <UsersTableToolbar
+            ref="toolbarRef"
+            :search-query="searchQuery"
+            :loading="loading"
+            :selected-count="selectedCount"
+            :filters="filters"
+            :visible-filters="visibleFilters"
+            :active-attribute-filters="activeAttributeFilters"
+            :attribute-definitions="attributeDefinitions"
+            :group-filter-options="groupFilterOptions"
+            :api-key-group-filter-options="apiKeyGroupFilterOptions"
+            :toggleable-columns="toggleableColumns"
+            :hidden-columns="hiddenColumns"
+            :forced-visible-columns="FORCED_VISIBLE_COLUMNS"
+            @update-search-query="searchQuery = $event"
+            @update-role="filters.role = $event"
+            @update-scheduling-tier="filters.schedulingTier = $event"
+            @update-status="handleStatusFilterUpdate"
+            @update-group="filters.group = $event"
+            @update-api-key-group="filters.apiKeyGroup = $event"
+            @update-attribute-filter="updateAttributeFilter"
+            @search="handleSearch"
+            @apply-filter="applyFilter"
+            @refresh="refreshUsersAndGroups"
+            @toggle-built-in-filter="toggleBuiltInFilter"
+            @toggle-attribute-filter="toggleAttributeFilter"
+            @toggle-column="toggleColumn"
+            @open-attributes="showAttributesModal = true"
+            @open-bulk-edit="showBulkEditModal = true"
+            @open-create="showCreateModal = true"
+          />
+          <div
+            v-if="allGroupsLoadError"
+            class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-warning-200 bg-warning-50 px-3 py-2 text-sm text-warning-800 dark:border-warning-800/60 dark:bg-warning-950/30 dark:text-warning-200"
+            data-test="admin-group-data-load-error"
+          >
+            <span>{{ t('admin.users.failedToLoadGroups') }}</span>
+            <button type="button" class="btn btn-secondary btn-sm" @click="loadAllGroups(true)">
+              {{ t('common.retry') }}
+            </button>
+          </div>
+        </div>
       </template>
 
       <!-- Users Table -->
@@ -111,14 +123,14 @@
       :show="showApiKeysModal"
       :user="viewingUser"
       @close="closeApiKeysModal"
-      @success="loadUsers"
+      @success="refreshUsersAndGroups"
     />
     <UserAllowedGroupsModal
       :show="showAllowedGroupsModal"
       :user="allowedGroupsUser"
       @close="closeAllowedGroupsModal"
-      @success="loadUsers"
-      @refresh="loadUsers"
+      @success="refreshUsersAndGroups"
+      @refresh="refreshUsersAndGroups"
     />
     <UserBalanceModal
       :show="showBalanceModal"
@@ -140,7 +152,8 @@
       :old-group="groupReplaceOldGroup"
       :all-groups="allGroups"
       @close="closeGroupReplaceModal"
-      @success="loadUsers"
+      @success="refreshUsersAndGroups"
+      @refresh="refreshUsersAndGroups"
     />
     <UserAttributesConfigModal :show="showAttributesModal" @close="handleAttributesModalClose" />
   </AppLayout>
@@ -232,6 +245,8 @@ const users = ref<AdminUser[]>([])
 const loading = ref(false)
 const searchQuery = ref('')
 const allGroups = ref<AdminGroup[]>([])
+const allGroupsLoadError = ref(false)
+let allGroupsLoadGeneration = 0
 const attributeDefinitions = ref<UserAttributeDefinition[]>([])
 const userAttributeValues = ref<Record<number, Record<number, string>>>({})
 const usageStats = ref<Record<string, BatchUserUsageStats>>({})
@@ -357,14 +372,25 @@ const loadInitialSortState = (): { sort_by: string; sort_order: 'asc' | 'desc' }
 }
 const sortState = reactive(loadInitialSortState())
 
-const loadAllGroups = async () => {
-  if (allGroups.value.length > 0) return
+const loadAllGroups = async (force = false) => {
+  if (!force && allGroups.value.length > 0) return
+  const generation = ++allGroupsLoadGeneration
+  allGroupsLoadError.value = false
   try {
     // 用户列表和替换弹窗需要已停用的授权来源，目标分组和筛选项各自过滤。
-    allGroups.value = await getAllAdminGroupsIncludingInactive()
-  } catch (e) {
-    console.error('Failed to load groups:', e)
+    const groups = await getAllAdminGroupsIncludingInactive()
+    if (generation !== allGroupsLoadGeneration) return
+    allGroups.value = groups
+  } catch (error: unknown) {
+    if (generation !== allGroupsLoadGeneration) return
+    allGroupsLoadError.value = true
+    appStore.showError(getErrorMessage(error, t('admin.users.failedToLoadGroups')))
+    console.error('Failed to load groups:', error)
   }
+}
+
+const refreshUsersAndGroups = async () => {
+  await Promise.all([loadUsers(), loadAllGroups(true)])
 }
 
 const apiKeyGroupFilterOptions = computed(() =>

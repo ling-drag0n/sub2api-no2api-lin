@@ -132,6 +132,52 @@ type BillingCacheService struct {
 	cacheWriteDropClosedLastLog int64
 }
 
+// deferredGroupRPMState keeps the group-level RPM admission separate from the
+// initial billing check when one API key can fall back across ordered groups.
+// The user-level RPM counter is still consumed at admission; the group counter
+// is consumed only after the scheduler has selected the actual group.
+type deferredGroupRPMState struct {
+	mu      sync.Mutex
+	results map[int64]func() error
+}
+
+type deferredGroupRPMContextKey struct{}
+
+// WithDeferredGroupRPM marks a request whose group-level RPM check must wait
+// until routing has selected the actual group. It is safe to call repeatedly;
+// an existing state is preserved.
+func WithDeferredGroupRPM(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, ok := ctx.Value(deferredGroupRPMContextKey{}).(*deferredGroupRPMState); ok {
+		return ctx
+	}
+	return context.WithValue(ctx, deferredGroupRPMContextKey{}, &deferredGroupRPMState{
+		results: make(map[int64]func() error),
+	})
+}
+
+func deferredGroupRPMFromContext(ctx context.Context) *deferredGroupRPMState {
+	if ctx == nil {
+		return nil
+	}
+	state, _ := ctx.Value(deferredGroupRPMContextKey{}).(*deferredGroupRPMState)
+	return state
+}
+
+// 分组 ID 均为正数，0 用于同一请求的用户级检查。重试复用第一次的成功或拒绝结果。
+func (s *deferredGroupRPMState) check(groupID int64, check func() error) error {
+	s.mu.Lock()
+	result := s.results[groupID]
+	if result == nil {
+		result = sync.OnceValue(check)
+		s.results[groupID] = result
+	}
+	s.mu.Unlock()
+	return result()
+}
+
 // NewBillingCacheService 创建计费缓存服务
 func NewBillingCacheService(
 	cache ports.BillingCache,
@@ -944,7 +990,41 @@ func (s *BillingCacheService) CheckRPM(ctx context.Context, user *domain.User, g
 		return nil
 	}
 
-	// ── 第一层：分组级检查（override 或 group.rpm_limit） ──
+	// A routed multi-group request consumes its group counter only after the
+	// scheduler selects the actual group. The global user counter remains an
+	// admission check.
+	if state := deferredGroupRPMFromContext(ctx); state != nil {
+		return state.check(0, func() error { return s.checkUserRPM(ctx, user) })
+	}
+	if err := s.checkGroupRPM(ctx, user, group); err != nil {
+		return err
+	}
+	return s.checkUserRPM(ctx, user)
+}
+
+// CheckSelectedGroupRPM applies the deferred group-level RPM check to the
+// group that actually won API-key routing. Calls for the same group are
+// idempotent within one request.
+func (s *BillingCacheService) CheckSelectedGroupRPM(ctx context.Context, user *domain.User, group *domain.Group) error {
+	if s == nil || user == nil || group == nil {
+		return nil
+	}
+	if s.cfg != nil && s.cfg.RunMode == config.RunModeSimple {
+		return nil
+	}
+	state := deferredGroupRPMFromContext(ctx)
+	if state == nil {
+		return nil
+	}
+	return state.check(group.ID, func() error { return s.checkGroupRPM(ctx, user, group) })
+}
+
+func (s *BillingCacheService) checkGroupRPM(ctx context.Context, user *domain.User, group *domain.Group) error {
+	if s == nil || s.userRPMCache == nil || user == nil {
+		return nil
+	}
+
+	// ── 分组级检查（override 或 group.rpm_limit） ──
 	if group != nil {
 		// 只复用已确认当前分组的 auth snapshot；未确认时回退 DB。
 		var override *int
@@ -995,7 +1075,15 @@ func (s *BillingCacheService) CheckRPM(ctx context.Context, user *domain.User, g
 		}
 	}
 
-	// ── 第二层：用户级全局硬上限（始终生效） ──
+	return nil
+}
+
+func (s *BillingCacheService) checkUserRPM(ctx context.Context, user *domain.User) error {
+	if s == nil || s.userRPMCache == nil || user == nil {
+		return nil
+	}
+
+	// ── 用户级全局硬上限（始终生效） ──
 	if user.RPMLimit > 0 {
 		count, err := s.userRPMCache.IncrementUserRPM(ctx, user.ID)
 		if err != nil {

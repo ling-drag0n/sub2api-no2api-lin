@@ -152,4 +152,8 @@ func TestGroupRepository_DeleteCascade_PreservesApiKeyGroupID(t *testing.T) {
 	require.NotNil(t, keyAfter.GroupID)
 	require.Equal(t, targetGroup.ID, *keyAfter.GroupID)
 	require.Nil(t, keyAfter.Group)
+	authKey, err := apiKeyRepo.GetByKeyForAuth(ctx, key.Key)
+	require.NoError(t, err)
+	require.Equal(t, keyAfter.GroupID, authKey.GroupID)
+	require.Nil(t, authKey.Group, "被删除的唯一分组不能变成可调度的无分组密钥")
 }

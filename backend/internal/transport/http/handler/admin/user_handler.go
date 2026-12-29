@@ -356,7 +356,10 @@ func (h *UserHandler) Update(c *gin.Context) {
 		return
 	}
 
-	if !delegatedUserFieldsAllowed(c, req.Email != "" || req.Password != "", req.Balance != nil || req.Concurrency != nil || req.RPMLimit != nil || req.SchedulingTier != nil || req.AllowedGroups != nil || req.RestrictPublicGroups != nil || len(req.GroupRates) > 0) {
+	// group_rates 的空对象有明确的写入语义：清空该用户全部倍率配置。
+	// 权限判断必须按“字段是否提交”而不是 map 长度判断，否则
+	// {"group_rates":{}} 会绕过 users.billing 权限检查。
+	if !delegatedUserFieldsAllowed(c, req.Email != "" || req.Password != "", req.Balance != nil || req.Concurrency != nil || req.RPMLimit != nil || req.SchedulingTier != nil || req.AllowedGroups != nil || req.RestrictPublicGroups != nil || req.GroupRates != nil) {
 		return
 	}
 

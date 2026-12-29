@@ -209,6 +209,8 @@ export default {
     keyEnabledSuccess: 'API key enabled successfully',
     keyDisabledSuccess: 'API key disabled successfully',
     failedToLoad: 'Failed to load API keys',
+    failedToLoadGroups: 'Failed to load available groups. Please retry.',
+    failedToLoadGroupRates: 'Failed to load group rates. Please retry.',
     usageLoadFailed: 'Usage unavailable',
     pendingSettlement: 'Of which pending',
     pendingUsageUnavailable: 'Pending usage syncing',

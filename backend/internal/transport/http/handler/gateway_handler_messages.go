@@ -218,7 +218,7 @@ func (h *GatewayHandler) parseMessagesRequest(c *gin.Context, apiKey *domain.API
 		return messagesRequest{}, false
 	}
 
-	if geminiImageGenerationRejected(c, apiKey, nil, reqModel, channelMapping.MappedModel) {
+	if h.geminiImageGenerationRejected(c, apiKey, nil, reqModel, &channelMapping, "") {
 		h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", gatewayprotocol.ImageGenerationPermissionMessage())
 		return messagesRequest{}, false
 	}
@@ -230,7 +230,8 @@ func (h *GatewayHandler) parseMessagesRequest(c *gin.Context, apiKey *domain.API
 
 func (h *GatewayHandler) reserveMessagesBilling(c *gin.Context, req *messagesRequest, subscription *domain.UserSubscription) (func(), bool) {
 	// Recheck billing after the request waits for its user slot.
-	if err := h.billingCacheService.CheckBillingEligibility(c.Request.Context(), req.key.User, req.key, req.key.Group, subscription, gatewaycore.QuotaPlatform(c.Request.Context(), req.key)); err != nil {
+	billingCtx := withDeferredGroupRPM(c, req.key)
+	if err := h.billingCacheService.CheckBillingEligibility(billingCtx, req.key.User, req.key, req.key.Group, subscription, gatewaycore.QuotaPlatform(billingCtx, req.key)); err != nil {
 		req.log.Info("gateway.billing_eligibility_check_failed", zap.Error(err))
 		status, code, message, retryAfter := billingErrorDetails(err)
 		if retryAfter > 0 {

@@ -3,6 +3,7 @@ package handler
 import (
 	"errors"
 	"net/http"
+	"strconv"
 
 	gatewaycore "github.com/DR-lin-eng/sub2api-no2api/internal/application/gateway"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
@@ -43,7 +44,7 @@ func (h *GatewayHandler) interceptMessages(c *gin.Context, req *messagesRequest,
 	return false
 }
 
-func (h *GatewayHandler) acquireMessagesAccount(c *gin.Context, req *messagesRequest, session messagesSession, groupID *int64, selection *appscheduler.AccountSelectionResult, fs *FailoverState, sessionLeases *gatewaycore.SessionSlotLeases) (func(), messagesAccountAdmission) {
+func (h *GatewayHandler) acquireMessagesAccount(c *gin.Context, req *messagesRequest, session messagesSession, groupID *int64, selectedGroup *domain.Group, selection *appscheduler.AccountSelectionResult, fs *FailoverState, sessionLeases *gatewaycore.SessionSlotLeases) (func(), messagesAccountAdmission) {
 	account := selection.Account
 	var err error
 	accountReleaseFunc := selection.ReleaseFunc
@@ -149,6 +150,21 @@ func (h *GatewayHandler) acquireMessagesAccount(c *gin.Context, req *messagesReq
 	}
 	account = latest
 	selection.Account = latest
+	selectedKey := cloneAPIKeyWithGroup(req.key, selectedGroup)
+	selectedRPMCtx := domain.WithSelectedAPIKeyGroup(c.Request.Context(), selectedKey.GroupID)
+	c.Request = c.Request.WithContext(selectedRPMCtx)
+	if err := checkSelectedGroupRPM(selectedRPMCtx, h.billingCacheService, selectedKey); err != nil {
+		if accountReleaseFunc != nil {
+			accountReleaseFunc()
+		}
+		status, code, message, retryAfter := billingErrorDetails(err)
+		if retryAfter > 0 {
+			c.Header("Retry-After", strconv.Itoa(retryAfter))
+		}
+		req.log.Info("gateway.group_rpm_check_failed", zap.Error(err))
+		h.handleStreamingAwareError(c, status, code, message, req.streamStarted)
+		return nil, messagesAccountRejected
+	}
 
 	return wrapReleaseOnDone(req.slotCtx, accountReleaseFunc), messagesAccountReady
 }
