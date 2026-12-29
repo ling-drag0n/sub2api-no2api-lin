@@ -270,9 +270,15 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthroughOnce(
 	if policyErr != nil {
 		return nil, policyErr
 	}
-	if compactModelRewritten || (len(checked) > 0 && &checked[0] != &body[0]) {
+	if account.IsOpenAISIWC() {
+		checked, policyErr = normalizeSIWCReasoningEffort(checked, policyModel, account)
+		if policyErr != nil {
+			return nil, policyErr
+		}
+	}
+	if account.IsOpenAISIWC() || compactModelRewritten || (len(checked) > 0 && &checked[0] != &body[0]) {
 		body = checked
-		reasoningEffort = gatewayprotocol.ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromBody(body, policyModel, reqModel), body, policyModel)
+		reasoningEffort = gatewayprotocol.ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromRequestBody(c, account.IsOpenAISIWC(), body, policyModel, reqModel), body, policyModel)
 	}
 	updatedBody, policyErr := s.ApplyOpenAIFastPolicyToBody(ctx, account, policyModel, body)
 	if policyErr != nil {

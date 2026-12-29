@@ -250,7 +250,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	if responsesReq.Reasoning != nil {
 		responsesReq.Reasoning.Effort = OpenAICompatAnthropicReasoningEffort(&anthropicReq, upstreamModel, responsesReq.Reasoning.Effort)
 	}
-	if domain.IsOpenAIGPT62Model(upstreamModel) || domain.IsOpenAIGPT63Model(upstreamModel) {
+	if !account.IsOpenAISIWC() && (domain.IsOpenAIGPT62Model(upstreamModel) || domain.IsOpenAIGPT63Model(upstreamModel)) {
 		normalizeGPT6AstraResponsesRequest(responsesReq, upstreamModel)
 	}
 	if previousResponseID != "" {
@@ -710,7 +710,9 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 			st := responsesReq.ServiceTier
 			result.ServiceTier = &st
 		}
-		if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {
+		if account.IsOpenAISIWC() {
+			result.ReasoningEffort = extractOpenAIReasoningEffortFromRequestBody(nil, true, responsesBody, upstreamModel)
+		} else if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {
 			re := responsesReq.Reasoning.Effort
 			result.ReasoningEffort = &re
 		}

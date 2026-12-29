@@ -126,7 +126,9 @@ Responses 的 HTTP 错误和首次语义输出前的 SSE 错误按结构化错�
 - 按[官方公开的 Responses 端点范围](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)和 ranxi 的端点策略，本项目将 SIWC 独立 `/responses/compact` 判为不支持。选号时不能被历史探测值或 `force_on` 放开；直接转发也在出站前返回本地 `unsupported_endpoint`。Messages 经 `/responses` 生成文本摘要的 fallback 保留，它不调用独立 compact 端点。
 - 看图保留 `input_image`、`input_file` 和图片选项，跳过自动添加的 `image_generation`。Responses 的工具声明按 SIWC 契约处理，独立 Images API 仍走上文所述的标准路径。
 - 顶层工具、历史 `additional_tools` 和本轮客户端搜索结果按同一规则比较。函数的 `inputSchema`、`input_schema` 统一为 `parameters`。同名工具仅说明、延迟加载标记或命名空间成员顺序不同，就保留一份，优先使用当前声明。工具类型、参数结构、`strict` 或自定义格式冲突时，网关在转发前返回 `invalid_tools`。原始搜索回执保持不变。
-- SIWC 出站时按实际模型处理推理档位。最后一次有效的 `configuration_update` 覆盖 `reasoning.effort`，再以 `reasoning_effort` 作为缺省值。仅支持推理的模型按现有规则将 `none`、`minimal` 转为 `low`。严格模式先检查原始值，WS 续接沿用已解析的会话模型。
+- SIWC 在模型映射和严格校验后处理推理档位，WS 续接沿用已解析的会话模型。最后一次有效的 `configuration_update` 覆盖 `reasoning.effort`，再以 `reasoning_effort` 作为缺省值。用量记录取实际出站档位。
+- 请求 `none` 或 `minimal` 时，按上游模型 ID 依次查账号覆盖、已同步的 `supported_reasoning_levels`、内置 API 目录，缺失时沿用已知模型规则。支持原值就保留，否则依次尝试目录声明的 `none`、`minimal`、`low`。未声明可用低档、明确禁用推理或未知模型缺少能力信息时保留原值，上游仍可能拒绝。请求过程中不发探测或重试。
+- 后台 OAuth 模型同步跳过已配置显式模型映射或开启透传的账号。此类账号要使用最新上游能力，可通过管理端同步模型目录。仅返回模型 ID 的目录不包含档位信息。
 - 输入按原始 `call_id` 核对调用与回执，允许并行调用乱序返回。重复回执、工具族冲突、无从解析的引用在出站前报错。`agent_message` 的纯文本片段转为普通 user 消息，合法 `input_image`/`input_file` 按原顺序保留；`encrypted_content` 始终按原生 Codex opaque payload 处理，不解密、不猜测、不透传。存在可见文本或媒体时，在原位置替换为固定说明 marker；只有 opaque 内容的 agent 消息返回 `opaque_history`，避免静默丢失或把密文误当正文。
 - 账号 Extra 的 `openai_siwc_agent_plaintext_compat` 默认关闭。仅当上游明确约定 `agent_message.encrypted_content` 实际是明文时才开启；开启后只改写 `agent_message` 的 nested/top-level 字符串字段为 `input_text`，不影响普通 `message`、`reasoning` 或 `compaction` 的原生 opaque 字段。
 - 普通 HTTP 请求携带完整所需历史，未解析的 `previous_response_id` 返回明确错误，避免删除锚点后丢失上下文。WS→HTTP bridge 先合并本地完整历史，再按独立请求复核；原生 WS 的显式续接 ID 必须等于当前客户端连接成功交付的上一响应 ID，再由原有物理连接租约处理上游续接。仅格式正确的外部 ID 不构成证明。续接身份只校验终态协议对象，长正文或内容块较多不应使已成功交付的 ID 失效；帧大小仍受原有传输配置约束。

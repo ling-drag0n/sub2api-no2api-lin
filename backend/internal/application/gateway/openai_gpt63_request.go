@@ -139,7 +139,7 @@ func (s *OpenAIGatewayService) prepareGPT63HTTP(ctx context.Context, c *gin.Cont
 func (s *OpenAIGatewayService) prepareOpenAIWSModelParameters(account *domain.Account, payload []byte, model string, hooks *openaiws.OpenAIWSIngressHooks) ([]byte, error) {
 	out, err := s.prepareGPT63WS(account, payload, model, hooks)
 	if err == nil && account != nil && account.IsOpenAISIWC() {
-		return normalizeSIWCReasoningEffort(out, model)
+		return normalizeSIWCReasoningEffort(out, model, account)
 	}
 	return out, err
 }

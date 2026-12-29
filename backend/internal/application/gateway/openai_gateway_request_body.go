@@ -1043,11 +1043,15 @@ func isOpenAICodexModel(model string) bool {
 // 非空候选；body 未携带 effort 时的模型后缀推导依次尝试每个候选——OAuth 的
 // normalizeCodexModel 会剥掉 upstreamModel 的 effort 后缀，只有原始模型名还留着。
 func extractOpenAIReasoningEffortFromBody(body []byte, modelCandidates ...string) *string {
-	return extractOpenAIReasoningEffortFromRequestBody(nil, body, modelCandidates...)
+	return extractOpenAIReasoningEffortFromRequestBody(nil, false, body, modelCandidates...)
 }
 
-func extractOpenAIReasoningEffortFromRequestBody(c *gin.Context, body []byte, modelCandidates ...string) *string {
+func extractOpenAIReasoningEffortFromRequestBody(c *gin.Context, siwc bool, body []byte, modelCandidates ...string) *string {
 	reasoningEffort, model := gatewayprotocol.ResponseEffort(c, body, appsettings.FirstNonEmpty(modelCandidates...))
+	// SIWC 已按账号目录决定实际档位，记账时不再按静态型号改写。
+	if siwc && (reasoningEffort == "none" || reasoningEffort == "minimal") {
+		return &reasoningEffort
+	}
 	if reasoningEffort == "persistent" && openai.IsGPT63AstraModelSpelling(model) {
 		return &reasoningEffort
 	}
@@ -1685,6 +1689,16 @@ func isEmptyBase64DataURI(raw string) bool {
 		return false
 	}
 	return strings.TrimSpace(strings.TrimPrefix(rest, "base64,")) == ""
+}
+
+func extractOpenAIWSReasoningEffort(account *domain.Account, reqBody map[string]any, models ...string) *string {
+	if account.IsOpenAISIWC() {
+		reasoning, _ := reqBody["reasoning"].(map[string]any)
+		if effort, _ := reasoning["effort"].(string); effort == "none" || effort == "minimal" {
+			return &effort
+		}
+	}
+	return extractOpenAIReasoningEffort(reqBody, models...)
 }
 
 // extractOpenAIReasoningEffort 的模型候选语义同 extractOpenAIReasoningEffortFromBody。

@@ -272,7 +272,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			Model:       upstreamModel,
 			ServiceTier: normalizedServiceTier,
 		}
-		if effort := gjson.GetBytes(responsesBody, "reasoning.effort").String(); effort != "" {
+		if effort := gjson.GetBytes(responsesBody, "reasoning.effort").String(); effort != "" && !account.IsOpenAISIWC() {
 			normalizedEffort := gatewayprotocol.NormalizeOpenAIReasoningEffortForModel(effort, upstreamModel)
 			if normalizedEffort == "" {
 				normalizedEffort = effort
@@ -294,7 +294,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			return nil, fmt.Errorf("convert chat completions to responses: %w", err)
 		}
 		responsesReq.Model = upstreamModel
-		normalizeGPT6AstraResponsesRequest(responsesReq, upstreamModel)
+		if !account.IsOpenAISIWC() {
+			normalizeGPT6AstraResponsesRequest(responsesReq, upstreamModel)
+		}
 		normalizeResponsesRequestServiceTier(responsesReq)
 		responsesBody, err = jsonx.Marshal(responsesReq)
 		if err != nil {
@@ -556,8 +558,8 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			st := responsesReq.ServiceTier
 			result.ServiceTier = &st
 		}
-		if openai.IsGPT63AstraModelSpelling(upstreamModel) || (isResponsesShape && account.IsOpenAISIWC()) {
-			result.ReasoningEffort = extractOpenAIReasoningEffortFromBody(responsesBody, upstreamModel, billingModel, originalModel)
+		if account.IsOpenAISIWC() || openai.IsGPT63AstraModelSpelling(upstreamModel) {
+			result.ReasoningEffort = extractOpenAIReasoningEffortFromRequestBody(nil, account.IsOpenAISIWC(), responsesBody, upstreamModel, billingModel, originalModel)
 		} else if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {
 			re := responsesReq.Reasoning.Effort
 			result.ReasoningEffort = &re

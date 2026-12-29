@@ -177,7 +177,7 @@ func (r *openAIWSResponseRelay) buildResult(reqBody map[string]any) *domain.Open
 		ImageCount:                    r.imageCounter.BillableCount(),
 		ImageOutputSizes:              r.imageCounter.Sizes(),
 		ServiceTier:                   extractOpenAIServiceTier(reqBody),
-		ReasoningEffort:               extractOpenAIReasoningEffort(reqBody, r.mappedModel, r.originalModel),
+		ReasoningEffort:               extractOpenAIWSReasoningEffort(r.account, reqBody, r.mappedModel, r.originalModel),
 		Stream:                        r.stream,
 		OpenAIWSMode:                  true,
 		UpstreamTerminalEvent:         r.upstreamTerminalEvent,
