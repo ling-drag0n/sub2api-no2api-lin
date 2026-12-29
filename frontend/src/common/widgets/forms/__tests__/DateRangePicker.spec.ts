@@ -27,13 +27,6 @@ vi.mock('vue-i18n', () => ({
   })
 }))
 
-const formatLocalDate = (date: Date): string => {
-  const year = date.getFullYear()
-  const month = String(date.getMonth() + 1).padStart(2, '0')
-  const day = String(date.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
-}
-
 describe('DateRangePicker', () => {
   afterEach(() => vi.useRealTimers())
 
@@ -101,14 +94,15 @@ describe('DateRangePicker', () => {
     wrapper.unmount()
   })
 
-  it('emits range updates with last24Hours preset when applied', async () => {
-    const now = new Date()
-    const today = formatLocalDate(now)
+  it('shows today and lets the user switch to the last 24 hours', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date(2026, 2, 8, 0, 5))
 
     const wrapper = mount(DateRangePicker, {
       props: {
-        startDate: today,
-        endDate: today
+        startDate: '2026-03-08',
+        endDate: '2026-03-08',
+        rolling24Hours: false
       },
       global: {
         stubs: {
@@ -117,6 +111,7 @@ describe('DateRangePicker', () => {
       }
     })
 
+    expect(wrapper.get('.date-picker-trigger').text()).toBe('Today')
     await wrapper.find('.date-picker-trigger').trigger('click')
     const presetButton = wrapper.findAll('.date-picker-preset').find((node) =>
       node.text().includes('Last 24 Hours')

@@ -1,5 +1,5 @@
 import { computed, ref, type Ref } from 'vue'
-import { getLast24HourRange, parseRangeBoundary } from '@/core/utils/dateRange'
+import { getLast24HourRange, getTodayRange, parseRangeBoundary } from '@/core/utils/dateRange'
 import type { UsageQueryParams } from '@/types'
 
 export interface UsageDateRange {
@@ -12,12 +12,13 @@ export function useUsageDateRange(filters: Ref<UsageQueryParams>) {
   const startDate = computed(() => filters.value.start_date ?? '')
   const endDate = computed(() => filters.value.end_date ?? '')
   const granularity = ref<'day' | 'hour'>('hour')
-  const rolling24Hours = ref(true)
+  const relativePreset = ref<'today' | 'last24Hours' | null>('today')
+  const rolling24Hours = computed(() => relativePreset.value === 'last24Hours')
 
   // 一轮查询共用同一个窗口，翻页、排序和导出不推进时间。
   function refreshDateRange() {
-    if (!rolling24Hours.value) return false
-    const { start, end } = getLast24HourRange()
+    if (!relativePreset.value) return false
+    const { start, end } = rolling24Hours.value ? getLast24HourRange() : getTodayRange()
     if (start === startDate.value && end === endDate.value) return false
     filters.value.start_date = start
     filters.value.end_date = end
@@ -25,9 +26,10 @@ export function useUsageDateRange(filters: Ref<UsageQueryParams>) {
   }
 
   function setDateRange(range?: UsageDateRange) {
-    // 路由传入的精确时间也可能恰好相隔 24 小时，只有默认值和显式预设才滚动。
-    rolling24Hours.value = !range || range.preset === 'last24Hours'
-    if (range && !rolling24Hours.value) {
+    // 链接和自定义范围显式传入 null，只有初始加载和重置使用默认值。
+    const preset = range ? range.preset : 'today'
+    relativePreset.value = preset === 'today' || preset === 'last24Hours' ? preset : null
+    if (range && !relativePreset.value) {
       filters.value.start_date = range.startDate
       filters.value.end_date = range.endDate
     } else {

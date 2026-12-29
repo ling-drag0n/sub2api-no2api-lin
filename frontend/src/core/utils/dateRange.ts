@@ -5,13 +5,18 @@
 
 const pad = (n: number): string => String(n).padStart(2, '0')
 
+/** 按浏览器本地时区格式化日历日期。 */
+export function formatLocalDate(date = new Date()): string {
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
+}
+
 /** 本地时区 RFC3339(带偏移),如 2026-07-11T14:03:22+08:00 */
 export function formatDateTimeRFC3339(date: Date): string {
   const offsetMinutes = -date.getTimezoneOffset()
   const sign = offsetMinutes >= 0 ? '+' : '-'
   const abs = Math.abs(offsetMinutes)
   return (
-    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    formatLocalDate(date) +
     `T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}` +
     `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`
   )
@@ -22,6 +27,12 @@ export function getLast24HourRange(): { start: string; end: string } {
   const end = new Date()
   const start = new Date(end.getTime() - 24 * 60 * 60 * 1000)
   return { start: formatDateTimeRFC3339(start), end: formatDateTimeRFC3339(end) }
+}
+
+/** 按浏览器本地时区返回当天的起止日期。 */
+export function getTodayRange(): { start: string; end: string } {
+  const today = formatLocalDate()
+  return { start: today, end: today }
 }
 
 /** 范围边界值是否带时间部分(RFC3339) */

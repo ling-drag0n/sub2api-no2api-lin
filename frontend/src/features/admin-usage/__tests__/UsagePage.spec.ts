@@ -32,8 +32,6 @@ const messages: Record<string, string> = {
   'admin.users.columnSettings': 'Column settings',
 }
 
-const RFC3339_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2}$/
-
 vi.mock('@/features/admin-usage/data/datasources/adminUsageDatasource', () => ({
   cancelCleanupTask: vi.fn(),
   createCleanupTask: vi.fn(),
@@ -238,32 +236,44 @@ describe('admin UsageView route filters', () => {
     vi.useRealTimers()
   })
 
-  it('refreshes a single rolling window for logs and charts, then keeps it fixed while paging', async () => {
-    vi.setSystemTime(new Date('2026-12-28T12:00:00Z'))
+  it('defaults to today and keeps the selected rolling window fixed while paging', async () => {
+    vi.setSystemTime(new Date(2026, 11, 28, 0, 1))
     list.mockResolvedValue({ items: [], total: 100, pages: 5 })
     const wrapper = mountRouteFilteredUsageView()
     vi.advanceTimersByTime(120)
     await flushPromises()
 
-    vi.setSystemTime(new Date('2026-12-28T12:05:00Z'))
+    const picker = wrapper.getComponent({ name: 'DateRangePicker' })
+    expect(picker.props()).toMatchObject({
+      startDate: '2026-12-28', endDate: '2026-12-28', rolling24Hours: false,
+    })
+    picker.vm.$emit('change', {
+      startDate: '2026-12-27T00:01:00+08:00', endDate: '2026-12-28T00:01:00+08:00', preset: 'last24Hours',
+    })
+    await flushPromises()
+    expect(picker.props('rolling24Hours')).toBe(true)
+
+    vi.setSystemTime(new Date(2026, 11, 28, 0, 5))
     wrapper.getComponent(UsageFiltersStub).vm.$emit('refresh')
     await flushPromises()
-    const { start_date, end_date } = list.mock.calls[1][0]
+    const { start_date, end_date } = list.mock.lastCall![0]
     expect(Date.parse(end_date)).toBe(Date.now())
     expect(Date.parse(end_date) - Date.parse(start_date)).toBe(86_400_000)
     for (const request of [list, getStats, getModelStats, getSnapshotV2]) {
-      expect(request).toHaveBeenCalledTimes(2)
-      expect(request.mock.calls[1][0]).toMatchObject({ start_date, end_date })
+      expect(request).toHaveBeenCalledTimes(3)
+      expect(request.mock.calls[0][0]).toMatchObject({ start_date: '2026-12-28', end_date: '2026-12-28' })
+      expect(request.mock.lastCall![0]).toMatchObject({ start_date, end_date })
     }
-    expect(getStats.mock.calls[1][0].nocache).toBe(1)
+    expect(getStats.mock.lastCall![0].nocache).toBe(1)
     vi.advanceTimersByTime(60_000)
     wrapper.getComponent({ name: 'Pagination' }).vm.$emit('update:page', 2)
     await flushPromises()
-    expect(list.mock.calls[2][0]).toMatchObject({ page: 2, start_date, end_date })
+    expect(list.mock.lastCall![0]).toMatchObject({ page: 2, start_date, end_date })
     wrapper.unmount()
   })
 
   it('reloads the mounted ranking once whether or not the timestamp changes', async () => {
+    vi.setSystemTime(new Date(2026, 11, 28, 23, 59, 30))
     getUserBreakdown.mockResolvedValue({ users: [] })
     const wrapper = mountRouteFilteredUsageView()
     const filters = wrapper.getComponent(UsageFiltersStub)
@@ -274,14 +284,15 @@ describe('admin UsageView route filters', () => {
     filters.vm.$emit('refresh')
     await flushPromises()
     expect(getUserBreakdown).toHaveBeenCalledTimes(2)
-    expect(getUserBreakdown.mock.lastCall![0].end_date).toBe(list.mock.lastCall![0].end_date)
+    expect(getUserBreakdown.mock.lastCall![0]).toMatchObject({ start_date: '2026-12-29', end_date: '2026-12-29' })
     filters.vm.$emit('refresh')
     await flushPromises()
     expect(getUserBreakdown).toHaveBeenCalledTimes(3)
     wrapper.unmount()
   })
 
-  it('keeps explicit route timestamps fixed until reset restores the rolling preset', async () => {
+  it('keeps explicit route timestamps fixed until reset restores today', async () => {
+    vi.setSystemTime(new Date(2026, 11, 28, 23, 58, 30))
     routeQuery.start_date = '2026-10-01T08:00:00+08:00'
     routeQuery.end_date = '2026-10-02T08:00:00+08:00'
     const wrapper = mountRouteFilteredUsageView()
@@ -293,11 +304,12 @@ describe('admin UsageView route filters', () => {
     await flushPromises()
     expect(list.mock.calls[1][0]).toMatchObject(routeQuery)
     filters.vm.$emit('reset')
+    expect(list.mock.calls[2][0]).toMatchObject({ start_date: '2026-12-28', end_date: '2026-12-28' })
     vi.advanceTimersByTime(60_000)
     filters.vm.$emit('refresh')
     await flushPromises()
-    expect(Date.parse(list.mock.calls[3][0].end_date)).toBe(Math.floor(Date.now() / 1000) * 1000)
-    expect(wrapper.getComponent({ name: 'DateRangePicker' }).props('rolling24Hours')).toBe(true)
+    expect(list.mock.calls[3][0]).toMatchObject({ start_date: '2026-12-29', end_date: '2026-12-29' })
+    expect(wrapper.getComponent({ name: 'DateRangePicker' }).props('rolling24Hours')).toBe(false)
     wrapper.unmount()
   })
 
@@ -490,6 +502,7 @@ describe('admin UsageView distribution metric toggles', () => {
   })
 
   it('keeps model and group metric toggles independent without refetching chart data', async () => {
+    vi.setSystemTime(new Date(2026, 11, 28, 12))
     const wrapper = mount(UsageView, {
       global: {
         stubs: {
@@ -516,13 +529,9 @@ describe('admin UsageView distribution metric toggles', () => {
     await flushPromises()
 
     expect(getSnapshotV2).toHaveBeenCalledTimes(1)
-    const snapshotParams = getSnapshotV2.mock.calls[0][0]
-    expect(snapshotParams.granularity).toBe('hour')
-    expect(snapshotParams.start_date).toMatch(RFC3339_RE)
-    expect(snapshotParams.end_date).toMatch(RFC3339_RE)
-    expect(
-      new Date(snapshotParams.end_date).getTime() - new Date(snapshotParams.start_date).getTime()
-    ).toBe(24 * 60 * 60 * 1000)
+    expect(getSnapshotV2.mock.calls[0][0]).toMatchObject({
+      start_date: '2026-12-28', end_date: '2026-12-28', granularity: 'hour',
+    })
 
     const modelChart = wrapper.find('[data-test="model-chart"]')
     const groupChart = wrapper.find('[data-test="group-chart"]')
@@ -655,6 +664,7 @@ describe('admin UsageView errors tab filter forwarding', () => {
   }
 
   it('drops hidden error rows when refresh advances the usage window', async () => {
+    vi.setSystemTime(new Date(2026, 11, 28, 23, 59, 30))
     const wrapper = await mountErrorsView()
     const tabs = wrapper.findAll('[data-testid="usage-detail-tab"]')
     listErrorLogs.mockResolvedValueOnce({ items: [{ id: 5 }], total: 1 })
@@ -668,7 +678,11 @@ describe('admin UsageView errors tab filter forwarding', () => {
     await tabs[1].trigger('click')
     await flushPromises()
     expect(listErrorLogs).toHaveBeenCalledTimes(2)
-    expect(listErrorLogs.mock.calls[1][0].end_time).toBe(new Date(list.mock.calls[1][0].end_date).toISOString())
+    expect(list.mock.calls[1][0]).toMatchObject({ start_date: '2026-12-29', end_date: '2026-12-29' })
+    expect(listErrorLogs.mock.calls[1][0]).toMatchObject({
+      start_time: new Date(2026, 11, 29).toISOString(),
+      end_time: new Date(2026, 11, 29, 23, 59, 59, 999).toISOString(),
+    })
     wrapper.unmount()
   })
 
