@@ -3,7 +3,6 @@ package gateway
 import (
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 )
 
@@ -272,7 +271,7 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 						return errors.New("invalid namespace member")
 					}
 					if existing, ok := members[key]; ok {
-						if !reflect.DeepEqual(existing, raw) {
+						if !sameSIWCToolContract(existing, raw) {
 							return errors.New("conflicting namespace member")
 						}
 						continue
@@ -285,7 +284,7 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 			}
 		}
 		if other, ok := known[name]; ok {
-			if !reflect.DeepEqual(other, normalized) {
+			if !sameSIWCToolContract(other, normalized) {
 				return errors.New("conflicting tool")
 			}
 			return nil
@@ -346,7 +345,7 @@ func siwcDiscoverableTool(tool map[string]any) bool {
 			if _, ok := value.(string); !ok {
 				return false
 			}
-		case "parameters":
+		case "parameters", "inputSchema", "input_schema":
 			schema, _ := value.(map[string]any)
 			if tool["type"] != "function" || schema == nil || (schema["type"] != nil && schema["type"] != "object") {
 				return false

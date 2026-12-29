@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"strings"
 )
 
@@ -17,14 +18,16 @@ func normalizeSIWCTools(request map[string]any) (bool, error) {
 	}
 	var state siwcToolDeclarations
 	var kept, moved []any
+	current := make(siwcToolSet)
+	placed := make(siwcToolSet)
 	tools, ok := request["tools"].([]any)
 	if !ok && request["tools"] != nil {
 		return false, &siwcInputError{"tools", "invalid_tools", "tools must be an array"}
 	}
 	for i, raw := range tools {
-		tool, err := state.explicit(raw)
+		tool, err := state.unique(raw, current)
 		if err != nil {
-			return false, &siwcInputError{fmt.Sprintf("tools[%d]", i), "invalid_tools", err.Error()}
+			return false, siwcDeclarationError(fmt.Sprintf("tools[%d]", i), err)
 		}
 		if tool == nil {
 			continue
@@ -34,15 +37,18 @@ func normalizeSIWCTools(request map[string]any) (bool, error) {
 			moved = append(moved, tool)
 			state.changed = true
 		default:
+			if tool["type"] == "namespace" {
+				placed[siwcToolName(tool)] = tool
+			}
 			kept = append(kept, tool)
 		}
 	}
 
-	// 合并器会原地更新第一个 carrier；只复制 carrier 及其外层切片，
-	// 不复制大段消息或工具输出，并确保任何失败都不改变原请求。
+	// 保留历史工具的位置和引用，等价时使用本次请求的显式声明。
+	// 只复制工具组和外层切片，整份请求校验通过后再写回。
 	input, _ := request["input"].([]any)
-	cloned := false
-	var searchOnly []int
+	var target map[string]any
+	var emptied []int
 	for i, raw := range input {
 		item, _ := raw.(map[string]any)
 		if item["type"] != "additional_tools" {
@@ -52,59 +58,65 @@ func normalizeSIWCTools(request map[string]any) (bool, error) {
 		if !ok {
 			return false, &siwcInputError{fmt.Sprintf("input[%d].tools", i), "invalid_tools", "additional_tools.tools must be an array"}
 		}
-		if !cloned {
+		if target == nil {
 			input = append([]any(nil), input...)
-			cloned = true
 		}
 		explicit := make([]any, 0, len(declarations))
 		for j, declaration := range declarations {
-			tool, err := state.explicit(declaration)
+			tool, err := state.unique(declaration, placed)
 			if err != nil {
-				return false, &siwcInputError{fmt.Sprintf("input[%d].tools[%d]", i, j), "invalid_tools", err.Error()}
+				return false, siwcDeclarationError(fmt.Sprintf("input[%d].tools[%d]", i, j), err)
 			}
-			if tool != nil {
-				explicit = append(explicit, tool)
+			if tool == nil {
+				continue
 			}
+			if preferred := current[siwcToolName(tool)]; preferred != nil {
+				if !sameSIWCToolContract(preferred, tool) {
+					return false, siwcSearchToolsProblem(errSIWCToolConflict.Error())
+				}
+				tool = preferred
+			}
+			explicit = append(explicit, tool)
 		}
 		item = maps.Clone(item)
 		item["tools"] = explicit
 		input[i] = item
+		if target == nil {
+			target = item
+		}
 		if len(declarations) > 0 && len(explicit) == 0 {
-			searchOnly = append(searchOnly, i)
+			emptied = append(emptied, i)
 		}
 	}
 	if state.search && !state.static {
 		return false, &siwcInputError{"tools", "invalid_tools", "Cannot resolve tool_search without explicit tools. " + siwcSearchHint}
 	}
-	if len(moved) > 0 || cloned {
+	if target == nil && len(moved) > 0 {
 		var err error
-		source := request["input"]
-		if cloned {
-			source = input
-		}
-		input, err = appendOpenAIResponsesLiteAdditionalTools(source, moved)
+		input, err = appendOpenAIResponsesLiteAdditionalTools(request["input"], moved)
 		if err != nil {
-			// 共享合并器的错误含调用方工具名，替换为固定错误。
-			return false, &siwcInputError{"tools", "invalid_tools", "The request has conflicting tool declarations. Supply a single definition per tool."}
+			return false, &siwcInputError{"input", "invalid_input", "provide a string or array of input items"}
 		}
-		// 第一个旧搜索组可能已经接收合并的函数。只删除仍为空、
-		// 且不含引用 ID 或其他元数据的搜索组，保留消息顺序。
+	} else if target != nil {
+		targetTools, _ := target["tools"].([]any)
+		for _, raw := range moved {
+			tool, _ := raw.(map[string]any)
+			if placed[siwcToolName(tool)] == nil {
+				targetTools = append(targetTools, tool)
+			}
+		}
+		target["tools"] = targetTools
+		// 首组可能刚接收了新函数。仅移除仍为空且没有引用或额外元数据的组。
 		keptInput, start := input[:0], 0
-		for _, i := range searchOnly {
-			item, ok := input[i].(map[string]any)
-			if !ok {
-				return false, &siwcInputError{fmt.Sprintf("input[%d]", i), "invalid_tools", "additional_tools must be an object"}
-			}
-			itemTools, ok := item["tools"].([]any)
-			if !ok {
-				return false, &siwcInputError{fmt.Sprintf("input[%d].tools", i), "invalid_tools", "additional_tools.tools must be an array"}
-			}
+		for _, i := range emptied {
+			item, _ := input[i].(map[string]any)
+			itemTools, _ := item["tools"].([]any)
 			if len(itemTools) > 0 {
 				continue
 			}
 			for key := range item {
 				if key != "tools" && key != "type" && (key != "role" || item[key] != "developer") {
-					return false, &siwcInputError{fmt.Sprintf("input[%d]", i), "invalid_tools", "cannot remove a referenced tool_search group. Start a new session."}
+					return false, &siwcInputError{fmt.Sprintf("input[%d]", i), "invalid_tools", "cannot remove a referenced tool group. Start a new session."}
 				}
 			}
 			keptInput = append(keptInput, input[start:i]...)
@@ -115,7 +127,7 @@ func normalizeSIWCTools(request map[string]any) (bool, error) {
 	if !state.changed {
 		return false, nil
 	}
-	if len(moved) > 0 || cloned {
+	if len(moved) > 0 || target != nil {
 		request["input"] = input
 	}
 	if len(tools) > 0 {
@@ -170,6 +182,21 @@ func (s *siwcToolDeclarations) explicit(raw any) (map[string]any, error) {
 	default:
 		return nil, errors.New("is unsupported: use functions, custom tools, namespaces or web search")
 	}
+	if tool["type"] == "function" {
+		for _, alias := range []string{"inputSchema", "input_schema"} {
+			schema, ok := tool[alias]
+			if !ok {
+				continue
+			}
+			if prior, exists := tool["parameters"]; exists && !reflect.DeepEqual(prior, schema) {
+				return nil, errors.New("conflicting function parameter schemas")
+			}
+			tool = maps.Clone(tool)
+			tool["parameters"] = schema
+			delete(tool, alias)
+			s.changed = true
+		}
+	}
 	if flag, ok := tool["defer_loading"]; ok {
 		if _, ok := flag.(bool); !ok {
 			return nil, errors.New("requires boolean defer_loading")
@@ -186,19 +213,71 @@ func (s *siwcToolDeclarations) explicit(raw any) (map[string]any, error) {
 	if !ok || len(members) == 0 {
 		return nil, errors.New("requires explicit namespace tools")
 	}
-	explicit := make([]any, len(members))
+	explicit := make([]any, 0, len(members))
+	names := make(siwcToolSet, len(members))
 	for i, raw := range members {
 		member, _ := raw.(map[string]any)
 		if member["type"] != "function" && member["type"] != "custom" {
 			return nil, fmt.Errorf("namespace[%d] unsupported: disable tool_search", i)
 		}
-		var err error
-		explicit[i], err = s.explicit(member)
+		member, err := s.unique(member, names)
 		if err != nil {
 			return nil, fmt.Errorf("namespace tools[%d] %w", i, err)
+		}
+		if member != nil {
+			explicit = append(explicit, member)
 		}
 	}
 	tool = maps.Clone(tool)
 	tool["tools"] = explicit
 	return tool, nil
+}
+
+var errSIWCToolConflict = errors.New("The request has conflicting tool declarations. Supply a single definition per tool.")
+
+func siwcDeclarationError(path string, err error) error {
+	if errors.Is(err, errSIWCToolConflict) {
+		return siwcSearchToolsProblem(errSIWCToolConflict.Error())
+	}
+	return &siwcInputError{path, "invalid_tools", err.Error()}
+}
+
+type siwcToolSet map[string]map[string]any
+
+func siwcToolName(tool map[string]any) string {
+	name, _ := tool["name"].(string)
+	return strings.TrimSpace(name)
+}
+
+func (s *siwcToolDeclarations) unique(raw any, seen siwcToolSet) (map[string]any, error) {
+	tool, err := s.explicit(raw)
+	if err != nil || tool == nil {
+		return nil, err
+	}
+	name := siwcToolName(tool)
+	if name == "" {
+		return tool, nil
+	}
+	if prior := seen[name]; prior != nil {
+		if !sameSIWCToolContract(prior, tool) {
+			return nil, errSIWCToolConflict
+		}
+		s.changed = true
+		return nil, nil
+	}
+	seen[name] = tool
+	return tool, nil
+}
+
+// 只比较归一化后的声明。忽略工具说明，参数内的同名字段、格式和 strict 仍须一致。
+func sameSIWCToolContract(a, b any) bool {
+	left, _ := a.(map[string]any)
+	right, _ := b.(map[string]any)
+	if left["type"] != "function" && left["type"] != "custom" {
+		return reflect.DeepEqual(a, b)
+	}
+	left, right = maps.Clone(left), maps.Clone(right)
+	delete(left, "description")
+	delete(right, "description")
+	return reflect.DeepEqual(left, right)
 }
