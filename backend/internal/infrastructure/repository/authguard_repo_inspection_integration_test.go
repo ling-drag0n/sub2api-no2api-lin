@@ -99,20 +99,36 @@ func TestAuthorizationGuardIntegration_InspectionEligibility(t *testing.T) {
 }
 
 func TestAuthorizationGuardIntegration_RevocationDuringRecovery(t *testing.T) {
-	f := newAuthGuardIntegrationFixture(t, true)
-	reg, _ := f.createRegistration(t, &f.account.ID, "inflight", "automatic", "queued", "authorize")
-	job := f.claimAuthorize(t, reg.ID)
-	guard := authguard.NewService(f.store, nil, nil, nil, false)
-	handled, err := guard.HandleAuthorizationFailure(f.ctx, f.account, "token_revoked")
-	require.NoError(t, err)
-	require.True(t, handled)
+	for _, reason := range []string{"token_revoked", "account_disabled", "workspace_deactivated"} {
+		t.Run(reason, func(t *testing.T) {
+			f := newAuthGuardIntegrationFixture(t, true)
+			reg, _ := f.createRegistration(t, &f.account.ID, "inflight", "automatic", "queued", "authorize")
+			job := f.claimAuthorize(t, reg.ID)
+			guard := authguard.NewService(f.store, nil, nil, nil, false)
+			handled, err := guard.HandleAuthorizationFailure(f.ctx, f.account, reason)
+			require.NoError(t, err)
+			require.True(t, handled)
 
-	_, err = f.store.Complete(f.ctx, job, authguard.CommitPlan{Expected: f.account, Account: f.newCandidate(f.account, "late-access")})
-	require.ErrorIs(t, err, authguard.ErrSuperseded)
-	current, err := f.accounts.GetByID(f.ctx, f.account.ID)
-	require.NoError(t, err)
-	require.False(t, current.Schedulable)
-	require.Equal(t, f.account.GetOpenAIAccessToken(), current.GetOpenAIAccessToken())
+			result, err := f.store.Complete(f.ctx, job, authguard.CommitPlan{Expected: f.account, Account: f.newCandidate(f.account, "fresh-access")})
+			if reason == "token_revoked" {
+				require.NoError(t, err)
+				require.True(t, result.Resumed)
+			} else {
+				require.ErrorIs(t, err, authguard.ErrSuperseded)
+			}
+			current, err := f.accounts.GetByID(f.ctx, f.account.ID)
+			require.NoError(t, err)
+			if reason == "token_revoked" {
+				require.Equal(t, domain.StatusActive, current.Status)
+				require.True(t, current.Schedulable)
+				require.Equal(t, "fresh-access", current.GetOpenAIAccessToken())
+			} else {
+				require.Equal(t, domain.StatusError, current.Status)
+				require.False(t, current.Schedulable)
+				require.Equal(t, f.account.GetOpenAIAccessToken(), current.GetOpenAIAccessToken())
+			}
+		})
+	}
 }
 
 func TestAuthorizationGuardIntegration_QualityProbeRevocationPreservesPause(t *testing.T) {
@@ -261,22 +277,39 @@ func TestAuthorizationGuardIntegration_InspectionCanRetireDeletedAccount(t *test
 	require.False(t, updated.Enabled)
 }
 
-func TestAuthorizationGuardIntegration_RevocationUntilManualRecovery(t *testing.T) {
+func TestAuthorizationGuardIntegration_RevocationAutomaticRecovery(t *testing.T) {
 	f := newAuthGuardIntegrationFixture(t, true)
+	before, err := f.accounts.GetByID(f.ctx, f.account.ID)
+	require.NoError(t, err)
 	reg, _ := f.createRegistration(t, &f.account.ID, "revoked", "import", "succeeded", "done")
 	now := time.Now().UTC()
 	failure := authguard.Job{
 		ID: uuid.NewString(), RegistrationID: reg.ID, AccountID: reg.AccountID, Kind: "automatic",
-		Trigger: "token_revoked", Reason: "token_revoked", Status: "action_required", Stage: "done",
+		Trigger: "token_revoked", Reason: "token_revoked", Status: "queued", Stage: "authorize",
 		SecretVersion: reg.Revision, ConfigVersion: 1, Attempt: 1, NextRunAt: now, Deadline: now.Add(time.Hour),
 	}
 	handled, err := f.store.CaptureFailure(f.ctx, f.account, failure.Trigger, failure)
 	require.NoError(t, err)
 	require.True(t, handled)
+	duplicate := failure
+	duplicate.ID = uuid.NewString()
+	handled, err = f.store.CaptureFailure(f.ctx, f.account, duplicate.Trigger, duplicate)
+	require.NoError(t, err)
+	require.True(t, handled)
+	var active int
+	require.NoError(t, integrationDB.QueryRowContext(f.ctx, `
+		SELECT COUNT(*) FROM external_authorization_jobs
+		 WHERE registration_id=$1 AND status IN ('queued','running','retry_wait')
+	`, reg.ID).Scan(&active))
+	require.Equal(t, 1, active, "repeated revocation must reuse the active recovery")
 	current, err := f.store.GetRegistration(f.ctx, reg.ID)
 	require.NoError(t, err)
 	require.True(t, current.Enabled)
 	require.Equal(t, "token_revoked", current.LastReason)
+	paused, err := f.accounts.GetByID(f.ctx, f.account.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.StatusError, paused.Status)
+	require.False(t, paused.Schedulable)
 	require.ErrorIs(t, f.store.RecordInspection(f.ctx, reg, now, now, "no_issue"), authguard.ErrConflict)
 	_, err = f.store.ClaimInspection(f.ctx, now, now.Add(time.Hour))
 	require.ErrorIs(t, err, authguard.ErrNotFound)
@@ -289,13 +322,22 @@ func TestAuthorizationGuardIntegration_RevocationUntilManualRecovery(t *testing.
 	require.Len(t, page.Items, 1)
 	require.Equal(t, "token_revoked", page.Items[0].LastReason)
 
-	manual := failure
-	manual.ID, manual.Kind, manual.Trigger, manual.Status, manual.Stage, manual.Reason = uuid.NewString(), "manual", "manual", "queued", "authorize", ""
-	_, err = f.store.Queue(f.ctx, manual)
-	require.NoError(t, err)
 	job := f.claimAuthorize(t, reg.ID)
-	_, err = f.store.Complete(f.ctx, job, authguard.CommitPlan{Expected: f.account, Account: f.newCandidate(f.account, "new-access")})
+	_, err = f.store.Complete(f.ctx, job, authguard.CommitPlan{Expected: f.account, Account: f.account})
+	require.ErrorIs(t, err, authguard.ErrSuperseded, "revoked credentials cannot recover the account")
+	result, err := f.store.Complete(f.ctx, job, authguard.CommitPlan{Expected: f.account, Account: f.newCandidate(f.account, "new-access")})
 	require.NoError(t, err)
+	require.True(t, result.Resumed)
+	currentAccount, err := f.accounts.GetByID(f.ctx, f.account.ID)
+	require.NoError(t, err)
+	require.Equal(t, domain.StatusActive, currentAccount.Status)
+	require.True(t, currentAccount.Schedulable)
+	require.Equal(t, "new-access", currentAccount.GetOpenAIAccessToken())
+	require.Empty(t, currentAccount.ErrorMessage)
+	require.Equal(t, f.account.Name, currentAccount.Name)
+	require.Equal(t, f.account.ProxyID, currentAccount.ProxyID)
+	require.Equal(t, f.account.Concurrency, currentAccount.Concurrency)
+	require.Equal(t, before.Extra, currentAccount.Extra)
 	job, err = f.store.GetJob(f.ctx, job.ID)
 	require.NoError(t, err)
 	job.Stage, job.Status = "done", "succeeded"

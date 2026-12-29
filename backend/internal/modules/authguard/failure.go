@@ -9,15 +9,16 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 )
 
-// RequiresManualAuthorization 标识即使已排队也应停止自动登录的授权终态。
+// RequiresManualAuthorization 标识账号已无法通过重新授权恢复的终态。
 func RequiresManualAuthorization(reason string) bool {
-	return reason == "token_revoked" || reason == "account_disabled" || reason == "workspace_deactivated"
+	return reason == "account_disabled" || reason == "workspace_deactivated"
 }
 
 // HandleAuthorizationFailure is a short, durable handoff. It never waits for an
 // external login and never accepts raw response bodies as recovery evidence.
 func (s *Service) HandleAuthorizationFailure(ctx context.Context, account *domain.Account, reason string) (bool, error) {
-	recoverable := reason == "authentication_failed" || reason == "refresh_failed"
+	// 令牌撤销只代表旧凭据失效，仍可使用已保存的登录资料重新授权。
+	recoverable := reason == "authentication_failed" || reason == "refresh_failed" || reason == "token_revoked"
 	if !SupportedAccount(account) || (!recoverable && !RequiresManualAuthorization(reason)) {
 		return false, nil
 	}

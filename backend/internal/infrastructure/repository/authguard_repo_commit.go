@@ -250,7 +250,7 @@ func (r *authorizationGuardStore) Complete(
 	if err != nil {
 		return authguard.CommitResult{}, err
 	}
-	// 登录期间可能刚收到撤销通知，提交时以锁内的最新登记为准。
+	// 登录期间可能刚收到账号封禁或工作区停用通知，提交时以锁内的最新登记为准。
 	if trustVersion != job.ConfigVersion || reg.Revision != job.SecretVersion || !reg.Enabled ||
 		(storedJob.Kind == "automatic" && authguard.RequiresManualAuthorization(reg.LastReason)) {
 		return authguard.CommitResult{}, authguard.ErrSuperseded

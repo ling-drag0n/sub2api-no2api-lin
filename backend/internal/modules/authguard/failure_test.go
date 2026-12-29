@@ -7,20 +7,30 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestRevocationAlwaysCapturesTerminalPause(t *testing.T) {
+func TestTokenRevocationRecoversWhenEnabled(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		enabled   bool
-		stableKey bool
+		name                string
+		enabled             bool
+		stableKey           bool
+		autoRecover         bool
+		registrationRecover bool
+		wantQueued          bool
 	}{
-		{name: "revoked with automatic recovery enabled", enabled: true, stableKey: true},
-		{name: "disabled", enabled: false, stableKey: true},
-		{name: "unstable key", enabled: true, stableKey: false},
+		{name: "automatic recovery enabled", enabled: true, stableKey: true, autoRecover: true, registrationRecover: true, wantQueued: true},
+		{name: "disabled", stableKey: true, autoRecover: true, registrationRecover: true},
+		{name: "unstable key", enabled: true, autoRecover: true, registrationRecover: true},
+		{name: "global recovery disabled", enabled: true, stableKey: true, registrationRecover: true},
+		{name: "registration recovery disabled", enabled: true, stableKey: true, autoRecover: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			service, store, authorizer, accounts, _ := newTestService(t)
-			_, _ = importExisting(t, service, accounts, validImportRequest())
+			reg, initial := importExisting(t, service, accounts, validImportRequest())
+			initial.Status, initial.Stage = "succeeded", "done"
+			store.jobs[initial.ID] = initial
+			reg.AutoRecover = tc.registrationRecover
+			store.registrations[reg.ID] = reg
 			store.settings.Enabled = tc.enabled
+			store.settings.AutoRecover = tc.autoRecover
 			service.stableKey = tc.stableKey
 			handled, err := service.HandleAuthorizationFailure(
 				context.Background(), accounts.accounts[42], "token_revoked",
@@ -35,17 +45,36 @@ func TestRevocationAlwaysCapturesTerminalPause(t *testing.T) {
 					captured = job
 				}
 			}
+			require.NotEmpty(t, captured.ID)
+			require.Equal(t, "token_revoked", captured.Trigger)
+			if tc.wantQueued {
+				require.Equal(t, "queued", captured.Status)
+				require.Equal(t, "authorize", captured.Stage)
+				require.NotEmpty(t, captured.BaselineCiphertext)
+				// 自动任务必须用旧凭据基线完成全新授权，而非只改变展示状态。
+				reg.LastReason = "token_revoked"
+				store.registrations[reg.ID] = reg
+				configureSuccessfulExternal(authorizer, reg.Email)
+				require.NoError(t, service.runNext(t.Context()))
+				current, err := store.GetJob(t.Context(), captured.ID)
+				require.NoError(t, err)
+				require.Equal(t, "succeeded", current.Status)
+				require.Len(t, authorizer.authorizeCalls, 1)
+				require.Equal(t, 1, store.completeCalls)
+				return
+			}
 			require.Equal(t, "action_required", captured.Status)
 			require.Equal(t, "done", captured.Stage)
 			require.Equal(t, "token_revoked", captured.Reason)
+			require.Empty(t, captured.BaselineCiphertext)
 		})
 	}
 }
 
 func TestTerminalFailureSupersedesQueuedRecovery(t *testing.T) {
 	for _, tc := range []struct{ trigger, lastReason, want string }{
-		{"token_revoked", "", "token_revoked"},
-		{"refresh_failed", "token_revoked", "token_revoked"},
+		{"account_disabled", "", "account_disabled"},
+		{"workspace_deactivated", "", "workspace_deactivated"},
 		{"refresh_failed", "workspace_deactivated", "workspace_deactivated"},
 		{"refresh_failed", "account_disabled", "account_disabled"},
 	} {
@@ -64,6 +93,23 @@ func TestTerminalFailureSupersedesQueuedRecovery(t *testing.T) {
 			require.Equal(t, tc.want, current.Reason)
 		})
 	}
+}
+
+func TestRevocationDoesNotBlockQueuedRefreshRecovery(t *testing.T) {
+	service, store, authorizer, accounts, _ := newTestService(t)
+	reg, job := importExisting(t, service, accounts, validImportRequest())
+	job.Kind, job.Trigger = "automatic", "refresh_failed"
+	store.jobs[job.ID] = job
+	reg.LastReason = "token_revoked"
+	store.registrations[reg.ID] = reg
+	configureSuccessfulExternal(authorizer, reg.Email)
+
+	require.NoError(t, service.runNext(t.Context()))
+	current, err := store.GetJob(t.Context(), job.ID)
+	require.NoError(t, err)
+	require.Equal(t, "succeeded", current.Status)
+	require.Len(t, authorizer.authorizeCalls, 1)
+	require.Equal(t, 1, store.completeCalls)
 }
 
 func TestAutomaticFailureStopsWhenAutoRecoverOffButManualJobCanRun(t *testing.T) {
