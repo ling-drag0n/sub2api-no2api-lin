@@ -55,20 +55,8 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	c *gin.Context,
 	account *domain.Account,
 	body []byte,
-	promptCacheKey string,
+	sessionHint string,
 	defaultMappedModel string,
-) (*domain.OpenAIForwardResult, error) {
-	return s.forwardAsChatCompletions(ctx, c, account, body, promptCacheKey, defaultMappedModel, false)
-}
-
-func (s *OpenAIGatewayService) forwardAsChatCompletions(
-	ctx context.Context,
-	c *gin.Context,
-	account *domain.Account,
-	body []byte,
-	promptCacheKey string,
-	defaultMappedModel string,
-	compatPromptCacheTenantIsolated bool,
 ) (forwardResult *domain.OpenAIForwardResult, returnErr error) {
 	defer func() { finishSIWCCapabilityAttempt(c, account, forwardResult, returnErr) }()
 	if err := ensureOllamaPricing(ctx, c, account, body, s.resolver, s.billingService); err != nil {
@@ -79,7 +67,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	distillation := s.IsDistillationGroupRequest(c, account)
 	if distillation {
 		body = stripDistillationCacheFields(body)
-		promptCacheKey = ""
+		sessionHint = ""
 	}
 	beginAccountUpstreamResponseModelObservation(c, account)
 	beginOpenAITimingObservation(c)
@@ -102,7 +90,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	if account.Platform == domain.PlatformGrok {
 		if account.IsGrokOAuth() {
 			if eligible, reason := grokChatResponsesBridgeEligibility(body); eligible {
-				return s.forwardGrokChatCompletionsViaResponses(ctx, c, account, body, promptCacheKey, defaultMappedModel)
+				return s.forwardGrokChatCompletionsViaResponses(ctx, c, account, body, sessionHint, defaultMappedModel)
 			} else {
 				logger.L().Debug("grok chat_completions: using raw fallback",
 					zap.Int64("account_id", account.ID),
@@ -208,19 +196,46 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 	}
 
-	promptCacheKey = strings.TrimSpace(promptCacheKey)
-	compatPromptCacheInjected := false
-	if promptCacheKey == "" && !isResponsesShape && account.IsOpenAI() && ShouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
-		promptCacheKey = deriveCompatPromptCacheKey(&chatReq, upstreamModel)
-		compatPromptCacheInjected = promptCacheKey != ""
-		if compatPromptCacheInjected && account.IsOpenAIApiKey() {
-			promptCacheKey = isolateOpenAISessionID(gatewayprotocol.GetAPIKeyIDFromContext(c), promptCacheKey)
-			compatPromptCacheTenantIsolated = true
+	// 3. 先完成 Chat 转换，自动缓存键只读取生效的 Responses 字段。
+	var (
+		responsesReq  *apicompat.ResponsesRequest
+		responsesBody []byte
+		err           error
+	)
+	if !isResponsesShape {
+		responsesReq, err = gatewayprotocol.ChatCompletionsToResponses(s.cfg, &chatReq)
+		if err != nil {
+			gatewayprotocol.WriteChatInputAudioValidationError(c, err)
+			return nil, fmt.Errorf("convert chat completions to responses: %w", err)
 		}
+		responsesReq.Model = upstreamModel
+		normalizeGPT6AstraResponsesRequest(responsesReq, upstreamModel)
+		normalizeResponsesRequestServiceTier(responsesReq)
 	}
 
-	// 3. Build the upstream (Responses API) body.
-	//
+	// 混合池委托可能没有传入会话提示。正文缓存键与会话头同时存在时分别保留。
+	sessionID := strings.TrimSpace(sessionHint)
+	promptCacheKey := sessionID
+	compatPromptCacheInjected := false
+	if !distillation && account.IsOpenAI() {
+		if sessionID == "" {
+			sessionID = gatewayprotocol.ExplicitOpenAIHeaderSessionID(c)
+		}
+		explicitKey := gatewayprotocol.OpenAIRequestBodyField(c, body, "prompt_cache_key").Str
+		promptCacheKey = gatewayprotocol.FirstNonEmptyString(explicitKey, sessionID)
+		if promptCacheKey == "" && responsesReq != nil && ShouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
+			promptCacheKey = deriveCompatPromptCacheKeyFromResponsesRequest(c, body, responsesReq)
+			compatPromptCacheInjected = promptCacheKey != ""
+		}
+		if sessionID == "" {
+			sessionID = promptCacheKey
+		}
+	}
+	isolatedSessionID := isolateOpenAISessionID(gatewayprotocol.GetAPIKeyIDFromContext(c), sessionID)
+	if compatPromptCacheInjected && account.IsOpenAIApiKey() {
+		promptCacheKey = isolatedSessionID
+	}
+
 	// Cursor compatibility: some clients (notably Cursor cloud) send Responses
 	// API shaped bodies — `input: [...]` with no `messages` field — to the
 	// /v1/chat/completions URL. Running those through ChatCompletionsToResponses
@@ -231,11 +246,6 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	// Detect that shape and forward the raw body as-is, only rewriting `model`
 	// to the resolved upstream model. The downstream codex OAuth transform will
 	// still normalize store/stream/instructions/etc.
-	var (
-		responsesReq  *apicompat.ResponsesRequest
-		responsesBody []byte
-		err           error
-	)
 	if isResponsesShape {
 		responsesBody, err = sjson.SetBytes(body, "model", upstreamModel)
 		if err != nil {
@@ -286,16 +296,9 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			}
 		}
 	} else {
-		// Normal path: convert Chat Completions → Responses.
-		// ChatCompletionsToResponses always sets Stream=true (upstream always streams).
-		responsesReq, err = gatewayprotocol.ChatCompletionsToResponses(s.cfg, &chatReq)
-		if err != nil {
-			gatewayprotocol.WriteChatInputAudioValidationError(c, err)
-			return nil, fmt.Errorf("convert chat completions to responses: %w", err)
+		if account.Type == domain.AccountTypeAPIKey {
+			responsesReq.PromptCacheKey = promptCacheKey
 		}
-		responsesReq.Model = upstreamModel
-		normalizeGPT6AstraResponsesRequest(responsesReq, upstreamModel)
-		normalizeResponsesRequestServiceTier(responsesReq)
 		responsesBody, err = jsonx.Marshal(responsesReq)
 		if err != nil {
 			return nil, fmt.Errorf("marshal responses request: %w", err)
@@ -353,9 +356,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		if codexResult.NormalizedModel != "" {
 			upstreamModel = codexResult.NormalizedModel
 		}
-		if codexResult.PromptCacheKey != "" {
-			promptCacheKey = codexResult.PromptCacheKey
-		} else if promptCacheKey != "" {
+		if codexResult.PromptCacheKey == "" && promptCacheKey != "" {
 			reqBody["prompt_cache_key"] = promptCacheKey
 		}
 		responsesBody, err = jsonx.Marshal(reqBody)
@@ -369,19 +370,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		}
 	}
 
-	if account.Type == domain.AccountTypeAPIKey {
-		if trimmedKey := strings.TrimSpace(promptCacheKey); trimmedKey != "" {
-			var reqBody map[string]any
-			if err := jsonx.Unmarshal(responsesBody, &reqBody); err != nil {
-				return nil, fmt.Errorf("unmarshal for prompt cache key injection: %w", err)
-			}
-			if existing, ok := reqBody["prompt_cache_key"].(string); !ok || strings.TrimSpace(existing) == "" {
-				reqBody["prompt_cache_key"] = trimmedKey
-				responsesBody, err = jsonx.Marshal(reqBody)
-				if err != nil {
-					return nil, fmt.Errorf("remarshal after prompt cache key injection: %w", err)
-				}
-			}
+	if isResponsesShape && account.Type == domain.AccountTypeAPIKey && promptCacheKey != "" &&
+		strings.TrimSpace(gjson.GetBytes(responsesBody, "prompt_cache_key").Str) == "" {
+		responsesBody, err = sjson.SetBytes(responsesBody, "prompt_cache_key", promptCacheKey)
+		if err != nil {
+			return nil, fmt.Errorf("set prompt cache key: %w", err)
 		}
 	}
 
@@ -432,19 +425,13 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 	var completeErrorBody bool
 	var rejectedFields *openAIResponsesRejectedFieldRetryState
 	for {
-		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, promptCacheKey, false)
-
+		upstreamReq, err := s.buildUpstreamRequest(upstreamCtx, c, account, responsesBody, token, true, sessionID, false)
 		if err != nil {
 			return nil, fmt.Errorf("build upstream request: %w", err)
 		}
 
-		if promptCacheKey != "" {
-			apiKeyID := gatewayprotocol.GetAPIKeyIDFromContext(c)
-			sessionKey := promptCacheKey
-			if !compatPromptCacheTenantIsolated {
-				sessionKey = isolateOpenAISessionID(apiKeyID, promptCacheKey)
-			}
-			upstreamReq.Header.Set("session_id", gatewayprotocol.InternalGenerateSessionUUID(sessionKey))
+		if isolatedSessionID != "" {
+			upstreamReq.Header.Set("session_id", gatewayprotocol.InternalGenerateSessionUUID(isolatedSessionID))
 		}
 
 		resp, err = s.doAccountHTTPUpstream(upstreamReq, proxyURL, account)
@@ -495,7 +482,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			if err := s.recoverAgentIdentityTask(ctx, account, expectedTaskID); err != nil {
 				return nil, fmt.Errorf("agent identity task recovery failed: %w", err)
 			}
-			return s.forwardAsChatCompletions(MarkAgentIdentityTaskRecoveryTried(ctx), c, account, body, promptCacheKey, defaultMappedModel, compatPromptCacheTenantIsolated)
+			return s.ForwardAsChatCompletions(MarkAgentIdentityTaskRecoveryTried(ctx), c, account, body, sessionHint, defaultMappedModel)
 		}
 		if account.Type == domain.AccountTypeAPIKey &&
 			openai_compat.ResolveResponsesSupport(account.Extra) == openai_compat.ResponsesSupportUnknown &&

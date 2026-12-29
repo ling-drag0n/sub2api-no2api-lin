@@ -9,6 +9,9 @@ import (
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/jsonview"
+	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 const compatPromptCacheKeyPrefix = "compat_cc_"
@@ -27,51 +30,41 @@ func ShouldAutoInjectPromptCacheKeyForCompat(model string) bool {
 	return strings.HasPrefix(normalized, "gpt-5") || strings.Contains(normalized, "codex")
 }
 
-func deriveCompatPromptCacheKey(req *apicompat.ChatCompletionsRequest, mappedModel string) string {
-	if req == nil {
+// 只使用转换后实际生效的工具和消息，避免 Chat 的默认值和扩展字段分散缓存。
+func deriveCompatPromptCacheKeyFromResponsesRequest(c *gin.Context, body []byte, req *apicompat.ResponsesRequest) string {
+	if seed := deriveClaudeCodeMetadataRequestSessionSeed(c, body); seed != "" {
+		return claudeCodePromptCacheKey(seed)
+	}
+
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "model=%q|instructions=%q", domain.NormalizeCodexModel(req.Model), req.Instructions)
+	if len(req.Tools) > 0 {
+		tools, err := json.Marshal(req.Tools)
+		if err != nil {
+			return ""
+		}
+		_, _ = h.Write([]byte(gatewayprotocol.NormalizeCompatSeedJSON(tools)))
+	}
+
+	// Input 是转换器刚序列化的消息数组。直接哈希原片段，首条 user 后停止，
+	// 避免为长会话再解码、复制整段历史或大图片。
+	anchored := len(req.Tools) > 0 || strings.TrimSpace(req.Instructions) != ""
+	leading := true
+	jsonview.ParseRaw(req.Input).ForEach(func(_, item gjson.Result) bool {
+		role := item.Get("role").Str
+		if role != "system" && role != "developer" {
+			leading = false
+		}
+		if leading || role == "user" {
+			_, _ = h.Write(req.Input[item.Index : item.Index+len(item.Raw)])
+			anchored = true
+		}
+		return role != "user"
+	})
+	if !anchored {
 		return ""
 	}
-
-	normalizedModel := domain.NormalizeCodexModel(strings.TrimSpace(mappedModel))
-	if normalizedModel == "" {
-		normalizedModel = domain.NormalizeCodexModel(strings.TrimSpace(req.Model))
-	}
-	if normalizedModel == "" {
-		normalizedModel = strings.TrimSpace(req.Model)
-	}
-
-	seedParts := []string{"model=" + normalizedModel}
-	if req.ReasoningEffort != "" {
-		seedParts = append(seedParts, "reasoning_effort="+strings.TrimSpace(req.ReasoningEffort))
-	}
-	if len(req.ToolChoice) > 0 {
-		seedParts = append(seedParts, "tool_choice="+gatewayprotocol.NormalizeCompatSeedJSON(req.ToolChoice))
-	}
-	if len(req.Tools) > 0 {
-		if raw, err := json.Marshal(req.Tools); err == nil {
-			seedParts = append(seedParts, "tools="+gatewayprotocol.NormalizeCompatSeedJSON(raw))
-		}
-	}
-	if len(req.Functions) > 0 {
-		if raw, err := json.Marshal(req.Functions); err == nil {
-			seedParts = append(seedParts, "functions="+gatewayprotocol.NormalizeCompatSeedJSON(raw))
-		}
-	}
-
-	firstUserCaptured := false
-	for _, msg := range req.Messages {
-		switch strings.TrimSpace(msg.Role) {
-		case "system":
-			seedParts = append(seedParts, "system="+gatewayprotocol.NormalizeCompatSeedJSON(msg.Content))
-		case "user":
-			if !firstUserCaptured {
-				seedParts = append(seedParts, "first_user="+gatewayprotocol.NormalizeCompatSeedJSON(msg.Content))
-				firstUserCaptured = true
-			}
-		}
-	}
-
-	return compatPromptCacheKeyPrefix + hashSensitiveValueForLog(strings.Join(seedParts, "|"))
+	return fmt.Sprintf("%s%x", compatPromptCacheKeyPrefix, h.Sum(nil)[:8])
 }
 
 func deriveAnthropicCompatPromptCacheKey(req *apicompat.AnthropicRequest, mappedModel string) string {

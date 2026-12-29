@@ -47,5 +47,9 @@ func deriveClaudeCodeOpenAIPromptCacheKey(body []byte) string {
 	if seed == "" {
 		return ""
 	}
+	return claudeCodePromptCacheKey(seed)
+}
+
+func claudeCodePromptCacheKey(seed string) string {
 	return "claude-code-session-" + hashSensitiveValueForLog(seed)
 }

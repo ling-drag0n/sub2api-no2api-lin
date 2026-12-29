@@ -329,6 +329,34 @@ func TestForwardAsChatCompletions_APIKeyAutoDerivesStableIsolatedPromptCacheKey(
 	require.Equal(t, gatewayprotocol.InternalGenerateSessionUUID(otherTenantKey), upstream.Requests[2].Header.Get("session_id"))
 }
 
+func TestChatCachePreservesSIWCSession(t *testing.T) {
+	account := &domain.Account{
+		ID: 981, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+		Credentials: map[string]any{"auth_mode": "siwc", "access_token": "test"},
+	}
+	forward := func(keyID int64, body []byte) string {
+		t.Helper()
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+		c.Set("api_key", &domain.APIKey{ID: keyID})
+		upstream := &testutil.HttpUpstreamRecorder{Resp: &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader("data: " + `{"type":"response.completed","response":{"id":"resp_test","status":"completed","output":[]}}` + "\n\n")),
+		}}
+		svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+		_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
+		require.NoError(t, err)
+		require.False(t, gjson.GetBytes(upstream.LastBody, "prompt_cache_key").Exists())
+		return upstream.LastReq.Header.Get("session_id")
+	}
+	body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}]}`)
+	session := forward(99, body)
+	require.NotEmpty(t, session)
+	require.Equal(t, session, forward(99, []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"continue"}]}`)))
+	require.NotEqual(t, session, forward(100, body))
+}
+
 func TestForwardAsChatCompletions_ResponsesShapeDoesNotAutoDerivePromptCacheKey(t *testing.T) {
 
 	upstream := &testutil.HttpUpstreamRecorder{Resp: &http.Response{
@@ -443,6 +471,21 @@ func TestForwardAsChatCompletions_OAuthPromotesSystemMessageWithoutDuplication(t
 	require.Equal(t, int64(1), gjson.GetBytes(upstreamBody, "input.#").Int())
 	require.Equal(t, "user", gjson.GetBytes(upstreamBody, "input.0.role").String())
 	require.Equal(t, 1, strings.Count(string(upstreamBody), systemPrompt))
+}
+
+func TestChatCacheKeepsLateSystemInPlace(t *testing.T) {
+	first := []byte(`{"model":"gpt-5.4","tool_choice":"auto","messages":[{"role":"system","content":"rules"},{"role":"user","content":"hello"}]}`)
+	next := []byte(`{"model":"gpt-5.4","tool_choice":"none","stream":true,"messages":[{"role":"system","content":"rules"},{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"system","content":"updated context"},{"role":"user","content":"continue"}]}`)
+	before := forwardOAuthChatCompletionsForUpstreamBody(t, first)
+	after := forwardOAuthChatCompletionsForUpstreamBody(t, next)
+	key := gjson.GetBytes(before, "prompt_cache_key").String()
+	require.NotEmpty(t, key)
+	require.Equal(t, key, gjson.GetBytes(after, "prompt_cache_key").String())
+	require.Equal(t, "rules", gjson.GetBytes(after, "instructions").String())
+	require.JSONEq(t, gjson.GetBytes(before, "input.0").Raw, gjson.GetBytes(after, "input.0").Raw)
+	require.Equal(t, "developer", gjson.GetBytes(after, "input.2.role").String())
+	require.Equal(t, "updated context", gjson.GetBytes(after, "input.2.content").String())
+	require.Equal(t, 1, strings.Count(string(after), "updated context"))
 }
 
 func TestForwardAsChatCompletions_OAuthJsonObjectKeepsSystemMessageInInput(t *testing.T) {

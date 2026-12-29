@@ -338,6 +338,8 @@ func DeriveOpenAIStablePrefixSessionSeed(body []byte) string {
 			switch role {
 			case "system", "developer":
 				appendJSON(role, item.Get("content"))
+			default:
+				return false
 			}
 			return true
 		})
