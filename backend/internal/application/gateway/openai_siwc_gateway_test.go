@@ -143,6 +143,67 @@ func TestNormalizeOpenAISIWCFieldsAddsEmptyInputArray(t *testing.T) {
 	require.Equal(t, int64(0), gjson.GetBytes(wire, "input.#").Int())
 }
 
+func TestSIWCChatReasoningUsesFinalEffort(t *testing.T) {
+	for _, tc := range []struct{ name, fields, want string }{
+		{"chat", `"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"`, "low"},
+		{"override", `"reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"minimal"}},{"role":"user","content":"hi"}]`, "low"},
+		{"last update", `"input":[{"type":"configuration_update","reasoning":{"effort":"none"}},{"type":"configuration_update","reasoning":{"effort":"max"}},{"role":"user","content":"hi"}]`, "max"},
+	} {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				svc, account, upstream := siwcForwardFixture(false)
+				c, _ := newOpenAIImageGenerationControlTestContext(stream, "curl/8.0")
+				c.Request.URL.Path = "/v1/chat/completions"
+				body := []byte(fmt.Sprintf(`{"model":"gpt-6.2-sol","stream":%t,%s}`, stream, tc.fields))
+				result, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
+				require.NoError(t, err)
+				require.Len(t, upstream.Requests, 1)
+				require.Equal(t, tc.want, gjson.GetBytes(upstream.LastBody, "reasoning.effort").Str)
+				require.NotContains(t, string(upstream.LastBody), "configuration_update")
+				require.NotNil(t, result.ReasoningEffort)
+				require.Equal(t, tc.want, *result.ReasoningEffort)
+			})
+		}
+	}
+}
+
+func TestSIWCResolvedReasoningEffort(t *testing.T) {
+	for _, tc := range []struct{ model, effort, want string }{
+		{"gpt-6.2-sol", "none", "low"},
+		{"gpt-6.2-sol", "minimal", "low"},
+		{"gpt-6.1-sol", "minimal", "low"},
+		{"gpt-6.1-terra", "none", "none"},
+		{"gpt-6.2-sol", "max", "max"},
+		{"gpt-6.2-sol", "unknown", "unknown"},
+		{"gpt-6.3-astra", "persistent", "persistent"},
+	} {
+		t.Run(tc.model+"/"+tc.effort, func(t *testing.T) {
+			svc, account, _ := siwcForwardFixture(false)
+			// 后续帧可以省略 model，此时使用连接已经解析的模型。
+			frame := []byte(fmt.Sprintf(`{"type":"response.create","input":[{"type":"configuration_update","reasoning":{"effort":%q}},{"role":"user","content":"hi"}]}`, tc.effort))
+			prepared, err := prepareSIWCWSInput(account, frame, true)
+			require.NoError(t, err)
+			body, err := svc.prepareOpenAIWSModelParameters(account, prepared, tc.model, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, gjson.GetBytes(body, "reasoning.effort").Str)
+			require.Equal(t, "hi", gjson.GetBytes(body, "input.0.content").Str)
+		})
+	}
+}
+
+func TestSIWCStrictReasoningSeesOriginalEffort(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		svc, account, upstream := siwcForwardFixture(passthrough)
+		svc.cfg.Gateway.OpenAIGPT63StrictReasoning = true
+		c, rec := newOpenAIImageGenerationControlTestContext(true, "curl/8.0")
+		body := []byte(`{"model":"gpt-6.3-astra","input":[{"type":"configuration_update","reasoning":{"effort":"none"}},{"role":"user","content":"hi"}]}`)
+		_, err := svc.Forward(context.Background(), c, account, body)
+		require.ErrorContains(t, err, "does not support reasoning effort")
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+		require.Empty(t, upstream.Requests)
+	}
+}
+
 func TestNormalizeOpenAISIWCBodyRejectsUnsupportedPassthroughItems(t *testing.T) {
 	for _, body := range []string{
 		`{"model":"gpt-5.4","input":[{"type":"computer_call","call_id":"call_1"}]}`,

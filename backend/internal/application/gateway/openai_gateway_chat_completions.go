@@ -556,7 +556,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			st := responsesReq.ServiceTier
 			result.ServiceTier = &st
 		}
-		if openai.IsGPT63AstraModelSpelling(upstreamModel) {
+		if openai.IsGPT63AstraModelSpelling(upstreamModel) || (isResponsesShape && account.IsOpenAISIWC()) {
 			result.ReasoningEffort = extractOpenAIReasoningEffortFromBody(responsesBody, upstreamModel, billingModel, originalModel)
 		} else if responsesReq.Reasoning != nil && responsesReq.Reasoning.Effort != "" {
 			re := responsesReq.Reasoning.Effort

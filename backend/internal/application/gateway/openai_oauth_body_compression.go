@@ -13,6 +13,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -43,6 +44,10 @@ func newOpenAIHTTPUpstreamRequest(
 		var err error
 		compact := strings.HasSuffix(targetURL, "/compact")
 		body, err = normalizeOpenAISIWCBody(body, compact, false, account)
+		if err != nil {
+			return nil, err
+		}
+		body, err = normalizeSIWCReasoningEffort(body, gjson.GetBytes(body, "model").Str)
 		if err != nil {
 			return nil, err
 		}
