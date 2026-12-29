@@ -159,7 +159,7 @@ export default {
       apply: 'Apply to {count} keys',
       success: 'Updated {count} keys',
       partialFailure: '{success} keys updated, {failed} failed',
-      failureHint: 'These keys were not updated and stay selected:',
+      failureHint: 'These keys were not updated. For routing conflicts, close this dialog and select the key again.',
     },
     groupBindings: {
       label: 'Key Groups',
@@ -194,6 +194,7 @@ export default {
       save: 'Save groups',
       updatedSuccess: 'Routing groups updated',
       updateFailed: 'Failed to update routing groups',
+      conflict: 'This key’s routing groups changed. Your changes were not saved. Review the latest groups and select the key again.',
     },
     selectGroup: 'Select a group',
     statusLabel: 'Status',

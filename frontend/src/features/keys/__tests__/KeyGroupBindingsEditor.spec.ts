@@ -100,6 +100,19 @@ describe('KeyGroupBindingsEditor', () => {
     expect(latestModel(wrapper).map(binding => binding.group_id)).toEqual([1])
   })
 
+  it('shows missing binding names without making them selectable after removal', async () => {
+    const wrapper = mountEditor(bindings, [option(1), option(3)])
+    await wrapper.setProps({ groupBindingNames: { 1: 'Old label', 2: 'Retired backup' } })
+    expect(wrapper.get('[data-test="key-group-binding-1"]').text()).toContain('Group 1')
+    expect(wrapper.get('[data-test="key-group-binding-2"]').text()).toContain('Retired backup')
+    expect(wrapper.get('[data-test="key-group-rate-ceiling-2"]').attributes('aria-label')).toContain('Retired backup')
+    await wrapper.get('[data-test="key-group-remove-2"]').trigger('click')
+    await wrapper.setProps({ modelValue: latestModel(wrapper) })
+    await wrapper.get('[data-test="key-group-add"]').trigger('click')
+    expect(wrapper.find('[data-test="key-group-option-2"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="key-group-option-3"]').exists()).toBe(true)
+  })
+
   it('adds only compatible unselected standard groups', async () => {
     const wrapper = mountEditor()
 

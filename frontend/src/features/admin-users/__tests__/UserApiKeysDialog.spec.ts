@@ -29,6 +29,7 @@ const createKey = (overrides: Partial<ApiKey> = {}): ApiKey => ({
   key: 'sk-test-key',
   name: 'test-key',
   group_id: 1,
+  group_version: 'v1',
   group_bindings: [{ group_id: 1, max_rate_multiplier: null }],
   status: 'active',
   ip_whitelist: [],
@@ -57,8 +58,8 @@ const createKey = (overrides: Partial<ApiKey> = {}): ApiKey => ({
   ...overrides,
 })
 
-const mountDialog = async (key: ApiKey) => {
-  getUserApiKeys.mockResolvedValue({ items: [key] })
+const mountDialog = async (key: ApiKey, pages = 1) => {
+  getUserApiKeys.mockResolvedValue({ items: [key], pages })
   getAllGroups.mockResolvedValue([
     { id: 1, name: 'g1', platform: 'openai', subscription_type: 'standard', rate_multiplier: 1 },
     { id: 2, name: 'g2', platform: 'openai', subscription_type: 'standard', rate_multiplier: 1 },
@@ -83,7 +84,7 @@ const selectGroup = async (wrapper: Awaited<ReturnType<typeof mountDialog>>, nam
   const trigger = wrapper.findAll('button')[0]
   expect(trigger).toBeTruthy()
   await trigger!.trigger('click')
-  const option = wrapper.findAll('button').find((button) => button.text().trim() === name)
+  const option = wrapper.findAll('button').slice(1).find((button) => button.text().trim() === name)
   expect(option).toBeTruthy()
   await option!.trigger('click')
   await flushPromises()
@@ -127,7 +128,7 @@ describe('UserApiKeysDialog group binding behavior', () => {
     await selectGroup(wrapper, 'g1')
 
     expect(window.confirm).toHaveBeenCalledTimes(1)
-    expect(updateApiKeyGroup).toHaveBeenCalledWith(key.id, 1)
+    expect(updateApiKeyGroup).toHaveBeenCalledWith(key.id, 1, 'v1')
     expect(wrapper.emitted('success')).toHaveLength(1)
   })
 
@@ -145,7 +146,93 @@ describe('UserApiKeysDialog group binding behavior', () => {
     await selectGroup(wrapper, 'g2')
 
     expect(window.confirm).toHaveBeenCalledWith(expect.stringContaining('apiKeyGroupReplaceConfirm'))
-    expect(updateApiKeyGroup).toHaveBeenCalledWith(key.id, 2)
+    expect(updateApiKeyGroup).toHaveBeenCalledWith(key.id, 2, 'v1')
     expect(wrapper.emitted('success')).toHaveLength(1)
+  })
+
+  it('reloads on group conflict and only submits the new version after an explicit retry', async () => {
+    const key = createKey()
+    const wrapper = await mountDialog(key)
+    updateApiKeyGroup.mockRejectedValueOnce({ status: 409, reason: 'API_KEY_GROUP_CONFLICT' })
+    getUserApiKeys.mockResolvedValueOnce({ items: [createKey({ name: 'fresh-key', group_version: 'v2' })] })
+
+    await selectGroup(wrapper, 'g2')
+
+    expect(showError).toHaveBeenCalledWith('admin.users.apiKeyGroupConflict')
+    expect(updateApiKeyGroup).toHaveBeenCalledTimes(1)
+    expect(wrapper.emitted('success')).toBeUndefined()
+    expect(wrapper.text()).toContain('fresh-key')
+
+    updateApiKeyGroup.mockResolvedValueOnce({ api_key: createKey({ group_version: 'v3' }) })
+    await selectGroup(wrapper, 'g2')
+    expect(updateApiKeyGroup).toHaveBeenLastCalledWith(key.id, 2, 'v2')
+    expect(wrapper.emitted('success')).toHaveLength(1)
+  })
+
+  it('shows primary and ordered bindings even when the response omits the expanded group', async () => {
+    const wrapper = await mountDialog(createKey({
+      group_bindings: [
+        { group_id: 2, max_rate_multiplier: 1.5 },
+        { group_id: 77, max_rate_multiplier: null },
+        { group_id: 88, max_rate_multiplier: null },
+      ],
+      group_binding_names: { 77: 'inactive' },
+    }))
+
+    expect(wrapper.find('button').text()).toBe('g1')
+    expect(wrapper.text()).toContain('admin.users.apiKeyGroupMismatch')
+    expect(wrapper.text()).toContain('g2 (≤1.5×) → inactive → #88')
+  })
+
+  it('supports paging and reloads the current page when the version conflicts', async () => {
+    const second = createKey({ id: 21, name: 'second-page' })
+    const wrapper = await mountDialog(createKey(), 2)
+    expect(getUserApiKeys).toHaveBeenCalledOnce()
+    getUserApiKeys.mockResolvedValue({ items: [second], page: 2, pages: 2 })
+    await wrapper.findAll('button').find((button) => button.text() === 'pagination.next')!.trigger('click')
+    await flushPromises()
+    expect(getUserApiKeys).toHaveBeenLastCalledWith(user.id, 2)
+    expect(wrapper.text()).toContain('second-page')
+    updateApiKeyGroup.mockRejectedValueOnce({ status: 409, code: 'API_KEY_GROUP_CONFLICT' })
+    await selectGroup(wrapper, 'g2')
+    expect(getUserApiKeys).toHaveBeenCalledTimes(3)
+    expect(getUserApiKeys).toHaveBeenLastCalledWith(user.id, 2)
+    expect(updateApiKeyGroup).toHaveBeenCalledOnce()
+  })
+
+  it('does not reload a different user on a late conflict', async () => {
+    const wrapper = await mountDialog(createKey())
+    let reject!: (error: unknown) => void
+    updateApiKeyGroup.mockReturnValueOnce(new Promise((_, fail) => { reject = fail }))
+    await selectGroup(wrapper, 'g2')
+    getUserApiKeys.mockResolvedValueOnce({ items: [createKey({ id: 50, name: 'other-user-key' })] })
+    await wrapper.setProps({ user: { ...user, id: 40 } })
+    await flushPromises()
+    reject({ status: 409, reason: 'API_KEY_GROUP_CONFLICT' })
+    await flushPromises()
+    expect(getUserApiKeys).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('other-user-key')
+    expect(showError).not.toHaveBeenCalled()
+  })
+
+  it('distinguishes refresh failure from an empty list and allows retrying the read', async () => {
+    getUserApiKeys.mockRejectedValueOnce(new Error('offline'))
+    const wrapper = await mountDialog(createKey())
+    expect(wrapper.text()).toContain('admin.users.failedToLoadApiKeys')
+    expect(wrapper.text()).not.toContain('admin.users.noApiKeys')
+    await wrapper.find('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('test-key')
+    expect(updateApiKeyGroup).not.toHaveBeenCalled()
+  })
+
+  it('asks before discarding a rate ceiling on a single binding', async () => {
+    const wrapper = await mountDialog(createKey({
+      group_bindings: [{ group_id: 1, max_rate_multiplier: 1.5 }],
+    }))
+    vi.mocked(window.confirm).mockReturnValueOnce(false)
+    await selectGroup(wrapper, 'g2')
+    expect(window.confirm).toHaveBeenCalledOnce()
+    expect(updateApiKeyGroup).not.toHaveBeenCalled()
   })
 })

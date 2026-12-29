@@ -361,13 +361,17 @@ const activeMenuUser = computed(() =>
     : (props.users.find((u) => u.id === activeMenuId.value) ?? null)
 )
 
-const activeStandardGroups = computed(() =>
-  props.allGroups.filter((g) => g.status === 'active' && g.subscription_type === 'standard')
+const displayedStandardGroups = computed(() =>
+  props.allGroups
+    .filter((g) => g.subscription_type === 'standard' && (g.status === 'active' || g.is_exclusive))
+    .map((g) => g.status === 'active'
+      ? g
+      : { ...g, name: `${g.name} (${t('admin.users.apiKeyGroupDisabled')})` })
 )
 
 const userGroupsMap = computed(() => {
   const map = new Map<number, ResolvedUserGroups>()
-  const groups = activeStandardGroups.value
+  const groups = displayedStandardGroups.value
   for (const user of props.users) {
     const allowedSet = user.allowed_groups?.length ? new Set(user.allowed_groups) : null
     const exclusive: AdminGroup[] = []

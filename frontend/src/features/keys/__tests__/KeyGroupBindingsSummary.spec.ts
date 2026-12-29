@@ -114,6 +114,23 @@ describe('KeyGroupBindingsSummary', () => {
     expect(wrapper.emitted('manage')).toHaveLength(1)
   })
 
+  it('shows missing fallback names without replacing catalog names or inventing rates', () => {
+    const wrapper = mountSummary(createKey({
+      group_id: 1,
+      group_bindings: [
+        { group_id: 1, max_rate_multiplier: null },
+        { group_id: 8, max_rate_multiplier: null },
+        { group_id: 9, max_rate_multiplier: null },
+      ],
+      group_binding_names: { 1: 'Outdated', 8: 'Assigned backup' },
+    }))
+    expect(wrapper.text()).toContain('Primary One 1x')
+    expect(wrapper.text()).not.toContain('Outdated')
+    expect(wrapper.text()).toContain('Assigned backup')
+    expect(wrapper.text()).toContain('#9')
+    expect(wrapper.get('button').attributes('title')).toContain('Fallback 1: Assigned backup')
+  })
+
   it('keeps legacy group_id-only keys readable as a single primary group', () => {
     const wrapper = mountSummary(createKey({ group_id: 1 }))
 

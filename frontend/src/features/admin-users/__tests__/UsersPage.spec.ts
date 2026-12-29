@@ -464,13 +464,15 @@ describe('admin UsersView', () => {
   it('filters public groups by allowed_groups and shows restricted badge when restrict_public_groups is true', async () => {
     localStorage.setItem('user-column-settings-version', '3')
     localStorage.setItem('user-hidden-columns', JSON.stringify([]))
-    getAllGroups.mockResolvedValue([
+    getAllGroupsIncludingInactive.mockResolvedValue([
       { id: 10, name: 'PubA', is_exclusive: false, status: 'active', subscription_type: 'standard' },
       { id: 11, name: 'PubB', is_exclusive: false, status: 'active', subscription_type: 'standard' },
+      { id: 12, name: 'OldExclusive', is_exclusive: true, status: 'inactive', subscription_type: 'standard' },
+      { id: 13, name: 'OldPublic', is_exclusive: false, status: 'inactive', subscription_type: 'standard' },
     ])
     listUsers.mockResolvedValue({
       items: [
-        createAdminUser({ id: 1, email: 'restricted@example.com', restrict_public_groups: true, allowed_groups: [10] }),
+        createAdminUser({ id: 1, email: 'restricted@example.com', restrict_public_groups: true, allowed_groups: [10, 12, 13] }),
         createAdminUser({ id: 2, email: 'open@example.com', restrict_public_groups: false, allowed_groups: [] }),
       ],
       total: 2,
@@ -512,14 +514,23 @@ describe('admin UsersView', () => {
     await flushPromises()
 
     const restrictedRow = wrapper.get('[data-test="row-1"]')
+    expect(getAllGroupsIncludingInactive).toHaveBeenCalledOnce()
+    expect(getAllGroups).not.toHaveBeenCalled()
     expect(restrictedRow.find('[data-test="restricted-public-groups-badge"]').exists()).toBe(true)
     expect(restrictedRow.text()).toContain('PubA')
     expect(restrictedRow.text()).not.toContain('PubB')
+    expect(restrictedRow.text()).toContain('OldExclusive')
+    expect(restrictedRow.text()).toContain('admin.users.apiKeyGroupDisabled')
+    expect(restrictedRow.text()).not.toContain('OldPublic')
+    await restrictedRow.get('button[aria-haspopup="menu"]').trigger('click')
+    expect(restrictedRow.get('[role="menuitem"]').text()).toContain('OldExclusive')
 
     const openRow = wrapper.get('[data-test="row-2"]')
     expect(openRow.find('[data-test="restricted-public-groups-badge"]').exists()).toBe(false)
     expect(openRow.text()).toContain('PubA')
     expect(openRow.text()).toContain('PubB')
+    expect(openRow.text()).not.toContain('OldExclusive')
+    expect(openRow.text()).not.toContain('OldPublic')
   })
 
   it('starts loading users immediately without waiting for attribute definitions', async () => {

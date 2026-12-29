@@ -18,6 +18,7 @@ import type { GroupOption } from '../keysPageContext'
 const props = withDefaults(defineProps<{
   modelValue: ApiKeyGroupBinding[]
   groupOptions: GroupOption[]
+  groupBindingNames?: Record<number, string>
   filterByProvider?: boolean
 }>(), {
   filterByProvider: false,
@@ -280,7 +281,7 @@ const togglePicker = () => {
               :peak-rate-multiplier="optionFor(binding.group_id)!.peakRateMultiplier"
             />
             <span v-else class="text-sm font-medium text-gray-900 dark:text-white">
-              #{{ binding.group_id }}
+              {{ props.groupBindingNames?.[binding.group_id] || `#${binding.group_id}` }}
             </span>
           </div>
           <p
@@ -303,7 +304,7 @@ const togglePicker = () => {
             step="any"
             class="input h-9 w-28 min-w-0 py-1 text-center"
             :placeholder="t('keys.groupBindings.unlimited')"
-            :aria-label="t('keys.groupBindings.rateProtectionFor', { group: optionFor(binding.group_id)?.label || binding.group_id })"
+            :aria-label="t('keys.groupBindings.rateProtectionFor', { group: optionFor(binding.group_id)?.label || props.groupBindingNames?.[binding.group_id] || binding.group_id })"
             :data-test="`key-group-rate-ceiling-${binding.group_id}`"
             @input="updateRateCeiling(index, $event)"
           />

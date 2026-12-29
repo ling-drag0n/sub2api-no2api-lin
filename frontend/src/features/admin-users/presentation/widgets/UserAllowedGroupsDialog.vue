@@ -1,5 +1,5 @@
 <template>
-  <BaseDialog :show="show" :title="t('admin.users.groupConfig')" width="wide" @close="$emit('close')">
+  <BaseDialog :show="show" :title="t('admin.users.groupConfig')" width="wide" @close="handleClose">
     <div v-if="user" class="space-y-6">
       <!-- 用户信息头部 -->
       <div class="flex items-center gap-4 rounded-2xl bg-gradient-to-r from-primary-50 to-primary-100 p-5 dark:from-primary-900/30 dark:to-primary-800/20">
@@ -21,9 +21,14 @@
         </svg>
       </div>
 
-      <div v-else class="space-y-6">
+      <div v-else-if="loadError" class="space-y-3 py-12 text-center">
+        <p class="text-sm text-gray-500 dark:text-gray-400">{{ t('admin.users.failedToLoadGroups') }}</p>
+        <button class="btn btn-secondary px-4 py-2" @click="load">{{ t('common.retry') }}</button>
+      </div>
+
+      <fieldset v-else :disabled="submitting" class="min-w-0 space-y-6">
         <!-- 专属分组区域 -->
-        <div v-if="exclusiveGroups.length > 0">
+        <div v-if="exclusiveGroupConfigs.length > 0">
           <div class="mb-3 flex items-center gap-2">
             <div class="h-1.5 w-1.5 rounded-full bg-purple-500"></div>
             <h4 class="text-sm font-semibold text-gray-700 dark:text-gray-300">{{ t('admin.users.exclusiveGroups') }}</h4>
@@ -45,7 +50,8 @@
                     <input
                       type="checkbox"
                       :checked="config.isSelected"
-                      @change="toggleExclusiveGroup(config.groupId)"
+                      :data-testid="`exclusive-group-${config.groupId}`"
+                      @change="config.isSelected = !config.isSelected"
                       class="peer sr-only"
                     />
                     <div class="h-5 w-5 rounded-md border-2 border-gray-300 transition-all peer-checked:border-primary-500 peer-checked:bg-primary-500 dark:border-dark-500 peer-checked:dark:border-primary-500">
@@ -84,7 +90,8 @@
                     step="0.001"
                     min="0.001"
                     :value="config.customRate ?? ''"
-                    @input="updateCustomRate(config.groupId, ($event.target as HTMLInputElement).value)"
+                    :aria-invalid="config.invalidRate"
+                    @input="updateCustomRate(config, $event.target as HTMLInputElement)"
                     :placeholder="String(config.defaultRate)"
                     class="hide-spinner w-24 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium transition-colors focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20 dark:border-dark-500 dark:bg-dark-700 dark:focus:border-primary-500"
                   />
@@ -95,7 +102,7 @@
         </div>
 
         <!-- 公开分组区域 -->
-        <div v-if="publicGroups.length > 0">
+        <div v-if="publicGroupConfigs.length > 0">
           <div class="mb-3 flex flex-wrap items-center gap-2">
             <div class="h-1.5 w-1.5 rounded-full bg-green-500"></div>
             <h4 class="text-sm font-semibold text-gray-700 dark:text-gray-300">
@@ -110,7 +117,7 @@
                 :checked="restrictPublicGroups"
                 data-testid="restrict-public-groups"
                 class="h-4 w-4 cursor-pointer rounded border-gray-300 text-primary-600 focus:ring-primary-500 dark:border-dark-500"
-                @change="toggleRestrictPublicGroups"
+                @change="restrictPublicGroups = !restrictPublicGroups"
               />
               {{ t('admin.users.restrictPublicGroups') }}
             </label>
@@ -142,7 +149,7 @@
                       :checked="config.isSelected"
                       :data-testid="`public-group-${config.groupId}`"
                       class="peer sr-only"
-                      @change="togglePublicGroup(config.groupId)"
+                      @change="config.isSelected = !config.isSelected"
                     />
                     <div class="h-5 w-5 rounded-md border-2 border-gray-300 transition-all peer-checked:border-primary-500 peer-checked:bg-primary-500 dark:border-dark-500 peer-checked:dark:border-primary-500">
                       <svg v-if="config.isSelected" class="h-full w-full text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="3">
@@ -182,7 +189,8 @@
                     step="0.001"
                     min="0.001"
                     :value="config.customRate ?? ''"
-                    @input="updateCustomRate(config.groupId, ($event.target as HTMLInputElement).value)"
+                    :aria-invalid="config.invalidRate"
+                    @input="updateCustomRate(config, $event.target as HTMLInputElement)"
                     :placeholder="String(config.defaultRate)"
                     class="hide-spinner w-24 rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm font-medium transition-colors focus:border-primary-500 focus:outline-none focus:ring-2 focus:ring-primary-500/20 dark:border-dark-500 dark:bg-dark-700 dark:focus:border-primary-500"
                   />
@@ -193,7 +201,7 @@
         </div>
 
         <!-- 无分组提示 -->
-        <div v-if="groups.length === 0" class="flex flex-col items-center justify-center py-12 text-center">
+        <div v-if="groupConfigs.length === 0" class="flex flex-col items-center justify-center py-12 text-center">
           <div class="mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-gray-100 dark:bg-dark-700">
             <svg class="h-8 w-8 text-gray-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
@@ -201,13 +209,13 @@
           </div>
           <p class="text-gray-500 dark:text-gray-400">{{ t('common.noGroupsAvailable') }}</p>
         </div>
-      </div>
+      </fieldset>
     </div>
 
     <template #footer>
       <div class="flex justify-end gap-3">
-        <button @click="$emit('close')" class="btn btn-secondary px-5">{{ t('common.cancel') }}</button>
-        <button @click="handleSave" :disabled="submitting || !loaded" class="btn btn-primary px-6">
+        <button @click="handleClose" class="btn btn-secondary px-5">{{ t('common.cancel') }}</button>
+        <button @click="handleSave" :disabled="!canSave" class="btn btn-primary px-6">
           <svg v-if="submitting" class="-ml-1 mr-2 h-4 w-4 animate-spin" fill="none" viewBox="0 0 24 24">
             <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
             <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
@@ -224,9 +232,9 @@ import { ref, watch, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/core/stores/appStore'
 import { extractApiErrorMessage } from '@/core/utils/apiError'
-import { list as listAdminGroups } from '@/features/admin-groups/data/datasources/adminGroupQueries'
+import { getAll as getAllAdminGroups } from '@/features/admin-groups/data/datasources/adminGroupQueries'
 import { update as updateAdminUser } from '@/features/admin-users/data/datasources/adminUsersDatasource'
-import type { AdminUser, Group, GroupPlatform } from '@/types'
+import type { AdminUser, GroupPlatform, UpdateUserRequest } from '@/types'
 import BaseDialog from '@/common/widgets/feedback/BaseDialog.vue'
 import PlatformIcon from '@/common/widgets/icons/PlatformIcon.vue'
 
@@ -237,161 +245,143 @@ interface GroupRateConfig {
   isExclusive: boolean
   defaultRate: number
   customRate: number | null
+  invalidRate?: boolean
   isSelected: boolean
 }
 
 const props = defineProps<{ show: boolean; user: AdminUser | null }>()
-const emit = defineEmits(['close', 'success'])
+const emit = defineEmits(['close', 'success', 'refresh'])
 const { t } = useI18n()
 const appStore = useAppStore()
 
-const groups = ref<Group[]>([])
 const groupConfigs = ref<GroupRateConfig[]>([])
-const originalGroupRates = ref<Record<number, number>>({}) // 记录原始专属倍率，用于检测删除
 const loading = ref(false)
 const loaded = ref(false)
-let requestVersion = 0
+const loadError = ref(false)
 const submitting = ref(false)
 const restrictPublicGroups = ref(false)
-
-// 分离专属分组和公开分组
-const exclusiveGroups = computed(() => groups.value.filter((g) => g.is_exclusive))
-const publicGroups = computed(() => groups.value.filter((g) => !g.is_exclusive))
+let requestVersion = 0
+let originalAllowedGroups = new Set<number>()
+let originalRestrictPublicGroups = false
+let originalGroupRates: Record<number, number> = {}
 
 const exclusiveGroupConfigs = computed(() => groupConfigs.value.filter((c) => c.isExclusive))
 const publicGroupConfigs = computed(() => groupConfigs.value.filter((c) => !c.isExclusive))
 const selectedPublicCount = computed(() => publicGroupConfigs.value.filter((c) => c.isSelected).length)
 
-watch(
-  () => [props.show, props.user?.id] as const,
-  ([v], _, onCleanup) => {
-    requestVersion++
-    onCleanup(() => { requestVersion++ })
-    loaded.value = false
-    loading.value = false
-    if (v && props.user) {
-      load()
-    }
-  }
-)
-
 const load = async () => {
   const user = props.user
-  if (!user) return
+  if (!user || !props.show) return
   const version = ++requestVersion
-  loaded.value = false
   loading.value = true
+  loaded.value = false
+  loadError.value = false
+  originalAllowedGroups = new Set(user.allowed_groups ?? [])
+  originalRestrictPublicGroups = user.restrict_public_groups ?? false
+  originalGroupRates = { ...user.group_rates }
   try {
-    const res = await listAdminGroups(1, 1000)
+    const allGroups = await getAllAdminGroups()
     if (version !== requestVersion) return
-    // 只显示标准类型且活跃的分组
-    groups.value = res.items.filter((g) => g.subscription_type === 'standard' && g.status === 'active')
-
-    // 初始化配置
-    const userAllowedGroups = user.allowed_groups || []
-    const userGroupRates = user.group_rates || {}
-    restrictPublicGroups.value = user.restrict_public_groups ?? false
-
-    // 保存原始专属倍率，用于检测删除操作
-    originalGroupRates.value = { ...userGroupRates }
-
-    groupConfigs.value = groups.value.map((g) => ({
-      groupId: g.id,
-      groupName: g.name,
-      platform: g.platform,
-      isExclusive: g.is_exclusive,
-      defaultRate: g.rate_multiplier,
-      customRate: userGroupRates[g.id] ?? null,
-      // 专属分组和开启限制后的公开分组以 allowed_groups 为准；未限制时公开分组恒可用
-      isSelected: g.is_exclusive || restrictPublicGroups.value ? userAllowedGroups.includes(g.id) : true,
-    }))
+    restrictPublicGroups.value = originalRestrictPublicGroups
+    groupConfigs.value = allGroups
+      .filter(g => g.subscription_type === 'standard' && g.status === 'active')
+      .map(g => ({
+        groupId: g.id,
+        groupName: g.name,
+        platform: g.platform,
+        isExclusive: g.is_exclusive,
+        defaultRate: g.rate_multiplier,
+        customRate: originalGroupRates[g.id] ?? null,
+        isSelected: (!g.is_exclusive && !originalRestrictPublicGroups) || originalAllowedGroups.has(g.id),
+      }))
     loaded.value = true
-  } catch (error) {
-    if (version !== requestVersion) return
-    console.error('Failed to load groups:', error)
+  } catch {
+    if (version === requestVersion) loadError.value = true
   } finally {
     if (version === requestVersion) loading.value = false
   }
 }
 
-const toggleExclusiveGroup = (groupId: number) => {
-  const config = groupConfigs.value.find((c) => c.groupId === groupId)
-  if (config && config.isExclusive) {
-    config.isSelected = !config.isSelected
-  }
+watch([() => props.show, () => props.user?.id], ([show, userId], _, onCleanup) => {
+  onCleanup(() => { requestVersion++ })
+  loaded.value = false
+  loading.value = false
+  loadError.value = false
+  submitting.value = false
+  groupConfigs.value = []
+  if (show && userId) void load()
+}, { immediate: true })
+
+const updateCustomRate = (config: GroupRateConfig, input: HTMLInputElement) => {
+  config.invalidRate = !input.validity.valid
+  if (!config.invalidRate) config.customRate = input.value === '' ? null : input.valueAsNumber
 }
 
-const togglePublicGroup = (groupId: number) => {
-  const config = groupConfigs.value.find((c) => c.groupId === groupId)
-  if (config && !config.isExclusive) {
-    config.isSelected = !config.isSelected
-  }
-}
+const updates = computed<UpdateUserRequest>(() => {
+  if (!loaded.value) return {}
+  const result: UpdateUserRequest = {}
+  const rates: Record<number, number | null> = {}
+  // 只修改当前可编辑的授权，保留停用、订阅及目录之外的原有授权。
+  const allowedGroups = new Set(originalAllowedGroups)
+  const restricted = restrictPublicGroups.value
+  if (restricted !== originalRestrictPublicGroups) result.restrict_public_groups = restricted
 
-// 关闭限制时把公开分组全部勾回，避免出现"限制已关但只勾了部分"的误导状态。
-const toggleRestrictPublicGroups = () => {
-  restrictPublicGroups.value = !restrictPublicGroups.value
-  if (!restrictPublicGroups.value) {
-    for (const config of groupConfigs.value) {
-      if (!config.isExclusive) config.isSelected = true
+  for (const config of groupConfigs.value) {
+    if (config.invalidRate) return {}
+    const { groupId, isExclusive, isSelected, customRate } = config
+    if (customRate !== (originalGroupRates[groupId] ?? null)) rates[groupId] = customRate
+    // 公开组已默认可用时不碰历史授权；只有明确关闭限制时才清理可见的公开组。
+    if (!isExclusive && !restricted && !originalRestrictPublicGroups) continue
+    if (isSelected && (isExclusive || restricted)) allowedGroups.add(groupId)
+    else allowedGroups.delete(groupId)
+  }
+
+  if (allowedGroups.size !== originalAllowedGroups.size || [...allowedGroups].some(id => !originalAllowedGroups.has(id))) {
+    result.allowed_groups = [...allowedGroups]
+  }
+  if (result.allowed_groups !== undefined || result.restrict_public_groups !== undefined) {
+    result.expected_group_access = {
+      allowed_groups: [...originalAllowedGroups],
+      restrict_public_groups: originalRestrictPublicGroups,
     }
   }
-}
+  // 空对象会清空用户所有倍率；仅显式清除的单项使用 null。
+  if (Object.keys(rates).length) result.group_rates = rates
+  return result
+})
 
-const updateCustomRate = (groupId: number, value: string) => {
-  const config = groupConfigs.value.find((c) => c.groupId === groupId)
-  if (config) {
-    if (value === '' || value === null || value === undefined) {
-      config.customRate = null
-    } else {
-      const numValue = parseFloat(value)
-      config.customRate = isNaN(numValue) ? null : numValue
-    }
-  }
-}
+const canSave = computed(() => props.show && loaded.value && !submitting.value && Object.keys(updates.value).length > 0)
 
 const handleSave = async () => {
-  if (!props.user || !loaded.value) return
+  if (!props.user || !canSave.value) return
+  const version = requestVersion
   submitting.value = true
-
   try {
-    // allowed_groups：勾选的专属分组，以及开启限制后勾选的公开分组。
-    // 未限制时不写入公开分组，保持该表"额外授予"的原有语义。
-    const allowedGroups = groupConfigs.value
-      .filter((c) => c.isSelected && (c.isExclusive || restrictPublicGroups.value))
-      .map((c) => c.groupId)
-
-    // 构建 group_rates
-    // - 有新专属倍率: 设置为该值
-    // - 原本有专属倍率但现在被清空: 设置为 null（表示删除）
-    const groupRates: Record<number, number | null> = {}
-    for (const c of groupConfigs.value) {
-      const hadOriginalRate = originalGroupRates.value[c.groupId] !== undefined
-
-      if (c.customRate !== null) {
-        // 有专属倍率
-        groupRates[c.groupId] = c.customRate
-      } else if (hadOriginalRate) {
-        // 原本有专属倍率，现在被清空，需要显式删除
-        groupRates[c.groupId] = null
-      }
-    }
-
-    await updateAdminUser(props.user.id, {
-      allowed_groups: allowedGroups,
-      restrict_public_groups: restrictPublicGroups.value,
-      group_rates: Object.keys(groupRates).length > 0 ? groupRates : undefined,
-    })
-
+    await updateAdminUser(props.user.id, updates.value)
+    if (version !== requestVersion) return
     appStore.showSuccess(t('admin.users.groupConfigUpdated'))
     emit('success')
     emit('close')
   } catch (error) {
-    console.error('Failed to update user group config:', error)
+    if (version !== requestVersion) return
+    const failure = error as { status?: number; reason?: string }
+    if (failure?.status === 409 && failure.reason === 'GROUP_ACCESS_CHANGED') {
+      appStore.showError(t('admin.users.groupAccessConflict'))
+      emit('refresh')
+      handleClose()
+      return
+    }
     appStore.showError(extractApiErrorMessage(error, t('common.error')))
   } finally {
-    submitting.value = false
+    if (version === requestVersion) submitting.value = false
   }
+}
+
+const handleClose = () => {
+  requestVersion++
+  submitting.value = false
+  loaded.value = false
+  emit('close')
 }
 </script>
 

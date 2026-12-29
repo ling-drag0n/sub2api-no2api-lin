@@ -12,8 +12,8 @@
           <Icon name="shield" size="sm" class="text-purple-500" />
           <span class="font-medium text-gray-900 dark:text-white">{{ oldGroup.name }}</span>
           <Icon name="arrowRight" size="sm" class="ml-auto text-gray-400" />
-          <span v-if="selectedGroupId" class="font-medium text-primary-600 dark:text-primary-400">
-            {{ availableGroups.find(g => g.id === selectedGroupId)?.name }}
+          <span v-if="selectedGroup" class="font-medium text-primary-600 dark:text-primary-400">
+            {{ selectedGroup.name }}
           </span>
           <span v-else class="text-sm text-gray-400">?</span>
         </div>
@@ -32,6 +32,7 @@
           <input
             type="radio"
             :value="group.id"
+            :disabled="submitting"
             v-model="selectedGroupId"
             class="sr-only"
           />
@@ -61,7 +62,7 @@
         <button @click="$emit('close')" class="btn btn-secondary px-5">{{ t('common.cancel') }}</button>
         <button
           @click="handleReplace"
-          :disabled="!selectedGroupId || submitting"
+          :disabled="!selectedGroup || submitting"
           class="btn btn-primary px-6"
         >
           <svg v-if="submitting" class="-ml-1 mr-2 h-4 w-4 animate-spin" fill="none" viewBox="0 0 24 24">
@@ -99,35 +100,46 @@ const appStore = useAppStore()
 
 const selectedGroupId = ref<number | null>(null)
 const submitting = ref(false)
+let dialogVersion = 0
 
-// 可选的专属标准分组（排除当前 oldGroup）
+// 允许从停用分组迁出，目标必须与来源同平台且仍处于启用状态。
 const availableGroups = computed(() => {
-  if (!props.oldGroup) return []
-  return props.allGroups.filter(
-    g => g.status === 'active' && g.is_exclusive && g.subscription_type === 'standard' && g.id !== props.oldGroup!.id
+  const source = props.allGroups.find(group => group.id === props.oldGroup?.id)
+  if (!source?.platform || !source.is_exclusive || source.subscription_type !== 'standard') return []
+  if (!props.user?.allowed_groups?.includes(source.id)) return []
+  return props.allGroups.filter(group =>
+    group.id !== source.id && group.platform === source.platform &&
+    group.status === 'active' && group.is_exclusive && group.subscription_type === 'standard'
   )
 })
 
-watch(() => props.show, (v) => {
-  if (v) {
-    selectedGroupId.value = null
-  }
+const selectedGroup = computed(() => availableGroups.value.find(group => group.id === selectedGroupId.value))
+
+watch([() => props.show, () => props.user?.id, () => props.oldGroup?.id], () => {
+  dialogVersion++
+  selectedGroupId.value = null
+  submitting.value = false
+})
+
+watch(selectedGroup, (group) => {
+  if (!group) selectedGroupId.value = null
 })
 
 const handleReplace = async () => {
-  if (!props.user || !props.oldGroup || !selectedGroupId.value) return
+  if (!props.show || !props.user || !props.oldGroup || !selectedGroup.value || submitting.value) return
+  const version = dialogVersion
   submitting.value = true
 
   try {
-    const result = await replaceGroup(props.user.id, props.oldGroup.id, selectedGroupId.value)
-    appStore.showSuccess(t('admin.users.replaceGroupSuccess', { count: result.migrated_keys }))
+    const result = await replaceGroup(props.user.id, props.oldGroup.id, selectedGroup.value.id)
     emit('success')
+    if (version !== dialogVersion) return
+    appStore.showSuccess(t('admin.users.replaceGroupSuccess', { count: result.migrated_keys }))
     emit('close')
   } catch (error) {
-    appStore.showError(extractApiErrorMessage(error, t('common.error')))
-    console.error('Failed to replace group:', error)
+    if (version === dialogVersion) appStore.showError(extractApiErrorMessage(error, t('common.error')))
   } finally {
-    submitting.value = false
+    if (version === dialogVersion) submitting.value = false
   }
 }
 </script>

@@ -159,7 +159,7 @@ export default {
       apply: '应用到 {count} 个密钥',
       success: '已更新 {count} 个密钥',
       partialFailure: '已更新 {success} 个密钥，{failed} 个失败',
-      failureHint: '以下密钥未更新，仍保持选中：',
+      failureHint: '以下密钥未更新。如遇分组冲突，请关闭弹窗后重新选择该密钥。',
     },
     groupBindings: {
       label: '密钥分组',
@@ -194,6 +194,7 @@ export default {
       save: '保存分组',
       updatedSuccess: '分组路由已更新',
       updateFailed: '更新分组路由失败',
+      conflict: '此密钥的分组已变更，本次修改未保存。请核对最新分组后重新选择密钥。',
     },
     selectGroup: '选择分组',
     statusLabel: '状态',

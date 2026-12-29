@@ -138,6 +138,7 @@
       v-model="groupEditorBindings"
       :show="showGroupEditor"
       :api-key-name="groupEditorKey?.name || ''"
+      :group-binding-names="groupEditorKey?.group_binding_names"
       :group-options="groupOptions"
       :saving="groupEditorSaving"
       @close="closeGroupEditor"
@@ -278,6 +279,7 @@ import KeyEditorDialog from '@/features/keys/presentation/widgets/KeyEditorDialo
 import KeyGroupBindingsDialog from '@/features/keys/presentation/widgets/KeyGroupBindingsDialog.vue'
 import BulkEditKeysDialog from '@/features/keys/presentation/widgets/BulkEditKeysDialog.vue'
 import KeysTable from '@/features/keys/presentation/widgets/KeysTable.vue'
+import { useKeySelection } from '../composables/useKeySelection'
 	import type { ApiKey, ApiKeyGroupBinding, Group, PublicSettings, UpdateApiKeyRequest } from '@/types'
 import type { Column } from '@/common/types/uiTypes'
 import type {
@@ -299,6 +301,8 @@ import {
   findInvalidIPLines,
   formatDateTimeLocal,
   getBoundGroupsNotInCatalog,
+  groupBindingUpdates,
+  isGroupBindingConflict,
   parseIPList,
   serializeKeyFormState,
   toGroupOption
@@ -1035,29 +1039,19 @@ const toggleKeyStatus = async (key: ApiKey) => {
 }
 
 const showBulkEditModal = ref(false)
-const selectedKeyIds = ref<number[]>([])
-const selectedKeyNames = new Map<number, string>()
+const { selectedKeysForBulkEdit, selectedKeyIds, updateSelectedKeyIds, deselectKeys } =
+  useKeySelection(apiKeys, isManagedWebKey)
 
-const updateSelectedKeyIds = (keys: Array<string | number>) => {
-  const managedIds = new Set(apiKeys.value.filter(isManagedWebKey).map(key => key.id))
-  const ids = [...new Set(keys.map(Number).filter(id => Number.isInteger(id) && id > 0 && !managedIds.has(id)))]
-  for (const key of apiKeys.value) {
-    if (ids.includes(key.id)) selectedKeyNames.set(key.id, key.name)
-  }
-  for (const id of [...selectedKeyNames.keys()]) {
-    if (!ids.includes(id)) selectedKeyNames.delete(id)
-  }
-  selectedKeyIds.value = ids
+const handleBulkUpdated = (succeededIds: number[], conflictIds: number[] = []) => {
+  deselectKeys([...succeededIds, ...conflictIds])
+  if (conflictIds.length) refreshKeyData()
+  else void loadApiKeys()
 }
 
-const selectedKeysForBulkEdit = computed(() =>
-  selectedKeyIds.value.map(id => ({ id, name: selectedKeyNames.get(id) ?? `#${id}` }))
-)
-
-const handleBulkUpdated = async (succeededIds: number[]) => {
-  const succeeded = new Set(succeededIds)
-  updateSelectedKeyIds(selectedKeyIds.value.filter(id => !succeeded.has(id)))
-  await loadApiKeys()
+const handleGroupConflict = (id: number) => {
+  appStore.showError(t('keys.groupBindings.conflict'))
+  deselectKeys([id])
+  refreshKeyData()
 }
 
 const manageKeyGroups = (key: ApiKey) => {
@@ -1066,18 +1060,21 @@ const manageKeyGroups = (key: ApiKey) => {
   showGroupEditor.value = true
 }
 
-const closeGroupEditor = () => {
-  if (groupEditorSaving.value) return
+const resetGroupEditor = () => {
   showGroupEditor.value = false
   groupEditorKey.value = null
   groupEditorBindings.value = []
+}
+
+const closeGroupEditor = () => {
+  if (!groupEditorSaving.value) resetGroupEditor()
 }
 
 const saveKeyGroups = async () => {
   const key = groupEditorKey.value
   if (!key || groupEditorSaving.value) return
 
-  const bindings = groupEditorBindings.value.map(binding => ({ ...binding }))
+  const bindings = groupEditorBindings.value
   if (bindings.length === 0) {
     appStore.showError(t('keys.groupRequired'))
     return
@@ -1091,16 +1088,16 @@ const saveKeyGroups = async () => {
 
   groupEditorSaving.value = true
   try {
-    await keysAPI.update(key.id, {
-      group_id: bindings[0]?.group_id ?? null,
-      group_bindings: bindings
-    })
+    await keysAPI.update(key.id, groupBindingUpdates(bindings, key.group_version))
     appStore.showSuccess(t('keys.groupBindings.updatedSuccess'))
-    showGroupEditor.value = false
-    groupEditorKey.value = null
-    groupEditorBindings.value = []
+    resetGroupEditor()
     await loadApiKeys()
-  } catch {
+  } catch (error) {
+    if (isGroupBindingConflict(error)) {
+      resetGroupEditor()
+      handleGroupConflict(key.id)
+      return
+    }
     appStore.showError(t('keys.groupBindings.updateFailed'))
   } finally {
     groupEditorSaving.value = false
@@ -1196,8 +1193,7 @@ const handleSubmit = async () => {
       }
       // 只改名称或限额时，避免把编辑前的分组覆盖到管理员刚更新的 Key 上。
       if (bindingsChanged(selectedKey.value, groupBindings)) {
-        updates.group_id = groupID
-        updates.group_bindings = groupBindings
+        Object.assign(updates, groupBindingUpdates(groupBindings, selectedKey.value.group_version))
       }
       if (shouldSubmitEditStatus(selectedKey.value, formData.value.status)) {
         updates.status = formData.value.status
@@ -1246,6 +1242,11 @@ const handleSubmit = async () => {
     }
     loadApiKeys()
   } catch (error: any) {
+    if (wasEdit && selectedKey.value && isGroupBindingConflict(error)) {
+      handleGroupConflict(selectedKey.value.id)
+      forceCloseModals()
+      return
+    }
     const errorMsg = error.response?.data?.detail || t('keys.failedToSave')
     appStore.showError(errorMsg)
     // Don't advance tour on error
@@ -1265,7 +1266,7 @@ const handleDelete = async () => {
   try {
     const keyID = selectedKey.value.id
     await stepUp.run(() => keysAPI.delete(keyID))
-    updateSelectedKeyIds(selectedKeyIds.value.filter(id => id !== keyID))
+    deselectKeys([keyID])
     appStore.showSuccess(t('keys.keyDeletedSuccess'))
     showDeleteDialog.value = false
     loadApiKeys()
@@ -1338,17 +1339,19 @@ const confirmResetRateLimitFromTable = (row: ApiKey) => {
 
 // Reset rate limit usage for an API key
 const resetRateLimitUsage = async () => {
-  if (!selectedKey.value) return
+  const key = selectedKey.value
+  if (!key) return
   showResetRateLimitDialog.value = false
   try {
-    await keysAPI.update(selectedKey.value.id, { reset_rate_limit_usage: true })
+    await keysAPI.update(key.id, { reset_rate_limit_usage: true })
     appStore.showSuccess(t('keys.rateLimitResetSuccess'))
-    // Refresh key data
     await loadApiKeys()
-    // Update the editing key with fresh data
-    const refreshedKey = apiKeys.value.find(k => k.id === selectedKey.value!.id)
-    if (refreshedKey) {
-      selectedKey.value = refreshedKey
+    // 仅同步限流用量，编辑中的分组和版本仍以打开表单时为准。
+    const refreshed = apiKeys.value.find(row => row.id === key.id)
+    if (refreshed && selectedKey.value === key) {
+      key.usage_5h = refreshed.usage_5h
+      key.usage_1d = refreshed.usage_1d
+      key.usage_7d = refreshed.usage_7d
     }
   } catch (error: any) {
     const errorMsg = error.response?.data?.detail || t('keys.failedToResetRateLimit')

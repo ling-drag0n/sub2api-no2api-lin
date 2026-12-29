@@ -214,6 +214,20 @@ export function bindingsChanged(key: ApiKey, draft: ApiKeyGroupBinding[]): boole
   )
 }
 
+export function isGroupBindingConflict(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const value = error as { status?: unknown; reason?: unknown }
+  return value.status === 409 && value.reason === 'API_KEY_GROUP_CONFLICT'
+}
+
+export function groupBindingUpdates(bindings: ApiKeyGroupBinding[], version?: string) {
+  return {
+    group_id: bindings[0]?.group_id ?? null,
+    group_bindings: bindings.map(binding => ({ ...binding })),
+    ...(version ? { expected_group_version: version } : {})
+  }
+}
+
 export function buildEditKeyFormState(key: ApiKey): KeyFormState {
   const hasIPRestriction = (key.ip_whitelist?.length > 0) || (key.ip_blacklist?.length > 0)
   const hasExpiration = !!key.expires_at

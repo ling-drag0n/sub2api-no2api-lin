@@ -5,11 +5,12 @@ import { useAppStore } from '@/core/stores/appStore'
 import BaseDialog from '@/common/widgets/feedback/BaseDialog.vue'
 import Select from '@/common/widgets/forms/Select.vue'
 import { keysAPI } from '@/features/keys/data/datasources/keysDatasource'
-import type { ApiKey, ApiKeyGroupBinding, UpdateApiKeyRequest } from '@/types'
+import type { ApiKeyGroupBinding, UpdateApiKeyRequest } from '@/types'
+import type { SelectedKey } from '../composables/useKeySelection'
+import { groupBindingUpdates, isGroupBindingConflict } from '../keyEditorUtils'
 import type { GroupOption } from '../keysPageContext'
 import KeyGroupBindingsEditor from './KeyGroupBindingsEditor.vue'
 
-type SelectedKey = Pick<ApiKey, 'id' | 'name'>
 type LimitField = 'quota' | 'rate_limit_5h' | 'rate_limit_1d' | 'rate_limit_7d'
 type IPField = 'ip_whitelist' | 'ip_blacklist'
 type EditableField = LimitField | IPField | 'group_bindings' | 'status' | 'concurrency_limit' | 'expires_at'
@@ -23,7 +24,7 @@ const props = defineProps<{
 }>()
 const emit = defineEmits<{
   close: []
-  updated: [succeededIds: number[]]
+  updated: [succeededIds: number[], conflictIds?: number[]]
 }>()
 
 const { t } = useI18n()
@@ -105,7 +106,7 @@ const canSubmit = computed(() =>
 
 watch(() => props.show, (show) => {
   if (!show) return
-  pendingKeys.value = props.selectedKeys.map(({ id, name }) => ({ id, name }))
+  pendingKeys.value = props.selectedKeys.map(key => ({ ...key }))
   failures.value = []
   for (const field of Object.keys(enabled) as EditableField[]) enabled[field] = false
   for (const { key } of limitFields) limits[key] = ''
@@ -128,11 +129,6 @@ const errorMessage = (error: unknown): string => {
 
 const buildUpdates = (): UpdateApiKeyRequest => {
   const updates: UpdateApiKeyRequest = {}
-  if (enabled.group_bindings) {
-    const bindings = groupBindings.value.map(binding => ({ ...binding }))
-    updates.group_id = bindings[0]?.group_id ?? null
-    updates.group_bindings = bindings
-  }
   if (enabled.status) updates.status = status.value
   if (enabled.concurrency_limit) updates.concurrency_limit = Number(concurrencyLimit.value)
   for (const { key } of limitFields) {
@@ -150,20 +146,29 @@ const buildUpdates = (): UpdateApiKeyRequest => {
 const submit = async () => {
   if (!canSubmit.value) return
   const updates = buildUpdates()
+  const bindings = enabled.group_bindings ? groupBindings.value.map(binding => ({ ...binding })) : null
+  const pending = new Map(pendingKeys.value.map(key => [key.id, key]))
   submitting.value = true
   try {
-    const result = await keysAPI.bulkUpdate(pendingKeys.value.map(key => key.id), () => ({
+    const result = await keysAPI.bulkUpdate([...pending.keys()], id => ({
       ...updates,
-      ...(updates.group_bindings ? { group_bindings: updates.group_bindings.map(binding => ({ ...binding })) } : {})
+      ...(bindings ? groupBindingUpdates(bindings, pending.get(id)?.group_version) : {})
     }))
-    failures.value = result.failures.map(({ id, error }) => ({
-      id,
-      name: pendingKeys.value.find(key => key.id === id)?.name ?? '',
-      message: errorMessage(error)
-    }))
-    const failedIds = new Set(result.failures.map(({ id }) => id))
-    pendingKeys.value = pendingKeys.value.filter(key => failedIds.has(key.id))
-    if (result.succeededIds.length) emit('updated', result.succeededIds)
+    const conflictIds: number[] = []
+    const retryIds = new Set<number>()
+    failures.value = result.failures.map(({ id, error }) => {
+      const conflict = isGroupBindingConflict(error)
+      if (conflict) conflictIds.push(id)
+      else retryIds.add(id)
+      return {
+        id,
+        name: pending.get(id)?.name ?? '',
+        message: conflict ? t('keys.groupBindings.conflict') : errorMessage(error)
+      }
+    })
+    pendingKeys.value = pendingKeys.value.filter(key => retryIds.has(key.id))
+    if (conflictIds.length) emit('updated', result.succeededIds, conflictIds)
+    else if (result.succeededIds.length) emit('updated', result.succeededIds)
     if (result.failures.length) {
       appStore.showError(t('keys.bulkEdit.partialFailure', {
         success: result.succeededIds.length,

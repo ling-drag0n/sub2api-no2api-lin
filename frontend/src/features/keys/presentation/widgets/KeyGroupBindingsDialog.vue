@@ -12,6 +12,7 @@ const props = defineProps<{
   apiKeyName: string
   modelValue: ApiKeyGroupBinding[]
   groupOptions: GroupOption[]
+  groupBindingNames?: Record<number, string>
   saving: boolean
 }>()
 
@@ -30,7 +31,9 @@ const bindings = computed({
 
 const primaryName = computed(() => {
   const primaryID = bindings.value[0]?.group_id
-  return props.groupOptions.find(option => option.value === primaryID)?.label ?? (primaryID ? `#${primaryID}` : '')
+  if (!primaryID) return ''
+  return props.groupOptions.find(option => option.value === primaryID)?.label
+    || props.groupBindingNames?.[primaryID] || `#${primaryID}`
 })
 </script>
 
@@ -69,6 +72,7 @@ const primaryName = computed(() => {
       <KeyGroupBindingsEditor
         v-model="bindings"
         :group-options="groupOptions"
+        :group-binding-names="groupBindingNames"
       />
     </div>
 

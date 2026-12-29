@@ -27,7 +27,7 @@ import BulkEditKeysDialog from '../presentation/widgets/BulkEditKeysDialog.vue'
 const mountDialog = () => mount(BulkEditKeysDialog, {
   props: {
     show: true,
-    selectedKeys: [{ id: 1, name: 'alpha' }, { id: 2, name: 'beta' }],
+    selectedKeys: [{ id: 1, name: 'alpha', group_version: 'alpha-v1' }, { id: 2, name: 'beta' }],
     groupOptions: [],
   },
   global: {
@@ -73,13 +73,53 @@ describe('BulkEditKeysDialog', () => {
     expect(ids).toEqual([1, 2])
     expect(updatesFor(1)).toEqual({
       group_id: 9,
+      expected_group_version: 'alpha-v1',
       group_bindings: [{ group_id: 9, max_rate_multiplier: null }],
       quota: 12.5,
       ip_whitelist: ['10.0.0.1', '10.0.0.0/8'],
     })
     expect(updatesFor(1).group_bindings).not.toBe(updatesFor(2).group_bindings)
+    expect(updatesFor(2)).not.toHaveProperty('expected_group_version')
     expect(wrapper.emitted('updated')?.[0]).toEqual([[1, 2]])
     expect(wrapper.emitted('close')).toHaveLength(1)
+  })
+
+  it('keeps the original version per key and only retries failures unrelated to group conflicts', async () => {
+    bulkUpdate.mockResolvedValueOnce({
+      succeededIds: [],
+      failures: [
+        { id: 1, error: { status: 409, reason: 'API_KEY_GROUP_CONFLICT' } },
+        { id: 2, error: { status: 409, reason: 'OTHER', message: 'retry this key' } },
+      ],
+    }).mockResolvedValueOnce({ succeededIds: [2], failures: [] })
+    const wrapper = mountDialog()
+    await wrapper.setProps({ show: false })
+    await wrapper.setProps({
+      show: true,
+      selectedKeys: [{ id: 1, name: 'alpha', group_version: 'a1' }, { id: 2, name: 'beta', group_version: 'b1' }]
+    })
+    await wrapper.get('[data-test="enable-group-bindings"]').setValue(true)
+    await wrapper.get('[data-test="pick-group"]').trigger('click')
+    await wrapper.setProps({
+      selectedKeys: [{ id: 1, name: 'alpha', group_version: 'a2' }, { id: 2, name: 'beta', group_version: 'b2' }]
+    })
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+
+    const [, updatesFor] = bulkUpdate.mock.calls[0]
+    expect(updatesFor(1).expected_group_version).toEqual('a1')
+    expect(updatesFor(2).expected_group_version).toEqual('b1')
+    expect(wrapper.emitted('updated')?.[0]).toEqual([[], [1]])
+    expect(wrapper.text()).toContain('#1 alpha: keys.groupBindings.conflict')
+    expect(wrapper.text()).toContain('#2 beta: retry this key')
+    expect(wrapper.text()).toContain('keys.bulkEdit.selectedCount:{"count":1}')
+    expect(bulkUpdate).toHaveBeenCalledTimes(1)
+
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    const [ids, retryFor] = bulkUpdate.mock.calls[1]
+    expect(ids).toEqual([2])
+    expect(retryFor(2).expected_group_version).toBe('b1')
   })
 
   it('keeps failed keys pending and reports partial failure', async () => {

@@ -286,6 +286,7 @@ async function handleFillCurrentIp() {
           <KeyGroupBindingsEditor
             v-model="formData.group_bindings"
             :group-options="groupOptions"
+            :group-binding-names="selectedKey?.group_binding_names"
             :filter-by-provider="!showEditModal"
             data-tour="key-form-group"
           />

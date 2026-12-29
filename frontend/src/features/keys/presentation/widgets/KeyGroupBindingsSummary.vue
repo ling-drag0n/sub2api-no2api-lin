@@ -56,7 +56,7 @@ const resolvedBindings = computed<ResolvedBinding[]>(() => normalizedBindings.va
   return {
     binding,
     option,
-    label: option?.label ?? `#${binding.group_id}`
+    label: option?.label || props.apiKey.group_binding_names?.[binding.group_id] || `#${binding.group_id}`
   }
 }))
 

@@ -217,7 +217,7 @@ const TablePageLayoutStub = {
 const DataTableStub = {
   name: 'DataTable',
   props: ['columns', 'data', 'loading'],
-  emits: ['sort'],
+  emits: ['sort', 'update:selectedKeys'],
   template: `
     <div>
       <div data-test="columns">{{ columns.map((col) => col.key).join(',') }}</div>
@@ -489,6 +489,71 @@ describe('user KeysView column settings', () => {
       ],
     })
     expect(showSuccess).toHaveBeenCalledWith('Routing groups updated')
+  })
+
+  it('keeps the focused editor snapshot after refresh and reloads on a conflict without retrying', async () => {
+    const original = {
+      ...createApiKey(), group_id: 42, group_version: 'v1',
+      group_binding_names: { 42: 'Original primary', 43: 'Original backup' },
+      group_bindings: [
+        { group_id: 42, max_rate_multiplier: null },
+        { group_id: 43, max_rate_multiplier: null },
+      ],
+    }
+    const current = { ...createApiKey(), group_id: 44, group_version: 'v2', group_binding_names: { 44: 'New primary' } }
+    listKeys.mockResolvedValueOnce({ items: [original], total: 1, pages: 1 })
+      .mockResolvedValue({ items: [current], total: 1, pages: 1 })
+    updateKey.mockRejectedValueOnce({ status: 409, reason: 'API_KEY_GROUP_CONFLICT' })
+    const wrapper = await mountView()
+    await wrapper.get('[data-test="key-groups-summary-1"]').trigger('click')
+    expect(wrapper.get('[data-test="key-group-bindings-dialog"]').text()).toContain('Current primary: Original primary')
+    expect(wrapper.get('[data-test="key-group-binding-43"]').text()).toContain('Original backup')
+    await wrapper.get('[data-test="key-group-move-up-43"]').trigger('click')
+    await wrapper.get('button[title="Refresh"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-test="key-group-bindings-save"]').trigger('click')
+    await flushPromises()
+
+    expect(updateKey).toHaveBeenCalledTimes(1)
+    expect(updateKey).toHaveBeenCalledWith(1, expect.objectContaining({ group_id: 43, expected_group_version: 'v1' }))
+    expect(showError).toHaveBeenCalledWith('keys.groupBindings.conflict')
+    expect(wrapper.find('[data-test="key-group-bindings-dialog"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="key-groups-summary-1"]').text()).toContain('New primary')
+    expect(listKeys).toHaveBeenCalledTimes(3)
+    expect(getAvailableGroups).toHaveBeenCalledTimes(3)
+    expect(getUserGroupRates).toHaveBeenCalledTimes(3)
+    wrapper.unmount()
+  })
+
+  it('retains versions from the first selection and clears conflicted keys before reselecting', async () => {
+    const key = { ...createApiKey(), group_version: 'v1' }
+    const next = { ...key, group_version: 'v2' }
+    const other = { ...createApiKey(), id: 2, group_version: 'other' }
+    const managed = { ...createApiKey(), id: 3, is_managed: true }
+    listKeys.mockResolvedValueOnce({ items: [key], total: 1, pages: 1 })
+      .mockResolvedValue({ items: [next, other, managed], total: 3, pages: 1 })
+    const wrapper = await mountView()
+    const table = wrapper.findComponent({ name: 'DataTable' })
+    const bulk = wrapper.findComponent({ name: 'BulkEditKeysDialog' })
+    table.vm.$emit('update:selectedKeys', [1])
+    await nextTick()
+    await wrapper.get('button[title="Refresh"]').trigger('click')
+    await flushPromises()
+    table.vm.$emit('update:selectedKeys', [1, 2, 2, 3])
+    await nextTick()
+    expect(bulk.props('selectedKeys')).toEqual([
+      { id: 1, name: key.name, group_version: 'v1' },
+      { id: 2, name: other.name, group_version: 'other' }
+    ])
+    bulk.vm.$emit('updated', [2], [1])
+    await flushPromises()
+    expect(bulk.props('selectedKeys')).toEqual([])
+    expect(listKeys).toHaveBeenCalledTimes(3)
+    expect(getAvailableGroups).toHaveBeenCalledTimes(3)
+    table.vm.$emit('update:selectedKeys', [1])
+    await nextTick()
+    expect(bulk.props('selectedKeys')).toEqual([{ id: 1, name: key.name, group_version: 'v2' }])
+    wrapper.unmount()
   })
 
   it('refreshes the group catalog and keeps the renamed bound group in the editor', async () => {
@@ -959,7 +1024,7 @@ describe('user KeysView column settings', () => {
 
   it('edits concurrency without overwriting an administrator’s concurrent group change', async () => {
     listKeys.mockResolvedValueOnce({
-      items: [{ ...createApiKey(), group_id: 42 }],
+      items: [{ ...createApiKey(), group_id: 42, group_version: 'v1' }],
       total: 1,
       page: 1,
       page_size: 20,
@@ -978,6 +1043,41 @@ describe('user KeysView column settings', () => {
     expect(updateKey).toHaveBeenCalledWith(1, expect.objectContaining({ concurrency_limit: 5 }))
     expect(updateKey.mock.calls[0][1]).not.toHaveProperty('group_id')
     expect(updateKey.mock.calls[0][1]).not.toHaveProperty('group_bindings')
+    expect(updateKey.mock.calls[0][1]).not.toHaveProperty('expected_group_version')
+  })
+
+  it('keeps the edit baseline across rate resets and rejects a stale draft without retrying', async () => {
+    const key = {
+      ...createApiKey(), group_id: 42, group_version: 'v1', group_binding_names: { 42: 'Original' },
+      rate_limit_5h: 10, usage_5h: 4
+    }
+    const latest = { ...key, group_id: 44, group_version: 'v2', group_binding_names: { 44: 'Current' }, usage_5h: 0 }
+    listKeys.mockResolvedValueOnce({ items: [key], total: 1, pages: 1 })
+      .mockResolvedValue({ items: [latest], total: 1, pages: 1 })
+    const wrapper = await mountView()
+    await getButtonByText(wrapper, 'Edit').trigger('click')
+    expect(wrapper.get('[data-test="key-group-binding-42"]').text()).toContain('Original')
+    await wrapper.get('[data-test="key-group-rate-ceiling-42"]').setValue('2')
+    await wrapper.get('[data-test="key-reset-rate-limit-btn"]').trigger('click')
+    const confirm = wrapper.findAllComponents({ name: 'ConfirmDialog' }).find(dialog => dialog.props('show'))
+    expect(confirm).toBeDefined()
+    confirm!.vm.$emit('confirm')
+    await flushPromises()
+    expect(updateKey).toHaveBeenCalledWith(1, { reset_rate_limit_usage: true })
+    updateKey.mockRejectedValueOnce({ status: 409, reason: 'API_KEY_GROUP_CONFLICT' })
+    await wrapper.get('#key-form').trigger('submit')
+    await flushPromises()
+
+    expect(updateKey).toHaveBeenCalledTimes(2)
+    expect(updateKey).toHaveBeenLastCalledWith(1, expect.objectContaining({
+      expected_group_version: 'v1',
+      group_bindings: [{ group_id: 42, max_rate_multiplier: 2 }]
+    }))
+    expect(showError).toHaveBeenCalledWith('keys.groupBindings.conflict')
+    expect(listKeys).toHaveBeenCalledTimes(3)
+    expect(wrapper.find('#key-form').exists()).toBe(false)
+    expect(wrapper.get('[data-test="key-groups-summary-1"]').text()).toContain('Current')
+    wrapper.unmount()
   })
 
   it('submits both fields when the user changes only a binding rate ceiling', async () => {

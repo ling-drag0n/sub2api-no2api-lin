@@ -118,6 +118,7 @@
       :user="allowedGroupsUser"
       @close="closeAllowedGroupsModal"
       @success="loadUsers"
+      @refresh="loadUsers"
     />
     <UserBalanceModal
       :show="showBalanceModal"
@@ -157,10 +158,7 @@ import {
   getBatchUsersUsage,
   type BatchUserUsageStats,
 } from '@/features/admin-dashboard/data/datasources/adminDashboardDatasource'
-import {
-  getAll as getAllAdminGroups,
-  getAllIncludingInactive as getAllAdminGroupsIncludingInactive,
-} from '@/features/admin-groups/data/datasources/adminGroupQueries'
+import { getAllIncludingInactive as getAllAdminGroupsIncludingInactive } from '@/features/admin-groups/data/datasources/adminGroupQueries'
 import {
   deleteUser,
   getBatchPlatformQuotas,
@@ -234,7 +232,6 @@ const users = ref<AdminUser[]>([])
 const loading = ref(false)
 const searchQuery = ref('')
 const allGroups = ref<AdminGroup[]>([])
-const allGroupsForApiKeyFilter = ref<AdminGroup[]>([])
 const attributeDefinitions = ref<UserAttributeDefinition[]>([])
 const userAttributeValues = ref<Record<number, Record<number, string>>>({})
 const usageStats = ref<Record<string, BatchUserUsageStats>>({})
@@ -363,23 +360,15 @@ const sortState = reactive(loadInitialSortState())
 const loadAllGroups = async () => {
   if (allGroups.value.length > 0) return
   try {
-    allGroups.value = await getAllAdminGroups()
+    // 用户列表和替换弹窗需要已停用的授权来源，目标分组和筛选项各自过滤。
+    allGroups.value = await getAllAdminGroupsIncludingInactive()
   } catch (e) {
     console.error('Failed to load groups:', e)
   }
 }
 
-const loadAllGroupsForApiKeyFilter = async () => {
-  if (allGroupsForApiKeyFilter.value.length > 0) return
-  try {
-    allGroupsForApiKeyFilter.value = await getAllAdminGroupsIncludingInactive()
-  } catch (e) {
-    console.error('Failed to load groups for API key filter:', e)
-  }
-}
-
 const apiKeyGroupFilterOptions = computed(() =>
-  buildApiKeyGroupFilterOptions(allGroupsForApiKeyFilter.value, {
+  buildApiKeyGroupFilterOptions(allGroups.value, {
     all: t('admin.users.allApiKeyGroups'),
     exclusive: t('admin.users.apiKeyGroupExclusive'),
     public: t('admin.users.apiKeyGroupPublic'),
@@ -643,8 +632,7 @@ const handleStatusFilterUpdate = (value: string) => {
 const toggleBuiltInFilter = (key: string) => {
   const { added, hadValue } = toggleBuiltInFilterState(key)
   if (added) {
-    if (key === 'group') void loadAllGroups()
-    if (key === 'apiKeyGroup') void loadAllGroupsForApiKeyFilter()
+    if (key === 'group' || key === 'apiKeyGroup') void loadAllGroups()
     return
   }
   if (hadValue) {
@@ -721,11 +709,8 @@ onMounted(() => {
       refreshCurrentPageSecondaryData({ attributes: true })
     }
   })
-  if (hasVisibleGroupsColumn.value || visibleFilters.has('group')) {
+  if (hasVisibleGroupsColumn.value || visibleFilters.has('group') || visibleFilters.has('apiKeyGroup')) {
     void loadAllGroups()
-  }
-  if (visibleFilters.has('apiKeyGroup')) {
-    void loadAllGroupsForApiKeyFilter()
   }
   document.addEventListener('click', handleClickOutside)
   document.addEventListener('keydown', handleKeydown)

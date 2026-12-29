@@ -24,6 +24,8 @@ export interface ApiKey {
   name: string
   group_id: number | null
   group_bindings: ApiKeyGroupBinding[]
+  group_version?: string
+  group_binding_names?: Record<number, string>
   status: 'active' | 'inactive' | 'quota_exhausted' | 'expired'
   ip_whitelist: string[]
   ip_blacklist: string[]
@@ -75,6 +77,7 @@ export interface UpdateApiKeyRequest {
   name?: string
   group_id?: number | null
   group_bindings?: ApiKeyGroupBinding[]
+  expected_group_version?: string
   status?: 'active' | 'inactive'
   ip_whitelist?: string[]
   ip_blacklist?: string[]

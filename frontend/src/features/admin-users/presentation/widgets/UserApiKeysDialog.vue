@@ -11,6 +11,10 @@
         {{ t('admin.users.apiKeyGroupHint') }}
       </p>
       <div v-if="loading" class="flex justify-center py-8"><svg class="h-8 w-8 animate-spin text-primary-500" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg></div>
+      <div v-else-if="loadError" class="space-y-3 py-8 text-center">
+        <p class="text-sm text-gray-500">{{ t('admin.users.failedToLoadApiKeys') }}</p>
+        <button class="btn btn-secondary px-3 py-1 text-sm" @click="load(currentPage)">{{ t('common.retry') }}</button>
+      </div>
       <div v-else-if="apiKeys.length === 0" class="py-8 text-center"><p class="text-sm text-gray-500">{{ t('admin.users.noApiKeys') }}</p></div>
       <div v-else ref="scrollContainerRef" class="max-h-96 space-y-3 overflow-y-auto" @scroll="closeGroupSelector">
         <div v-for="key in apiKeys" :key="key.id" class="rounded-xl border border-gray-200 bg-white p-4 dark:border-dark-600 dark:bg-dark-800">
@@ -28,10 +32,10 @@
                 :ref="(el) => setGroupButtonRef(key.id, el)"
                 @click="openGroupSelector(key)"
                 class="-mx-1 -my-0.5 flex cursor-pointer items-center gap-1 rounded-md px-1 py-0.5 transition-colors hover:bg-gray-100 dark:hover:bg-dark-700"
-                :disabled="updatingKeyIds.has(key.id)"
+                :disabled="updatingKeyId !== null || !groupsReady"
               >
                 <GroupBadge
-                  v-if="key.group_id && key.group"
+                  v-if="key.group_id && key.group?.id === key.group_id"
                   :name="key.group.name"
                   :platform="key.group.platform"
                   :subscription-type="key.group.subscription_type"
@@ -41,14 +45,30 @@
                   :peak-end="key.group.peak_end"
                   :peak-rate-multiplier="key.group.peak_rate_multiplier"
                 />
+                <span v-else-if="key.group_id" class="text-gray-500">{{ groupName(key.group_id, key.group_binding_names) }}</span>
                 <span v-else class="text-gray-400 italic">{{ t('admin.users.none') }}</span>
-                <svg v-if="updatingKeyIds.has(key.id)" class="h-3 w-3 animate-spin text-primary-500" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
+                <svg v-if="updatingKeyId === key.id" class="h-3 w-3 animate-spin text-primary-500" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg>
                 <svg v-else class="h-3 w-3 text-gray-400" fill="none" stroke="currentColor" viewBox="0 0 24 24" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M8.25 15L12 18.75 15.75 15m-7.5-6L12 5.25 15.75 9" /></svg>
               </button>
             </div>
             <div class="flex items-center gap-1"><span>{{ t('admin.users.columns.created') }}: {{ formatDateTime(key.created_at) }}</span></div>
           </div>
+          <p v-if="hasMismatch(key)" class="mt-2 text-xs text-amber-600 dark:text-amber-400">
+            {{ t('admin.users.apiKeyGroupMismatch') }}
+          </p>
+          <p v-if="hasMismatch(key) || hasRoutingDetails(key)" class="mt-2 break-words text-xs text-gray-500 dark:text-dark-400">
+            {{ t('admin.users.apiKeyBindings', { bindings: formatBindings(key) }) }}
+          </p>
         </div>
+      </div>
+      <div v-if="!loading && !loadError && totalPages > 1" class="flex items-center justify-center gap-2">
+        <button :disabled="currentPage <= 1 || updatingKeyId !== null" class="btn btn-secondary px-3 py-1 text-sm" @click="load(currentPage - 1)">
+          {{ t('pagination.previous') }}
+        </button>
+        <span class="text-sm text-gray-500 dark:text-dark-400">{{ currentPage }} / {{ totalPages }}</span>
+        <button :disabled="currentPage >= totalPages || updatingKeyId !== null" class="btn btn-secondary px-3 py-1 text-sm" @click="load(currentPage + 1)">
+          {{ t('pagination.next') }}
+        </button>
       </div>
     </div>
   </BaseDialog>
@@ -130,8 +150,12 @@ const appStore = useAppStore()
 const apiKeys = ref<ApiKey[]>([])
 const allGroups = ref<AdminGroup[]>([])
 const loading = ref(false)
+const loadError = ref(false)
+const groupsReady = ref(false)
+const currentPage = ref(1)
+const totalPages = ref(1)
 let requestVersion = 0
-const updatingKeyIds = ref(new Set<number>())
+const updatingKeyId = ref<number | null>(null)
 const groupSelectorKeyId = ref<number | null>(null)
 const dropdownPosition = ref<{ top: number; left: number } | null>(null)
 const dropdownRef = ref<HTMLElement | null>(null)
@@ -143,6 +167,24 @@ const selectedKeyForGroup = computed(() => {
   return apiKeys.value.find((k) => k.id === groupSelectorKeyId.value) || null
 })
 
+const groupNames = computed(() => new Map(allGroups.value.map(group => [group.id, group.name])))
+const groupName = (groupId: number, names?: Record<number, string>) =>
+  groupNames.value.get(groupId) ?? names?.[groupId] ?? `#${groupId}`
+
+const hasMismatch = (key: ApiKey) =>
+  !!key.group_bindings?.length && key.group_bindings[0]?.group_id !== key.group_id
+const hasRoutingDetails = (key: ApiKey) =>
+  key.group_bindings?.length > 1 || key.group_bindings?.[0]?.max_rate_multiplier != null
+
+const formatBindings = (key: ApiKey) => {
+  return (key.group_bindings ?? []).map((binding) => {
+    const suffix = binding.max_rate_multiplier == null
+      ? ''
+      : ' (≤' + binding.max_rate_multiplier + '×)'
+    return groupName(binding.group_id, key.group_binding_names) + suffix
+  }).join(' → ')
+}
+
 const setGroupButtonRef = (keyId: number, el: Element | ComponentPublicInstance | null) => {
   if (el instanceof HTMLElement) {
     groupButtonRefs.value.set(keyId, el)
@@ -151,43 +193,28 @@ const setGroupButtonRef = (keyId: number, el: Element | ComponentPublicInstance 
   }
 }
 
-watch(() => [props.show, props.user?.id] as const, ([show], _, onCleanup) => {
-  requestVersion++
-  onCleanup(() => { requestVersion++ })
-  closeGroupSelector()
-  apiKeys.value = []
-  loading.value = false
-  if (show && props.user) {
-    load()
-    loadGroups()
-  } else {
-    closeGroupSelector()
-  }
-})
-
-const load = async () => {
-  if (!props.user) return
+const load = async (page: number) => {
+  if (!props.show || !props.user) return
   const version = ++requestVersion
+  closeGroupSelector()
+  currentPage.value = page
   apiKeys.value = []
   loading.value = true
+  loadError.value = false
   groupButtonRefs.value.clear()
   try {
-    const res = await getUserApiKeys(props.user.id)
-    if (version === requestVersion) apiKeys.value = res.items || []
-  } catch (error) {
+    const result = await getUserApiKeys(props.user.id, page)
     if (version !== requestVersion) return
-    console.error('Failed to load API keys:', error)
+    totalPages.value = Math.max(1, result.pages || 1)
+    if (page > totalPages.value) {
+      await load(totalPages.value)
+      return
+    }
+    apiKeys.value = result.items || []
+  } catch {
+    if (version === requestVersion) loadError.value = true
   } finally {
     if (version === requestVersion) loading.value = false
-  }
-}
-
-const loadGroups = async () => {
-  try {
-    const groups = await getAllAdminGroups()
-    allGroups.value = groups
-  } catch (error) {
-    console.error('Failed to load groups:', error)
   }
 }
 
@@ -217,8 +244,32 @@ const closeGroupSelector = () => {
   dropdownPosition.value = null
 }
 
+watch([() => props.show, () => props.user?.id], async ([show, id], _, onCleanup) => {
+  let active = true
+  onCleanup(() => {
+    active = false
+    requestVersion++
+  })
+  closeGroupSelector()
+  apiKeys.value = []
+  allGroups.value = []
+  groupsReady.value = false
+  updatingKeyId.value = null
+  if (!show || !id) return
+  void load(1)
+  try {
+    const groups = await getAllAdminGroups()
+    if (!active) return
+    allGroups.value = groups
+    groupsReady.value = true
+  } catch {
+    if (active) appStore.showError(t('admin.users.failedToLoadGroups'))
+  }
+}, { immediate: true })
+
 const changeGroup = async (key: ApiKey, newGroupId: number | null) => {
   closeGroupSelector()
+  const version = requestVersion
   const bindings = key.group_bindings ?? []
   const hasBindingConflict = newGroupId === null
     ? bindings.length > 0
@@ -228,11 +279,10 @@ const changeGroup = async (key: ApiKey, newGroupId: number | null) => {
   // 选择已经一致的主分组时保留备选绑定和倍率；仅在主列与绑定列表冲突时规范化。
   if (samePrimary && !hasBindingConflict) return
 
-  const hasFallbacks = bindings.length > 1
-  if (hasFallbacks || (samePrimary && hasBindingConflict)) {
+  if (hasRoutingDetails(key) || hasMismatch(key) || newGroupId === null || samePrimary) {
     const target = newGroupId === null
       ? t('admin.users.none')
-      : allGroups.value.find((group) => group.id === newGroupId)?.name ?? `#${newGroupId}`
+      : groupName(newGroupId)
     const confirmed = window.confirm(
       newGroupId === null
         ? t('admin.users.apiKeyGroupUnbindConfirm', { count: bindings.length })
@@ -241,9 +291,10 @@ const changeGroup = async (key: ApiKey, newGroupId: number | null) => {
     if (!confirmed) return
   }
 
-  updatingKeyIds.value.add(key.id)
+  updatingKeyId.value = key.id
   try {
-    const result = await updateApiKeyGroup(key.id, newGroupId)
+    const result = await updateApiKeyGroup(key.id, newGroupId, key.group_version)
+    if (version !== requestVersion) return
     // Update local data
     const idx = apiKeys.value.findIndex((k) => k.id === key.id)
     if (idx !== -1) {
@@ -257,9 +308,19 @@ const changeGroup = async (key: ApiKey, newGroupId: number | null) => {
     // API Key 改组可能触发用户授权自动补全，通知用户列表立即重新读取后端事实。
     emit('success')
   } catch (error: any) {
+    if (version !== requestVersion) return
+    if (
+      error?.status === 409 &&
+      (error?.reason === 'API_KEY_GROUP_CONFLICT' || error?.code === 'API_KEY_GROUP_CONFLICT')
+    ) {
+      appStore.showError(t('admin.users.apiKeyGroupConflict'))
+      updatingKeyId.value = null
+      await load(currentPage.value)
+      return
+    }
     appStore.showError(error?.message || t('admin.users.groupChangeFailed'))
   } finally {
-    updatingKeyIds.value.delete(key.id)
+    if (version === requestVersion) updatingKeyId.value = null
   }
 }
 
