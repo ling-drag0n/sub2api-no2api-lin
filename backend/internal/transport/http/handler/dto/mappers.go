@@ -105,6 +105,7 @@ func APIKeyFromService(k *domain.APIKey) *APIKey {
 		Name:               k.Name,
 		GroupID:            k.GroupID,
 		GroupBindings:      make([]APIKeyGroupBinding, 0, len(k.GroupBindings)),
+		GroupVersion:       k.GroupVersion(),
 		Status:             k.Status,
 		IPWhitelist:        k.IPWhitelist,
 		IPBlacklist:        k.IPBlacklist,
@@ -130,9 +131,23 @@ func APIKeyFromService(k *domain.APIKey) *APIKey {
 		Group:              GroupFromServiceShallow(k.Group),
 	}
 	for i := range k.GroupBindings {
+		binding := &k.GroupBindings[i]
+		name, translations := binding.DisplayName, binding.DisplayI18n
+		if k.Group != nil && k.Group.ID == binding.GroupID {
+			name, translations = k.Group.Name, k.Group.I18n
+		} else if binding.Group != nil && binding.Group.ID == binding.GroupID {
+			name, translations = binding.Group.Name, binding.Group.I18n
+		}
+		if name != "" {
+			if out.GroupBindingNames == nil {
+				out.GroupBindingNames = make(map[int64]string, len(k.GroupBindings))
+			}
+			out.GroupBindingNames[binding.GroupID] = name
+		}
 		out.GroupBindings = append(out.GroupBindings, APIKeyGroupBinding{
-			GroupID:           k.GroupBindings[i].GroupID,
-			MaxRateMultiplier: k.GroupBindings[i].MaxRateMultiplier,
+			GroupID:           binding.GroupID,
+			MaxRateMultiplier: binding.MaxRateMultiplier,
+			nameI18n:          translations,
 		})
 	}
 	if k.Window5hStart != nil && !domain.IsWindowExpired(k.Window5hStart, domain.RateLimitWindow5h) {

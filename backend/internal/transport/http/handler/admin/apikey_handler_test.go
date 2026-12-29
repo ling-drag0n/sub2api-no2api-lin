@@ -231,12 +231,37 @@ func TestAdminAPIKeyHandler_UpdateGroup_NegativeGroupID(t *testing.T) {
 	require.Contains(t, rec.Body.String(), "INVALID_GROUP_ID")
 }
 
-// failingUpdateGroupService overrides AdminUpdateAPIKeyGroupID to return an error.
+// failingUpdateGroupService overrides AdminUpdateAPIKey to return an error.
 type failingUpdateGroupService struct {
 	*stubAdminService
 	err error
 }
 
-func (f *failingUpdateGroupService) AdminUpdateAPIKeyGroupID(_ context.Context, _ int64, _ *int64) (*service.AdminUpdateAPIKeyGroupIDResult, error) {
+func (f *failingUpdateGroupService) AdminUpdateAPIKey(_ context.Context, _ int64, _ service.AdminUpdateAPIKeyInput) (*service.AdminUpdateAPIKeyGroupIDResult, error) {
 	return nil, f.err
+}
+
+func TestAdminAPIKeyHandler_GroupVersionConflictDoesNotResetUsage(t *testing.T) {
+	svc := newStubAdminService()
+	svc.apiKeys[0].Usage5h = 7
+	before := svc.apiKeys[0].GroupVersion()
+	router := setupAPIKeyHandler(svc)
+	update := func(version string) *httptest.ResponseRecorder {
+		body := `{"group_id": 6,"reset_rate_limit_usage":true,"expected_group_version":"` + version + `"}`
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/admin/api-keys/10", bytes.NewBufferString(body))
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+	rec := update("obsolete")
+	require.Equal(t, http.StatusConflict, rec.Code)
+	require.Contains(t, rec.Body.String(), "API_KEY_GROUP_CONFLICT")
+	require.Equal(t, before, svc.apiKeys[0].GroupVersion())
+	require.Equal(t, 7.0, svc.apiKeys[0].Usage5h)
+	rec = update(before)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Zero(t, svc.apiKeys[0].Usage5h)
+	require.NotEqual(t, before, svc.apiKeys[0].GroupVersion())
+	require.Contains(t, rec.Body.String(), svc.apiKeys[0].GroupVersion())
 }

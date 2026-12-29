@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -29,6 +30,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/pagination"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/pgsql"
 
+	"entgo.io/ent/dialect"
 	entsql "entgo.io/ent/dialect/sql"
 )
 
@@ -268,6 +270,11 @@ func (r *userRepository) Update(ctx context.Context, userIn *domain.User, fields
 		oldEmail = existing.Email
 	}
 
+	if expected := fields.ExpectedGroupAccess; expected != nil && (fields.AllowedGroups || fields.RestrictPublicGroups) {
+		if err := checkUserGroupAccess(txCtx, txClient, userIn.ID, expected); err != nil {
+			return err
+		}
+	}
 	updateOp := txClient.User.UpdateOneID(userIn.ID)
 	if fields.Email {
 		updateOp = updateOp.SetEmail(userIn.Email)
@@ -1469,6 +1476,38 @@ func (r *userRepository) loadAllowedGroups(ctx context.Context, userIDs []int64)
 	}
 
 	return out, nil
+}
+
+// 在写入前锁住用户及其当前授权。PostgreSQL 的用户行锁也会阻止并发外键插入。
+func checkUserGroupAccess(ctx context.Context, client *dbent.Client, userID int64, expected *domain.UserGroupAccess) error {
+	owner := client.User.Query().Where(dbuser.IDEQ(userID))
+	grants := client.UserAllowedGroup.Query().Where(userallowedgroup.UserIDEQ(userID)).Order(userallowedgroup.ByGroupID())
+	if client.Driver().Dialect() != dialect.SQLite {
+		owner.ForUpdate()
+		grants.ForUpdate()
+	}
+	current, err := owner.Select(dbuser.FieldRestrictPublicGroups).Only(ctx)
+	if err != nil {
+		return translatePersistenceError(err, domain.ErrUserNotFound, nil)
+	}
+	if current.RestrictPublicGroups != expected.RestrictPublicGroups {
+		return domain.ErrGroupAccessChanged
+	}
+	rows, err := grants.Select(userallowedgroup.FieldGroupID).All(ctx)
+	if err != nil {
+		return err
+	}
+	ids := slices.Clone(expected.AllowedGroups)
+	slices.Sort(ids)
+	if len(rows) != len(ids) {
+		return domain.ErrGroupAccessChanged
+	}
+	for i, row := range rows {
+		if row.GroupID != ids[i] {
+			return domain.ErrGroupAccessChanged
+		}
+	}
+	return nil
 }
 
 // syncUserAllowedGroupsWithClient 在 ent client/事务内同步用户允许分组：

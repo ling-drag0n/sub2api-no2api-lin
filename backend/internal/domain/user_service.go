@@ -13,9 +13,7 @@ type UserListFilters struct {
 	Search         string // Search in email, username
 	GroupName      string // Filter by allowed group name (fuzzy match)
 	SchedulingTier *RequestSchedulingTier
-	// APIKeyGroupID filters users who own at least one non-soft-deleted API key
-	// bound to this group (api_keys.group_id). 0 = no filter. Covers all three
-	// group types since it matches the key's group directly, not allowed_groups.
+	// APIKeyGroupID 按未删除 Key 的主组或有序备选组筛选。0 表示不过滤。
 	APIKeyGroupID int64
 	Attributes    map[int64]string // Custom attribute filters: attributeID -> value
 	// IncludeSubscriptions controls whether ListWithFilters should load active subscriptions.
@@ -25,6 +23,12 @@ type UserListFilters struct {
 	// IncludeDeleted 为 true 时绕过软删除过滤，返回含已删除（deleted_at 非空）的用户。
 	// 仅供 /admin/usage 的 SearchUsers 端点使用，其他列表调用方不要设置。
 	IncludeDeleted bool
+}
+
+// UserGroupAccess 是授权编辑器加载时的快照。授权组不区分顺序。
+type UserGroupAccess struct {
+	AllowedGroups        []int64 `json:"allowed_groups"`
+	RestrictPublicGroups bool    `json:"restrict_public_groups"`
 }
 
 // UserUpdateFields 声明 UserRepository.Update 允许写回的列。
@@ -58,7 +62,8 @@ type UserUpdateFields struct {
 	// BalanceNotifyExtraEmails 与上一项分开，避免"改通知阈值"覆盖并发的"加通知邮箱"。
 	BalanceNotifyExtraEmails bool
 	// AllowedGroups 为 true 时才同步 user_allowed_groups 关联表。
-	AllowedGroups bool
+	AllowedGroups       bool
+	ExpectedGroupAccess *UserGroupAccess
 }
 
 // BalanceChange 记录一次余额变更前后的值。
@@ -69,6 +74,7 @@ type BalanceChange struct {
 
 // IsEmpty 报告该次 Update 是否不写任何列（此时仓储直接返回，不产生写操作）。
 func (f UserUpdateFields) IsEmpty() bool {
+	f.ExpectedGroupAccess = nil
 	return f == UserUpdateFields{}
 }
 
@@ -103,6 +109,7 @@ type UpsertUserAvatarInput struct {
 
 var (
 	ErrUserNotFound             = infraerrors.NotFound("USER_NOT_FOUND", "user not found")
+	ErrGroupAccessChanged       = infraerrors.Conflict("GROUP_ACCESS_CHANGED", "user group access changed, refresh and retry")
 	ErrPasswordIncorrect        = infraerrors.BadRequest("PASSWORD_INCORRECT", "current password is incorrect")
 	ErrBalanceNegative          = infraerrors.BadRequest("BALANCE_NEGATIVE", "balance cannot be negative")
 	ErrInsufficientPerms        = infraerrors.Forbidden("INSUFFICIENT_PERMISSIONS", "insufficient permissions")

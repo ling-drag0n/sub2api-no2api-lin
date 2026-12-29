@@ -83,17 +83,18 @@ type CreateUserRequest struct {
 // UpdateUserRequest represents admin update user request
 // 使用指针类型来区分"未提供"和"设置为0"
 type UpdateUserRequest struct {
-	Email          string                        `json:"email" binding:"omitempty,email"`
-	Password       string                        `json:"password" binding:"omitempty,min=6"`
-	Username       *string                       `json:"username"`
-	Notes          *string                       `json:"notes"`
-	Role           string                        `json:"role" binding:"omitempty,max=20"`
-	Balance        *float64                      `json:"balance"`
-	Concurrency    *int                          `json:"concurrency"`
-	RPMLimit       *int                          `json:"rpm_limit"`
-	SchedulingTier *domain.RequestSchedulingTier `json:"scheduling_tier" binding:"omitempty,oneof=0 1 2"`
-	Status         string                        `json:"status" binding:"omitempty,oneof=active disabled"`
-	AllowedGroups  *[]int64                      `json:"allowed_groups"`
+	Email               string                        `json:"email" binding:"omitempty,email"`
+	Password            string                        `json:"password" binding:"omitempty,min=6"`
+	Username            *string                       `json:"username"`
+	Notes               *string                       `json:"notes"`
+	Role                string                        `json:"role" binding:"omitempty,max=20"`
+	Balance             *float64                      `json:"balance"`
+	Concurrency         *int                          `json:"concurrency"`
+	RPMLimit            *int                          `json:"rpm_limit"`
+	SchedulingTier      *domain.RequestSchedulingTier `json:"scheduling_tier" binding:"omitempty,oneof=0 1 2"`
+	Status              string                        `json:"status" binding:"omitempty,oneof=active disabled"`
+	AllowedGroups       *[]int64                      `json:"allowed_groups"`
+	ExpectedGroupAccess *domain.UserGroupAccess       `json:"expected_group_access"`
 	// RestrictPublicGroups nil 表示不修改。
 	RestrictPublicGroups *bool `json:"restrict_public_groups"`
 	// GroupRates 用户专属分组倍率配置
@@ -395,18 +396,19 @@ func (h *UserHandler) Update(c *gin.Context) {
 
 	// 使用指针类型直接传递，nil 表示未提供该字段
 	user, err := h.adminService.UpdateUser(c.Request.Context(), userID, &appadmin.UpdateUserInput{
-		Email:          req.Email,
-		Password:       req.Password,
-		Username:       req.Username,
-		Notes:          req.Notes,
-		Role:           req.Role,
-		Balance:        req.Balance,
-		Concurrency:    req.Concurrency,
-		RPMLimit:       req.RPMLimit,
-		SchedulingTier: req.SchedulingTier,
-		Status:         req.Status,
-		AllowedGroups:  req.AllowedGroups,
-		GroupRates:     req.GroupRates,
+		Email:               req.Email,
+		Password:            req.Password,
+		Username:            req.Username,
+		Notes:               req.Notes,
+		Role:                req.Role,
+		Balance:             req.Balance,
+		Concurrency:         req.Concurrency,
+		RPMLimit:            req.RPMLimit,
+		SchedulingTier:      req.SchedulingTier,
+		Status:              req.Status,
+		AllowedGroups:       req.AllowedGroups,
+		GroupRates:          req.GroupRates,
+		ExpectedGroupAccess: req.ExpectedGroupAccess,
 
 		RestrictPublicGroups: req.RestrictPublicGroups,
 		ActorAdminID:         getAdminIDFromContext(c),

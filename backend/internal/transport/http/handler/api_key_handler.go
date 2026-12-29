@@ -53,16 +53,17 @@ type CreateAPIKeyRequest struct {
 
 // UpdateAPIKeyRequest represents the update API key request payload
 type UpdateAPIKeyRequest struct {
-	Name             string                              `json:"name"`
-	GroupID          *int64                              `json:"group_id"`
-	GroupBindings    *[]identity.APIKeyGroupBindingInput `json:"group_bindings"`
-	Status           string                              `json:"status" binding:"omitempty,oneof=active inactive"`
-	IPWhitelist      *[]string                           `json:"ip_whitelist"` // IP 白名单（nil 不修改，空数组清空）
-	IPBlacklist      *[]string                           `json:"ip_blacklist"` // IP 黑名单（nil 不修改，空数组清空）
-	Quota            *float64                            `json:"quota"`        // 配额限制 (USD), 0=无限制
-	ExpiresAt        *string                             `json:"expires_at"`   // 过期时间 (ISO 8601)
-	ResetQuota       *bool                               `json:"reset_quota"`  // 重置已用配额
-	ConcurrencyLimit *int                                `json:"concurrency_limit"`
+	ExpectedGroupVersion *string                             `json:"expected_group_version"`
+	Name                 string                              `json:"name"`
+	GroupID              *int64                              `json:"group_id"`
+	GroupBindings        *[]identity.APIKeyGroupBindingInput `json:"group_bindings"`
+	Status               string                              `json:"status" binding:"omitempty,oneof=active inactive"`
+	IPWhitelist          *[]string                           `json:"ip_whitelist"` // IP 白名单（nil 不修改，空数组清空）
+	IPBlacklist          *[]string                           `json:"ip_blacklist"` // IP 黑名单（nil 不修改，空数组清空）
+	Quota                *float64                            `json:"quota"`        // 配额限制 (USD), 0=无限制
+	ExpiresAt            *string                             `json:"expires_at"`   // 过期时间 (ISO 8601)
+	ResetQuota           *bool                               `json:"reset_quota"`  // 重置已用配额
+	ConcurrencyLimit     *int                                `json:"concurrency_limit"`
 
 	// Rate limit fields (nil = no change, 0 = unlimited)
 	RateLimit5h         *float64 `json:"rate_limit_5h"`
@@ -376,6 +377,7 @@ func apiKeyUpdateRequestToService(req UpdateAPIKeyRequest) identity.UpdateAPIKey
 	}
 	svcReq.GroupID = req.GroupID
 	svcReq.GroupBindings = req.GroupBindings
+	svcReq.ExpectedGroupVersion = req.ExpectedGroupVersion
 	if req.Status != "" {
 		svcReq.Status = &req.Status
 	}

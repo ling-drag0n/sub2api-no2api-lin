@@ -382,6 +382,14 @@ func (s *adminServiceImpl) UpdateUser(ctx context.Context, id int64, input *Upda
 		user.RestrictPublicGroups = *input.RestrictPublicGroups
 		fields.RestrictPublicGroups = true
 	}
+	if fields.AllowedGroups || fields.RestrictPublicGroups {
+		if expected := input.ExpectedGroupAccess; expected != nil &&
+			(expected.RestrictPublicGroups != oldRestrictPublicGroups || !sameInt64Set(expected.AllowedGroups, oldAllowedGroups)) {
+			return nil, domain.ErrGroupAccessChanged
+		}
+		// 兼容未携带快照的客户端，仓储仍需核对本次读取后的授权变化。
+		fields.ExpectedGroupAccess = &domain.UserGroupAccess{AllowedGroups: oldAllowedGroups, RestrictPublicGroups: oldRestrictPublicGroups}
+	}
 
 	if input.GroupRates != nil {
 		tx, ok := s.userRepo.(userRateUpdateTx)

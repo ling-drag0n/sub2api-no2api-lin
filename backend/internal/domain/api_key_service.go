@@ -21,6 +21,7 @@ var (
 	ErrInvalidIPPattern              = infraerrors.BadRequest("INVALID_IP_PATTERN", "invalid IP or CIDR pattern")
 	ErrAPIKeyGroupNotBound           = infraerrors.NotFound("API_KEY_GROUP_NOT_BOUND", "api key is not bound to a group")
 	ErrAPIKeyGroupBindingsInvalid    = infraerrors.BadRequest("API_KEY_GROUP_BINDINGS_INVALID", "api key group bindings are invalid")
+	ErrAPIKeyGroupConflict           = infraerrors.Conflict("API_KEY_GROUP_CONFLICT", "api key group bindings changed; refresh and retry")
 	ErrAPIKeyReservedName            = infraerrors.BadRequest("API_KEY_RESERVED_NAME", "api key name is reserved for Media Studio")
 	// ErrAPIKeyExpired        = infraerrors.Forbidden("API_KEY_EXPIRED", "api key has expired")
 	ErrAPIKeyExpired = infraerrors.Forbidden("API_KEY_EXPIRED", "api key 已过期")

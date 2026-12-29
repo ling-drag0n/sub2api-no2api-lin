@@ -26,6 +26,7 @@ type AdminService = appadmin.AdminService
 type AdminSettings = appadmin.AdminSettings
 
 type AdminUpdateAPIKeyGroupIDResult = appadmin.AdminUpdateAPIKeyGroupIDResult
+type AdminUpdateAPIKeyInput = appadmin.AdminUpdateAPIKeyInput
 
 type BulkUpdateAccountResult = appadmin.BulkUpdateAccountResult
 

@@ -923,36 +923,27 @@ func (s *stubAdminService) UpdateGroupSortOrders(ctx context.Context, updates []
 	return nil
 }
 
-func (s *stubAdminService) AdminUpdateAPIKeyGroupID(ctx context.Context, keyID int64, groupID *int64) (*service.AdminUpdateAPIKeyGroupIDResult, error) {
+func (s *stubAdminService) AdminUpdateAPIKey(_ context.Context, keyID int64, input service.AdminUpdateAPIKeyInput) (*service.AdminUpdateAPIKeyGroupIDResult, error) {
 	for i := range s.apiKeys {
-		if s.apiKeys[i].ID == keyID {
-			k := s.apiKeys[i]
-			if groupID != nil {
-				if *groupID == 0 {
-					k.GroupID = nil
-				} else {
-					gid := *groupID
-					k.GroupID = &gid
-				}
+		k := &s.apiKeys[i]
+		if k.ID != keyID {
+			continue
+		}
+		if input.GroupID != nil {
+			if err := k.ExpectGroupVersion(input.ExpectedGroupVersion); err != nil {
+				return nil, err
 			}
-			return &service.AdminUpdateAPIKeyGroupIDResult{APIKey: &k}, nil
+			if *input.GroupID == 0 {
+				k.AssignGroup(nil)
+			} else {
+				k.AssignGroup(&service.Group{ID: *input.GroupID})
+			}
 		}
-	}
-	return nil, service.ErrAPIKeyNotFound
-}
-
-func (s *stubAdminService) AdminResetAPIKeyRateLimitUsage(ctx context.Context, keyID int64) (*service.APIKey, error) {
-	for i := range s.apiKeys {
-		if s.apiKeys[i].ID == keyID {
-			s.apiKeys[i].Usage5h = 0
-			s.apiKeys[i].Usage1d = 0
-			s.apiKeys[i].Usage7d = 0
-			s.apiKeys[i].Window5hStart = nil
-			s.apiKeys[i].Window1dStart = nil
-			s.apiKeys[i].Window7dStart = nil
-			k := s.apiKeys[i]
-			return &k, nil
+		if input.ResetRateLimitUsage {
+			k.Usage5h, k.Usage1d, k.Usage7d = 0, 0, 0
+			k.Window5hStart, k.Window1dStart, k.Window7dStart = nil, nil, nil
 		}
+		return &service.AdminUpdateAPIKeyGroupIDResult{APIKey: k}, nil
 	}
 	return nil, service.ErrAPIKeyNotFound
 }

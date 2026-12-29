@@ -154,7 +154,11 @@ func (r *apiKeyRepository) GetByID(ctx context.Context, id int64) (*domain.APIKe
 		}
 		return nil, err
 	}
-	return apiKeyEntityToService(m), nil
+	keys := []domain.APIKey{*apiKeyEntityToService(m)}
+	if err := r.hydrateAPIKeyBindingGroups(ctx, keys); err != nil {
+		return nil, err
+	}
+	return &keys[0], nil
 }
 
 // GetKeyAndOwnerID 根据 API Key ID 获取其 key 与所有者（用户）ID。
@@ -312,6 +316,45 @@ func (r *apiKeyRepository) GetByKeyForAuth(ctx context.Context, key string) (*do
 }
 
 func (r *apiKeyRepository) Update(ctx context.Context, key *domain.APIKey, fields domain.APIKeyUpdateFields) error {
+	client := clientFromContext(ctx, r.client)
+	if !(fields.GroupID || fields.GroupBindings) || key.GroupWriteVersion == "" {
+		return r.updateWithClient(ctx, client, key, fields)
+	}
+
+	// 复用管理员授权事务或已有事务 client。行锁必须保持到整次更新提交。
+	tx, err := client.Tx(ctx)
+	if err != nil && !errors.Is(err, dbent.ErrTxStarted) {
+		return err
+	}
+	if tx != nil {
+		defer func() { _ = tx.Rollback() }()
+		client = tx.Client()
+	}
+
+	query := client.APIKey.Query().Where(apikey.IDEQ(key.ID), apikey.DeletedAtIsNil())
+	if client.Driver().Dialect() != dialect.SQLite {
+		query.ForUpdate()
+	}
+	current, err := query.Select(apikey.FieldGroupID, apikey.FieldGroupBindings).Only(ctx)
+	if err != nil {
+		if dbent.IsNotFound(err) {
+			return domain.ErrAPIKeyNotFound
+		}
+		return err
+	}
+	if key.GroupWriteVersion != apiKeyEntityToService(current).GroupVersion() {
+		return domain.ErrAPIKeyGroupConflict
+	}
+	if err := r.updateWithClient(ctx, client, key, fields); err != nil {
+		return err
+	}
+	if tx != nil {
+		return tx.Commit()
+	}
+	return nil
+}
+
+func (r *apiKeyRepository) updateWithClient(ctx context.Context, client *dbent.Client, key *domain.APIKey, fields domain.APIKeyUpdateFields) error {
 	// 空掩码代表调用方不改任何列，直接返回，避免产生一次无意义的整行写。
 	if fields.IsEmpty() {
 		return nil
@@ -322,7 +365,6 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *domain.APIKey, field
 	// 则会更新已删除的记录。
 	// 这里选择 Update().Where()，确保只有未软删除记录能被更新。
 	// 同时显式设置 updated_at，避免二次查询带来的并发可见性问题。
-	client := clientFromContext(ctx, r.client)
 	now := time.Now()
 	builder := client.APIKey.Update().
 		Where(apikey.IDEQ(key.ID), apikey.DeletedAtIsNil()).
@@ -556,6 +598,9 @@ func (r *apiKeyRepository) ListByUserID(ctx context.Context, userID int64, param
 	for i := range keys {
 		outKeys = append(outKeys, *apiKeyEntityToService(keys[i]))
 	}
+	if err := r.hydrateAPIKeyBindingGroups(ctx, outKeys); err != nil {
+		return nil, nil, err
+	}
 	if err := r.attachLastUsedIPs(ctx, outKeys); err != nil {
 		return nil, nil, err
 	}
@@ -575,6 +620,9 @@ func (r *apiKeyRepository) ListAllByUserID(ctx context.Context, userID int64, fi
 	outKeys := make([]domain.APIKey, 0, len(keys))
 	for i := range keys {
 		outKeys = append(outKeys, *apiKeyEntityToService(keys[i]))
+	}
+	if err := r.hydrateAPIKeyBindingGroups(ctx, outKeys); err != nil {
+		return nil, err
 	}
 	if err := r.attachLastUsedIPs(ctx, outKeys); err != nil {
 		return nil, err
@@ -720,6 +768,9 @@ func (r *apiKeyRepository) ListByGroupID(ctx context.Context, groupID int64, par
 	for i := range keys {
 		outKeys = append(outKeys, *apiKeyEntityToService(keys[i]))
 	}
+	if err := r.hydrateAPIKeyBindingGroups(ctx, outKeys); err != nil {
+		return nil, nil, err
+	}
 
 	return outKeys, paginationResultFromTotal(int64(total), params), nil
 }
@@ -743,6 +794,9 @@ func (r *apiKeyRepository) SearchAPIKeys(ctx context.Context, userID int64, keyw
 	outKeys := make([]domain.APIKey, 0, len(keys))
 	for i := range keys {
 		outKeys = append(outKeys, *apiKeyEntityToService(keys[i]))
+	}
+	if err := r.hydrateAPIKeyBindingGroups(ctx, outKeys); err != nil {
+		return nil, err
 	}
 	return outKeys, nil
 }
@@ -776,35 +830,6 @@ func clearAPIKeyGroupBindings(ctx context.Context, client *dbent.Client, groupID
 		return 0, err
 	}
 	return result.RowsAffected()
-}
-
-// UpdateGroupIDByUserAndGroup 将用户下绑定 oldGroupID 的所有 Key 迁移到 newGroupID
-func (r *apiKeyRepository) UpdateGroupIDByUserAndGroup(ctx context.Context, userID, oldGroupID, newGroupID int64) (int64, error) {
-	client := clientFromContext(ctx, r.client)
-	keys, err := client.APIKey.Query().
-		Where(apikey.UserIDEQ(userID), apikey.DeletedAtIsNil(), apiKeyBoundToGroupPredicate(oldGroupID)).
-		All(ctx)
-	if err != nil {
-		return 0, err
-	}
-	var affected int64
-	for _, key := range keys {
-		bindings, changed := replaceAPIKeyGroupBinding(normalizePersistedAPIKeyGroupBindings(key.GroupBindings, key.GroupID), oldGroupID, newGroupID)
-		if !changed {
-			continue
-		}
-		builder := client.APIKey.UpdateOneID(key.ID).SetGroupBindings(bindings)
-		if len(bindings) > 0 {
-			builder.SetGroupID(bindings[0].GroupID)
-		} else {
-			builder.ClearGroupID()
-		}
-		if _, err := builder.Save(ctx); err != nil {
-			return affected, err
-		}
-		affected++
-	}
-	return affected, nil
 }
 
 // CountByGroupID 获取分组的 API Key 数量
@@ -859,25 +884,6 @@ func normalizePersistedAPIKeyGroupBindings(bindings []domain.APIKeyGroupBinding,
 		return []domain.APIKeyGroupBinding{{GroupID: *groupID}}
 	}
 	return bindings
-}
-
-func replaceAPIKeyGroupBinding(bindings []domain.APIKeyGroupBinding, oldGroupID, newGroupID int64) ([]domain.APIKeyGroupBinding, bool) {
-	out := make([]domain.APIKeyGroupBinding, 0, len(bindings))
-	seen := make(map[int64]struct{}, len(bindings))
-	changed := false
-	for _, binding := range bindings {
-		if binding.GroupID == oldGroupID {
-			binding.GroupID = newGroupID
-			changed = true
-		}
-		if _, exists := seen[binding.GroupID]; exists {
-			changed = true
-			continue
-		}
-		seen[binding.GroupID] = struct{}{}
-		out = append(out, binding)
-	}
-	return out, changed
 }
 
 // IncrementQuotaUsed 使用 Ent 原子递增 quota_used 字段并返回新值
@@ -1073,6 +1079,42 @@ func apiKeyEntityToService(m *dbent.APIKey) *domain.APIKey {
 		out.Group = groupEntityToService(m.Edges.Group)
 	}
 	return out
+}
+
+// 仅列表和详情需要展示历史备选分组。复用已加载的主组，按页补查名称和译文。
+func (r *apiKeyRepository) hydrateAPIKeyBindingGroups(ctx context.Context, keys []domain.APIKey) error {
+	pending := make(map[int64][]*domain.APIKeyRuntimeGroupBinding)
+	for i := range keys {
+		key := &keys[i]
+		for j := range key.GroupBindings {
+			binding := &key.GroupBindings[j]
+			if key.Group != nil && key.Group.ID == binding.GroupID {
+				binding.Group = key.Group
+			} else if binding.Group == nil && binding.GroupID > 0 {
+				pending[binding.GroupID] = append(pending[binding.GroupID], binding)
+			}
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	groupIDs := make([]int64, 0, len(pending))
+	for id := range pending {
+		groupIDs = append(groupIDs, id)
+	}
+	groups, err := clientFromContext(ctx, r.client).Group.Query().
+		Where(group.IDIn(groupIDs...), group.DeletedAtIsNil()).
+		Select(group.FieldID, group.FieldName, group.FieldI18n).All(ctx)
+	if err != nil {
+		return err
+	}
+	for _, item := range groups {
+		// 名称投影不能当作有权限和计费配置的完整路由分组。
+		for _, binding := range pending[item.ID] {
+			binding.DisplayName, binding.DisplayI18n = item.Name, item.I18n
+		}
+	}
+	return nil
 }
 
 // 旧调用方可以只写一列。显式给出两列时拒绝矛盾输入，防止静默改变路由。

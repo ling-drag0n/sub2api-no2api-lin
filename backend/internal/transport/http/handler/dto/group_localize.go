@@ -18,6 +18,13 @@ func (g *Group) Localized(acceptLanguage string) *Group {
 func (k *APIKey) Localized(acceptLanguage string) *APIKey {
 	if k != nil {
 		k.Group.Localized(acceptLanguage)
+		for i := range k.GroupBindings {
+			binding := &k.GroupBindings[i]
+			if name, ok := k.GroupBindingNames[binding.GroupID]; ok {
+				k.GroupBindingNames[binding.GroupID] = binding.nameI18n.LocalizeName(acceptLanguage, name)
+			}
+			binding.nameI18n = nil
+		}
 		for i := range k.AggregatedGroups {
 			k.AggregatedGroups[i].Localized(acceptLanguage)
 		}

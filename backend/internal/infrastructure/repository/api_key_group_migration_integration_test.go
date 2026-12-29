@@ -27,16 +27,19 @@ func TestAPIKeyGroupMigrationRepairsAdminChangesAndInvalidatesCaches(t *testing.
 	single := fmt.Sprintf(`[{"group_id":%d}]`, target)
 	multi := fmt.Sprintf(`[{"group_id":%d},{"group_id":%d,"max_rate_multiplier":1.5}]`, oldGroup, target)
 	cases := []struct {
-		name          string
-		primary       any
-		before, after string
+		name            string
+		primary         any
+		expectedPrimary any
+		before, after   string
 	}{
-		{"moved", target, old, single},
-		{"legacy", target, "[]", single},
-		{"unbound", nil, old, "[]"},
-		{"unbound-multi", nil, multi, "[]"},
-		{"unchanged", oldGroup, multi, multi},
-		{"promoted", target, multi, fmt.Sprintf(`[{"group_id":%d,"max_rate_multiplier":1.5}]`, target)},
+		{"moved", target, target, old, single},
+		{"legacy", target, target, "[]", single},
+		{"unbound", nil, nil, old, "[]"},
+		{"unbound-multi", nil, nil, multi, "[]"},
+		{"already-unbound", nil, nil, "[]", "[]"},
+		{"unchanged", oldGroup, oldGroup, multi, multi},
+		{"promoted", target, target, multi, fmt.Sprintf(`[{"group_id":%d,"max_rate_multiplier":1.5}]`, target)},
+		{"single-with-limit", target, target, fmt.Sprintf(`[{"group_id":%d,"max_rate_multiplier":2}]`, oldGroup), fmt.Sprintf(`[{"group_id":%d,"max_rate_multiplier":2}]`, target)},
 	}
 	for _, tc := range cases {
 		_, err := tx.ExecContext(ctx, `INSERT INTO api_keys (user_id, name, key, group_id, group_bindings)
@@ -58,10 +61,20 @@ func TestAPIKeyGroupMigrationRepairsAdminChangesAndInvalidatesCaches(t *testing.
 		var sameID bool
 		var bindings string
 		require.NoError(t, tx.QueryRowContext(ctx, `SELECT group_id IS NOT DISTINCT FROM $3::bigint, group_bindings::text
-			FROM api_keys WHERE user_id=$1 AND name=$2`, user, tc.name, tc.primary).Scan(&sameID, &bindings))
+			FROM api_keys WHERE user_id=$1 AND name=$2`, user, tc.name, tc.expectedPrimary).Scan(&sameID, &bindings))
 		require.True(t, sameID, tc.name)
 		require.JSONEq(t, tc.after, bindings, tc.name)
-		if tc.before == tc.after {
+		var archived int
+		require.NoError(t, tx.QueryRowContext(ctx, `SELECT count(*) FROM api_key_group_binding_repairs r
+			JOIN api_keys k ON r.api_key_id=k.id WHERE k.user_id=$1 AND k.name=$2
+			AND r.previous_group_id IS NOT DISTINCT FROM $3::bigint AND r.previous_group_bindings=$4::jsonb`,
+			user, tc.name, tc.primary, tc.before).Scan(&archived))
+		if tc.before == multi && tc.before != tc.after {
+			require.Equal(t, 1, archived, tc.name)
+		} else {
+			require.Zero(t, archived, tc.name)
+		}
+		if tc.primary == tc.expectedPrimary && tc.before == tc.after {
 			require.Zero(t, count(tc.name))
 		} else {
 			require.Equal(t, 1, count(tc.name), tc.name)

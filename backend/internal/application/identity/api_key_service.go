@@ -90,12 +90,13 @@ type CreateAPIKeyRequest struct {
 
 // UpdateAPIKeyRequest 更新API Key请求
 type UpdateAPIKeyRequest struct {
-	Name          *string                    `json:"name"`
-	GroupID       *int64                     `json:"group_id"`
-	GroupBindings *[]APIKeyGroupBindingInput `json:"group_bindings"`
-	Status        *string                    `json:"status"`
-	IPWhitelist   *[]string                  `json:"ip_whitelist"` // IP 白名单（nil 不修改，空数组清空）
-	IPBlacklist   *[]string                  `json:"ip_blacklist"` // IP 黑名单（nil 不修改，空数组清空）
+	Name                 *string                    `json:"name"`
+	GroupID              *int64                     `json:"group_id"`
+	GroupBindings        *[]APIKeyGroupBindingInput `json:"group_bindings"`
+	ExpectedGroupVersion *string                    `json:"expected_group_version"`
+	Status               *string                    `json:"status"`
+	IPWhitelist          *[]string                  `json:"ip_whitelist"` // IP 白名单（nil 不修改，空数组清空）
+	IPBlacklist          *[]string                  `json:"ip_blacklist"` // IP 黑名单（nil 不修改，空数组清空）
 
 	// Quota fields
 	Quota            *float64   `json:"quota"`             // Quota limit in USD (nil = no change, 0 = unlimited)
@@ -880,6 +881,11 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 	if err := validateMediaStudioAPIKeyMutation(apiKey.Name, req.Name, false); err != nil {
 		return nil, err
 	}
+	if req.GroupBindings != nil || req.GroupID != nil {
+		if err := apiKey.ExpectGroupVersion(req.ExpectedGroupVersion); err != nil {
+			return nil, err
+		}
+	}
 
 	// 验证 IP 白名单格式
 	if req.IPWhitelist != nil && len(*req.IPWhitelist) > 0 {
@@ -912,6 +918,12 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 		bindings, err := normalizeAPIKeyGroupBindingInputs(req.GroupID, req.GroupBindings)
 		if err != nil {
 			return nil, err
+		}
+		if req.GroupBindings == nil {
+			// 旧客户端只提交主组。重选时保留备选，换组时沿用可适用的倍率保护。
+			proposed := *apiKey
+			proposed.AssignGroup(&domain.Group{ID: *req.GroupID})
+			bindings = proposed.GroupBindings
 		}
 		// Editors send the full binding list for unrelated edits. Keep an
 		// unchanged list when a former fallback has since become unavailable;

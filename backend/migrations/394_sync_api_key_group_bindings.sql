@@ -76,21 +76,41 @@ BEGIN
 END;
 $$;
 
--- 旧管理端只改过 group_id。按管理员选择修复冲突，解绑时不恢复旧候选。
--- 正常多组配置保持原样。改组时保留目标已有的倍率保护，单候选沿用原上限。
+-- 只归档有多个候选的冲突行，供人工核对。禁止保存 Key 明文或自动恢复旧候选。
+CREATE TABLE IF NOT EXISTS api_key_group_binding_repairs (
+    api_key_id BIGINT PRIMARY KEY REFERENCES api_keys(id) ON DELETE CASCADE,
+    previous_group_id BIGINT,
+    previous_group_bindings JSONB NOT NULL,
+    repaired_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 旧管理端只改 group_id。锁定冲突行后，在同一条语句里归档和修复。
+-- 解绑不恢复旧候选。改组时保留目标已有的倍率保护，单候选沿用原上限。
+WITH conflicts AS (
+    SELECT id, group_id, group_bindings
+    FROM api_keys
+    WHERE deleted_at IS NULL
+      AND jsonb_typeof(group_bindings) = 'array'
+      AND ((group_id IS NULL AND group_bindings <> '[]'::jsonb)
+        OR (group_id IS NOT NULL AND (group_bindings->0->>'group_id') IS DISTINCT FROM group_id::text))
+    ORDER BY id FOR UPDATE
+), archived AS (
+    INSERT INTO api_key_group_binding_repairs (api_key_id, previous_group_id, previous_group_bindings)
+    SELECT id, group_id, group_bindings FROM conflicts
+    WHERE jsonb_array_length(group_bindings) > 1
+    ON CONFLICT (api_key_id) DO NOTHING
+)
 UPDATE api_keys AS k
 SET group_bindings = CASE
-        WHEN k.group_id IS NULL THEN '[]'::jsonb
-        WHEN jsonb_array_length(k.group_bindings) = 1 THEN
-            jsonb_build_array((k.group_bindings->0) || jsonb_build_object('group_id', k.group_id))
+        WHEN c.group_id IS NULL THEN '[]'::jsonb
+        WHEN jsonb_array_length(c.group_bindings) = 1 THEN
+            jsonb_build_array((c.group_bindings->0) || jsonb_build_object('group_id', c.group_id))
         ELSE jsonb_build_array(COALESCE(
-            (SELECT b FROM jsonb_array_elements(k.group_bindings) AS b
-             WHERE b->>'group_id' = k.group_id::text LIMIT 1),
-            jsonb_build_object('group_id', k.group_id)
+            (SELECT b FROM jsonb_array_elements(c.group_bindings) AS b
+             WHERE b->>'group_id' = c.group_id::text LIMIT 1),
+            jsonb_build_object('group_id', c.group_id)
         ))
     END,
     updated_at = NOW()
-WHERE k.deleted_at IS NULL
-  AND jsonb_typeof(k.group_bindings) = 'array'
-  AND ((k.group_id IS NULL AND k.group_bindings <> '[]'::jsonb)
-    OR (k.group_id IS NOT NULL AND (k.group_bindings->0->>'group_id') IS DISTINCT FROM k.group_id::text));
+FROM conflicts AS c
+WHERE k.id = c.id;

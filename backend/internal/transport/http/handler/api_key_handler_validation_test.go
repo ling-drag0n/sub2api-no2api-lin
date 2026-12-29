@@ -53,13 +53,16 @@ func TestValidateAPIKeyUpdateRequest(t *testing.T) {
 
 func TestAPIKeyUpdateRequestToServiceCarriesGroupBindingsWithoutExpiration(t *testing.T) {
 	groupID := int64(7)
+	version := "v1:example"
 	bindings := []service.APIKeyGroupBindingInput{{GroupID: groupID}, {GroupID: 8}}
 
 	got := apiKeyUpdateRequestToService(UpdateAPIKeyRequest{
-		GroupID:       &groupID,
-		GroupBindings: &bindings,
+		ExpectedGroupVersion: &version,
+		GroupID:              &groupID,
+		GroupBindings:        &bindings,
 	})
 
 	require.Equal(t, &groupID, got.GroupID)
 	require.Equal(t, &bindings, got.GroupBindings)
+	require.Equal(t, &version, got.ExpectedGroupVersion)
 }

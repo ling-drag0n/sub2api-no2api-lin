@@ -28,9 +28,11 @@ type APIKey struct {
 	// GroupBindings is ordered. GroupID always mirrors its first item for
 	// compatibility with older instances and clients.
 	GroupBindings []APIKeyRuntimeGroupBinding
-	Status        string
-	IPWhitelist   []string
-	IPBlacklist   []string
+	// GroupWriteVersion 仅用于本次分组写入的并发校验，不属于持久化或鉴权快照。
+	GroupWriteVersion string `json:"-"`
+	Status            string
+	IPWhitelist       []string
+	IPBlacklist       []string
 	// 预编译的 IP 规则，用于认证热路径避免重复 ParseIP/ParseCIDR。
 	CompiledIPWhitelist *ip.CompiledIPRules `json:"-"`
 	CompiledIPBlacklist *ip.CompiledIPRules `json:"-"`
@@ -65,9 +67,11 @@ type APIKey struct {
 // scheduling hot path does not query the database for every candidate.
 type APIKeyRuntimeGroupBinding struct {
 	APIKeyGroupBinding
-	Group                   *Group  `json:"-"`
-	BillingRateKnown        bool    `json:"-"`
-	EffectiveRateMultiplier float64 `json:"effective_rate_multiplier"`
+	DisplayName             string    `json:"-"`
+	DisplayI18n             GroupI18n `json:"-"`
+	Group                   *Group    `json:"-"`
+	BillingRateKnown        bool      `json:"-"`
+	EffectiveRateMultiplier float64   `json:"effective_rate_multiplier"`
 }
 
 // SetGroupBindings 设置持久化路由配置。请求期间的候选切换只改请求副本。
@@ -89,7 +93,22 @@ func (k *APIKey) AssignGroup(group *Group) {
 	}
 	bindings := k.GroupBindings
 	if len(bindings) == 0 || bindings[0].GroupID != group.ID {
-		bindings = []APIKeyRuntimeGroupBinding{{APIKeyGroupBinding: APIKeyGroupBinding{GroupID: group.ID}}}
+		var multiplier *float64
+		for i := range bindings {
+			if bindings[i].GroupID == group.ID {
+				multiplier = bindings[i].MaxRateMultiplier
+				break
+			}
+		}
+		// 历史单组切换时保留原倍率上限，避免悄悄移除用户的计费保护。
+		if multiplier == nil && len(bindings) == 1 {
+			multiplier = bindings[0].MaxRateMultiplier
+		}
+		if multiplier != nil {
+			copied := *multiplier
+			multiplier = &copied
+		}
+		bindings = []APIKeyRuntimeGroupBinding{{APIKeyGroupBinding: APIKeyGroupBinding{GroupID: group.ID, MaxRateMultiplier: multiplier}}}
 	} else {
 		bindings = append([]APIKeyRuntimeGroupBinding(nil), bindings...)
 	}

@@ -77,8 +77,7 @@ type AdminService interface {
 	UpdateGroupSortOrders(ctx context.Context, updates []domain.GroupSortOrderUpdate) error
 
 	// API Key management (admin)
-	AdminUpdateAPIKeyGroupID(ctx context.Context, keyID int64, groupID *int64) (*AdminUpdateAPIKeyGroupIDResult, error)
-	AdminResetAPIKeyRateLimitUsage(ctx context.Context, keyID int64) (*domain.APIKey, error)
+	AdminUpdateAPIKey(ctx context.Context, keyID int64, input AdminUpdateAPIKeyInput) (*AdminUpdateAPIKeyGroupIDResult, error)
 
 	// ReplaceUserGroup 替换用户的专属分组：授予新分组权限、迁移 Key、移除旧分组权限
 	ReplaceUserGroup(ctx context.Context, userID, oldGroupID, newGroupID int64) (*ReplaceUserGroupResult, error)
@@ -177,17 +176,18 @@ type CreateUserInput struct {
 }
 
 type UpdateUserInput struct {
-	Email          string
-	Password       string
-	Username       *string
-	Notes          *string
-	Role           string   // 空字符串表示"未提供"(不修改);admin/user 或已有权限组 ID
-	Balance        *float64 // 使用指针区分"未提供"和"设置为0"
-	Concurrency    *int     // 使用指针区分"未提供"和"设置为0"
-	RPMLimit       *int     // 使用指针区分"未提供"和"设置为0"
-	SchedulingTier *domain.RequestSchedulingTier
-	Status         string
-	AllowedGroups  *[]int64 // 使用指针区分"未提供"和"设置为空数组"
+	Email               string
+	Password            string
+	Username            *string
+	Notes               *string
+	Role                string   // 空字符串表示"未提供"(不修改);admin/user 或已有权限组 ID
+	Balance             *float64 // 使用指针区分"未提供"和"设置为0"
+	Concurrency         *int     // 使用指针区分"未提供"和"设置为0"
+	RPMLimit            *int     // 使用指针区分"未提供"和"设置为0"
+	SchedulingTier      *domain.RequestSchedulingTier
+	Status              string
+	AllowedGroups       *[]int64 // 使用指针区分"未提供"和"设置为空数组"
+	ExpectedGroupAccess *domain.UserGroupAccess
 	// RestrictPublicGroups 使用指针区分"未提供"和显式开关。
 	RestrictPublicGroups *bool
 	// GroupRates 用户专属分组倍率配置
@@ -460,10 +460,16 @@ type BulkUpdateAccountResult struct {
 	Error     string `json:"error,omitempty"`
 }
 
-// AdminUpdateAPIKeyGroupIDResult is the result of AdminUpdateAPIKeyGroupID.
+type AdminUpdateAPIKeyInput struct {
+	GroupID              *int64 // nil 保持不变，0 解绑，正数绑定
+	ExpectedGroupVersion *string
+	ResetRateLimitUsage  bool
+}
+
+// AdminUpdateAPIKeyGroupIDResult reports the saved key and any new group access.
 type AdminUpdateAPIKeyGroupIDResult struct {
 	APIKey                 *domain.APIKey
-	AutoGrantedGroupAccess bool   // true if a new exclusive group permission was auto-added
+	AutoGrantedGroupAccess bool   // 专属分组或受限公开分组的自动授权
 	GrantedGroupID         *int64 // the group ID that was auto-granted
 	GrantedGroupName       string // the group name that was auto-granted
 }
