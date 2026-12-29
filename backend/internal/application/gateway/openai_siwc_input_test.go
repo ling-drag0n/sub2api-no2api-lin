@@ -261,6 +261,41 @@ func TestSIWCChatKeepsDistinctParallelIDs(t *testing.T) {
 	require.JSONEq(t, `["call_x","fc_x","fc_x","call_x"]`, gjson.GetBytes(upstream.LastBody, "input.#.call_id").Raw)
 }
 
+func TestSIWCChatCompactsOverlongToolCallIDsAndPreservesShortIDs(t *testing.T) {
+	longID := "call_" + strings.Repeat("x", 82)
+	expectedLongID := sanitizeOpenAIResponsesCallID(longID)
+	require.Len(t, expectedLongID, openAIResponsesIDMaxLength)
+	body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","messages":[
+		{"role":"user","content":"lookup"},
+		{"role":"assistant","tool_calls":[
+			{"type":"function","id":%q,"function":{"name":"lookup","arguments":"{}"}},
+			{"type":"function","id":"call_short","function":{"name":"other","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"call_short","content":"second"},
+		{"role":"tool","tool_call_id":%q,"content":"first"}]}`, longID, longID))
+	svc, account, upstream := siwcForwardFixture(false)
+	c, _ := newOpenAIImageGenerationControlTestContext(true, "curl/8.0")
+	c.Request.URL.Path = "/v1/chat/completions"
+	_, err := svc.ForwardAsChatCompletions(context.Background(), c, account, body, "", "")
+	require.NoError(t, err)
+	require.JSONEq(t, fmt.Sprintf(`[%q,%q,%q,%q]`, expectedLongID, "call_short", "call_short", expectedLongID), gjson.GetBytes(upstream.LastBody, "input.#.call_id").Raw)
+}
+
+func TestSIWCResponsesCompactsToolPairWithoutChangingItemReference(t *testing.T) {
+	id := "call_" + strings.Repeat("x", 82)
+	body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","input":[
+		{"type":"function_call","id":"fc_item","call_id":%q,"name":"lookup","arguments":"{}"},
+		{"type":"item_reference","id":"fc_item"},
+		{"type":"function_call_output","call_id":%q,"output":"done"}]}`, id, id))
+	svc, account, upstream := siwcForwardFixture(false)
+	c, _ := newOpenAIImageGenerationControlTestContext(true, "curl/8.0")
+	_, err := svc.Forward(t.Context(), c, account, body)
+	require.NoError(t, err)
+	for _, path := range []string{"input.0.call_id", "input.2.call_id"} {
+		require.Equal(t, sanitizeOpenAIResponsesCallID(id), gjson.GetBytes(upstream.LastBody, path).Str)
+	}
+	require.JSONEq(t, `["fc_item","fc_item"]`, gjson.GetBytes(upstream.LastBody, "input.#.id").Raw)
+}
+
 func TestSIWCChatResponsesShapePreflight(t *testing.T) {
 	svc, account, upstream := siwcForwardFixture(false)
 	c, recorder := newOpenAIImageGenerationControlTestContext(true, "curl/8.0")

@@ -25,9 +25,9 @@ const (
 
 // 在 OAuth 改写元数据前固定客户端身份。只在本次请求中保存路由决定。
 type httpWSSessionRoute struct {
-	identity, scope, edgeKey string
-	originalBody             []byte
-	recovering               bool
+	identity, scope, edgeKey, dialKey string
+	originalBody                      []byte
+	recovering                        bool
 }
 
 func currentHTTPWSSession(c *gin.Context) httpWSSessionRoute {
@@ -70,44 +70,57 @@ func (r *httpWSSessionRoutes) disable(scope, reason string, started, now time.Ti
 	if scope == "" {
 		return
 	}
-	// 426 是会话能力信号；瞬态故障取五分钟和上游提示中更晚的时间。
+	// 426 只在当前会话内持续禁用。瞬态故障至少等待五分钟。
 	ttl := 5 * time.Minute
-	capability := reason == "upgrade_required" || reason == "ws_unsupported"
+	if reason == "upgrade_required" || reason == "ws_unsupported" {
+		ttl = 0
+	} else if advice > ttl {
+		ttl = advice
+	}
+	r.remember(scope, reason, started, now, ttl)
+}
+
+func (r *httpWSSessionRoutes) remember(key, reason string, started, now time.Time, ttl time.Duration) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if prior := r.entries[scope]; !capability && (prior.since.After(started) || prior.active(now)) {
+	if prior := r.entries[key]; ttl > 0 && (prior.since.After(started) || prior.active(now)) {
 		return
 	}
 	if r.entries == nil {
 		r.entries = make(map[string]httpWSFallback)
 	}
-	openaiws.EnsureBindingCapacity(r.entries, scope, 8192)
+	openaiws.EnsureBindingCapacity(r.entries, key, 8192)
 	state := httpWSFallback{reason: reason, since: now}
-	if !capability {
-		if advice > ttl {
-			ttl = advice
-		}
+	if ttl > 0 {
 		state.until = now.Add(ttl)
 	}
-	r.entries[scope] = state
+	r.entries[key] = state
 }
 
 func (s *OpenAIGatewayService) routeHTTPWSSession(ctx context.Context, c *gin.Context, account *domain.Account, body []byte, now time.Time, decision domain.OpenAIWSProtocolDecision) domain.OpenAIWSProtocolDecision {
-	route := httpWSSessionRoute{identity: httpWSSessionIdentity(c, body), originalBody: body}
-	eligible := s.openAIWSHTTPTransportAllowed(ctx, c, account) && gjson.GetBytes(body, "previous_response_id").String() == ""
-	if route.identity != "" {
-		route.scope = openAIHTTPWSSessionScope(c, account, route.identity)
-		if eligible {
-			reason, resume := s.httpWSSessions.lookup(route.scope, now)
-			if reason != "" && openaiws.OpenAIWSHTTPFullInputBody(body) {
+	firstTurn := isOpenAIHTTPWSSSEAccelerationDecision(decision)
+	route := httpWSSessionRoute{originalBody: body}
+	if !firstTurn {
+		route.identity = httpWSSessionIdentity(c, body)
+		if route.identity != "" {
+			route.scope = openAIHTTPWSSessionScope(c, account, route.identity)
+		}
+	}
+	if firstTurn || (s.openAIWSHTTPTransportAllowed(ctx, c, account) && gjson.GetBytes(body, "previous_response_id").String() == "") {
+		route.edgeKey = fmt.Sprintf("edge:%d:%d:%d:%x", openaiws.GetOpenAIGroupIDFromContext(c), gatewayprotocol.GetAPIKeyIDFromContext(c), account.ID, sha256.Sum256([]byte(account.EgressRoute().CacheKey()+"\x00"+gjson.GetBytes(body, "model").String())))
+		key := route.scope
+		if key == "" && s.openAIWSFallbackCooldown() > 0 {
+			// 首轮和匿名请求只短暂避开相同路由，独立于 403 退避和会话历史。
+			route.dialKey = "dial:" + route.edgeKey
+			key = route.dialKey
+		}
+		if key != "" {
+			reason, resume := s.httpWSSessions.lookup(key, now)
+			if reason != "" && (firstTurn || openaiws.OpenAIWSHTTPFullInputBody(body)) {
 				return openaiws.OpenAIWSHTTPDecision("ws_session_fallback:" + reason)
 			}
 			route.recovering = resume
 		}
-	}
-	if eligible {
-		// 与会话降级分离。只影响同一调用方、账号、模型和出口的新握手。
-		route.edgeKey = fmt.Sprintf("edge:%d:%d:%d:%x", openaiws.GetOpenAIGroupIDFromContext(c), gatewayprotocol.GetAPIKeyIDFromContext(c), account.ID, sha256.Sum256([]byte(account.EgressRoute().CacheKey()+"\x00"+gjson.GetBytes(body, "model").String())))
 	}
 	c.Set(openAIHTTPWSSessionKey, route)
 	return decision
@@ -203,8 +216,7 @@ func (s *OpenAIGatewayService) retryHTTPWSSessionTransport(ctx context.Context, 
 }
 
 // 在请求提交前处理建连失败。上游给出的等待期限同样约束本次 HTTP 重试。
-func (s *OpenAIGatewayService) allowHTTPWSSessionFallback(c *gin.Context, err error, started time.Time, canFallback bool) bool {
-	reason, _ := classifyOpenAIWSReconnectReason(err)
+func (s *OpenAIGatewayService) allowHTTPWSSessionFallback(c *gin.Context, err error, reason string, started time.Time, canFallback bool) bool {
 	advice := httpWSSessionRetryAfter(err)
 	switch reason {
 	case "dial_failed":

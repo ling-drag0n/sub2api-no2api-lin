@@ -897,3 +897,37 @@ func TestHTTPWSSessionFlowExplicitAnchorSurvivesRequestShapeChange(t *testing.T)
 		require.Equal(t, "lookup_other", gjson.GetBytes(payloads[index+1], "tools.0.name").String())
 	}
 }
+
+func TestHTTPWSHandshakeCooldown(t *testing.T) {
+	for _, tc := range []struct {
+		mode            string
+		status, seconds int
+		wantDials       int
+	}{
+		{domain.OpenAIHTTPWSSessionModeFirstTurn, 503, 30, 1},
+		{domain.OpenAIHTTPWSSessionModeFullSession, 426, 30, 1},
+		{domain.OpenAIHTTPWSSessionModeFullSession, 426, 0, 2},
+	} {
+		t.Run(fmt.Sprintf("%s/%ds", tc.mode, tc.seconds), func(t *testing.T) {
+			svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t)
+			account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey] = tc.mode
+			svc.cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = tc.mode == domain.OpenAIHTTPWSSessionModeFullSession
+			svc.cfg.Gateway.OpenAIWS.FallbackCooldownSeconds = tc.seconds
+			dialer.results = []accelerationDialResult{{status: tc.status, err: errors.New("handshake rejected")}}
+			for i, key := range []int64{8, 8, 9} {
+				c, _ := newHTTPWSSessionFlowContext()
+				c.Request.Header.Del("session_id")
+				c.Set("api_key", &domain.APIKey{ID: key})
+				upstream.Resp = &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader("data: " + httpWSSessionFlowCompleted("resp_http", "[]") + "\n\n"))}
+				res, err := svc.Forward(t.Context(), c, account, httpWSSessionFlowRequest("["+httpWSSessionFlowUserOne+"]", ""))
+				require.NoError(t, err)
+				require.False(t, res.OpenAIWSMode)
+				if i == 1 {
+					require.Equal(t, tc.wantDials, dialer.callCount())
+				}
+			}
+			require.Equal(t, tc.wantDials+1, dialer.callCount())
+			require.Len(t, upstream.Requests, 3)
+		})
+	}
+}

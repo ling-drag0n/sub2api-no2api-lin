@@ -397,20 +397,22 @@ wsRetryLoop:
 	}
 
 	if httpWSClientBridge {
-		var preflight *openaiws.OpenAIWSFallbackError
-		oversizedBeforeWrite := errors.As(wsErr, &preflight) && preflight.Reason == openAIHTTPWSSessionSizeReason
+		reason, _ := classifyOpenAIWSReconnectReason(wsErr)
 		var fallback bool
 		if fullSession {
-			fallback = ctx.Err() == nil && s.allowHTTPWSSessionFallback(c, wsErr, retryStartedAt, canReplayThroughHTTP)
+			fallback = ctx.Err() == nil && s.allowHTTPWSSessionFallback(c, wsErr, reason, retryStartedAt, canReplayThroughHTTP)
 		} else {
 			fallback = canReplayThroughHTTP && canFallbackOpenAIHTTPWSSSEAcceleration(wsErr)
 		}
 		if fallback {
-			reason := "http_ws_acceleration_handshake_http"
-			if oversizedBeforeWrite {
-				reason = "http_ws_frame_size_http"
+			session := currentHTTPWSSession(c)
+			if session.dialKey != "" && canFallbackOpenAIHTTPWSSSEAcceleration(wsErr) {
+				s.httpWSSessions.remember(session.dialKey, reason, retryStartedAt, time.Now(), s.openAIWSFallbackCooldown())
 			}
-			s.markOpenAIWSHTTPRecovery(c, account, p.body, reason)
+			if reason == openAIHTTPWSSessionSizeReason {
+				reason = "frame_size"
+			}
+			s.markOpenAIWSHTTPRecovery(c, account, p.body, "http_ws_"+reason+"_http")
 			p.decoded = nil
 			p.view = NewOpenAIRequestView(p.body)
 			return nil, nil, true

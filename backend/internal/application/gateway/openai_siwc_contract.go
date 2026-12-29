@@ -107,6 +107,13 @@ func prepareSIWCRequestPlanWithOptions(body []byte, transport siwcRequestTranspo
 			return invalid("previous_response_id", "unresolved_reference", "continue on the original WebSocket or resend full input without previous_response_id")
 		}
 	}
+	// 用原始 ID 完成配对和冲突校验后，HTTP 与 Chat 共用同一套出站 ID 规则。
+	if !websocket {
+		prepared, _, err = sanitizeOpenAIResponsesInputIDs(prepared, true)
+		if err != nil {
+			return nil, err
+		}
+	}
 	plan.body, err = normalizeOpenAISIWCFields(prepared, transport == siwcTransportCompact, websocket)
 	if err != nil {
 		return nil, err

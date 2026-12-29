@@ -89,7 +89,7 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 	if wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 && s.isOpenAIWSFallbackCooling(account.ID) {
 		wsDecision = openaiws.OpenAIWSHTTPDecision("ws_fallback_cooling")
 	}
-	if isOpenAIHTTPWSSessionDecision(wsDecision) {
+	if isOpenAIHTTPWSClientBridgeDecision(wsDecision) {
 		wsDecision = s.routeHTTPWSSession(ctx, c, account, body, startTime, wsDecision)
 	}
 	if GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP &&

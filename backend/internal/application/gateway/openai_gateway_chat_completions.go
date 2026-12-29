@@ -337,8 +337,7 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 			return nil, planErr
 		}
 		responsesBody = prepared
-	}
-	if !account.IsOpenAISIWC() && (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) {
+	} else if account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol() {
 		var reqBody map[string]any
 		if err := jsonx.Unmarshal(responsesBody, &reqBody); err != nil {
 			return nil, fmt.Errorf("unmarshal for codex transform: %w", err)
@@ -362,6 +361,11 @@ func (s *OpenAIGatewayService) forwardAsChatCompletions(
 		responsesBody, err = jsonx.Marshal(reqBody)
 		if err != nil {
 			return nil, fmt.Errorf("remarshal after codex transform: %w", err)
+		}
+	} else if account.IsOpenAI() {
+		responsesBody, _, err = sanitizeOpenAIResponsesInputIDs(responsesBody, false)
+		if err != nil {
+			return nil, fmt.Errorf("sanitize Responses input ids: %w", err)
 		}
 	}
 
