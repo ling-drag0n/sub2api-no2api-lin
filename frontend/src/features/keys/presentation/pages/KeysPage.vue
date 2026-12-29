@@ -62,7 +62,7 @@
       <template #actions>
         <div class="flex flex-wrap items-center justify-end gap-3">
           <button
-            @click="loadApiKeys"
+            @click="refreshKeyData"
             :disabled="loading"
             class="btn btn-secondary"
             :title="t('common.refresh')"
@@ -293,11 +293,15 @@ import {
   OPEN_USE_KEY_AFTER_CREATE_STORAGE_KEY,
   buildEditKeyFormState,
   buildKeyExpirationPayload,
+  bindingsChanged,
+  bindingsForKey,
   createEmptyKeyFormState,
   findInvalidIPLines,
   formatDateTimeLocal,
+  getBoundGroupsNotInCatalog,
   parseIPList,
-  serializeKeyFormState
+  serializeKeyFormState,
+  toGroupOption
 } from '@/features/keys/presentation/keyEditorUtils'
 import { safeLocalStorage } from '@/core/utils/safeStorage'
 import {
@@ -557,6 +561,8 @@ const groupEditorSaving = ref(false)
 const publicSettings = ref<PublicSettings | null>(null)
 const columnDropdownRef = ref<HTMLElement | null>(null)
 let abortController: AbortController | null = null
+let groupsLoadGeneration = 0
+let ratesLoadGeneration = 0
 
 const ACTIVE_PENDING_REFRESH_MS = 5000
 const IDLE_PENDING_REFRESH_MS = 60000
@@ -643,22 +649,16 @@ const onStatusFilterChange = (value: string | number | boolean | null) => {
   onFilterChange()
 }
 
-// Convert groups to Select options format with rate multiplier and subscription type
-const groupOptions = computed(() =>
-  groups.value.map((group) => ({
-    value: group.id,
-    label: group.name,
-    description: group.description,
-    rate: group.rate_multiplier,
-    userRate: userGroupRates.value[group.id] ?? null,
-    peakRateEnabled: group.peak_rate_enabled,
-    peakStart: group.peak_start,
-    peakEnd: group.peak_end,
-    peakRateMultiplier: group.peak_rate_multiplier,
-    subscriptionType: group.subscription_type,
-    platform: group.platform
-  }))
-)
+const boundGroupsNotInCatalog = computed(() => {
+  return getBoundGroupsNotInCatalog(apiKeys.value, groups.value)
+})
+
+// The current key bindings are appended only when absent from the available catalog,
+// so stale pages can still render and preserve them after an admin-side group change.
+const groupOptions = computed(() => [
+  ...groups.value.map(group => toGroupOption(group, userGroupRates.value, true)),
+  ...boundGroupsNotInCatalog.value.map(group => toGroupOption(group, userGroupRates.value, false))
+])
 
 const copyToClipboard = async (text: string, keyId: number) => {
   const success = await clipboardCopy(text, t('keys.copied'))
@@ -855,6 +855,7 @@ const handleUsageVisibilityChange = () => {
     stopUsageRefresh()
     return
   }
+  refreshKeyData()
   scheduleUsageRefresh(0)
 }
 
@@ -926,11 +927,18 @@ const loadApiKeys = async () => {
 }
 
 const loadGroups = async () => {
+  const generation = ++groupsLoadGeneration
   try {
-    groups.value = await userGroupsAPI.getAvailable()
+    const nextGroups = await userGroupsAPI.getAvailable()
+    if (generation !== groupsLoadGeneration || !Array.isArray(nextGroups)) return
+    groups.value = nextGroups
   } catch (error) {
     console.error('Failed to load groups:', error)
   }
+}
+
+const refreshKeyData = () => {
+  void Promise.all([loadGroups(), loadUserGroupRates(), loadApiKeys()])
 }
 
 const applyQuickCreateQuery = () => {
@@ -959,8 +967,10 @@ const applyQuickCreateQuery = () => {
 }
 
 const loadUserGroupRates = async () => {
+  const generation = ++ratesLoadGeneration
   try {
-    userGroupRates.value = await userGroupsAPI.getUserGroupRates()
+    const rates = await userGroupsAPI.getUserGroupRates()
+    if (generation === ratesLoadGeneration) userGroupRates.value = rates ?? {}
   } catch (error) {
     console.error('Failed to load user group rates:', error)
   }
@@ -1049,12 +1059,6 @@ const handleBulkUpdated = async (succeededIds: number[]) => {
   updateSelectedKeyIds(selectedKeyIds.value.filter(id => !succeeded.has(id)))
   await loadApiKeys()
 }
-
-const bindingsForKey = (key: ApiKey): ApiKeyGroupBinding[] => key.group_bindings?.length
-  ? key.group_bindings.map(binding => ({ ...binding }))
-  : key.group_id
-    ? [{ group_id: key.group_id, max_rate_multiplier: null }]
-    : []
 
 const manageKeyGroups = (key: ApiKey) => {
   groupEditorKey.value = key
@@ -1181,8 +1185,6 @@ const handleSubmit = async () => {
     if (wasEdit && selectedKey.value) {
       const updates: UpdateApiKeyRequest = {
         name: formData.value.name,
-        group_id: groupID,
-        group_bindings: groupBindings,
         ip_whitelist: ipWhitelist,
         ip_blacklist: ipBlacklist,
         quota: quota,
@@ -1191,6 +1193,11 @@ const handleSubmit = async () => {
         rate_limit_5h: rateLimitData.rate_limit_5h,
         rate_limit_1d: rateLimitData.rate_limit_1d,
         rate_limit_7d: rateLimitData.rate_limit_7d,
+      }
+      // 只改名称或限额时，避免把编辑前的分组覆盖到管理员刚更新的 Key 上。
+      if (bindingsChanged(selectedKey.value, groupBindings)) {
+        updates.group_id = groupID
+        updates.group_bindings = groupBindings
       }
       if (shouldSubmitEditStatus(selectedKey.value, formData.value.status)) {
         updates.status = formData.value.status

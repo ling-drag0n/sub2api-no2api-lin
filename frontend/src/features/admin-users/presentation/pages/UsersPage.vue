@@ -107,7 +107,12 @@
       @close="closePlatformQuotaModal"
       @success="loadUsers"
     />
-    <UserApiKeysModal :show="showApiKeysModal" :user="viewingUser" @close="closeApiKeysModal" />
+    <UserApiKeysModal
+      :show="showApiKeysModal"
+      :user="viewingUser"
+      @close="closeApiKeysModal"
+      @success="loadUsers"
+    />
     <UserAllowedGroupsModal
       :show="showAllowedGroupsModal"
       :user="allowedGroupsUser"

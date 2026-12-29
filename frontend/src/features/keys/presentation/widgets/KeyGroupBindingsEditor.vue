@@ -40,13 +40,14 @@ const bindings = computed({
 const optionByID = computed(() => new Map(props.groupOptions.map(option => [option.value, option])))
 const selectedIDs = computed(() => new Set(bindings.value.map(binding => binding.group_id)))
 const primaryOption = computed(() => optionByID.value.get(bindings.value[0]?.group_id))
+const availableOptions = computed(() => props.groupOptions.filter(option => option.isAvailable !== false))
 const providerOptions = computed(() => KEY_GROUP_PROVIDERS.map(value => ({
   value,
-  count: props.groupOptions.filter(option => getKeyGroupProvider(option.platform) === value).length,
+  count: availableOptions.value.filter(option => getKeyGroupProvider(option.platform) === value).length,
 })))
 const providerGroupOptions = computed(() => props.filterByProvider
-  ? props.groupOptions.filter(option => getKeyGroupProvider(option.platform) === createProvider.value)
-  : props.groupOptions)
+  ? availableOptions.value.filter(option => getKeyGroupProvider(option.platform) === createProvider.value)
+  : availableOptions.value)
 
 const addableOptions = computed(() => {
   if (bindings.value.length >= 20 || primaryOption.value?.subscriptionType === 'subscription') {

@@ -20,6 +20,8 @@ export interface GroupOption {
   peakRateMultiplier: number
   subscriptionType: SubscriptionType
   platform: GroupPlatform
+  /** False when the option is only present to render an existing key binding. */
+  isAvailable?: boolean
   [key: string]: unknown
 }
 

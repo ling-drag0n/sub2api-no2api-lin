@@ -686,6 +686,9 @@ export default {
       groupChangedSuccess: '分组修改成功',
       groupChangedWithGrant: '分组修改成功，已自动为用户添加「{group}」分组权限',
       groupChangeFailed: '分组修改失败',
+      apiKeyGroupHint: '这里修改的是 API Key 的分组绑定，不等同于用户允许分组。若该 Key 有备选分组，改为其他分组会只保留目标分组并清除其余备选及倍率设置。',
+      apiKeyGroupReplaceConfirm: '此 Key 当前有 {count} 个分组绑定。改为「{target}」会只保留该目标分组，并清除其余备选及倍率设置。继续吗？',
+      apiKeyGroupUnbindConfirm: '解绑会清空此 Key 的全部 {count} 个分组绑定。继续吗？',
       noUsersYet: '暂无用户',
       createFirstUser: '创建您的第一个用户以开始使用系统',
       userCreated: '用户创建成功',
@@ -762,6 +765,7 @@ export default {
       // 用户分组配置
       groupConfig: '用户分组配置',
       groupConfigHint: '为用户 {email} 配置专属分组倍率（覆盖分组默认倍率）',
+      groupConfigScopeHint: '允许分组决定用户可访问的分组；API Key 的具体分组绑定请在“查看 API 密钥”中单独修改。未开启公开分组限制时，所有公开分组默认可用。',
       exclusiveGroups: '专属分组',
       publicGroups: '公开分组（默认可用）',
       restrictPublicGroups: '限制可访问的公开分组',

@@ -7,6 +7,9 @@
         </div>
         <div><p class="font-medium text-gray-900 dark:text-white">{{ user.email }}</p><p class="text-sm text-gray-500 dark:text-dark-400">{{ user.username }}</p></div>
       </div>
+      <p data-testid="api-key-group-hint" class="rounded-lg border border-blue-100 bg-blue-50 px-3 py-2 text-xs text-blue-700 dark:border-blue-500/30 dark:bg-blue-500/10 dark:text-blue-300">
+        {{ t('admin.users.apiKeyGroupHint') }}
+      </p>
       <div v-if="loading" class="flex justify-center py-8"><svg class="h-8 w-8 animate-spin text-primary-500" fill="none" viewBox="0 0 24 24"><circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle><path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path></svg></div>
       <div v-else-if="apiKeys.length === 0" class="py-8 text-center"><p class="text-sm text-gray-500">{{ t('admin.users.noApiKeys') }}</p></div>
       <div v-else ref="scrollContainerRef" class="max-h-96 space-y-3 overflow-y-auto" @scroll="closeGroupSelector">
@@ -120,7 +123,7 @@ import GroupBadge from '@/common/widgets/data/GroupBadge.vue'
 import GroupOptionItem from '@/common/widgets/data/GroupOptionItem.vue'
 
 const props = defineProps<{ show: boolean; user: AdminUser | null }>()
-const emit = defineEmits(['close'])
+const emit = defineEmits(['close', 'success'])
 const { t } = useI18n()
 const appStore = useAppStore()
 
@@ -216,7 +219,27 @@ const closeGroupSelector = () => {
 
 const changeGroup = async (key: ApiKey, newGroupId: number | null) => {
   closeGroupSelector()
-  if (key.group_id === newGroupId || (!key.group_id && newGroupId === null)) return
+  const bindings = key.group_bindings ?? []
+  const hasBindingConflict = newGroupId === null
+    ? bindings.length > 0
+    : bindings.length === 0 || bindings[0]?.group_id !== newGroupId
+  const samePrimary = key.group_id === newGroupId || (!key.group_id && newGroupId === null)
+
+  // 选择已经一致的主分组时保留备选绑定和倍率；仅在主列与绑定列表冲突时规范化。
+  if (samePrimary && !hasBindingConflict) return
+
+  const hasFallbacks = bindings.length > 1
+  if (hasFallbacks || (samePrimary && hasBindingConflict)) {
+    const target = newGroupId === null
+      ? t('admin.users.none')
+      : allGroups.value.find((group) => group.id === newGroupId)?.name ?? `#${newGroupId}`
+    const confirmed = window.confirm(
+      newGroupId === null
+        ? t('admin.users.apiKeyGroupUnbindConfirm', { count: bindings.length })
+        : t('admin.users.apiKeyGroupReplaceConfirm', { target, count: bindings.length })
+    )
+    if (!confirmed) return
+  }
 
   updatingKeyIds.value.add(key.id)
   try {
@@ -231,6 +254,8 @@ const changeGroup = async (key: ApiKey, newGroupId: number | null) => {
     } else {
       appStore.showSuccess(t('admin.users.groupChangedSuccess'))
     }
+    // API Key 改组可能触发用户授权自动补全，通知用户列表立即重新读取后端事实。
+    emit('success')
   } catch (error: any) {
     appStore.showError(error?.message || t('admin.users.groupChangeFailed'))
   } finally {

@@ -491,6 +491,95 @@ describe('user KeysView column settings', () => {
     expect(showSuccess).toHaveBeenCalledWith('Routing groups updated')
   })
 
+  it('refreshes the group catalog and keeps the renamed bound group in the editor', async () => {
+    const key = {
+      ...createApiKey(),
+      group_id: 42,
+      group_bindings: [{ group_id: 42, max_rate_multiplier: null }],
+      group: { id: 42, name: 'Old Group Name', platform: 'openai' },
+    }
+    listKeys.mockResolvedValue({ items: [key], total: 1, page: 1, page_size: 20, pages: 1 })
+    getAvailableGroups
+      .mockResolvedValueOnce([{ id: 42, name: 'Old Group Name', platform: 'openai', rate_multiplier: 1 }])
+      .mockResolvedValueOnce([{ id: 42, name: 'Renamed Group', platform: 'openai', rate_multiplier: 1 }])
+
+    const wrapper = await mountView()
+    expect(wrapper.get('[data-test="key-groups-summary-1"]').text()).toContain('Old Group Name')
+
+    await wrapper.get('button[title="Refresh"]').trigger('click')
+    await flushPromises()
+
+    expect(getAvailableGroups).toHaveBeenCalledTimes(2)
+    expect(wrapper.get('[data-test="key-groups-summary-1"]').text()).toContain('Renamed Group')
+
+    await getButtonByText(wrapper, 'Edit').trigger('click')
+    await nextTick()
+    const editorOptions = wrapper.findComponent({ name: 'KeyGroupBindingsEditor' }).props('groupOptions') as Array<{
+      value: number
+      label: string
+    }>
+    expect(editorOptions.find(option => option.value === 42)?.label).toBe('Renamed Group')
+    wrapper.unmount()
+  })
+
+  it('keeps a currently bound group visible when it is absent from the selectable catalog', async () => {
+    const key = {
+      ...createApiKey(),
+      group_id: 42,
+      group_bindings: [{ group_id: 42, max_rate_multiplier: null }],
+      group: { id: 42, name: 'Retained Group', platform: 'openai' },
+    }
+    listKeys.mockResolvedValue({ items: [key], total: 1, page: 1, page_size: 20, pages: 1 })
+    getAvailableGroups.mockResolvedValue([])
+
+    const wrapper = await mountView()
+    expect(wrapper.get('[data-test="key-groups-summary-1"]').text()).toContain('Retained Group')
+
+    await getButtonByText(wrapper, 'Edit').trigger('click')
+    await nextTick()
+    const editorOptions = wrapper.findComponent({ name: 'KeyGroupBindingsEditor' }).props('groupOptions') as Array<{
+      value: number
+      label: string
+      isAvailable?: boolean
+    }>
+    expect(editorOptions.find(option => option.value === 42)).toMatchObject({
+      label: 'Retained Group',
+      isAvailable: false,
+    })
+    wrapper.unmount()
+  })
+
+  it('reloads keys and groups when returning to an already open page', async () => {
+    const key = {
+      ...createApiKey(),
+      group_id: 42,
+      group_bindings: [{ group_id: 42, max_rate_multiplier: null }],
+      group: { id: 42, name: 'Before Switch', platform: 'openai' },
+    }
+    listKeys.mockResolvedValue({ items: [key], total: 1, page: 1, page_size: 20, pages: 1 })
+    let groupRequestCount = 0
+    getAvailableGroups.mockImplementation(async () => {
+      groupRequestCount += 1
+      return [
+        {
+          id: 42,
+          name: groupRequestCount === 1 ? 'Before Switch' : 'After Switch',
+          platform: 'openai',
+          rate_multiplier: 1,
+        },
+      ]
+    })
+
+    const wrapper = await mountView()
+    document.dispatchEvent(new Event('visibilitychange'))
+    await flushPromises()
+
+    expect(getAvailableGroups.mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(listKeys.mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(wrapper.get('[data-test="key-groups-summary-1"]').text()).toContain('After Switch')
+    wrapper.unmount()
+  })
+
   it('shows a hidden column when toggled and persists the preference', async () => {
     const wrapper = await mountView()
 
@@ -868,7 +957,7 @@ describe('user KeysView column settings', () => {
     expect(currentConcurrencyColumn?.sortable).toBe(true)
   })
 
-  it('submits the per-key concurrency limit from edit mode', async () => {
+  it('edits concurrency without overwriting an administrator’s concurrent group change', async () => {
     listKeys.mockResolvedValueOnce({
       items: [{ ...createApiKey(), group_id: 42 }],
       total: 1,
@@ -886,14 +975,22 @@ describe('user KeysView column settings', () => {
     await wrapper.get('#key-form').trigger('submit')
     await flushPromises()
 
-    expect(updateKey).toHaveBeenCalledWith(
-      1,
-      expect.objectContaining({
-        concurrency_limit: 5,
-        group_id: 42,
-        group_bindings: [{ group_id: 42, max_rate_multiplier: null }],
-      })
-    )
+    expect(updateKey).toHaveBeenCalledWith(1, expect.objectContaining({ concurrency_limit: 5 }))
+    expect(updateKey.mock.calls[0][1]).not.toHaveProperty('group_id')
+    expect(updateKey.mock.calls[0][1]).not.toHaveProperty('group_bindings')
+  })
+
+  it('submits both fields when the user changes only a binding rate ceiling', async () => {
+    const key = { ...createApiKey(), group_id: 42, group_bindings: [{ group_id: 42, max_rate_multiplier: 1 }] }
+    listKeys.mockResolvedValueOnce({ items: [key], total: 1, page: 1, page_size: 20, pages: 1 })
+    const wrapper = await mountView()
+    await getButtonByText(wrapper, 'Edit').trigger('click')
+    const draft = [{ group_id: 42, max_rate_multiplier: 2 }]
+    wrapper.findComponent({ name: 'KeyGroupBindingsEditor' }).vm.$emit('update:modelValue', draft)
+    await nextTick()
+    await wrapper.get('#key-form').trigger('submit')
+    await flushPromises()
+    expect(updateKey).toHaveBeenCalledWith(1, expect.objectContaining({ group_id: 42, group_bindings: draft }))
   })
 
   it('keeps filters and selected page size when sorting by current concurrency', async () => {

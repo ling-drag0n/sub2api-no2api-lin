@@ -9,6 +9,7 @@
         <div class="flex-1">
           <p class="text-lg font-semibold text-gray-900 dark:text-white">{{ user.email }}</p>
           <p class="mt-1 text-sm text-gray-600 dark:text-gray-400">{{ t('admin.users.groupConfigHint', { email: user.email }) }}</p>
+          <p class="mt-2 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.users.groupConfigScopeHint') }}</p>
         </div>
       </div>
 

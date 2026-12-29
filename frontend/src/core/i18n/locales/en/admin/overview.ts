@@ -708,6 +708,9 @@ export default {
       groupChangedSuccess: 'Group updated successfully',
       groupChangedWithGrant: 'Group updated. User auto-granted access to "{group}"',
       groupChangeFailed: 'Failed to update group',
+      apiKeyGroupHint: 'This changes the API key group binding, not the user allowed-group list. If the key has fallback groups, choosing another group keeps only the target and clears the other bindings and rate ceilings.',
+      apiKeyGroupReplaceConfirm: 'This key has {count} group bindings. Changing it to "{target}" keeps only that target and clears the fallback bindings and rate ceilings. Continue?',
+      apiKeyGroupUnbindConfirm: 'Unbinding clears all {count} group bindings from this key. Continue?',
       noUsersYet: 'No users yet',
       createFirstUser: 'Create your first user to get started.',
       userCreated: 'User created successfully',
@@ -753,6 +756,7 @@ export default {
       // User Group Configuration
       groupConfig: 'User Group Configuration',
       groupConfigHint: 'Configure custom rate multipliers for user {email} (overrides group defaults)',
+      groupConfigScopeHint: 'Allowed groups control the user authorization list; edit an API key\'s concrete group binding separately in “View API Keys”. With public-group restriction off, every public group remains available.',
       exclusiveGroups: 'Exclusive Groups',
       publicGroups: 'Public Groups (Default Available)',
       restrictPublicGroups: 'Restrict accessible public groups',

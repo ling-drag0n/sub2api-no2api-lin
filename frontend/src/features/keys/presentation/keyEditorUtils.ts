@@ -1,7 +1,39 @@
-import type { ApiKey } from '@/types'
-import type { KeyFormState } from './keysPageContext'
+import type { ApiKey, ApiKeyGroupBinding, Group } from '@/types'
+import type { GroupOption, KeyFormState } from './keysPageContext'
 
 export const OPEN_USE_KEY_AFTER_CREATE_STORAGE_KEY = 'api-key-open-use-key-after-create'
+
+export function toGroupOption(
+  group: Group,
+  userGroupRates: Record<number, number>,
+  isAvailable: boolean
+): GroupOption {
+  return {
+    value: group.id,
+    label: group.name,
+    description: group.description ?? null,
+    rate: group.rate_multiplier ?? 0,
+    userRate: userGroupRates[group.id] ?? null,
+    peakRateEnabled: group.peak_rate_enabled ?? false,
+    peakStart: group.peak_start ?? '',
+    peakEnd: group.peak_end ?? '',
+    peakRateMultiplier: group.peak_rate_multiplier ?? 0,
+    subscriptionType: group.subscription_type ?? 'standard',
+    platform: group.platform,
+    isAvailable
+  }
+}
+
+export function getBoundGroupsNotInCatalog(apiKeys: ApiKey[], groups: Group[]): Group[] {
+  const availableIDs = new Set(groups.map(group => group.id))
+  const boundGroups = new Map<number, Group>()
+  for (const key of apiKeys) {
+    for (const group of [key.group, ...(key.aggregated_groups ?? [])]) {
+      if (group && !availableIDs.has(group.id) && !boundGroups.has(group.id)) boundGroups.set(group.id, group)
+    }
+  }
+  return [...boundGroups.values()]
+}
 
 export function createEmptyKeyFormState(): KeyFormState {
   return {
@@ -169,14 +201,23 @@ export function parseIPList(text: string): string[] {
     .filter((ip) => ip.length > 0)
 }
 
+export function bindingsForKey(key: ApiKey): ApiKeyGroupBinding[] {
+  if (key.group_bindings?.length) return key.group_bindings.map(binding => ({ ...binding }))
+  return key.group_id ? [{ group_id: key.group_id, max_rate_multiplier: null }] : []
+}
+
+export function bindingsChanged(key: ApiKey, draft: ApiKeyGroupBinding[]): boolean {
+  const original = bindingsForKey(key)
+  return original.length !== draft.length || original.some((binding, index) =>
+    binding.group_id !== draft[index].group_id ||
+    (binding.max_rate_multiplier ?? null) !== (draft[index].max_rate_multiplier ?? null)
+  )
+}
+
 export function buildEditKeyFormState(key: ApiKey): KeyFormState {
   const hasIPRestriction = (key.ip_whitelist?.length > 0) || (key.ip_blacklist?.length > 0)
   const hasExpiration = !!key.expires_at
-  const groupBindings = key.group_bindings?.length
-    ? key.group_bindings.map((binding) => ({ ...binding }))
-    : key.group_id
-      ? [{ group_id: key.group_id, max_rate_multiplier: null }]
-      : []
+  const groupBindings = bindingsForKey(key)
 
   return {
     name: key.name,
