@@ -10,8 +10,8 @@ func TestImportAccountNameUsesEmailUnlessExplicitlyNamed(t *testing.T) {
 	for _, test := range []struct {
 		name, entryName, batchName, expected string
 	}{
-		{"default", "", "", "user@example.com-OpenAI OAuth"},
-		{"blank", " \t ", "  ", "user@example.com-OpenAI OAuth"},
+		{"default", "", "", "user@example.com"},
+		{"blank", " \t ", "  ", "user@example.com"},
 		{"entry overrides batch", " Custom account ", "Batch", "Custom account"},
 		{"batch name", "", " Shared custom name ", "Shared custom name"},
 	} {
@@ -48,7 +48,7 @@ func TestImportDefaultNamesArePerEmail(t *testing.T) {
 	results, err := service.Import(t.Context(), 7, request)
 	require.NoError(t, err)
 	require.Len(t, results, 2)
-	for index, name := range []string{"user@example.com-OpenAI OAuth", "other@example.com-OpenAI OAuth"} {
+	for index, name := range []string{"user@example.com", "other@example.com"} {
 		require.Empty(t, results[index].Reason)
 		require.NotNil(t, results[index].Registration)
 		require.Equal(t, name, results[index].Registration.Name)

@@ -31,7 +31,7 @@ export default {
   invalidLines: '{count} invalid',
   invalidLineHint: 'Check line {lines}.',
   importName: 'New account name (optional)',
-  importNamePlaceholder: 'Leave empty to use email-OpenAI OAuth',
+  importNamePlaceholder: 'Leave blank to use the account email',
   bindAccount: 'Bind existing account ID (optional)',
   bindAccountPlaceholder: 'For example 123',
   boundAccountProfileHint: 'Bound accounts keep their current authorization protocol. The server selects Codex or SIWC automatically.',

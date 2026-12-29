@@ -228,22 +228,20 @@ describe('user UsageView', () => {
     getAvailable.mockResolvedValue([{ id: 1, name: 'default' }])
   })
 
-  it('advances the last 24 hours on refresh without moving calendar or custom ranges', async () => {
+  it('refreshes today across midnight and keeps custom ranges fixed', async () => {
     vi.useFakeTimers()
     try {
-      vi.setSystemTime(new Date('2026-03-08T12:00:00Z'))
+      vi.setSystemTime(new Date(2026, 2, 7, 23, 59))
       const wrapper = mountUsageView()
       await flushPromises()
       const refresh = wrapper.findAll('button').find(button => button.text() === 'Refresh')!
       vi.advanceTimersByTime(120_000)
       await refresh.trigger('click')
       await flushPromises()
-      const { start_date, end_date } = query.mock.calls[1][0]
-      expect(Date.parse(end_date)).toBe(Date.now())
-      expect(Date.parse(end_date) - Date.parse(start_date)).toBe(86_400_000)
       for (const request of [query, getStats, getDashboardModels, getDashboardSnapshotV2]) {
         expect(request).toHaveBeenCalledTimes(2)
-        expect(request.mock.calls[1][0]).toMatchObject({ start_date, end_date })
+        expect(request.mock.calls[0][0]).toMatchObject({ start_date: '2026-03-07', end_date: '2026-03-07' })
+        expect(request.mock.calls[1][0]).toMatchObject({ start_date: '2026-03-08', end_date: '2026-03-08' })
       }
       const picker = wrapper.getComponent({ name: 'DateRangePicker' })
       for (const preset of ['thisMonth', null]) {
@@ -257,12 +255,18 @@ describe('user UsageView', () => {
           expect.anything(),
         )
       }
-      picker.vm.$emit('change', { startDate: start_date, endDate: end_date, preset: 'last24Hours' })
+      picker.vm.$emit('change', {
+        startDate: '2026-03-07T00:03:00+08:00', endDate: '2026-03-08T00:03:00+08:00', preset: 'last24Hours',
+      })
       await flushPromises()
       vi.advanceTimersByTime(60_000)
       await refresh.trigger('click')
       await flushPromises()
       expect(Date.parse(query.mock.lastCall![0].end_date)).toBe(Date.now())
+      await wrapper.findAll('button').find(button => button.text() === 'Reset')!.trigger('click')
+      await flushPromises()
+      expect(query.mock.lastCall![0]).toMatchObject({ start_date: '2026-03-08', end_date: '2026-03-08' })
+      expect(picker.props('rolling24Hours')).toBe(false)
       wrapper.unmount()
     } finally {
       vi.useRealTimers()
