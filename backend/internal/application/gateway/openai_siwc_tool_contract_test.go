@@ -57,6 +57,59 @@ func TestSIWCToolContractMultipleGroups(t *testing.T) {
 	]}`, string(out))
 }
 
+func TestSIWCToolContractDeduplicatesTopLevelAcrossCarriers(t *testing.T) {
+	const body = `{"tools":[{"type":"function","name":"lookup","description":"current","parameters":{"type":"object"}}],"input":[
+		{"type":"additional_tools","tools":[{"type":"function","name":"lookup","description":"old","parameters":{"type":"object"}}]},
+		{"type":"additional_tools","tools":[{"type":"function","name":"lookup","description":"older","parameters":{"type":"object"}}]}
+	]}`
+	request := decodeSIWCSearchFixture(t, body)
+	changed, err := normalizeSIWCTools(request)
+	require.NoError(t, err)
+	require.True(t, changed)
+	out, err := json.Marshal(request)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"input":[{"type":"additional_tools","tools":[{"type":"function","name":"lookup","description":"current","parameters":{"type":"object"}}]}]}`, string(out))
+}
+
+func TestSIWCToolContractNamespace(t *testing.T) {
+	const current = `{"type":"namespace","name":"team","description":"current","tools":[{"type":"function","name":"read","parameters":{"type":"object"}},{"type":"custom","name":"write"}]}`
+	const old = `{"type":"namespace","name":"team","description":"old","tools":[{"type":"custom","name":"write"},{"type":"function","name":"read","description":"old","input_schema":{"type":"object"}}]}`
+	request := decodeSIWCSearchFixture(t, `{"tools":[`+current+`],"input":[{"type":"additional_tools","tools":[`+old+`]}]}`)
+	changed, err := normalizeSIWCTools(request)
+	require.NoError(t, err)
+	require.True(t, changed)
+	out, err := json.Marshal(request)
+	require.NoError(t, err)
+	require.JSONEq(t, `{"tools":[`+current+`],"input":[]}`, string(out))
+
+	found := decodeSIWCSearchFixture(t, old)
+	added, err := siwcMergeSearchTools([][]any{request["tools"].([]any)}, []any{found})
+	require.NoError(t, err)
+	require.Empty(t, added)
+	added, err = siwcMergeSearchTools(nil, []any{found, decodeSIWCSearchFixture(t, current)})
+	require.NoError(t, err)
+	require.Len(t, added, 1)
+	conflict := decodeSIWCSearchFixture(t, strings.Replace(old, `"type":"object"`, `"type":"object","required":["id"]`, 1))
+	_, err = siwcMergeSearchTools([][]any{request["tools"].([]any)}, []any{conflict})
+	require.ErrorContains(t, err, "conflicting")
+}
+
+func TestSIWCToolContractDiscoveredNamespaceMembers(t *testing.T) {
+	const group = `{"type":"namespace","name":"team","tools":[
+		{"type":"function","name":"read","parameters":{"type":"object"},"strict":true},
+		{"type":"function","name":"read","input_schema":{"type":"object"},"strict":true}
+	]}`
+	found := decodeSIWCSearchFixture(t, group)
+	added, err := siwcMergeSearchTools(nil, []any{found})
+	require.NoError(t, err)
+	require.Len(t, added, 1)
+	require.Len(t, added[0].(map[string]any)["tools"], 1)
+	require.Len(t, found["tools"], 2)
+	conflict := decodeSIWCSearchFixture(t, strings.Replace(group, `"strict":true`, `"strict":false`, 1))
+	_, err = siwcMergeSearchTools(nil, []any{conflict})
+	require.ErrorContains(t, err, "conflicting")
+}
+
 func TestSIWCToolContractRejectsConflictsAtomically(t *testing.T) {
 	for name, tools := range map[string]string{
 		"type":               `{"type":"function","name":"private"},{"type":"custom","name":"private"}`,

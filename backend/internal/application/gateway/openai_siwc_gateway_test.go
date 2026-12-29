@@ -146,6 +146,8 @@ func TestNormalizeOpenAISIWCFieldsAddsEmptyInputArray(t *testing.T) {
 func TestSIWCChatReasoningUsesFinalEffort(t *testing.T) {
 	for _, tc := range []struct{ name, fields, want string }{
 		{"chat", `"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"none"`, "low"},
+		{"mixed shape", `"input":"hi","reasoning_effort":"minimal"`, "low"},
+		{"nested wins", `"input":"hi","reasoning_effort":"none","reasoning":{"effort":"high"}`, "high"},
 		{"override", `"reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"minimal"}},{"role":"user","content":"hi"}]`, "low"},
 		{"last update", `"input":[{"type":"configuration_update","reasoning":{"effort":"none"}},{"type":"configuration_update","reasoning":{"effort":"max"}},{"role":"user","content":"hi"}]`, "max"},
 	} {
@@ -159,6 +161,7 @@ func TestSIWCChatReasoningUsesFinalEffort(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, upstream.Requests, 1)
 				require.Equal(t, tc.want, gjson.GetBytes(upstream.LastBody, "reasoning.effort").Str)
+				require.False(t, gjson.GetBytes(upstream.LastBody, "reasoning_effort").Exists())
 				require.NotContains(t, string(upstream.LastBody), "configuration_update")
 				require.NotNil(t, result.ReasoningEffort)
 				require.Equal(t, tc.want, *result.ReasoningEffort)
@@ -189,6 +192,24 @@ func TestSIWCResolvedReasoningEffort(t *testing.T) {
 			require.Equal(t, "hi", gjson.GetBytes(body, "input.0.content").Str)
 		})
 	}
+}
+
+func TestSIWCReasoningAtWSIngress(t *testing.T) {
+	const model = "gpt-6.2-sol"
+	svc, account, _ := siwcForwardFixture(false)
+	c, _ := newOpenAIImageGenerationControlTestContext(true, "curl/8.0")
+	session := openAIWSIngressSession{ctx: context.Background(), c: c, account: account, service: svc, originalModel: model}
+	frame := []byte(`{"type":"response.create","reasoning":{"effort":"high"},"input":[{"type":"configuration_update","reasoning":{"effort":"none"}},{"role":"user","content":"hi"}]}`)
+	parsed, err := session.parseClientPayload(2, frame)
+	require.NoError(t, err)
+	require.Equal(t, model, gjson.GetBytes(parsed.payloadRaw, "model").Str)
+	require.Equal(t, "low", gjson.GetBytes(parsed.payloadRaw, "reasoning.effort").Str)
+	require.NotContains(t, string(parsed.payloadRaw), "configuration_update")
+
+	// 无 SIWC 账号时，不能把专用协议的转换应用到其他连接。
+	unchanged, err := svc.prepareOpenAIWSModelParameters(nil, frame, model, nil)
+	require.NoError(t, err)
+	require.Equal(t, frame, unchanged)
 }
 
 func TestSIWCStrictReasoningSeesOriginalEffort(t *testing.T) {

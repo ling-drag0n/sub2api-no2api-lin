@@ -3,7 +3,6 @@ package gateway
 import (
 	"errors"
 	"fmt"
-	"reflect"
 	"strings"
 )
 
@@ -224,11 +223,11 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 	if len(found) == 0 {
 		return nil, nil
 	}
-	known := make(map[string]map[string]any)
+	known := make(siwcToolSet)
 	// A client may return a different subset of one MCP server on each
 	// search. Merge those subsets without editing the original result or
 	// expanding an explicit namespace supplied outside search.
-	namespaces := make(map[string]map[string]any)
+	namespaces := make(map[string]siwcToolSet)
 	declarations := siwcToolDeclarations{}
 	var added []any
 	add := func(raw any, discovered bool) error {
@@ -243,8 +242,7 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 		if err != nil {
 			return err
 		}
-		name, _ := normalized["name"].(string)
-		name = strings.TrimSpace(name)
+		name := siwcToolName(normalized)
 		if name == "" {
 			return nil
 		}
@@ -252,6 +250,10 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 			if members, ok := namespaces[name]; ok {
 				target := known[name]
 				if target["description"] != normalized["description"] {
+					// 同一组成员的说明可以更新，来源不同的搜索结果不可借此扩充权限。
+					if sameSIWCToolContract(target, normalized) {
+						return nil
+					}
 					return errors.New("conflicting namespace")
 				}
 				tools, ok := normalized["tools"].([]any)
@@ -272,12 +274,12 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 						return errors.New("invalid namespace member")
 					}
 					if existing, ok := members[key]; ok {
-						if !reflect.DeepEqual(existing, raw) {
+						if !sameSIWCToolContract(existing, member) {
 							return errors.New("conflicting namespace member")
 						}
 						continue
 					}
-					members[key] = raw
+					members[key] = member
 					targetTools = append(targetTools, raw)
 				}
 				target["tools"] = targetTools
@@ -285,7 +287,7 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 			}
 		}
 		if other, ok := known[name]; ok {
-			if !reflect.DeepEqual(other, normalized) {
+			if !sameSIWCToolContract(other, normalized) {
 				return errors.New("conflicting tool")
 			}
 			return nil
@@ -297,7 +299,7 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 				if !ok {
 					return errors.New("invalid namespace tools")
 				}
-				members := make(map[string]any)
+				members := make(siwcToolSet, len(tools))
 				for _, raw := range tools {
 					member, ok := raw.(map[string]any)
 					if !ok {
@@ -307,7 +309,7 @@ func siwcMergeSearchTools(lists [][]any, found []any) ([]any, error) {
 					if !ok {
 						return errors.New("invalid namespace member")
 					}
-					members[key] = raw
+					members[key] = member
 				}
 				namespaces[name] = members
 			}
@@ -346,7 +348,7 @@ func siwcDiscoverableTool(tool map[string]any) bool {
 			if _, ok := value.(string); !ok {
 				return false
 			}
-		case "parameters":
+		case "parameters", "inputSchema", "input_schema":
 			schema, _ := value.(map[string]any)
 			if tool["type"] != "function" || schema == nil || (schema["type"] != nil && schema["type"] != "object") {
 				return false
@@ -372,14 +374,12 @@ func siwcDiscoverableTool(tool map[string]any) bool {
 		return true
 	case "namespace":
 		members, _ := tool["tools"].([]any)
-		names := map[string]bool{}
+		// 此处只校验可发现的类型和字段。重名成员由 explicit 归一化后统一判定。
 		for _, raw := range members {
 			member, _ := raw.(map[string]any)
-			name, _ := member["name"].(string)
-			if (member["type"] != "function" && member["type"] != "custom") || names[name] || !siwcDiscoverableTool(member) {
+			if (member["type"] != "function" && member["type"] != "custom") || !siwcDiscoverableTool(member) {
 				return false
 			}
-			names[name] = true
 		}
 		return len(members) > 0
 	}

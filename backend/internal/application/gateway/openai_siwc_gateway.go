@@ -196,12 +196,32 @@ func normalizeOpenAISIWCFields(body []byte, compact, websocket bool) ([]byte, er
 // 预检只展平 configuration_update。模型映射和严格模式校验后才转换档位，
 // 以免提前改掉客户端原值，或漏掉继承会话模型的 WS 后续帧。
 func normalizeSIWCReasoningEffort(body []byte, model string) ([]byte, error) {
-	effort := gjson.GetBytes(body, "reasoning.effort")
-	if effort.Str == "" || !gatewayprotocol.IsOpenAIReasoningOnlyModel(model) {
+	if !gatewayprotocol.IsOpenAIReasoningOnlyModel(model) {
 		return body, nil
 	}
-	normalized := gatewayprotocol.NormalizeOpenAIReasoningEffortForModel(effort.Str, model)
-	if normalized == "" || normalized == effort.Str {
+	// 部分 Chat 客户端用 Responses 的 input，却仍传扁平档位。
+	// 与用量提取一致，配置更新展平后的嵌套值优先。
+	nested := gjson.GetBytes(body, "reasoning.effort").Str
+	flat := gjson.GetBytes(body, "reasoning_effort").Str
+	effort := nested
+	if strings.TrimSpace(effort) == "" {
+		effort = flat
+	}
+	if effort == "" {
+		return body, nil
+	}
+	normalized := gatewayprotocol.NormalizeOpenAIReasoningEffortForModel(effort, model)
+	if normalized == "" {
+		return body, nil
+	}
+	if flat != "" {
+		var err error
+		body, err = sjson.DeleteBytes(body, "reasoning_effort")
+		if err != nil {
+			return nil, err
+		}
+	}
+	if normalized == nested {
 		return body, nil
 	}
 	return sjson.SetBytes(body, "reasoning.effort", normalized)
