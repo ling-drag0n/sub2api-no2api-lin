@@ -389,10 +389,6 @@ func (s *APIKeyService) getAuthCacheEntry(ctx context.Context, cacheKey string, 
 	return entry, revision
 }
 
-func (s *APIKeyService) setAuthCacheL1(cacheKey string, entry *domain.APIKeyAuthCacheEntry) {
-	s.setAuthCacheL1At(cacheKey, entry, s.authEpoch[s.authEpochIndex(cacheKey)].Load())
-}
-
 func (s *APIKeyService) setAuthCacheL1At(cacheKey string, entry *domain.APIKeyAuthCacheEntry, epoch uint64) {
 	if entry == nil {
 		return

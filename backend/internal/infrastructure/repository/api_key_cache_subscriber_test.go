@@ -16,7 +16,8 @@ func TestAPIKeyCacheVersionedFillRejectsStaleRevision(t *testing.T) {
 	server := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	defer func() { _ = client.Close() }()
-	cache := NewAPIKeyCache(client).(*apiKeyCache)
+	cache, ok := NewAPIKeyCache(client).(*apiKeyCache)
+	require.True(t, ok)
 	ctx := context.Background()
 	entry := &domain.APIKeyAuthCacheEntry{NotFound: true}
 
@@ -30,7 +31,6 @@ func TestAPIKeyCacheVersionedFillRejectsStaleRevision(t *testing.T) {
 	require.False(t, written)
 	_, err = cache.GetAuthCache(ctx, key)
 	require.ErrorIs(t, err, redis.Nil)
-
 }
 
 func TestAPIKeyCacheSubscriber_BlocksUntilContextCancellation(t *testing.T) {

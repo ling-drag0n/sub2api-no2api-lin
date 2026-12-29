@@ -190,7 +190,6 @@ func (h *GatewayHandler) Responses(c *gin.Context) {
 
 	slotCtx, nonStreamDrain, cleanupDrain := h.prepareNonStreamDisconnectDrain(c, reqLog, reqStream)
 	defer cleanupDrain()
-	requestCtx = c.Request.Context()
 	userReleaseFunc, err := h.concurrencyHelper.AcquireUserSlotWithWait(c, subject.UserID, subject.Concurrency, reqStream, &streamStarted)
 	if err != nil {
 		if shouldLogConcurrencyAcquireError(err) {

@@ -566,7 +566,8 @@ func TestAPIKeyService_InvalidateAuthCacheByUserID(t *testing.T) {
 	}
 	svc := NewAPIKeyService(repo, nil, nil, nil, nil, cache, cfg)
 	cacheKey := svc.authCacheKey("k1")
-	svc.setAuthCacheL1(cacheKey, &domain.APIKeyAuthCacheEntry{Snapshot: &domain.APIKeyAuthSnapshot{Version: apiKeyAuthSnapshotVersion}})
+	epoch := svc.authEpoch[svc.authEpochIndex(cacheKey)].Load()
+	svc.setAuthCacheL1At(cacheKey, &domain.APIKeyAuthCacheEntry{Snapshot: &domain.APIKeyAuthSnapshot{Version: apiKeyAuthSnapshotVersion}}, epoch)
 	svc.authCacheL1.Wait()
 	_, cached := svc.authCacheL1.Get(cacheKey)
 	require.True(t, cached)

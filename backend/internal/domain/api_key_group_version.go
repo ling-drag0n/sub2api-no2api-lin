@@ -13,13 +13,13 @@ func (k *APIKey) GroupVersion() string {
 		return ""
 	}
 	var b strings.Builder
-	b.WriteString("group_id=")
+	_, _ = b.WriteString("group_id=")
 	if k.GroupID == nil {
-		b.WriteString("nil")
+		_, _ = b.WriteString("nil")
 	} else {
-		b.WriteString(strconv.FormatInt(*k.GroupID, 10))
+		_, _ = b.WriteString(strconv.FormatInt(*k.GroupID, 10))
 	}
-	b.WriteString(";bindings=")
+	_, _ = b.WriteString(";bindings=")
 	bindings := k.GroupBindings
 	if len(bindings) == 0 && k.GroupID != nil && *k.GroupID > 0 {
 		// 兼容只有 group_id 的历史单组记录，与仓储读出的单绑定语义相同。
@@ -27,14 +27,14 @@ func (k *APIKey) GroupVersion() string {
 	}
 	for i, binding := range bindings {
 		if i > 0 {
-			b.WriteByte('|')
+			_ = b.WriteByte('|')
 		}
-		b.WriteString(strconv.FormatInt(binding.GroupID, 10))
-		b.WriteByte(':')
+		_, _ = b.WriteString(strconv.FormatInt(binding.GroupID, 10))
+		_ = b.WriteByte(':')
 		if binding.MaxRateMultiplier == nil {
-			b.WriteString("nil")
+			_, _ = b.WriteString("nil")
 		} else {
-			b.WriteString(strconv.FormatFloat(*binding.MaxRateMultiplier, 'g', -1, 64))
+			_, _ = b.WriteString(strconv.FormatFloat(*binding.MaxRateMultiplier, 'g', -1, 64))
 		}
 	}
 	sum := sha256.Sum256([]byte(b.String()))

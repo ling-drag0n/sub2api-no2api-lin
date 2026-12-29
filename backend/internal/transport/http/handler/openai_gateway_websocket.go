@@ -477,7 +477,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	var lastFailoverErr *domain.UpstreamFailoverError
 	var oauth429FailoverState gatewaycore.OpenAIOAuth429FailoverState
 	wsAttemptMessage := append([]byte(nil), firstMessage...)
-	attemptModel, attemptMapping := reqModel, channelMappingWS
+	attemptModel := reqModel
 	sameAccountRetryCount := make(map[int64]int)
 	poolDenials := newCompositePoolPlatformDenials()
 	handleWSFailover := func(account *domain.Account, failoverErr *domain.UpstreamFailoverError) bool {
@@ -710,7 +710,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		selection.Account = latest
 		ctx = admissionCtx
 		c.Request = c.Request.WithContext(ctx)
-		attemptMapping, _ = h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, attemptModel)
+		attemptMapping, _ := h.gatewayService.ResolveChannelMappingAndRestrict(ctx, apiKey.GroupID, attemptModel)
 		wsAttemptCtx := compositePoolAttemptContext(ctx, account)
 		if routing.CompositePoolActive(ctx) {
 			policy := evaluateCompositePoolAttemptPolicy(ctx, h.billingCacheService, h.gatewayService, apiKey, subscription, account, attemptModel, false)
@@ -1096,11 +1096,10 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				ctx = gatewaycore.WithSIWCCapabilityRequirements(ctx, nextAttemptMessage)
 				if retryCurrentTurn {
 					previousResponseID = ""
-					// A tool result can switch models mid-connection. Schedule
-					// its replay with the mapping already admitted for this turn.
+					// 工具回执可能切换模型。重试沿用当前轮的请求模型，按新选中的组重新解析映射。
 					if current, ok := turnChannelMapping.Latest(); ok && current.turn > 1 &&
 						current.requestedModel != "" && current.requestedModel == gjson.GetBytes(retryPayload, "model").Str {
-						attemptModel, attemptMapping = current.requestedModel, current.mapping
+						attemptModel = current.requestedModel
 					}
 					reqLog.Warn("openai.websocket_current_turn_failover_retry",
 						zap.Int64("account_id", account.ID),
@@ -1169,41 +1168,4 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		reqLog.Info("openai.websocket_ingress_closed", zap.Int64("account_id", account.ID))
 		return
 	}
-
-}
-
-// advanceOpenAIWSCyberBlockState permits only the in-flight failover attempt;
-// once that logical turn finishes the connection rejects subsequent turns.
-func advanceOpenAIWSCyberBlockState(blocked, pending, marked bool, turnErr error) (bool, bool) {
-	var failoverErr *domain.UpstreamFailoverError
-	isFailover := errors.As(turnErr, &failoverErr)
-	if blocked {
-		return true, false
-	}
-	if marked {
-		if isFailover {
-			return false, true
-		}
-		return true, false
-	}
-	if pending && !isFailover {
-		return true, false
-	}
-	return blocked, pending
-}
-
-// compositeWSModelSwitchAllowed reports whether a later turn may switch a
-// composite connection to model. The target platform and account are chosen per
-// connection, so only a model routed to the same platform without a rewrite can
-// continue; anything else must reconnect and resolve its route again.
-func (h *OpenAIGatewayHandler) compositeWSModelSwitchAllowed(ctx context.Context, apiKey *domain.APIKey, model string) bool {
-	if apiKey == nil || apiKey.Group == nil || apiKey.Group.Platform != domain.PlatformComposite {
-		return true
-	}
-	target, ok := routing.ResolvedTargetPlatformFromContext(ctx)
-	if !ok {
-		return false
-	}
-	decision, err := h.compositeResolver.Resolve(ctx, apiKey.Group.ID, model, routing.CompositeRouteEndpointResponses)
-	return err == nil && decision.Matched && decision.TargetPlatform == target && strings.TrimSpace(decision.UpstreamModel) == model
 }
