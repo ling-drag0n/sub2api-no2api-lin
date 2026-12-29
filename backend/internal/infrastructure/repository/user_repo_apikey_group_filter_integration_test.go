@@ -8,6 +8,7 @@ import (
 
 	dbent "github.com/DR-lin-eng/sub2api-no2api/ent"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/pagination"
 	"github.com/stretchr/testify/suite"
 )
@@ -112,6 +113,20 @@ func (s *UserRepoAPIKeyGroupFilterSuite) TestSoftDeletedAPIKeyExcluded() {
 	s.Require().NoError(s.client.APIKey.DeleteOne(ak).Exec(s.ctx), "soft delete api key")
 
 	s.Require().Empty(s.listByAPIKeyGroup(g.ID), "user with only a soft-deleted key must not match")
+}
+
+func (s *UserRepoAPIKeyGroupFilterSuite) TestSecondaryGroupMatchesOnlyActiveKeys() {
+	first := s.mustCreateGroup("filter-primary")
+	second := s.mustCreateGroup("filter-secondary")
+	user := s.mustCreateUser("filter-secondary@example.com")
+	key := s.mustCreateAPIKey(user.ID, "sk-secondary", "K", &first.ID)
+	err := key.Update().SetGroupBindings([]domain.APIKeyGroupBinding{
+		{GroupID: first.ID}, {GroupID: second.ID},
+	}).Exec(s.ctx)
+	s.Require().NoError(err)
+	s.Require().Equal([]int64{user.ID}, s.ids(s.listByAPIKeyGroup(second.ID)))
+	s.Require().NoError(s.client.APIKey.DeleteOne(key).Exec(s.ctx))
+	s.Require().Empty(s.listByAPIKeyGroup(second.ID))
 }
 
 // 多 Key：用户有多个 key，仅一个绑该分组 → 命中且只返回一条（EXISTS/去重）。

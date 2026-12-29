@@ -12,6 +12,7 @@ import (
 
 	dbent "github.com/DR-lin-eng/sub2api-no2api/ent"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/pagination"
 
 	"github.com/stretchr/testify/suite"
@@ -1091,6 +1092,62 @@ func (s *GroupRepoSuite) TestDelete_SoftDeletedGroup_lockForUpdate() {
 	_, err = s.repo.GetByID(s.ctx, group.ID)
 	s.Require().Error(err, "should fail to get soft-deleted group")
 	s.Require().ErrorIs(err, service.ErrGroupNotFound)
+}
+
+func (s *GroupRepoSuite) TestDeleteCascadeRemovesAPIKeyBindingAndPromotesFallback() {
+	primary := &service.Group{
+		Name:             "cascade-key-primary",
+		Platform:         service.PlatformAnthropic,
+		RateMultiplier:   1,
+		Status:           service.StatusActive,
+		SubscriptionType: service.SubscriptionTypeStandard,
+	}
+	fallback := &service.Group{
+		Name:             "cascade-key-fallback",
+		Platform:         service.PlatformAnthropic,
+		RateMultiplier:   1,
+		Status:           service.StatusActive,
+		SubscriptionType: service.SubscriptionTypeStandard,
+	}
+	s.Require().NoError(s.repo.Create(s.ctx, primary))
+	s.Require().NoError(s.repo.Create(s.ctx, fallback))
+
+	user, err := s.tx.Client().User.Create().
+		SetEmail("cascade-key-" + time.Now().Format("150405.000000000") + "@test.com").
+		SetPasswordHash("test-password-hash").
+		Save(s.ctx)
+	s.Require().NoError(err)
+	ceiling := 1.5
+	bindings := []domain.APIKeyGroupBinding{
+		{GroupID: primary.ID},
+		{GroupID: fallback.ID, MaxRateMultiplier: &ceiling},
+	}
+	key, err := s.tx.Client().APIKey.Create().
+		SetUserID(user.ID).
+		SetKey("sk-cascade-" + time.Now().Format("150405.000000000")).
+		SetName("cascade key").
+		SetGroupID(primary.ID).
+		SetGroupBindings(bindings).
+		Save(s.ctx)
+	s.Require().NoError(err)
+
+	_, err = s.repo.DeleteCascade(s.ctx, primary.ID)
+	s.Require().NoError(err)
+
+	updated, err := s.tx.Client().APIKey.Get(s.ctx, key.ID)
+	s.Require().NoError(err)
+	s.Require().NotNil(updated.GroupID)
+	s.Require().Equal(fallback.ID, *updated.GroupID)
+	s.Require().Len(updated.GroupBindings, 1)
+	s.Require().Equal(fallback.ID, updated.GroupBindings[0].GroupID)
+	s.Require().Equal(ceiling, *updated.GroupBindings[0].MaxRateMultiplier)
+	_, err = s.repo.GetByID(s.ctx, primary.ID)
+	s.Require().ErrorIs(err, service.ErrGroupNotFound)
+	s.Require().NoError(s.repo.Delete(s.ctx, fallback.ID))
+	updated, err = s.tx.Client().APIKey.Get(s.ctx, key.ID)
+	s.Require().NoError(err)
+	s.Require().Nil(updated.GroupID)
+	s.Require().Empty(updated.GroupBindings)
 }
 
 func (s *GroupRepoSuite) TestImage8KPriceRoundtrip() {

@@ -433,6 +433,9 @@ func (r *groupRepository) Delete(ctx context.Context, id int64) error {
 	if _, err := client.Group.Query().Where(group.IDEQ(id)).ForUpdate().Only(ctx); err != nil {
 		return translatePersistenceError(err, domain.ErrGroupNotFound, nil)
 	}
+	if _, err := clearAPIKeyGroupBindings(ctx, client, id); err != nil {
+		return err
+	}
 	if _, err := client.Group.Delete().Where(group.IDEQ(id)).Exec(ctx); err != nil {
 		return translatePersistenceError(err, domain.ErrGroupNotFound, nil)
 	}
@@ -922,6 +925,10 @@ func (r *groupRepository) DeleteCascade(ctx context.Context, id int64) ([]int64,
 
 	// 2. Remove the group id from user_allowed_groups join table.
 	// Legacy users.allowed_groups 列已弃用，不再同步。
+	if _, err := clearAPIKeyGroupBindings(ctx, exec, id); err != nil {
+		return nil, err
+	}
+
 	if _, err := exec.ExecContext(ctx, "DELETE FROM user_allowed_groups WHERE group_id = $1", id); err != nil {
 		return nil, err
 	}

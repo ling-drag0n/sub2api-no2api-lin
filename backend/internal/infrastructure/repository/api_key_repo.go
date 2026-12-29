@@ -106,6 +106,9 @@ func (r *apiKeyRepository) createWithinUserLimitTx(ctx context.Context, client *
 }
 
 func (r *apiKeyRepository) createAPIKey(ctx context.Context, client *dbent.Client, key *domain.APIKey) error {
+	if err := prepareAPIKeyGroupsForWrite(key, key.GroupID != nil, len(key.GroupBindings) > 0); err != nil {
+		return err
+	}
 	builder := client.APIKey.Create().
 		SetUserID(key.UserID).
 		SetKey(key.Key).
@@ -368,15 +371,16 @@ func (r *apiKeyRepository) Update(ctx context.Context, key *domain.APIKey, field
 			builder.ClearWindow7dStart()
 		}
 	}
-	if fields.GroupID {
+	if fields.GroupID || fields.GroupBindings {
+		if err := prepareAPIKeyGroupsForWrite(key, fields.GroupID, fields.GroupBindings); err != nil {
+			return err
+		}
+		builder.SetGroupBindings(apiKeyGroupBindingsToDomain(key.GroupBindings))
 		if key.GroupID != nil {
 			builder.SetGroupID(*key.GroupID)
 		} else {
 			builder.ClearGroupID()
 		}
-	}
-	if fields.GroupBindings {
-		builder.SetGroupBindings(apiKeyGroupBindingsToDomain(key.GroupBindings))
 	}
 
 	// Expiration time
@@ -746,31 +750,32 @@ func (r *apiKeyRepository) SearchAPIKeys(ctx context.Context, userID int64, keyw
 // ClearGroupIDByGroupID removes the group from every ordered binding list and
 // promotes the next candidate into the legacy group_id column.
 func (r *apiKeyRepository) ClearGroupIDByGroupID(ctx context.Context, groupID int64) (int64, error) {
-	client := clientFromContext(ctx, r.client)
-	keys, err := client.APIKey.Query().
-		Where(apikey.DeletedAtIsNil(), apiKeyBoundToGroupPredicate(groupID)).
-		All(ctx)
+	return clearAPIKeyGroupBindings(ctx, clientFromContext(ctx, r.client), groupID)
+}
+
+// 两个删除入口在分组事务内调用。先锁定受影响的 Key，避免用旧快照覆盖并发改组。
+func clearAPIKeyGroupBindings(ctx context.Context, client *dbent.Client, groupID int64) (int64, error) {
+	result, err := client.ExecContext(ctx, `
+		WITH candidates AS (
+			SELECT id, group_bindings FROM api_keys
+			WHERE deleted_at IS NULL
+			  AND (group_id = $1 OR group_bindings @> jsonb_build_array(jsonb_build_object('group_id', $1::bigint)))
+			ORDER BY id FOR UPDATE
+		), filtered AS (
+			SELECT c.id, COALESCE((
+				SELECT jsonb_agg(e.binding ORDER BY e.ord)
+				FROM jsonb_array_elements(c.group_bindings) WITH ORDINALITY AS e(binding, ord)
+				WHERE (e.binding->>'group_id')::bigint <> $1
+			), '[]'::jsonb) AS bindings
+			FROM candidates c
+		)
+		UPDATE api_keys k
+		SET group_bindings = f.bindings, group_id = (f.bindings->0->>'group_id')::bigint, updated_at = NOW()
+		FROM filtered f WHERE k.id = f.id`, groupID)
 	if err != nil {
 		return 0, err
 	}
-	var affected int64
-	for _, key := range keys {
-		bindings, changed := removeAPIKeyGroupBinding(normalizePersistedAPIKeyGroupBindings(key.GroupBindings, key.GroupID), groupID)
-		if !changed {
-			continue
-		}
-		builder := client.APIKey.UpdateOneID(key.ID).SetGroupBindings(bindings)
-		if len(bindings) > 0 {
-			builder.SetGroupID(bindings[0].GroupID)
-		} else {
-			builder.ClearGroupID()
-		}
-		if _, err := builder.Save(ctx); err != nil {
-			return affected, err
-		}
-		affected++
-	}
-	return affected, nil
+	return result.RowsAffected()
 }
 
 // UpdateGroupIDByUserAndGroup 将用户下绑定 oldGroupID 的所有 Key 迁移到 newGroupID
@@ -847,19 +852,6 @@ func apiKeyBoundToGroupPredicate(groupID int64) dbpredicate.APIKey {
 		}))
 	})
 	return apikey.Or(apikey.GroupIDEQ(groupID), jsonPredicate)
-}
-
-func removeAPIKeyGroupBinding(bindings []domain.APIKeyGroupBinding, groupID int64) ([]domain.APIKeyGroupBinding, bool) {
-	out := make([]domain.APIKeyGroupBinding, 0, len(bindings))
-	changed := false
-	for _, binding := range bindings {
-		if binding.GroupID == groupID {
-			changed = true
-			continue
-		}
-		out = append(out, binding)
-	}
-	return out, changed
 }
 
 func normalizePersistedAPIKeyGroupBindings(bindings []domain.APIKeyGroupBinding, groupID *int64) []domain.APIKeyGroupBinding {
@@ -1081,6 +1073,38 @@ func apiKeyEntityToService(m *dbent.APIKey) *domain.APIKey {
 		out.Group = groupEntityToService(m.Edges.Group)
 	}
 	return out
+}
+
+// 旧调用方可以只写一列。显式给出两列时拒绝矛盾输入，防止静默改变路由。
+func prepareAPIKeyGroupsForWrite(key *domain.APIKey, hasID, hasBindings bool) error {
+	if hasID && key.GroupID != nil && *key.GroupID <= 0 {
+		return domain.ErrAPIKeyGroupBindingsInvalid
+	}
+	if hasBindings {
+		bindings := key.GroupBindings
+		if hasID && ((len(bindings) == 0) != (key.GroupID == nil) ||
+			(len(bindings) > 0 && bindings[0].GroupID != *key.GroupID)) {
+			return domain.ErrAPIKeyGroupBindingsInvalid
+		}
+		if len(bindings) > 0 && bindings[0].GroupID <= 0 {
+			return domain.ErrAPIKeyGroupBindingsInvalid
+		}
+		key.SetGroupBindings(bindings)
+	} else if hasID {
+		if key.GroupID == nil {
+			key.SetGroupBindings(nil)
+		} else if len(key.GroupBindings) == 0 || key.GroupBindings[0].GroupID != *key.GroupID {
+			group := key.Group
+			if group != nil && group.ID != *key.GroupID {
+				group = nil
+			}
+			key.SetGroupBindings([]domain.APIKeyRuntimeGroupBinding{{
+				APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: *key.GroupID},
+				Group:              group,
+			}})
+		}
+	}
+	return nil
 }
 
 func apiKeyGroupBindingsToDomain(bindings []domain.APIKeyRuntimeGroupBinding) []domain.APIKeyGroupBinding {

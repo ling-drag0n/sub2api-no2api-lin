@@ -164,6 +164,7 @@ type apiKeyRepoStubForGroupUpdate struct {
 	key       *domain.APIKey
 	getErr    error
 	updateErr error
+	fields    domain.APIKeyUpdateFields
 	updated   *domain.APIKey // captures what was passed to Update
 }
 
@@ -175,7 +176,8 @@ func (s *apiKeyRepoStubForGroupUpdate) GetByID(_ context.Context, _ int64) (*dom
 	return &clone, nil
 }
 
-func (s *apiKeyRepoStubForGroupUpdate) Update(_ context.Context, key *domain.APIKey, _ domain.APIKeyUpdateFields) error {
+func (s *apiKeyRepoStubForGroupUpdate) Update(_ context.Context, key *domain.APIKey, fields domain.APIKeyUpdateFields) error {
+	s.fields = fields
 	if s.updateErr != nil {
 		return s.updateErr
 	}
@@ -532,6 +534,9 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_ExclusiveGroup_AddsAllowedGroup(t
 	require.NotNil(t, got.GrantedGroupID)
 	require.Equal(t, int64(10), *got.GrantedGroupID)
 	require.Equal(t, "Exclusive", got.GrantedGroupName)
+	require.Equal(t, []int64{42}, cache.UserIDs)
+	require.Equal(t, domain.APIKeyUpdateFields{GroupID: true, GroupBindings: true}, apiKeyRepo.fields)
+	require.Equal(t, []int64{10}, testutil.BindingGroupIDs(got.APIKey.GroupBindings))
 }
 
 func TestAdminService_AdminUpdateAPIKeyGroupID_NonExclusiveGroup_NoAllowedGroupUpdate(t *testing.T) {
@@ -642,4 +647,51 @@ func TestAdminService_AdminUpdateAPIKeyGroupID_Unbind_NoAllowedGroupUpdate(t *te
 	// 解绑时不修改 allowed_groups
 	require.False(t, userRepo.addGroupCalled)
 	require.False(t, got.AutoGrantedGroupAccess)
+}
+
+func TestAdminService_AdminUpdateAPIKeyGroupID_RoutingMatchesSavedGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		current int64
+		target  int64
+		want    []int64
+	}{
+		{"switch", 4, 6, []int64{6}},
+		{"repair stale bindings on reselect", 6, 6, []int64{6}},
+		{"unbind", 4, 0, nil},
+		{"same primary retains fallbacks and ceiling", 4, 4, []int64{4, 8}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ceiling := 1.5
+			key := testutil.RoutingAPIKey(testutil.ActiveRoutingGroup(4), testutil.ActiveRoutingGroup(8), &ceiling)
+			key.GroupID = &tc.current
+			key.ID, key.UserID, key.Key = 6, 42, "test-key"
+			repo := &apiKeyRepoStubForGroupUpdate{key: key}
+			groups := &groupRepoStubForGroupUpdate{group: testutil.ActiveRoutingGroup(tc.target)}
+			cache := &testutil.AuthCacheInvalidatorStub{}
+			svc := &adminServiceImpl{apiKeyRepo: repo, groupRepo: groups, authCacheInvalidator: cache}
+			got, err := svc.AdminUpdateAPIKeyGroupID(context.Background(), key.ID, &tc.target)
+			require.NoError(t, err)
+			require.Equal(t, domain.APIKeyUpdateFields{GroupID: true, GroupBindings: true}, repo.fields)
+			require.Equal(t, []string{key.Key}, cache.Keys)
+			require.Equal(t, repo.updated.GroupBindings, got.APIKey.GroupBindings)
+			if tc.target == 0 {
+				require.Empty(t, repo.updated.GroupBindings)
+				require.Nil(t, got.APIKey.Group)
+				require.Nil(t, got.APIKey.GroupID)
+				return
+			}
+			require.Equal(t, tc.want, testutil.BindingGroupIDs(repo.updated.GroupBindings))
+			if tc.target == 4 {
+				require.Equal(t, ceiling, *repo.updated.GroupBindings[0].MaxRateMultiplier)
+			}
+			routed := got.APIKey.CloneForRequest()
+			ctx := domain.WithAPIKeyGroupRouting(context.Background(), routed)
+			require.Equal(t, tc.target, *routed.GroupID)
+			require.Equal(t, tc.target, routed.Group.ID)
+			candidates, ok := domain.ApiKeyGroupRoutingCandidates(ctx, routed.GroupID)
+			require.True(t, ok)
+			require.Equal(t, tc.want, testutil.BindingGroupIDs(candidates))
+		})
+	}
 }

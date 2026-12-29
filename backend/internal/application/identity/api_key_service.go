@@ -247,22 +247,10 @@ func (s *APIKeyService) validateAndHydrateAPIKeyGroupBindings(ctx context.Contex
 	return out, nil
 }
 
-func applyAPIKeyGroupBindings(apiKey *domain.APIKey, bindings []domain.APIKeyRuntimeGroupBinding) {
-	if apiKey == nil {
-		return
-	}
-	apiKey.GroupBindings = bindings
-	if len(bindings) == 0 {
-		apiKey.GroupID = nil
-		apiKey.Group = nil
-		return
-	}
-	groupID := bindings[0].GroupID
-	apiKey.GroupID = &groupID
-	apiKey.Group = bindings[0].Group
-}
-
 func apiKeyGroupBindingsUnchanged(apiKey *domain.APIKey, bindings []domain.APIKeyRuntimeGroupBinding) bool {
+	if len(bindings) > 0 && (apiKey.GroupID == nil || *apiKey.GroupID != bindings[0].GroupID) {
+		return false
+	}
 	existing := apiKey.GroupBindings
 	if len(existing) == 0 && apiKey.GroupID != nil {
 		existing = []domain.APIKeyRuntimeGroupBinding{{APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: *apiKey.GroupID}}}
@@ -294,6 +282,7 @@ type APIKeyGroupRateInfo struct {
 	UserRateMultiplier  *float64 `json:"user_rate_multiplier,omitempty"`
 	Source              string   `json:"source"`
 	Bound               bool     `json:"bound"`
+	BindingOrder        int      `json:"binding_order,omitempty"`
 }
 
 type APIKeyService struct {
@@ -598,7 +587,7 @@ func (s *APIKeyService) create(ctx context.Context, userID int64, req CreateAPIK
 		RateLimit1d:      req.RateLimit1d,
 		RateLimit7d:      req.RateLimit7d,
 	}
-	applyAPIKeyGroupBindings(apiKey, bindings)
+	apiKey.SetGroupBindings(bindings)
 
 	// Set expiration time if specified
 	if req.ExpiresInDays != nil && *req.ExpiresInDays > 0 {
@@ -936,7 +925,7 @@ func (s *APIKeyService) Update(ctx context.Context, id int64, userID int64, req 
 			if err != nil {
 				return nil, err
 			}
-			applyAPIKeyGroupBindings(apiKey, bindings)
+			apiKey.SetGroupBindings(bindings)
 			fields.GroupID = true
 			fields.GroupBindings = true
 		}
@@ -1276,14 +1265,21 @@ func (s *APIKeyService) GetAuthenticatedAPIKeyGroups(ctx context.Context, apiKey
 		}
 	}
 
-	var boundGroupID int64
-	if apiKey.GroupID != nil {
-		boundGroupID = *apiKey.GroupID
+	// bound 保留请求当前选中分组的含义，配置顺序独立于本次路由选择。
+	bindingOrder := make(map[int64]int, len(apiKey.GroupBindings))
+	for i, binding := range apiKey.GroupBindings {
+		bindingOrder[binding.GroupID] = i + 1
+	}
+	if len(apiKey.GroupBindings) == 0 && apiKey.GroupID != nil {
+		bindingOrder[*apiKey.GroupID] = 1
 	}
 
 	out := make([]APIKeyGroupRateInfo, 0, len(groups))
 	for i := range groups {
-		out = append(out, apiKeyGroupRateInfo(apiKey.ID, groups[i], userRates, boundGroupID == groups[i].ID))
+		bound := apiKey.GroupID != nil && *apiKey.GroupID == groups[i].ID
+		info := apiKeyGroupRateInfo(apiKey.ID, groups[i], userRates, bound)
+		info.BindingOrder = bindingOrder[groups[i].ID]
+		out = append(out, info)
 	}
 	return out, nil
 }

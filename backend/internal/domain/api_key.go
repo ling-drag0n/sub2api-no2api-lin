@@ -70,6 +70,33 @@ type APIKeyRuntimeGroupBinding struct {
 	EffectiveRateMultiplier float64 `json:"effective_rate_multiplier"`
 }
 
+// SetGroupBindings 设置持久化路由配置。请求期间的候选切换只改请求副本。
+func (k *APIKey) SetGroupBindings(bindings []APIKeyRuntimeGroupBinding) {
+	k.GroupBindings = bindings
+	if len(bindings) == 0 {
+		k.GroupID, k.Group = nil, nil
+		return
+	}
+	id := bindings[0].GroupID
+	k.GroupID, k.Group = &id, bindings[0].Group
+}
+
+// AssignGroup 处理单分组编辑。重选已有主组保留备选与倍率保护，切换时不再回退到旧组。
+func (k *APIKey) AssignGroup(group *Group) {
+	if group == nil {
+		k.SetGroupBindings(nil)
+		return
+	}
+	bindings := k.GroupBindings
+	if len(bindings) == 0 || bindings[0].GroupID != group.ID {
+		bindings = []APIKeyRuntimeGroupBinding{{APIKeyGroupBinding: APIKeyGroupBinding{GroupID: group.ID}}}
+	} else {
+		bindings = append([]APIKeyRuntimeGroupBinding(nil), bindings...)
+	}
+	bindings[0].Group = group
+	k.SetGroupBindings(bindings)
+}
+
 func (k *APIKey) CloneForRequest() *APIKey {
 	if k == nil {
 		return nil

@@ -4,6 +4,8 @@ package repository
 
 import (
 	"context"
+	"database/sql"
+	"encoding/json"
 	"errors"
 	"sync"
 	"testing"
@@ -383,6 +385,255 @@ func (s *APIKeyRepoSuite) TestOrderedGroupBindingsIncludeSecondaryAndPromoteOnRe
 	s.Require().Len(got.GroupBindings, 1)
 	s.Require().Equal(second.ID, got.GroupBindings[0].GroupID)
 	s.Require().Equal(ceiling, *got.GroupBindings[0].MaxRateMultiplier)
+}
+
+func (s *APIKeyRepoSuite) TestCreate_GroupIDOnlyPersistsBindingAndKeepsQueriesConsistent() {
+	user := s.mustCreateUser("group-id-only-create@test.com")
+	primary := s.mustCreateGroup("g-group-id-only-primary")
+	secondary := s.mustCreateGroup("g-group-id-only-secondary")
+
+	key := &service.APIKey{
+		UserID:  user.ID,
+		Key:     "sk-group-id-only-create",
+		Name:    "Group ID Only",
+		GroupID: &primary.ID,
+		Status:  service.StatusActive,
+	}
+	s.Require().NoError(s.repo.Create(s.ctx, key))
+	s.assertPersistedAPIKeyGroupState(key.ID, &primary.ID, []domain.APIKeyGroupBinding{{GroupID: primary.ID}})
+
+	got, err := s.repo.GetByID(s.ctx, key.ID)
+	s.Require().NoError(err)
+	s.assertAPIKeyGroupProjection(got, primary.ID)
+
+	auth, err := s.repo.GetByKeyForAuth(s.ctx, key.Key)
+	s.Require().NoError(err)
+	s.assertAPIKeyGroupProjection(auth, primary.ID)
+
+	keys, page, err := s.repo.ListByUserID(s.ctx, user.ID, pagination.PaginationParams{Page: 1, PageSize: 10}, service.APIKeyListFilters{})
+	s.Require().NoError(err)
+	s.Require().Equal(int64(1), page.Total)
+	s.Require().Len(keys, 1)
+	s.assertAPIKeyGroupProjection(&keys[0], primary.ID)
+
+	primaryID := primary.ID
+	keys, page, err = s.repo.ListByUserID(s.ctx, user.ID, pagination.PaginationParams{Page: 1, PageSize: 10}, service.APIKeyListFilters{GroupID: &primaryID})
+	s.Require().NoError(err)
+	s.Require().Equal(int64(1), page.Total)
+	s.Require().Len(keys, 1)
+
+	secondaryID := secondary.ID
+	keys, page, err = s.repo.ListByUserID(s.ctx, user.ID, pagination.PaginationParams{Page: 1, PageSize: 10}, service.APIKeyListFilters{GroupID: &secondaryID})
+	s.Require().NoError(err)
+	s.Require().Zero(page.Total)
+	s.Require().Empty(keys)
+
+	count, err := s.repo.CountByGroupID(s.ctx, primary.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(int64(1), count)
+	count, err = s.repo.CountByGroupID(s.ctx, secondary.ID)
+	s.Require().NoError(err)
+	s.Require().Zero(count)
+
+	groupKeys, err := s.repo.ListKeysByGroupID(s.ctx, primary.ID)
+	s.Require().NoError(err)
+	s.Require().Equal([]string{key.Key}, groupKeys)
+	groupKeys, err = s.repo.ListKeysByGroupID(s.ctx, secondary.ID)
+	s.Require().NoError(err)
+	s.Require().Empty(groupKeys)
+}
+
+func (s *APIKeyRepoSuite) TestUpdate_GroupIDMaskMovesBindingAndUnbinds() {
+	user := s.mustCreateUser("group-id-update@test.com")
+	oldGroup := s.mustCreateGroup("g-group-id-update-old")
+	newGroup := s.mustCreateGroup("g-group-id-update-new")
+
+	key := &service.APIKey{
+		UserID:  user.ID,
+		Key:     "sk-group-id-update",
+		Name:    "Group ID Update",
+		GroupID: &oldGroup.ID,
+		Status:  service.StatusActive,
+	}
+	s.Require().NoError(s.repo.Create(s.ctx, key))
+
+	key.GroupID = &newGroup.ID
+	key.GroupBindings = nil
+	s.Require().NoError(s.repo.Update(s.ctx, key, service.APIKeyUpdateFields{GroupID: true}))
+	s.assertPersistedAPIKeyGroupState(key.ID, &newGroup.ID, []domain.APIKeyGroupBinding{{GroupID: newGroup.ID}})
+
+	got, err := s.repo.GetByID(s.ctx, key.ID)
+	s.Require().NoError(err)
+	s.assertAPIKeyGroupProjection(got, newGroup.ID)
+	auth, err := s.repo.GetByKeyForAuth(s.ctx, key.Key)
+	s.Require().NoError(err)
+	s.assertAPIKeyGroupProjection(auth, newGroup.ID)
+
+	oldID := oldGroup.ID
+	keys, page, err := s.repo.ListByUserID(s.ctx, user.ID, pagination.PaginationParams{Page: 1, PageSize: 10}, service.APIKeyListFilters{GroupID: &oldID})
+	s.Require().NoError(err)
+	s.Require().Zero(page.Total)
+	s.Require().Empty(keys)
+	newID := newGroup.ID
+	keys, page, err = s.repo.ListByUserID(s.ctx, user.ID, pagination.PaginationParams{Page: 1, PageSize: 10}, service.APIKeyListFilters{GroupID: &newID})
+	s.Require().NoError(err)
+	s.Require().Equal(int64(1), page.Total)
+	s.Require().Len(keys, 1)
+
+	count, err := s.repo.CountByGroupID(s.ctx, oldGroup.ID)
+	s.Require().NoError(err)
+	s.Require().Zero(count)
+	count, err = s.repo.CountByGroupID(s.ctx, newGroup.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(int64(1), count)
+	groupKeys, err := s.repo.ListKeysByGroupID(s.ctx, oldGroup.ID)
+	s.Require().NoError(err)
+	s.Require().Empty(groupKeys)
+	groupKeys, err = s.repo.ListKeysByGroupID(s.ctx, newGroup.ID)
+	s.Require().NoError(err)
+	s.Require().Equal([]string{key.Key}, groupKeys)
+
+	key.GroupID = nil
+	key.GroupBindings = nil
+	s.Require().NoError(s.repo.Update(s.ctx, key, service.APIKeyUpdateFields{GroupID: true}))
+	s.assertPersistedAPIKeyGroupState(key.ID, nil, []domain.APIKeyGroupBinding{})
+
+	got, err = s.repo.GetByID(s.ctx, key.ID)
+	s.Require().NoError(err)
+	s.assertAPIKeyWithoutGroupProjection(got)
+	auth, err = s.repo.GetByKeyForAuth(s.ctx, key.Key)
+	s.Require().NoError(err)
+	s.assertAPIKeyWithoutGroupProjection(auth)
+
+	keys, page, err = s.repo.ListByUserID(s.ctx, user.ID, pagination.PaginationParams{Page: 1, PageSize: 10}, service.APIKeyListFilters{})
+	s.Require().NoError(err)
+	s.Require().Equal(int64(1), page.Total)
+	s.Require().Len(keys, 1)
+	s.assertAPIKeyWithoutGroupProjection(&keys[0])
+	keys, page, err = s.repo.ListByUserID(s.ctx, user.ID, pagination.PaginationParams{Page: 1, PageSize: 10}, service.APIKeyListFilters{GroupID: &oldID})
+	s.Require().NoError(err)
+	s.Require().Zero(page.Total)
+	s.Require().Empty(keys)
+	keys, page, err = s.repo.ListByUserID(s.ctx, user.ID, pagination.PaginationParams{Page: 1, PageSize: 10}, service.APIKeyListFilters{GroupID: &newID})
+	s.Require().NoError(err)
+	s.Require().Zero(page.Total)
+	s.Require().Empty(keys)
+}
+
+func (s *APIKeyRepoSuite) TestCreate_GroupIDAndBindingsMustMatchAndPreserveOrder() {
+	user := s.mustCreateUser("group-binding-consistency@test.com")
+	first := s.mustCreateGroup("g-binding-consistency-first")
+	second := s.mustCreateGroup("g-binding-consistency-second")
+	ceiling := 0.8
+
+	mismatch := &service.APIKey{
+		UserID:  user.ID,
+		Key:     "sk-group-binding-mismatch",
+		Name:    "Mismatch",
+		GroupID: &first.ID,
+		GroupBindings: []service.APIKeyGroupBinding{
+			{APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: second.ID}},
+		},
+		Status: service.StatusActive,
+	}
+	s.Require().Error(s.repo.Create(s.ctx, mismatch), "mismatched legacy and ordered groups must be rejected")
+	_, err := s.repo.GetByKey(s.ctx, mismatch.Key)
+	s.Require().Error(err, "rejected key must not be persisted")
+
+	key := &service.APIKey{
+		UserID:  user.ID,
+		Key:     "sk-group-binding-ordered",
+		Name:    "Ordered",
+		GroupID: &first.ID,
+		GroupBindings: []service.APIKeyGroupBinding{
+			{APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: first.ID}},
+			{APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: second.ID, MaxRateMultiplier: &ceiling}},
+		},
+		Status: service.StatusActive,
+	}
+	s.Require().NoError(s.repo.Create(s.ctx, key))
+	s.assertPersistedAPIKeyGroupState(key.ID, &first.ID, []domain.APIKeyGroupBinding{
+		{GroupID: first.ID},
+		{GroupID: second.ID, MaxRateMultiplier: &ceiling},
+	})
+
+	got, err := s.repo.GetByID(s.ctx, key.ID)
+	s.Require().NoError(err)
+	s.Require().NotNil(got.GroupID)
+	s.Require().Equal(first.ID, *got.GroupID)
+	s.Require().Len(got.GroupBindings, 2)
+	s.Require().Equal([]int64{first.ID, second.ID}, apiKeyGroupBindingIDs(got.GroupBindings))
+	s.Require().NotNil(got.GroupBindings[1].MaxRateMultiplier)
+	s.Require().Equal(ceiling, *got.GroupBindings[1].MaxRateMultiplier)
+
+	count, err := s.repo.CountByGroupID(s.ctx, first.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(int64(1), count)
+	count, err = s.repo.CountByGroupID(s.ctx, second.ID)
+	s.Require().NoError(err)
+	s.Require().Equal(int64(1), count)
+
+	key.GroupID = &second.ID
+	key.GroupBindings = []service.APIKeyGroupBinding{
+		{APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: first.ID}},
+	}
+	s.Require().Error(s.repo.Update(s.ctx, key, service.APIKeyUpdateFields{GroupID: true, GroupBindings: true}), "mismatched update columns must be rejected")
+	s.assertPersistedAPIKeyGroupState(key.ID, &first.ID, []domain.APIKeyGroupBinding{
+		{GroupID: first.ID},
+		{GroupID: second.ID, MaxRateMultiplier: &ceiling},
+	})
+}
+
+func (s *APIKeyRepoSuite) assertPersistedAPIKeyGroupState(id int64, expectedGroupID *int64, expectedBindings []domain.APIKeyGroupBinding) {
+	s.T().Helper()
+
+	rows, err := s.repo.sql.QueryContext(s.ctx, `
+		SELECT group_id, group_bindings::text
+		FROM api_keys
+		WHERE id = $1`, id)
+	s.Require().NoError(err)
+	defer rows.Close()
+	s.Require().True(rows.Next(), "api key row must exist")
+
+	var groupID sql.NullInt64
+	var rawBindings string
+	s.Require().NoError(rows.Scan(&groupID, &rawBindings))
+	s.Require().NoError(rows.Err())
+	if expectedGroupID == nil {
+		s.Require().False(groupID.Valid)
+	} else {
+		s.Require().True(groupID.Valid)
+		s.Require().Equal(*expectedGroupID, groupID.Int64)
+	}
+
+	var bindings []domain.APIKeyGroupBinding
+	s.Require().NoError(json.Unmarshal([]byte(rawBindings), &bindings))
+	s.Require().Equal(expectedBindings, bindings)
+}
+
+func (s *APIKeyRepoSuite) assertAPIKeyGroupProjection(key *service.APIKey, groupID int64) {
+	s.T().Helper()
+	s.Require().NotNil(key.GroupID)
+	s.Require().Equal(groupID, *key.GroupID)
+	s.Require().Len(key.GroupBindings, 1)
+	s.Require().Equal(groupID, key.GroupBindings[0].GroupID)
+	s.Require().NotNil(key.Group)
+	s.Require().Equal(groupID, key.Group.ID)
+}
+
+func (s *APIKeyRepoSuite) assertAPIKeyWithoutGroupProjection(key *service.APIKey) {
+	s.T().Helper()
+	s.Require().Nil(key.GroupID)
+	s.Require().Empty(key.GroupBindings)
+	s.Require().Nil(key.Group)
+}
+
+func apiKeyGroupBindingIDs(bindings []service.APIKeyGroupBinding) []int64 {
+	ids := make([]int64, 0, len(bindings))
+	for _, binding := range bindings {
+		ids = append(ids, binding.GroupID)
+	}
+	return ids
 }
 
 // --- ExistsByKey ---
