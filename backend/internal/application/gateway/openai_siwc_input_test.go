@@ -303,6 +303,37 @@ func TestSIWCReplayKeepsCustomCallReferencesAndLaterErrors(t *testing.T) {
 	require.Equal(t, "input[6].call_id", issue.param)
 }
 
+func TestSIWCReplayReportsFirstConflictingItem(t *testing.T) {
+	const call = `{"type":"function_call","call_id":"private_x","name":"read","arguments":"{}"}`
+	const out = `{"type":"function_call_output","call_id":"private_x","output":"private_a"}`
+	conflict := strings.Replace(out, "private_a", "private_b", 1)
+	other := strings.Replace(call, "read", "write", 1)
+	for _, tc := range []struct {
+		name   string
+		items  []string
+		index  int
+		reason string
+	}{
+		{"after equal output", []string{call, out, out, conflict}, 3, "repeated tool result"},
+		{"after equal call", []string{call, out, call, conflict}, 3, "repeated tool result"},
+		{"changed call", []string{call, out, out, other, out}, 3, "repeated tool call"},
+		{"trailing call", []string{call, out, call, out, call}, 4, "repeated tool call"},
+		{"missing output", []string{call, out, out, call, call}, 3, "repeated tool call"},
+		{"parallel", []string{call, strings.Replace(call, "_x", "_y", 1), out, call,
+			strings.Replace(out, "_x", "_y", 1), conflict}, 5, "repeated tool result"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(`{"input":[` + strings.Join(tc.items, ",") + `]}`)
+			_, issue := prepareSIWCInput(body, false)
+			require.NotNil(t, issue)
+			require.Equal(t, "invalid_tool_pair", issue.code)
+			require.Equal(t, fmt.Sprintf("input[%d].call_id", tc.index), issue.param)
+			require.Contains(t, issue.hint, tc.reason)
+			require.NotContains(t, issue.Error(), "private_")
+		})
+	}
+}
+
 func TestSIWCEquivalentHistoricalToolPairDedup(t *testing.T) {
 	call := `{"type":"function_call","call_id":"call_dup","name":"lookup","arguments":"{}"}`
 	out := `{"type":"function_call_output","call_id":"call_dup","output":"ok"}`
@@ -311,6 +342,7 @@ func TestSIWCEquivalentHistoricalToolPairDedup(t *testing.T) {
 		"repeated call":    {call, call, out},
 		"interleaved":      {call, call, out, out},
 		"repeated result":  {call, out, out},
+		"multiple calls":   {call, call, call, out, out, call, call, out},
 		"reordered fields": {call, out, `{"arguments":"{}", "name":"lookup","type":"function_call","call_id":"call_dup"}`, `{"call_id":"call_dup","output":"ok","type":"function_call_output"}`},
 	} {
 		t.Run(name, func(t *testing.T) {

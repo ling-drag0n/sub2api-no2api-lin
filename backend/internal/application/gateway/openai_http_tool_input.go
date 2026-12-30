@@ -338,54 +338,75 @@ func sameToolReplayValue(a, b gjson.Result) bool {
 	}
 }
 
-// 只在配对失败时处理同一请求的回放。每个原始 ID 和工具族保留第一次调用、
-// 第一次结果。重复调用之后必须有结果，避免删除末尾尚待执行的调用。
-// 返回保留项在原数组中的位置，供后续校验定位真正有问题的项。
+// 只在配对失败时合并等价副本。保留不同的调用或结果，让原校验器
+// 报告真正的冲突。重复调用需等到后续回执出现才能移除。
+// 只在配对失败时合并等价副本。保留不同的调用或结果，让原校验器
+// 报告真正的冲突。重复调用需等到后续回执出现才能移除。
+// 只在配对失败时合并等价副本。保留不同的调用或结果，让原校验器
+// 报告真正的冲突。重复调用需等到后续回执出现才能移除。
 func deduplicateToolHistory(body []byte, input gjson.Result) ([]byte, []int) {
 	type pair struct {
 		call, result string
-		needsResult  bool
+		pending      int // 首个待确认的重复调用，其下标必定大于 0。
 	}
 	pairs := make(map[httpToolIDOwner]pair)
 	var items []string
-	var positions []int
-	index := 0
-	valid := true
+	removed := 0
 	input.ForEach(func(_, item gjson.Result) bool {
-		i := index
-		index++
+		i := len(items)
+		items = append(items, item.Raw)
 		kind := item.Get("type").Str
 		key := httpToolIDOwner{item.Get("call_id").Str, strings.TrimSuffix(kind, "_output")}
-		var previous string
-		if key.id != "" && (key.family == "function_call" || key.family == "custom_tool_call") {
-			p := pairs[key]
-			switch {
-			case kind == key.family:
-				previous = p.call
-				p.call, p.needsResult = item.Raw, previous != ""
-			case p.call != "": // 纯增量回执没有本轮调用，留给原校验器处理。
-				previous = p.result
-				p.result, p.needsResult = item.Raw, false
+		if key.id == "" || (key.family != "function_call" && key.family != "custom_tool_call") {
+			return true
+		}
+
+		p := pairs[key]
+		switch {
+		case kind == key.family:
+			if p.call == "" {
+				p.call = item.Raw
+			} else if sameToolReplayItem(p.call, item) {
+				if p.pending != 0 {
+					items[i] = ""
+					removed++
+				} else {
+					p.pending = i
+				}
 			}
-			pairs[key] = p
+		case p.call != "": // 不推测仅有增量回执时的调用。
+			if p.pending != 0 {
+				items[p.pending] = ""
+				removed++
+				p.pending = 0
+			}
+			if p.result == "" {
+				p.result = item.Raw
+			} else if sameToolReplayItem(p.result, item) {
+				items[i] = ""
+				removed++
+			}
 		}
-		if previous != "" {
-			valid = httpToolCompleted(item) && sameToolReplayValue(gjson.Parse(previous), item)
-			return valid
-		}
-		items = append(items, item.Raw)
-		positions = append(positions, i)
+		pairs[key] = p
 		return true
 	})
-	if !valid || len(items) == index {
+	if removed == 0 {
 		return body, nil
 	}
-	for _, p := range pairs {
-		if p.needsResult {
-			return body, nil
+
+	// 最后一次性移除副本，保留原下标，避免逐项移动后面的消息。
+	positions := make([]int, 0, len(items)-removed)
+	for i, raw := range items {
+		if raw != "" {
+			items[len(positions)] = raw
+			positions = append(positions, i)
 		}
 	}
-	return replaceOpenAIRawInput(body, input, items), positions
+	return replaceOpenAIRawInput(body, input, items[:len(positions)]), positions
+}
+
+func sameToolReplayItem(first string, item gjson.Result) bool {
+	return httpToolCompleted(item) && sameToolReplayValue(gjson.Parse(first), item)
 }
 
 func prepareInlineHTTPToolInput(body []byte) ([]byte, []string, HTTPToolInputProblem) {

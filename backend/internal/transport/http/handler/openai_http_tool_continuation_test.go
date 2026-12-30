@@ -168,6 +168,7 @@ func TestHTTPToolContinuationInline(t *testing.T) {
 		{"forward_reference", toolRetryResult + "," + toolRetryCall, 400},
 		{"replayed_result", toolRetryCall + "," + toolRetryResult + "," + toolRetryResult, 200},
 		{"replayed_call", toolRetryCall + "," + toolRetryCall + "," + toolRetryResult, 200},
+		{"replayed_then_conflicting", toolRetryCall + "," + toolRetryResult + "," + toolRetryCall + "," + strings.Replace(toolRetryResult, "already read once", "other result", 1), 400},
 		{"conflicting_result", toolRetryCall + "," + toolRetryResult + "," + strings.Replace(toolRetryResult, "already read once", "different", 1), 400},
 		{"duplicate_call", toolRetryCall + "," + toolRetryResult + "," + toolRetryCall, 400},
 		{"ambiguous", toolRetryCall + "," + strings.Replace(toolRetryResult, `"call_fixture"`, `"call_fixture","call_id":"other"`, 1), 400},
