@@ -26,11 +26,12 @@ import (
 
 type httpWSSessionHandlerUpstream struct {
 	service.HTTPUpstream
-	mu        sync.Mutex
-	requests  [][]byte
-	responses []string
-	wsDials   atomic.Int32
-	httpCalls atomic.Int32
+	imageBridge bool
+	mu          sync.Mutex
+	requests    [][]byte
+	responses   []string
+	wsDials     atomic.Int32
+	httpCalls   atomic.Int32
 }
 
 func (u *httpWSSessionHandlerUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -82,21 +83,21 @@ func (u *httpWSSessionHandlerUpstream) payloads() [][]byte {
 // would miss the HTTP handler's previous_response_id and orphan-tool guards.
 func TestHTTPWSSessionHandlerThreeHTTPRequestsKeepToolContinuationOnWS(t *testing.T) {
 	for _, test := range []struct {
-		name    string
-		compat  string
-		enforce bool
+		name, compat         string
+		enforce, imageBridge bool
 	}{
 		{name: "compat_off", compat: "off"},
 		{name: "compat_on", compat: "on"},
 		{name: "compat_on_codex_enforce", compat: "on", enforce: true},
+		{name: "codex_image_bridge", compat: "off", imageBridge: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			runHTTPWSSessionHandlerToolContinuation(t, test.compat, test.enforce)
+			runHTTPWSSessionHandlerToolContinuation(t, test.compat, test.enforce, test.imageBridge)
 		})
 	}
 }
 
-func runHTTPWSSessionHandlerToolContinuation(t *testing.T, compatMode string, enforce bool) {
+func runHTTPWSSessionHandlerToolContinuation(t *testing.T, compatMode string, enforce, imageBridge bool) {
 	t.Helper()
 	const (
 		firstUser  = `{"type":"message","role":"user","content":[{"type":"input_text","text":"look up the fixture"}]}`
@@ -109,7 +110,7 @@ func runHTTPWSSessionHandlerToolContinuation(t *testing.T, compatMode string, en
 	completed := func(id, output string) string {
 		return fmt.Sprintf(`{"type":"response.completed","response":{"id":%q,"model":"gpt-5.6","status":"completed","output":%s,"usage":{"input_tokens":4,"output_tokens":2}}}`, id, output)
 	}
-	upstream := &httpWSSessionHandlerUpstream{responses: []string{
+	upstream := &httpWSSessionHandlerUpstream{imageBridge: imageBridge, responses: []string{
 		completed("resp_handler_full_1", "["+toolCall+"]"),
 		completed("resp_handler_full_2", "["+answer+"]"),
 		completed("resp_handler_full_3", "[]"),
@@ -130,6 +131,11 @@ func runHTTPWSSessionHandlerToolContinuation(t *testing.T, compatMode string, en
 	require.Zero(t, upstream.httpCalls.Load())
 	payloads := upstream.payloads()
 	require.Len(t, payloads, 3)
+	if imageBridge {
+		for _, frame := range payloads {
+			require.True(t, gjson.GetBytes(frame, `tools.#(type=="image_generation")`).Exists())
+		}
+	}
 	require.Equal(t, "resp_handler_full_1", gjson.GetBytes(payloads[1], "previous_response_id").String())
 	require.Len(t, gjson.GetBytes(payloads[1], "input").Array(), 1)
 	require.JSONEq(t, toolOutput, gjson.GetBytes(payloads[1], "input.0").Raw)
@@ -404,6 +410,8 @@ func newHTTPWSSessionHandler(t *testing.T, upstream *httpWSSessionHandlerUpstrea
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Default.RateMultiplier = 1
 	configureHTTPWSHandler(t, cfg, &account, upstream, domain.OpenAIHTTPWSSessionModeFullSession, domain.OpenAIWSIngressModeOff)
+	cfg.Gateway.CodexImageGenerationBridgeEnabled = upstream.imageBridge
+	cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = upstream.imageBridge
 	if enforce {
 		cfg.Gateway.CodexSimulation = config.GatewayCodexSimulationConfig{
 			IdentitySecret:   "http-ws-handler-continuation-secret-32",
@@ -432,7 +440,7 @@ func newHTTPWSSessionHandler(t *testing.T, upstream *httpWSSessionHandlerUpstrea
 	groupID := int64(99032)
 	key := &service.APIKey{ID: 99033, GroupID: &groupID,
 		User:  &service.User{ID: 99034, Status: service.StatusActive},
-		Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive},
+		Group: &service.Group{ID: groupID, Platform: service.PlatformOpenAI, Status: service.StatusActive, AllowImageGeneration: upstream.imageBridge},
 	}
 	router := gin.New()
 	router.POST("/v1/responses", func(c *gin.Context) {
@@ -449,7 +457,12 @@ func newHTTPWSSessionHandler(t *testing.T, upstream *httpWSSessionHandlerUpstrea
 		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("session_id", "handler-full-ws-session")
-		req.Header.Set("User-Agent", "http-ws-handler-fixture/1.0")
+		if upstream.imageBridge {
+			req.Header.Set("User-Agent", "codex_cli_rs/0.100.0")
+			req.Header.Set("originator", "codex_cli_rs")
+		} else {
+			req.Header.Set("User-Agent", "http-ws-handler-fixture/1.0")
+		}
 		response, err := client.Do(req)
 		require.NoError(t, err)
 		wire, readErr := io.ReadAll(response.Body)

@@ -249,6 +249,49 @@ func TestHTTPWSSSEAccelerationKeepsInjectedHostedToolsOnHTTP(t *testing.T) {
 	require.NotNil(t, httpUpstream.LastReq)
 }
 
+func TestHTTPWSSessionInjectedImageToolRouting(t *testing.T) {
+	for _, tc := range []struct {
+		name, extra, stream string
+		bridge, disconnect  bool
+	}{
+		{"stream", "", "true", true, false},
+		{"json", "", "false", true, false},
+		{"disabled", "", "true", false, false},
+		{"caller_hosted", `,"tools":[{"type":"web_search"}]`, "true", true, false},
+		{"close_after_metadata", "", "true", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := []string{httpWSSessionFlowCompleted("resp_image", "[]")}
+			if tc.disconnect {
+				events = []string{`{"type":"codex.rate_limits"}`, `{"type":"codex.response.metadata"}`, "close"}
+			}
+			conn := &httpWSSessionClosingConn{newHTTPWSSessionRecoveryScriptedConn(events)}
+			svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, conn)
+			svc.cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = tc.bridge
+			svc.cfg.Gateway.CodexImageGenerationBridgeEnabled = true
+			c, rec := newHTTPWSSessionFlowContext()
+			c.Request.Header.Set("User-Agent", "codex_cli_rs/0.100.0")
+			c.Request.Header.Set("originator", "codex_cli_rs")
+			body := []byte(`{"model":"gpt-5.6","stream":` + tc.stream + `,"store":false,"input":[` + httpWSSessionFlowUserOne + `]` + tc.extra + `}`)
+			res, err := svc.Forward(t.Context(), c, account, body)
+			require.Empty(t, upstream.Requests)
+			require.Equal(t, 1, dialer.callCount())
+			frames := conn.payloads()
+			require.Len(t, frames, 1)
+			require.True(t, gjson.GetBytes(frames[0], `tools.#(type=="image_generation")`).Exists())
+			if tc.disconnect {
+				require.ErrorContains(t, err, openAIHTTPWSDeltaDisconnect)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, res)
+			require.True(t, res.OpenAIWSMode)
+			require.Equal(t, tc.stream == "false", gjson.Valid(rec.Body.String()))
+			require.Contains(t, rec.Body.String(), "resp_image")
+		})
+	}
+}
+
 func TestHTTPWSSSEAccelerationDoesNotReplayAfterWSWriteOrReadFailure(t *testing.T) {
 	for _, tc := range []struct {
 		name string

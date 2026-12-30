@@ -470,7 +470,7 @@ func (f *openAIResponsesStream) handleFailureEnvelope(dataBytes []byte, eventTyp
 	if f.repairEncrypted != nil && eventType == "response.failed" && !clientHadSemanticOutput &&
 		!f.clientDisconnected && !f.sawFailedEvent &&
 		!openAIResponseHasReportedUsage(f.usage) && f.imageCounter.BillableCount() == 0 &&
-		gatewayprotocol.OpenAIStreamFailedEventErrorCode(dataBytes) == "invalid_encrypted_content" &&
+		gatewayprotocol.IsOpenAIInvalidEncryptedContent(gatewayprotocol.OpenAIStreamFailedEventErrorCode(dataBytes), f.failedMessage) &&
 		isOpenAIStreamDeterministicClientError(dataBytes, f.failedMessage) && openAIOriginalRequestReplaySafe(f.c) && openAIStreamReplaySafe(f.c) &&
 		f.repairEncrypted(dataBytes, f.failedMessage) {
 		f.earlyErr = errRetryEncryptedHistory

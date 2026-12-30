@@ -64,6 +64,14 @@ func OpenAIStreamFailedEventErrorCode(payload []byte) string {
 	return code
 }
 
+// IsOpenAIInvalidEncryptedContent 统一 HTTP、SSE 和 WS 对推理历史被拒的判断。
+func IsOpenAIInvalidEncryptedContent(code, message string) bool {
+	return code == "invalid_encrypted_content" || (code == "thinking_signature_invalid" &&
+		strings.Contains(message, "The encrypted content") &&
+		strings.Contains(message, "could not be verified") &&
+		strings.Contains(message, "could not be decrypted or parsed"))
+}
+
 func IsOpenAIUpstreamCapacityShedEvent(payload []byte) bool {
 	code := OpenAIStreamFailedEventErrorCode(payload)
 	if code == "" && gjson.GetBytes(payload, "type").Str == "error" {

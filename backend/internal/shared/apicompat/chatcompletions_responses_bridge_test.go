@@ -237,7 +237,8 @@ func TestResponsesInputToChatMessages_MovesToolOutputImagesToUserMessage(t *test
 		{"type":"function_call","call_id":"call_1","name":"inspect","arguments":"{}"},
 		{"type":"function_call_output","call_id":"call_1","output":[
 			{"type":"input_text","text":"visible result"},
-			{"type":"input_image","image_url":"data:image/png;base64,AAAA"}
+			{"type":"input_image","image_url":"data:image/png;base64,AAAA","detail":"original"},
+			{"type":"image_url","image_url":{"url":"https://example.test/tool.png","detail":"unsupported"}}
 		]}
 	]`)
 
@@ -249,10 +250,36 @@ func TestResponsesInputToChatMessages_MovesToolOutputImagesToUserMessage(t *test
 
 	var parts []ChatContentPart
 	require.NoError(t, json.Unmarshal(messages[2].Content, &parts))
-	require.Len(t, parts, 2)
+	require.Len(t, parts, 3)
 	assert.Equal(t, "[Tool output media for call call_1]", parts[0].Text)
 	require.NotNil(t, parts[1].ImageURL)
 	assert.Equal(t, "data:image/png;base64,AAAA", parts[1].ImageURL.URL)
+	assert.Equal(t, "high", parts[1].ImageURL.Detail)
+	require.NotNil(t, parts[2].ImageURL)
+	assert.Equal(t, "https://example.test/tool.png", parts[2].ImageURL.URL)
+	assert.Empty(t, parts[2].ImageURL.Detail)
+}
+
+func TestResponsesInputToChatMessages_PreservesImageDetail(t *testing.T) {
+	input := json.RawMessage(`[
+		{"type":"input_image","image_url":"https://example.test/1.png","detail":"auto"},
+		{"type":"input_image","image_url":"https://example.test/4.png","detail":"original"},
+		{"type":"input_image","image_url":"https://example.test/5.png","detail":"unsupported"},
+		{"role":"user","content":[
+			{"type":"image_url","image_url":{"url":"https://example.test/2.png","detail":"low"}},
+			{"type":"input_image","image_url":"https://example.test/3.png"}
+		]}
+	]`)
+	messages, err := responsesInputToChatMessages("", input)
+	require.NoError(t, err)
+	require.Len(t, messages, 4)
+	assert.JSONEq(t, `[{"type":"image_url","image_url":{"url":"https://example.test/1.png","detail":"auto"}}]`, string(messages[0].Content))
+	assert.JSONEq(t, `[{"type":"image_url","image_url":{"url":"https://example.test/4.png","detail":"high"}}]`, string(messages[1].Content))
+	assert.JSONEq(t, `[{"type":"image_url","image_url":{"url":"https://example.test/5.png"}}]`, string(messages[2].Content))
+	assert.JSONEq(t, `[
+		{"type":"image_url","image_url":{"url":"https://example.test/2.png","detail":"low"}},
+		{"type":"image_url","image_url":{"url":"https://example.test/3.png"}}
+	]`, string(messages[3].Content))
 }
 
 func TestResponsesInputToChatMessages_PreservesMediaFreeToolOutput(t *testing.T) {

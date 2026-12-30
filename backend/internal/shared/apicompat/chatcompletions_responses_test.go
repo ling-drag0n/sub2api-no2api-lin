@@ -528,6 +528,25 @@ func TestChatCompletionsToResponses_ImageURL(t *testing.T) {
 	assert.Equal(t, "data:image/png;base64,abc123", parts[1].ImageURL)
 }
 
+func TestChatCompletionsToResponses_ImageURLDetail(t *testing.T) {
+	for _, detail := range []string{"low", "high", "auto", "original", "unsupported", ""} {
+		content := fmt.Sprintf(`[{"type":"image_url","image_url":{"url":"https://example.org/test.png","detail":%q}}]`, detail)
+		resp, err := ChatCompletionsToResponses(&ChatCompletionsRequest{
+			Model:    "gpt-4o",
+			Messages: []ChatMessage{{Role: "user", Content: json.RawMessage(content)}},
+		})
+		require.NoError(t, err)
+		var items []ResponsesInputItem
+		require.NoError(t, json.Unmarshal(resp.Input, &items))
+		require.Len(t, items, 1)
+		if detail == "" || detail == "unsupported" {
+			require.NotContains(t, string(items[0].Content), `"detail"`)
+		} else {
+			require.JSONEq(t, fmt.Sprintf(`[{"type":"input_image","image_url":"https://example.org/test.png","detail":%q}]`, detail), string(items[0].Content))
+		}
+	}
+}
+
 func TestChatCompletionsToResponses_FilePart(t *testing.T) {
 	content := `[{"type":"text","text":"Summarize this"},{"type":"file","file":{"filename":"report.pdf","file_data":"data:application/pdf;base64,ZmFrZQ=="}}]`
 	req := &ChatCompletionsRequest{

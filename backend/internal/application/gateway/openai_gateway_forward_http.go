@@ -294,12 +294,7 @@ func (f *openAIResponsesHTTPForward) handleRejectedResponse(resp *http.Response)
 	}
 	respBody = f.service.redactAgentIdentitySensitiveBody(f.ctx, f.account, respBody)
 	resp.Body = io.NopCloser(bytes.NewReader(respBody))
-	invalidEncryptedContentError := upstreamCode == "invalid_encrypted_content" ||
-		(upstreamCode == "thinking_signature_invalid" &&
-			strings.Contains(upstreamMsg, "The encrypted content") &&
-			strings.Contains(upstreamMsg, "could not be verified") &&
-			strings.Contains(upstreamMsg, "could not be decrypted or parsed"))
-	if resp.StatusCode == http.StatusBadRequest && invalidEncryptedContentError {
+	if resp.StatusCode == http.StatusBadRequest && gatewayprotocol.IsOpenAIInvalidEncryptedContent(upstreamCode, upstreamMsg) {
 		f.service.markCodexContinuationExternalOnInvalidEncryptedContent(f.ctx, f.c)
 		if allowRecovery && complete && f.prepareEncryptedRetry(respBody, upstreamMsg) {
 			return nil, true, nil

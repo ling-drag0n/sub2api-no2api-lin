@@ -130,7 +130,7 @@ func (t *openAIInvalidEncryptedTurnTracker) observe(payload []byte) {
 	}
 	code := gatewayprotocol.OpenAIStreamFailedEventErrorCode(payload)
 	message := extractOpenAISSEErrorMessage(payload)
-	if code == "invalid_encrypted_content" || (code == "thinking_signature_invalid" && (strings.Contains(message, "encrypted content") || isEncryptedFunctionOutputError(message))) {
+	if gatewayprotocol.IsOpenAIInvalidEncryptedContent(code, message) || (code == "thinking_signature_invalid" && isEncryptedFunctionOutputError(message)) {
 		t.record(message)
 	}
 }

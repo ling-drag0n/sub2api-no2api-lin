@@ -111,6 +111,25 @@ func TestClassifyOpenAIWSErrorEvent(t *testing.T) {
 	require.True(t, recoverable)
 }
 
+func TestClassifyOpenAIWSEncryptedContent(t *testing.T) {
+	const short = "The encrypted content could not be verified."
+	for _, tc := range []struct {
+		code, message string
+		recoverable   bool
+	}{
+		{"thinking_signature_invalid", short + " Reason: Encrypted content could not be decrypted or parsed.", true},
+		{"thinking_signature_invalid", short, false},
+		{"thinking_signature_invalid", "Encrypted content could not be decrypted or parsed.", false},
+		{"invalid_encrypted_content", short, true},
+		{"", short, true},
+		{"invalid_request_error", `{"code":"invalid_encrypted_content"}`, true},
+	} {
+		reason, recoverable := ClassifyOpenAIWSErrorEventFromRaw(tc.code, "invalid_request_error", tc.message)
+		require.Equal(t, tc.recoverable, recoverable, "%s: %s", tc.code, tc.message)
+		require.Equal(t, tc.recoverable, reason == "invalid_encrypted_content", "%s: %s", tc.code, tc.message)
+	}
+}
+
 func TestClassifyOpenAIWSGenericUpstreamFailureAsRecoverable(t *testing.T) {
 	reason, recoverable := ClassifyOpenAIWSErrorEventFromRaw(
 		"",

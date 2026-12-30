@@ -17,7 +17,7 @@ const (
 	toolOutputMediaAttribution = "[Tool output media for call %s]"
 )
 
-type toolOutputMediaByCallID map[string][]ChatContentPart
+type toolOutputMediaByCallID map[string][]ChatImageURL
 
 // ResponsesToChatCompletionsRequest converts a Responses API request into a
 // Chat Completions request for upstreams that only implement
@@ -569,7 +569,7 @@ func joinAssistantCommentary(previous, next json.RawMessage) json.RawMessage {
 
 // extractToolOutputMedia rewrites recognized image nodes only. Outputs without
 // media stay byte-for-byte unchanged to preserve prompt-cache prefixes.
-func extractToolOutputMedia(outputRaw json.RawMessage) (string, []ChatContentPart, bool) {
+func extractToolOutputMedia(outputRaw json.RawMessage) (string, []ChatImageURL, bool) {
 	outputRaw = bytesTrimSpace(outputRaw)
 	if len(outputRaw) == 0 || string(outputRaw) == "null" {
 		return "", nil, false
@@ -577,7 +577,7 @@ func extractToolOutputMedia(outputRaw json.RawMessage) (string, []ChatContentPar
 
 	if outputString, ok := decodeContentString(outputRaw); ok {
 		if isToolOutputImageDataURL(outputString) {
-			return toolOutputMediaMarker, []ChatContentPart{toolOutputImagePart(outputString)}, true
+			return toolOutputMediaMarker, []ChatImageURL{{URL: outputString}}, true
 		}
 		nested, ok := decodeToolOutputJSON([]byte(outputString))
 		if !ok {
@@ -622,10 +622,10 @@ func decodeToolOutputJSON(raw []byte) (any, bool) {
 	return value, true
 }
 
-func rewriteToolOutputMediaValue(value any) (any, []ChatContentPart, bool) {
+func rewriteToolOutputMediaValue(value any) (any, []ChatImageURL, bool) {
 	switch typed := value.(type) {
 	case []any:
-		var media []ChatContentPart
+		var media []ChatImageURL
 		changed := false
 		for i, item := range typed {
 			rewritten, itemMedia, itemChanged := rewriteToolOutputMediaValue(item)
@@ -638,11 +638,11 @@ func rewriteToolOutputMediaValue(value any) (any, []ChatContentPart, bool) {
 		}
 		return typed, media, changed
 	case map[string]any:
-		if imageURL, ok := recognizedToolOutputImageURL(typed); ok {
+		if image, ok := recognizedToolOutputImage(typed); ok {
 			return map[string]any{
 				"type": "input_text",
 				"text": toolOutputMediaMarker,
-			}, []ChatContentPart{toolOutputImagePart(imageURL)}, true
+			}, []ChatImageURL{image}, true
 		}
 		content, ok := typed["content"]
 		if !ok {
@@ -659,20 +659,19 @@ func rewriteToolOutputMediaValue(value any) (any, []ChatContentPart, bool) {
 	}
 }
 
-func recognizedToolOutputImageURL(value map[string]any) (string, bool) {
+func recognizedToolOutputImage(value map[string]any) (ChatImageURL, bool) {
 	partType, _ := value["type"].(string)
 	if partType != "input_image" && partType != "image_url" {
-		return "", false
+		return ChatImageURL{}, false
 	}
-	switch imageURL := value["image_url"].(type) {
-	case string:
-		return imageURL, strings.TrimSpace(imageURL) != ""
-	case map[string]any:
-		url, _ := imageURL["url"].(string)
-		return url, strings.TrimSpace(url) != ""
-	default:
-		return "", false
+	url, _ := value["image_url"].(string)
+	detail, _ := value["detail"].(string)
+	if nested, ok := value["image_url"].(map[string]any); ok {
+		url, _ = nested["url"].(string)
+		nestedDetail, _ := nested["detail"].(string)
+		detail = nonEmpty(nestedDetail, detail)
 	}
+	return ChatImageURL{URL: url, Detail: detail}, strings.TrimSpace(url) != ""
 }
 
 func isToolOutputImageDataURL(value string) bool {
@@ -689,8 +688,13 @@ func isToolOutputImageDataURL(value string) bool {
 	return payloadIndex < len(value)
 }
 
-func toolOutputImagePart(imageURL string) ChatContentPart {
-	return ChatContentPart{Type: "image_url", ImageURL: &ChatImageURL{URL: imageURL}}
+func chatImagePart(imageURL, detail string) ChatContentPart {
+	detail = normalizeImageDetailForResponses(detail)
+	// 原生 Responses 保留 original；只在向 Chat 输出时转换。
+	if detail == "original" {
+		detail = "high"
+	}
+	return ChatContentPart{Type: "image_url", ImageURL: &ChatImageURL{URL: imageURL, Detail: detail}}
 }
 
 // appendAssistantToolCall merges a tool call into the chat message list.
@@ -791,7 +795,9 @@ func normalizeChatMessagesWithToolOutputMedia(messages []ChatMessage, mediaByCal
 					Type: "text",
 					Text: fmt.Sprintf(toolOutputMediaAttribution, tc.ID),
 				})
-				mediaParts = append(mediaParts, media...)
+				for _, image := range media {
+					mediaParts = append(mediaParts, chatImagePart(image.URL, image.Detail))
+				}
 			}
 			if len(mediaParts) > 0 {
 				content, _ := jsonx.Marshal(mediaParts)
@@ -899,18 +905,12 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 			textParts = append(textParts, text)
 			chatParts = append(chatParts, ChatContentPart{Type: "text", Text: text})
 		case "input_image", "image_url":
-			imageURL := rawString(part["image_url"])
-			if imageURL == "" {
-				imageURL = rawNestedString(part["image_url"], "url")
-			}
-			if imageURL == "" {
+			imagePart := responsesImagePartToChat(part)
+			if imagePart.ImageURL.URL == "" {
 				continue
 			}
 			hasNonText = true
-			chatParts = append(chatParts, ChatContentPart{
-				Type:     "image_url",
-				ImageURL: &ChatImageURL{URL: imageURL},
-			})
+			chatParts = append(chatParts, imagePart)
 		}
 	}
 
@@ -932,16 +932,30 @@ func responsesContentPartsToChatContent(rawParts []json.RawMessage, role string)
 func chatContentFromSingleResponsesPart(partType string, part map[string]json.RawMessage) (json.RawMessage, error) {
 	switch partType {
 	case "input_image", "image_url":
-		imageURL := rawString(part["image_url"])
-		if imageURL == "" {
-			imageURL = rawNestedString(part["image_url"], "url")
-		}
-		return jsonx.Marshal([]ChatContentPart{{
-			Type:     "image_url",
-			ImageURL: &ChatImageURL{URL: imageURL},
-		}})
+		return jsonx.Marshal([]ChatContentPart{responsesImagePartToChat(part)})
 	default:
 		return jsonx.Marshal(rawString(part["text"]))
+	}
+}
+
+func responsesImagePartToChat(part map[string]json.RawMessage) ChatContentPart {
+	raw := bytesTrimSpace(part["image_url"])
+	detail := rawString(part["detail"])
+	if len(raw) > 0 && raw[0] == '{' {
+		var nested map[string]json.RawMessage
+		_ = jsonx.Unmarshal(raw, &nested)
+		return chatImagePart(rawString(nested["url"]), nonEmpty(rawString(nested["detail"]), detail))
+	}
+	return chatImagePart(rawString(raw), detail)
+}
+
+func normalizeImageDetailForResponses(detail string) string {
+	normalized := strings.ToLower(strings.TrimSpace(detail))
+	switch normalized {
+	case "auto", "low", "high", "original":
+		return normalized
+	default:
+		return ""
 	}
 }
 

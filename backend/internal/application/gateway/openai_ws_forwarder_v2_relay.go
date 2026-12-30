@@ -12,6 +12,7 @@ import (
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/ctxkey"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openaitiming"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/responseheaders"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/upstreamerror"
@@ -294,8 +295,9 @@ readLoop:
 		if readErr != nil {
 			r.lease.MarkBroken()
 			closeStatus, closeReason := openaiws.SummarizeOpenAIWSReadCloseError(readErr)
+			requestID, _ := r.ctx.Value(ctxkey.RequestID).(string)
 			openaiws.LogOpenAIWSModeInfo(
-				"read_fail account_id=%d conn_id=%s wrote_downstream=%v close_status=%s close_reason=%s cause=%s events=%d token_events=%d terminal_events=%d buffered_pending=%d buffered_flushed=%d first_event=%s last_event=%s",
+				"read_fail account_id=%d conn_id=%s wrote_downstream=%v close_status=%s close_reason=%s cause=%s events=%d token_events=%d terminal_events=%d buffered_pending=%d buffered_flushed=%d first_event=%s last_event=%s request_id=%s attempt=%d auto_delta=%t explicit_parent=%t original_replay_safe=%t image_tool=%t",
 				r.account.ID,
 				r.connID,
 				r.wroteDownstream,
@@ -309,6 +311,10 @@ readLoop:
 				r.flushedBufferedEventCount,
 				openaiws.TruncateOpenAIWSLogValue(r.firstEventType, openaiws.OpenAIWSLogValueMaxLen),
 				openaiws.TruncateOpenAIWSLogValue(r.lastEventType, openaiws.OpenAIWSLogValueMaxLen),
+				openaiws.TruncateOpenAIWSLogValue(requestID, openaiws.OpenAIWSLogValueMaxLen),
+				r.attempt, r.httpWSSessionPlan != nil && r.httpWSSessionPlan.Delta,
+				openaiws.OpenAIWSPayloadString(r.requestBody, "previous_response_id") != "",
+				openAIOriginalRequestReplaySafe(r.c), hasOpenAIImageGenerationTool(r.requestBody),
 			)
 			if r.clientDisconnected {
 				break

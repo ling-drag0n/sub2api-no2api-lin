@@ -81,6 +81,34 @@ func TestInvalidEncryptedGenericFailure(t *testing.T) {
 	}
 }
 
+func TestThinkingSignatureRecoveryRequiresCompleteDiagnostic(t *testing.T) {
+	const body = `{"model":"gpt-5","stream":false,"input":[{"type":"reasoning","id":"rs_bad","encrypted_content":"bad","summary":[]},{"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]}]}`
+	for _, tc := range []struct {
+		message string
+		want    int
+	}{
+		{"The encrypted content could not be verified. Reason: Encrypted content could not be decrypted or parsed.", 2},
+		{"Signature could not be verified. Encrypted content could not be decrypted or parsed.", 1},
+		{"The encrypted content could not be verified.", 1},
+		{"Encrypted content could not be decrypted or parsed", 1},
+		{"Invalid signature", 1},
+		{"Encrypted content exceeded the size limit", 1},
+		{"Encrypted function output content could not be decrypted or decoded.", 1},
+	} {
+		t.Run(tc.message, func(t *testing.T) {
+			respBody := `{"error":{"code":"thinking_signature_invalid","message":"` + tc.message + `","type":"invalid_request_error"}}`
+			requests, output, _ := forwardInvalidEncryptedFixture(t, []byte(body), newOpenAIRejectedFieldTestResponse(400, respBody))
+			require.Len(t, requests, tc.want)
+			if tc.want == 1 {
+				require.Contains(t, string(requests[0]), "encrypted_content")
+				return
+			}
+			require.NotContains(t, string(requests[1]), "encrypted_content")
+			require.NotContains(t, output, "thinking_signature_invalid")
+		})
+	}
+}
+
 func TestInvalidEncryptedLineageTrackerWaitsForSpecificFailure(t *testing.T) {
 	service := &OpenAIGatewayService{}
 	scope := openaiws.InvalidEncryptedScope{APIKeyID: 1, AccountID: 2, Session: "thread"}
@@ -188,6 +216,7 @@ func TestInvalidEncryptedFunctionOutputPreservesHistory(t *testing.T) {
 
 func TestInvalidEncryptedStreamRecovery(t *testing.T) {
 	const rejection = `{"code":"invalid_encrypted_content","type":"invalid_request_error","message":"The encrypted content for item rs_bad could not be verified."}`
+	const thinkingSignatureRejection = `{"code":"thinking_signature_invalid","type":"invalid_request_error","message":"The encrypted content for item rs_bad could not be verified. Reason: Encrypted content could not be decrypted or parsed."}`
 	const failed = `data: {"type":"response.failed","response":{"status":"failed","error":` + rejection + `}}` + "\n\n"
 	body := []byte(strings.Replace(lineageFixture, `"stream":false`, `"stream":true,"store":false`, 1))
 	for _, tc := range []struct {
@@ -195,6 +224,8 @@ func TestInvalidEncryptedStreamRecovery(t *testing.T) {
 		want                  int
 	}{
 		{"targeted", "", failed, 2},
+		{"thinking_signature", "", `data: {"type":"response.failed","response":{"status":"failed","error":` + thinkingSignatureRejection + `}}` + "\n\n", 2},
+		{"partial_signature", "", strings.Replace(failed, "invalid_encrypted_content", "thinking_signature_invalid", 1), 1},
 		{"metered", "", strings.Replace(failed, `"status":"failed"`, `"status":"failed","usage":{"input_tokens":5}`, 1), 1},
 		{"prior_usage", `data: {"type":"response.in_progress","response":{"usage":{"input_tokens":4}}}` + "\n\n", failed, 1},
 		{"visible", `data: {"type":"response.output_text.delta","delta":"hello"}` + "\n\n", failed, 1},

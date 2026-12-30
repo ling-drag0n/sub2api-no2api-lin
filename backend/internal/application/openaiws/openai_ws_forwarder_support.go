@@ -571,10 +571,15 @@ func ClassifyOpenAIWSErrorEventFromRaw(codeRaw, errTypeRaw, msgRaw string) (stri
 		return "ws_unsupported", true
 	case "websocket_connection_limit_reached":
 		return "ws_connection_limit_reached", true
-	case "invalid_encrypted_content":
-		return "invalid_encrypted_content", true
 	case "previous_response_not_found":
 		return "previous_response_not_found", true
+	}
+	if gatewayprotocol.IsOpenAIInvalidEncryptedContent(code, msgRaw) {
+		return "invalid_encrypted_content", true
+	}
+	if code == "thinking_signature_invalid" {
+		// 诊断不完整时保留签名错误，避免下方文本兜底触发密文重试。
+		return "event_error", false
 	}
 	if IsOpenAIWSOverloadError(codeRaw, errTypeRaw, msgRaw) {
 		return "upstream_overloaded", true

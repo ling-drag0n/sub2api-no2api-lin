@@ -10,6 +10,7 @@ import (
 type responsesToolOutputMedia struct {
 	callID   string
 	imageURL string
+	detail   string
 }
 
 // LiftResponsesToolOutputMedia moves image parts out of Responses tool outputs
@@ -40,7 +41,11 @@ func LiftResponsesToolOutputMedia(input any) (any, bool) {
 				content = append(content, map[string]any{"type": "input_text", "text": text})
 				lastCallID = media.callID
 			}
-			content = append(content, map[string]any{"type": "input_image", "image_url": media.imageURL})
+			image := map[string]any{"type": "input_image", "image_url": media.imageURL}
+			if media.detail != "" {
+				image["detail"] = media.detail
+			}
+			content = append(content, image)
 		}
 		rewritten = append(rewritten, map[string]any{"type": "message", "role": "user", "content": content})
 		pending = pending[:0]
@@ -70,14 +75,12 @@ func LiftResponsesToolOutputMedia(input any) (any, bool) {
 		}
 		item["output"] = outputText
 		callID := strings.TrimSpace(stringValue(item["call_id"]))
-		for _, part := range media {
-			if part.ImageURL == nil {
+		for _, image := range media {
+			imageURL := strings.TrimSpace(image.URL)
+			if imageURL == "" {
 				continue
 			}
-			imageURL := strings.TrimSpace(part.ImageURL.URL)
-			if imageURL != "" {
-				pending = append(pending, responsesToolOutputMedia{callID: callID, imageURL: imageURL})
-			}
+			pending = append(pending, responsesToolOutputMedia{callID: callID, imageURL: imageURL, detail: normalizeImageDetailForResponses(image.Detail)})
 		}
 		changed = true
 		rewritten = append(rewritten, item)

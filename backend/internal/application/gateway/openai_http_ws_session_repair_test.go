@@ -41,6 +41,36 @@ func TestHTTPWSSessionRepairEncryptedReasoningPreservesOtherItems(t *testing.T) 
 	require.Contains(t, string(frame), "second")
 }
 
+func TestHTTPWSSessionEncryptedDeltaRebuildsFullRequest(t *testing.T) {
+	const failure = `{"type":"response.failed","response":{"status":"failed","error":{"type":"invalid_request_error","code":"thinking_signature_invalid","message":"The encrypted content could not be verified. Reason: Encrypted content could not be decrypted or parsed."}}}`
+	first := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_parent", "["+httpWSSessionFlowAnswerOne+"]"), failure)
+	retry := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_recovered", "[]"))
+	svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, first, retry)
+	forwardHTTPWSSessionFlowTurn(t, svc, account, httpWSSessionFlowRequest("["+httpWSSessionFlowUserOne+"]", ""))
+	history := "[" + httpWSSessionFlowUserOne + "," + httpWSSessionFlowAnswerOne + ","
+	input := history + `{"type":"reasoning","encrypted_content":"bad","summary":[]},` + httpWSSessionFlowUserTwo + "]"
+	forwardHTTPWSSessionFlowTurn(t, svc, account, httpWSSessionFlowRequest(input, ""))
+	require.Equal(t, 2, dialer.callCount())
+	require.Empty(t, upstream.Requests)
+	require.Len(t, first.payloads(), 2)
+	require.Equal(t, "resp_parent", gjson.GetBytes(first.payloads()[1], "previous_response_id").Str)
+	require.Len(t, retry.payloads(), 1)
+	frame := retry.payloads()[0]
+	require.False(t, gjson.GetBytes(frame, "previous_response_id").Exists())
+	require.JSONEq(t, history+`{"type":"reasoning","summary":[]},`+httpWSSessionFlowUserTwo+"]", gjson.GetBytes(frame, "input").Raw)
+}
+
+func TestHTTPWSSessionPartialSignatureDoesNotReplay(t *testing.T) {
+	first := newHTTPWSSessionFlowConn(`{"type":"response.failed","response":{"status":"failed","error":{"type":"invalid_request_error","code":"thinking_signature_invalid","message":"The encrypted content could not be verified."}}}`)
+	svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, first)
+	c, rec := newHTTPWSSessionFlowContext()
+	input := `[{"type":"reasoning","encrypted_content":"keep","summary":[]},` + httpWSSessionFlowUserOne + "]"
+	_, _ = svc.Forward(t.Context(), c, account, httpWSSessionFlowRequest(input, ""))
+	require.Equal(t, 1, dialer.callCount())
+	require.Empty(t, upstream.Requests)
+	require.Contains(t, rec.Body.String(), "thinking_signature_invalid")
+}
+
 func TestHTTPWSSessionRepairKeepsAmbiguousHistory(t *testing.T) {
 	first := newHTTPWSSessionFlowConn(`{"type":"response.failed","response":{"status":"failed","error":` + genericEncryptedError + `}}`)
 	fresh := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_unexpected", "[]"))
