@@ -117,7 +117,9 @@ func TestAccountRepositoryPauseSIWCUsageLimitUsesCompleteGrantIdentity(t *testin
 	account.Credentials["_token_version"] = int64(101)
 	account.Credentials["access_token"] = "not-part-of-identity"
 	require.NoError(t, repo.PauseSIWCUsageLimit(t.Context(), account))
-	require.JSONEq(t, `{"siwc_subject":"subject-1","client_id":"client-1","siwc_host_id":"host-1","_token_version":101}`, exec.execArgs[1][10].(string))
+	identity, ok = exec.execArgs[1][10].(string)
+	require.True(t, ok)
+	require.JSONEq(t, `{"siwc_subject":"subject-1","client_id":"client-1","siwc_host_id":"host-1","_token_version":101}`, identity)
 }
 
 func TestQualityResumeMatchesSIWCUsagePause(t *testing.T) {
