@@ -37,6 +37,32 @@ func TestPrepareInlineHTTPToolInputRepeatedHistory(t *testing.T) {
 	require.Equal(t, "["+pair+"]", gjson.GetBytes(out, "input").Raw)
 }
 
+func TestPrepareInlineHTTPToolInputReplayContent(t *testing.T) {
+	const call = `{"type":"function_call","call_id":"call_x","name":"lookup","arguments":"{}"}`
+	const out = `{"type":"function_call_output","call_id":"call_x","output":{"n":9007199254740993,"list":["a","b"]}}`
+	request := func(replay string) []byte {
+		return []byte(`{"input":[` + call + "," + out + "," + replay + `]}`)
+	}
+	alias := `{"role":"tool","tool_call_id":"call_x","content":{"list":["\u0061", "b"], "n":9007199254740993}}`
+	prepared, ids, problem := prepareInlineHTTPToolInput(request(alias))
+	require.Empty(t, problem)
+	require.Equal(t, []string{"call_x"}, ids)
+	require.Equal(t, `{"input":[`+call+","+out+`]}`, string(prepared))
+	for name, replay := range map[string]string{
+		"large integer": `{"n":9007199254740992,"list":["a","b"]}`,
+		"array order":   `{"n":9007199254740993,"list":["b","a"]}`,
+		"duplicate key": `{"n":1,"n":9007199254740993,"list":["a","b"]}`,
+		"extra field":   `{"n":9007199254740993,"list":["a","b"],"extra":true}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := request(`{"type":"function_call_output","call_id":"call_x","output":` + replay + `}`)
+			original, _, problem := prepareInlineHTTPToolInput(body)
+			require.Equal(t, httpToolBadPair, problem)
+			require.Equal(t, body, original)
+		})
+	}
+}
+
 func TestPrepareInlineHTTPToolInputChatCompatibility(t *testing.T) {
 	tests := []struct {
 		name     string

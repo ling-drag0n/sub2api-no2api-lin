@@ -128,7 +128,7 @@ func TestSIWCInvalidHistoryStopsBeforeDispatch(t *testing.T) {
 		{"orphan", result, "input[0].call_id"},
 		{"wrong family", call + `,{"type":"custom_tool_call_output","call_id":"private_id","output":"private_result"}`, "input[1].call_id"},
 		{"duplicate call", call + "," + call, "input[1].call_id"},
-		{"duplicate output", call + "," + result + "," + result, "input[2].call_id"},
+		{"conflicting output", call + "," + result + "," + strings.Replace(result, "private_result", "private_other", 1), "input[2].call_id"},
 		{"missing ID", `{"type":"function_call","id":"fc_private_id","name":"a","arguments":"{}"}`, "input[0].call_id"},
 		{"legacy tool ID", `{"type":"tool_call","id":"fc_private_id","name":"a","arguments":"{}"}`, "input[0].type"},
 		{"local shell ID", `{"type":"local_shell_call","id":"fc_private_id","action":{"type":"exec","command":["pwd"]}}`, "input[0].type"},
@@ -261,21 +261,71 @@ func TestSIWCChatKeepsDistinctParallelIDs(t *testing.T) {
 	require.JSONEq(t, `["call_x","fc_x","fc_x","call_x"]`, gjson.GetBytes(upstream.LastBody, "input.#.call_id").Raw)
 }
 
+func TestSIWCReplayDuplicateAtInput45(t *testing.T) {
+	const call = `{"type":"function_call","call_id":"call_a","name":"lookup","arguments":"{}"}`
+	const out = `{"type":"function_call_output","call_id":"call_a","output":"ok"}`
+	prefix := strings.Repeat(`{"type":"message","role":"user","content":"hello"},`, 43)
+	input := prefix + call + "," + out + "," + out
+	for _, passthrough := range []bool{false, true} {
+		for _, stream := range []bool{false, true} {
+			svc, account, upstream := siwcForwardFixture(passthrough)
+			c, _ := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+			body := []byte(fmt.Sprintf(`{"model":"gpt-5.4","stream":%t,"input":[%s]}`, stream, input))
+			result, err := svc.Forward(t.Context(), c, account, body)
+			require.NoError(t, err)
+			require.Equal(t, stream, result.Stream)
+			require.Len(t, upstream.Requests, 1)
+			require.Len(t, gjson.GetBytes(upstream.LastBody, "input").Array(), 45)
+			require.JSONEq(t, `["function_call","function_call_output"]`, gjson.GetBytes(upstream.LastBody, `input.#(call_id=="call_a")#.type`).Raw)
+		}
+	}
+
+	_, account, _ := siwcForwardFixture(false)
+	frame := []byte(`{"type":"response.create","model":"gpt-5.4","input":[` + input + `]}`)
+	got, err := prepareSIWCWSInput(account, frame, false)
+	require.NoError(t, err)
+	require.Len(t, gjson.GetBytes(got, "input").Array(), 45)
+	require.JSONEq(t, `["call_a","call_a"]`, gjson.GetBytes(got, "input.#.call_id").Raw)
+}
+
+func TestSIWCReplayKeepsCustomCallReferencesAndLaterErrors(t *testing.T) {
+	const call = `{"type":"custom_tool_call","id":"fc_item","call_id":"call_x","name":"edit","input":"patch"}`
+	const ref = `{"type":"item_reference","id":"fc_item"}`
+	const out = `{"type":"custom_tool_call_output","call_id":"call_x","output":"done"}`
+	const msg = `{"type":"message","role":"user","content":"next"}`
+	history := strings.Join([]string{call, ref, call, out, out, msg}, ",")
+	prepared, issue := prepareSIWCInput([]byte(`{"input":[`+history+`]}`), false)
+	require.Nil(t, issue)
+	require.Equal(t, `{"input":[`+strings.Join([]string{call, ref, out, msg}, ",")+`]}`, string(prepared))
+
+	_, issue = prepareSIWCInput([]byte(`{"input":[`+history+`,{"type":"function_call_output","call_id":"lost","output":"x"}]}`), false)
+	require.NotNil(t, issue)
+	require.Equal(t, "input[6].call_id", issue.param)
+}
+
 func TestSIWCEquivalentHistoricalToolPairDedup(t *testing.T) {
 	call := `{"type":"function_call","call_id":"call_dup","name":"lookup","arguments":"{}"}`
 	out := `{"type":"function_call_output","call_id":"call_dup","output":"ok"}`
-	body := []byte(`{"input":[` + call + `,` + out + `,` + call + `,` + out + `]}`)
-	prepared, issue := prepareSIWCInput(body, false)
-	require.Nil(t, issue)
-	require.Len(t, gjson.GetBytes(prepared, "input").Array(), 2)
-	require.Equal(t, "function_call", gjson.GetBytes(prepared, "input.0.type").String())
-	require.Equal(t, "function_call_output", gjson.GetBytes(prepared, "input.1.type").String())
+	for name, items := range map[string][]string{
+		"full pair":        {call, out, call, out},
+		"repeated call":    {call, call, out},
+		"interleaved":      {call, call, out, out},
+		"repeated result":  {call, out, out},
+		"reordered fields": {call, out, `{"arguments":"{}", "name":"lookup","type":"function_call","call_id":"call_dup"}`, `{"call_id":"call_dup","output":"ok","type":"function_call_output"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := []byte(`{"input":[` + strings.Join(items, ",") + `]}`)
+			prepared, issue := prepareSIWCInput(body, false)
+			require.Nil(t, issue)
+			require.Equal(t, `{"input":[`+call+","+out+`]}`, string(prepared))
+		})
+	}
 
 	for _, invalid := range []struct {
 		name string
 		body []byte
 	}{
-		{"duplicate_call_before_result", []byte(`{"input":[` + call + `,` + call + `,` + out + `,` + out + `]}`)},
+		{"output_before_call", []byte(`{"input":[` + out + `,` + call + `,` + out + `]}`)},
 		{"different_result", []byte(`{"input":[` + call + `,` + out + `,` + call + `,` + strings.Replace(out, "ok", "changed", 1) + `]}`)},
 		{"unmatched_repeat", []byte(`{"input":[` + call + `,` + out + `,` + call + `,` + out + `,` + call + `]}`)},
 		{"different_family", []byte(`{"input":[` + call + `,` + out + `,` + strings.ReplaceAll(call+","+out, "function_call", "custom_tool_call") + `]}`)},
