@@ -1049,6 +1049,7 @@ func TestAccountTestService_OpenAITextProbeRequiresVisibleOutput(t *testing.T) {
 		{"output text done", true, finalText + empty, true},
 		{"output item done", true, `data: {"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"pong"}]}}` + "\n\n" + empty, true},
 		{"blank done followed by visible item", true, `data: {"type":"response.output_text.done","text":" "}` + "\n\n" + `data: {"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"pong"}]}}` + "\n\n" + empty, true},
+		{"visible response done", true, delta + `data: {"type":"response.done","response":{"output_text":"pong"}}` + "\n\n", true},
 		{"incomplete after content", true, delta + `data: {"type":"response.incomplete"}`, false},
 		{"failed done after content", true, delta + `data: {"type":"response.done","response":{"status":"failed"}}` + "\n\n", false},
 		{"stream and terminal", true, delta + finalText + completed + "\n\n", true},

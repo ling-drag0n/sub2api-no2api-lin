@@ -1743,6 +1743,9 @@ func (s *AccountTestService) checkSIWCProbeLimit(ctx context.Context, account *d
 	if !account.IsOpenAISIWC() || !gatewayprotocol.IsSIWCUsageLimitError(body) {
 		return ""
 	}
+	if account.SIWCUsagePaused() {
+		return siwcUsageLimitProbeError
+	}
 	if err := gatewayprotocol.PauseSIWCUsageLimit(ctx, s.accountRepo, account); err != nil {
 		return siwcUsageLimitProbeError + " (pause not applied)"
 	}
@@ -1831,6 +1834,10 @@ func (s *AccountTestService) processOpenAIStreamForAccount(c *gin.Context, body 
 					return gatewayprotocol.NewProbeStreamError(jsonStr)
 				}
 				return s.sendErrorAndEnd(c, "Incomplete Responses answer")
+			}
+			// 仅共享额度恢复要求完整的 Responses 终态，其他通道仍兼容 response.done。
+			if quality && account.SIWCUsagePaused() && eventType != "response.completed" {
+				return s.sendErrorAndEnd(c, "Stream ended before response.completed")
 			}
 			response, _ := data["response"].(map[string]any)
 			switch response["status"] {

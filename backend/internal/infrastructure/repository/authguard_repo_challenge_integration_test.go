@@ -109,7 +109,7 @@ func TestAuthorizationGuardIntegration_SaveChallengeRejectsSyncAndSucceeded(t *t
 			} else {
 				claimed.Status, claimed.Stage = "succeeded", "done"
 				claimed.NextRunAt = time.Now().UTC().Add(time.Minute)
-				require.NoError(t, f.store.SaveJob(f.ctx, claimed))
+				require.NoError(t, f.store.SaveJob(f.ctx, claimed, "authorize"))
 			}
 			claimed.ChallengeCiphertext = "late-cipher"
 			_, err := f.store.SaveChallenge(f.ctx, claimed)

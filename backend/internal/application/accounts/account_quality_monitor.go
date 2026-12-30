@@ -47,7 +47,7 @@ func (s *AccountQualityMonitoringService) validateQualityGroups(ctx context.Cont
 const (
 	accountQualityStatusExtraKey      = "account_quality_status"
 	accountQualityFailuresExtraKey    = "account_quality_consecutive_failures"
-	accountQualityPassesExtraKey      = "account_quality_consecutive_passes"
+	accountQualityPassesExtraKey      = domain.AccountQualityPassesExtraKey
 	accountQualityLastCheckedExtraKey = domain.AccountQualityLastCheckedExtraKey
 	accountQualityHistoryExtraKey     = domain.AccountQualityHistoryExtraKey
 )
@@ -307,8 +307,9 @@ func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Conte
 				recordTurnState(stage)
 				observe("stage1", stage)
 			}
-			if settings.Stage2Enabled && operational {
-				// 请求已经失败，不对同一账号再发一条绘图请求。答错不属于请求失败。
+			// 请求已失败或本轮只复测 SIWC 额度时，跳过绘图。
+			recoveringSIWC := account.SIWCUsagePaused()
+			if settings.Stage2Enabled && (operational || recoveringSIWC) {
 				result.QualityStage2Status = "skipped"
 			} else if settings.Stage2Enabled {
 				result.QualityStage2Status = "running"
@@ -369,6 +370,9 @@ func (s *AccountQualityMonitoringService) runQualityProbeQueue(ctx context.Conte
 				}
 				result.QualityStatus = status
 			default:
+				if recoveringSIWC {
+					passes = 0
+				}
 				result.QualityStatus = outcome
 			}
 			if status == "degraded" {

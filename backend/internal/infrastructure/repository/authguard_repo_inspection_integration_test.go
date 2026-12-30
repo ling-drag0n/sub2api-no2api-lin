@@ -341,7 +341,7 @@ func TestAuthorizationGuardIntegration_RevocationAutomaticRecovery(t *testing.T)
 	job, err = f.store.GetJob(f.ctx, job.ID)
 	require.NoError(t, err)
 	job.Stage, job.Status = "done", "succeeded"
-	require.NoError(t, f.store.SaveJob(f.ctx, job))
+	require.NoError(t, f.store.SaveJob(f.ctx, job, "sync"))
 	claimed, err := f.store.ClaimInspection(f.ctx, now.Add(time.Hour), now.Add(2*time.Hour))
 	require.NoError(t, err)
 	require.Equal(t, reg.ID, claimed.ID)

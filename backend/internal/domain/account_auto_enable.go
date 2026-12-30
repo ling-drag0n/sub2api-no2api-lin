@@ -13,13 +13,14 @@ const (
 	AccountAutoEnableAtExtraKey = "account_auto_enable_at"
 	// AccountAutoEnableSourceOpenAIOAuthFailure identifies the OAuth failure circuit.
 	AccountAutoEnableSourceOpenAIOAuthFailure = "openai_oauth_failure_circuit"
-	// 共享额度没有可靠的重置时间，由管理员确认后恢复，普通 OAuth 额度策略不接管。
+	// 共享额度由文字探针复测或人工恢复，普通 OAuth 窗口不接管。
 	AccountPauseSourceSIWCUsageLimit = "siwc_usage_limit"
 	// 旧版无来源的停调也可能来自余额或健康巡检，不能按人工操作处理。
 	AccountAutoEnableSourceManual       = "manual"
 	AccountAutoEnableSourceQualityProbe = "account_quality"
 	AccountAutoEnableSourceInspection   = "account_inspection"
 	AccountQualityAnswerStreakExtraKey  = "account_quality_answer_streak"
+	AccountQualityPassesExtraKey        = "account_quality_consecutive_passes"
 	AccountQualityLastCheckedExtraKey   = "account_quality_last_checked_at"
 	AccountQualityHistoryExtraKey       = "account_quality_history"
 	AccountQualityPausedAtExtraKey      = "account_quality_paused_at"

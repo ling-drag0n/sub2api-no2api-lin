@@ -190,3 +190,34 @@ func TestQualityProbeRejectsIncompleteStreams(t *testing.T) {
 		})
 	}
 }
+
+func TestQualityProbeSIWCRecoveryRequiresCompletedResponse(t *testing.T) {
+	const done = `data: {"type":"response.done","response":{"output_text":"21"}}`
+	const completed = `data: {"type":"response.completed","response":{"status":"completed","output_text":"21"}}`
+	for _, tc := range []struct {
+		name    string
+		paused  bool
+		stream  string
+		success bool
+	}{
+		{"active accepts done", false, done, true},
+		{"paused rejects done", true, done, false},
+		{"paused rejects incomplete completion", true, `data: {"type":"response.completed","response":{"status":"incomplete","output_text":"21"}}`, false},
+		{"paused rejects truncated answer", true, `data: {"type":"response.output_text.delta","delta":"21"}`, false},
+		{"paused accepts completion", true, completed, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := testAccountTestSIWCAccount()
+			if tc.paused {
+				account.Schedulable = false
+				account.Extra = map[string]any{domain.AccountAutoEnableSourceExtraKey: domain.AccountPauseSourceSIWCUsageLimit}
+			}
+			rec := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(rec)
+			c.Request = httptest.NewRequestWithContext(withQualityProbe(t.Context(), "default"), "POST", "/", nil)
+			err := (&AccountTestService{}).processOpenAIStreamForAccount(c, strings.NewReader(tc.stream+"\n\n"), account)
+			require.Equal(t, tc.success, err == nil)
+			require.Equal(t, tc.success, strings.Contains(rec.Body.String(), `"success":true`))
+		})
+	}
+}

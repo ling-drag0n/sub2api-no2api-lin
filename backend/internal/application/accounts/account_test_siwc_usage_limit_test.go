@@ -43,6 +43,8 @@ func TestAccountTestSIWCProbeLimit(t *testing.T) {
 
 	account.Schedulable = false
 	require.Equal(t, siwcUsageLimitProbeError+" (pause not applied)", service.checkSIWCProbeLimit(t.Context(), account, []byte(testSIWCSharingLimitEvent)))
+	account.Extra = map[string]any{domain.AccountAutoEnableSourceExtraKey: domain.AccountPauseSourceSIWCUsageLimit}
+	require.Equal(t, siwcUsageLimitProbeError, service.checkSIWCProbeLimit(t.Context(), account, []byte(testSIWCSharingLimitEvent)))
 	require.Empty(t, service.checkSIWCProbeLimit(t.Context(), account, []byte(`{"error":{"message":"subscription_sharing_usage_limit_exceeded"}}`)))
 	require.Empty(t, service.checkSIWCProbeLimit(t.Context(), &domain.Account{
 		ID: 747, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,

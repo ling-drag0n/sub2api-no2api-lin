@@ -104,10 +104,13 @@ func (r *authorizationGuardStore) CaptureFailure(
 	guardPaused := !schedulable && status == domain.StatusError &&
 		reg.PauseVersion != nil && *reg.PauseVersion == reg.ScheduleVersion &&
 		strings.HasPrefix(errorMessage, "authorization_guard:")
-	if !schedulable && status == domain.StatusError && authguard.RequiresManualAuthorization(reg.LastReason) {
+	requiresManual := authguard.RequiresManualAuthorization(reason)
+	// 已停调的账号只接受新的终态原因，迟到的刷新错误不能重开登录任务。
+	if !schedulable && authguard.RequiresManualAuthorization(reg.LastReason) &&
+		(reason == reg.LastReason || !requiresManual) {
 		return true, nil
 	}
-	if guardPaused && !authguard.RequiresManualAuthorization(reason) {
+	if guardPaused && !requiresManual {
 		previous, err := latestJob(tx.ctx, tx.sql, reg.ID)
 		if err != nil {
 			return false, err

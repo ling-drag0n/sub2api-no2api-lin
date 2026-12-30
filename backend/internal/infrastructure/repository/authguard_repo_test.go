@@ -28,16 +28,15 @@ func TestAuthorizationGuardStoreSaveJobUsesLeaseAndVersionCAS(t *testing.T) {
 		Attempt: 2, NextRunAt: time.Unix(100, 0).UTC(),
 		Deadline: time.Unix(500, 0).UTC(), Resumed: false, LeaseToken: "lease-1",
 	}
-	mock.ExpectExec(`UPDATE external_authorization_jobs`).
+	mock.ExpectExec(`(?s)UPDATE external_authorization_jobs.*lease_until > clock_timestamp\(\)`).
 		WithArgs(
-			int64(17), "retry_wait", "authorize", "service_unavailable", 2,
-			"", "", job.NextRunAt, job.Deadline, false, "job-1", "lease-1",
-			int64(8), int64(3),
+			"retry_wait", "authorize", "service_unavailable", 2, "", job.NextRunAt,
+			"job-1", "lease-1", int64(8), int64(3), "authorize",
 		).
 		WillReturnResult(sqlmock.NewResult(0, 1))
 
 	store := &authorizationGuardStore{sql: db}
-	require.NoError(t, store.SaveJob(context.Background(), job))
+	require.NoError(t, store.SaveJob(context.Background(), job, "authorize"))
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -53,13 +52,13 @@ func TestAuthorizationGuardStoreSaveJobRejectsLostLease(t *testing.T) {
 	}
 	mock.ExpectExec(`UPDATE external_authorization_jobs`).
 		WithArgs(
-			nil, "running", "authorize", "", 1, "",
-			"", job.NextRunAt, job.Deadline, false, "job-1", "stale", int64(1), int64(1),
+			"running", "authorize", "", 1, "", job.NextRunAt,
+			"job-1", "stale", int64(1), int64(1), "authorize",
 		).
 		WillReturnResult(sqlmock.NewResult(0, 0))
 
 	store := &authorizationGuardStore{sql: db}
-	require.ErrorIs(t, store.SaveJob(context.Background(), job), authguard.ErrLeaseLost)
+	require.ErrorIs(t, store.SaveJob(context.Background(), job, "authorize"), authguard.ErrLeaseLost)
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -146,7 +145,7 @@ func TestAuthorizationGuardStoreSaveJobMapsDatabaseUpdateFailureToLeaseLost(t *t
 	mock.ExpectExec(`UPDATE external_authorization_jobs`).
 		WillReturnError(errors.New("connection reset"))
 	store := &authorizationGuardStore{sql: db}
-	require.Error(t, store.SaveJob(context.Background(), authguard.Job{ID: "job-1"}))
+	require.Error(t, store.SaveJob(context.Background(), authguard.Job{ID: "job-1"}, "authorize"))
 	require.NoError(t, mock.ExpectationsWereMet())
 }
 

@@ -61,7 +61,7 @@ var schedulerNeutralExtraKeys = map[string]struct{}{
 	qualityOriginalPrioritiesKey:                 {},
 	"account_quality_status":                     {},
 	"account_quality_consecutive_failures":       {},
-	"account_quality_consecutive_passes":         {},
+	domain.AccountQualityPassesExtraKey:          {},
 	domain.AccountQualityLastCheckedExtraKey:     {},
 	domain.AccountQualityHistoryExtraKey:         {},
 	domain.AccountQualityAnswerStreakExtraKey:    {},

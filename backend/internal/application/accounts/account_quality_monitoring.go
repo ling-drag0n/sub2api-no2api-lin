@@ -592,7 +592,7 @@ func (s *AccountQualityMonitoringService) executeRun(ctx context.Context, trigge
 		return s.failState(ctx, state, err)
 	}
 	queuedAt := time.Now().UTC()
-	queue, held := settings.planProbes(accounts, queuedAt, trigger)
+	queue, held := settings.planProbes(accounts, queuedAt, trigger, nil)
 	if settings.Enabled {
 		s.scheduleRechecks(ctx, held)
 	}

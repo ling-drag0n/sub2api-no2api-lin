@@ -47,18 +47,22 @@ func qualityProbeVersionChanged(a *domain.Account) bool {
 	return version != "" && latestQualityEntry(a.Extra)["oauth_version"] != version
 }
 
-// 同一策略下，首测/补测与相邻的全量轮次不重复计数。请求失败没有答卷，不吞掉到期补测。
-func recentlyProbed(a *domain.Account, now time.Time, trigger string) bool {
+// 同一排期的重领与相邻轮次的合并共用凭据和策略判断。
+func (s AccountQualitySettings) alreadyProbed(target *QualityProbeTarget, now, dueAt time.Time, trigger string) bool {
+	a := &target.Account
 	last := qualityAccountLastCheckedAt(a.Extra)
-	if last == nil || now.Sub(*last) >= qualityRecheckInterval {
-		return false
-	}
-	// 只对已排期的定点任务区分新旧凭据，令牌轮换本身不会创建任务。
-	if trigger == "targeted" && qualityProbeVersionChanged(a) {
+	if last == nil || (target.targeted && qualityProbeVersionChanged(a)) {
 		return false
 	}
 	entry := latestQualityEntry(a.Extra)
-	return entry["outcome"] != "error" && (trigger == "targeted" || trigger == "scheduled" && entry["targeted"] == true)
+	covered := target.targeted && !last.Before(dueAt)
+	// 已完成的定点任务只等队列确认。自动恢复会改变策略指纹，不能因此重新发题。
+	if covered && entry["targeted"] == true {
+		return true
+	}
+	adjacent := now.Sub(*last) < qualityRecheckInterval &&
+		(target.targeted || trigger == "scheduled" && entry["targeted"] == true)
+	return (covered || adjacent) && entry["outcome"] != "error" && qualityStreakKey(a.Extra) == s.streakKey(target)
 }
 
 func (s *AccountQualityMonitoringService) scheduleRechecks(ctx context.Context, held []QualityProbeDue) {
@@ -128,13 +132,9 @@ func (s *AccountQualityMonitoringService) runQueuedProbes() error {
 	}
 	accounts := make([]domain.Account, 0, len(loaded))
 	for _, a := range loaded {
-		// 全量或上一个 Worker 已完成但尚未确认，重领不再发题。
-		if last := qualityAccountLastCheckedAt(a.Extra); last != nil && !last.Before(byID[a.ID]) && !qualityProbeVersionChanged(a) {
-			continue
-		}
 		accounts = append(accounts, *a)
 	}
-	ready, held := settings.planProbes(accounts, now, "targeted")
+	ready, held := settings.planProbes(accounts, now, "targeted", byID)
 	if len(held) > 0 {
 		if err := s.probeQueue.Schedule(ctx, held); err != nil {
 			return err

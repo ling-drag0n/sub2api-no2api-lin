@@ -231,7 +231,8 @@ type Store interface {
 	GetJob(context.Context, string) (Job, error)
 	Cancel(context.Context, string) (Job, error)
 	Claim(context.Context, string, time.Time) (Job, Registration, error)
-	SaveJob(context.Context, Job) error
+	// 保存重试或终态时匹配原阶段，避免迟到的授权结果覆盖已提交的同步任务。
+	SaveJob(ctx context.Context, job Job, expectedStage string) error
 	SaveChallenge(context.Context, Job) (Job, error)
 	ClearChallenge(context.Context, string, string) (Job, error)
 	Complete(context.Context, Job, CommitPlan) (CommitResult, error)

@@ -553,23 +553,18 @@ func (r *authorizationGuardStore) Claim(ctx context.Context, leaseToken string, 
 	return job, reg, nil
 }
 
-func (r *authorizationGuardStore) SaveJob(ctx context.Context, job authguard.Job) error {
+func (r *authorizationGuardStore) SaveJob(ctx context.Context, job authguard.Job, expectedStage string) error {
+	// 账号绑定和恢复结果由 Complete 提交，不能用旧任务快照回填已删除的账号。
 	res, err := r.sql.ExecContext(ctx, `
 		UPDATE external_authorization_jobs
-		   SET account_id=$1, status=$2, stage=$3, reason=$4,
-		       attempt=$5, baseline_ciphertext=$6,
-		       challenge_ciphertext=$7,
-		       next_run_at=$8, deadline=$9, resumed=$10,
+		   SET status=$1, stage=$2, reason=$3,
+		       attempt=$4, baseline_ciphertext=$5, next_run_at=$6,
 		       lease_token='', lease_until=NULL, updated_at=NOW()
-		 WHERE id=$11
-		   AND lease_token=$12
-		   AND config_version=$13
-		   AND secret_version=$14
-		   AND (stage <> 'sync' OR $3='sync' OR $2='succeeded')
-	`, nullableID(job.AccountID), job.Status, job.Stage, authguard.Reason(job.Reason),
-		job.Attempt, job.BaselineCiphertext, job.ChallengeCiphertext,
-		job.NextRunAt, job.Deadline, job.Resumed, job.ID, job.LeaseToken,
-		job.ConfigVersion, job.SecretVersion)
+		 WHERE id=$7 AND lease_token=$8 AND config_version=$9 AND secret_version=$10
+		   AND status='running' AND stage=$11
+		   AND lease_until > clock_timestamp()
+	`, job.Status, job.Stage, authguard.Reason(job.Reason), job.Attempt, job.BaselineCiphertext,
+		job.NextRunAt, job.ID, job.LeaseToken, job.ConfigVersion, job.SecretVersion, expectedStage)
 	if err != nil {
 		return err
 	}
