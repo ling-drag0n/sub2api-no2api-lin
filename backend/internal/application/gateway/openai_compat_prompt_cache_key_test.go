@@ -115,6 +115,23 @@ func TestChatCacheUsesConvertedTools(t *testing.T) {
 	}
 }
 
+func TestDeriveCompatPromptCacheKeyFromFinalResponsesBody(t *testing.T) {
+	const base = `{"model":"gpt-5.4","instructions":"rules","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],"input":[{"role":"user","content":"hello"},{"role":"assistant","content":"later"}]}`
+	key := deriveCompatPromptCacheKeyFromResponsesBody(nil, nil, []byte(base))
+	require.NotEmpty(t, key)
+	var typed apicompat.ResponsesRequest
+	require.NoError(t, json.Unmarshal([]byte(base), &typed))
+	require.Equal(t, deriveCompatPromptCacheKeyFromResponsesRequest(nil, nil, &typed), key)
+
+	// Canonical JSON keeps equivalent tool/input objects on the same key.
+	equivalent := `{"model":"openai/gpt-5.4","instructions":"rules","tools":[{"parameters":{"type":"object"},"name":"lookup","type":"function"}],"input":[{"content":"hello","role":"user"},{"role":"assistant","content":"changed history"}]}`
+	require.Equal(t, key, deriveCompatPromptCacheKeyFromResponsesBody(nil, nil, []byte(equivalent)))
+
+	// The key follows the final transformed prefix, not the later transcript.
+	changedPrefix := `{"model":"gpt-5.4","instructions":"different","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],"input":[{"role":"user","content":"hello"}]}`
+	require.NotEqual(t, key, deriveCompatPromptCacheKeyFromResponsesBody(nil, nil, []byte(changedPrefix)))
+}
+
 func TestChatCacheKeyUsesSameMetadataAsResponses(t *testing.T) {
 	body := []byte(`{"model":"gpt-5.4","metadata":{"session_id":"shared"},"messages":[{"role":"user","content":"hello"}]}`)
 	key := deriveClaudeCodeOpenAIPromptCacheKey(body)

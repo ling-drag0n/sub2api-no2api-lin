@@ -217,7 +217,14 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		UserAgent: c.GetHeader("User-Agent"),
 		APIKeyID:  apiKey.ID,
 	}
-	sessionHash := h.gatewayService.GenerateSessionHash(parsedReq)
+	sessionHash, openAIIdentity := h.generateChatCompletionsSessionHash(c, apiKey, body, parsedReq)
+	if openAIIdentity {
+		defer h.openAIGatewayService.ReleaseOpenAIContentSessionRequest(c.Request.Context(), apiKey.GroupID, sessionHash)
+	}
+	openAIPromptCacheKey := ""
+	if openAIIdentity {
+		openAIPromptCacheKey = h.openAIGatewayService.ExtractSessionID(c, body)
+	}
 	groupPlatform := effectiveAPIKeyPlatform(c, apiKey)
 	selectionSessionHash := sessionHash
 	if groupPlatform == domain.PlatformGemini && selectionSessionHash != "" {
@@ -455,7 +462,7 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 				h.chatCompletionsErrorResponse(c, http.StatusServiceUnavailable, "api_error", "OpenAI compatibility service is unavailable")
 				return
 			}
-			delegatedResult, err = h.openAIGatewayService.ForwardAsChatCompletions(attemptCtx, c, account, forwardBody, "", "")
+			delegatedResult, err = h.openAIGatewayService.ForwardAsChatCompletions(attemptCtx, c, account, forwardBody, openAIPromptCacheKey, "")
 			result = adaptOpenAIForwardResultToForwardResult(delegatedResult)
 			clearAttemptSafety(c, err)
 			h.recordDelegatedCyberPolicyIfMarked(attemptCtx, c, apiKey, account, subscription, reqModel, body, err != nil && delegatedResult == nil, billingChannelMapping)
@@ -589,6 +596,21 @@ func (h *GatewayHandler) ChatCompletions(c *gin.Context) {
 		submitForwardUsage(result)
 		return
 	}
+}
+
+// generateChatCompletionsSessionHash keeps OpenAI-compatible composite routing
+// on the same identity resolver as the OpenAI forwarding path. Other provider
+// paths retain the generic content/session identity used by GatewayService.
+func (h *GatewayHandler) generateChatCompletionsSessionHash(
+	c *gin.Context,
+	apiKey *domain.APIKey,
+	body []byte,
+	parsedReq *gatewayprotocol.ParsedRequest,
+) (string, bool) {
+	if effectiveAPIKeyPlatform(c, apiKey) == domain.PlatformOpenAI && h.openAIGatewayService != nil {
+		return h.openAIGatewayService.GenerateSessionHashForRequest(c, apiKey.GroupID, body), true
+	}
+	return h.gatewayService.GenerateSessionHash(parsedReq), false
 }
 
 // chatCompletionsErrorResponse writes an error in OpenAI Chat Completions format.

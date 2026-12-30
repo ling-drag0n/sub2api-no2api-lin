@@ -37,7 +37,7 @@ func deriveCompatPromptCacheKeyFromResponsesRequest(c *gin.Context, body []byte,
 	}
 
 	h := sha256.New()
-	_, _ = fmt.Fprintf(h, "model=%q|instructions=%q", domain.NormalizeCodexModel(req.Model), req.Instructions)
+	_, _ = fmt.Fprintf(h, "model=%q|instructions=%q", domain.NormalizeCodexModel(req.Model), strings.TrimSpace(req.Instructions))
 	if len(req.Tools) > 0 {
 		tools, err := json.Marshal(req.Tools)
 		if err != nil {
@@ -46,7 +46,7 @@ func deriveCompatPromptCacheKeyFromResponsesRequest(c *gin.Context, body []byte,
 		_, _ = h.Write([]byte(gatewayprotocol.NormalizeCompatSeedJSON(tools)))
 	}
 
-	// Input 是转换器刚序列化的消息数组。直接哈希原片段，首条 user 后停止，
+	// Input 是转换器刚序列化的消息数组。只规范化稳定前缀，首条 user 后停止，
 	// 避免为长会话再解码、复制整段历史或大图片。
 	anchored := len(req.Tools) > 0 || strings.TrimSpace(req.Instructions) != ""
 	leading := true
@@ -56,11 +56,69 @@ func deriveCompatPromptCacheKeyFromResponsesRequest(c *gin.Context, body []byte,
 			leading = false
 		}
 		if leading || role == "user" {
-			_, _ = h.Write(req.Input[item.Index : item.Index+len(item.Raw)])
+			canonical := gatewayprotocol.NormalizeCompatSeedJSON([]byte(item.Raw))
+			_, _ = h.Write([]byte(canonical))
 			anchored = true
 		}
 		return role != "user"
 	})
+	if !anchored {
+		return ""
+	}
+	return fmt.Sprintf("%s%x", compatPromptCacheKeyPrefix, h.Sum(nil)[:8])
+}
+
+// deriveCompatPromptCacheKeyFromResponsesBody derives the key from the body
+// that will actually be sent upstream. Chat compatibility requests must call
+// this after all protocol transforms and local policies have run; otherwise a
+// transform that changes model, instructions, tools, or input can make the
+// key describe a different request than the one upstream receives.
+func deriveCompatPromptCacheKeyFromResponsesBody(c *gin.Context, originalBody, responsesBody []byte) string {
+	if seed := deriveClaudeCodeMetadataRequestSessionSeed(c, originalBody); seed != "" {
+		return claudeCodePromptCacheKey(seed)
+	}
+
+	model := strings.TrimSpace(gjson.GetBytes(responsesBody, "model").String())
+	instructions := gjson.GetBytes(responsesBody, "instructions")
+	tools := gjson.GetBytes(responsesBody, "tools")
+
+	h := sha256.New()
+	_, _ = fmt.Fprintf(h, "model=%q|instructions=%q", domain.NormalizeCodexModel(model), strings.TrimSpace(instructions.String()))
+	// Keep the byte order identical to the typed helper so deploying this
+	// implementation does not rotate cache identities for unchanged requests.
+	appendCanonical := func(value gjson.Result) {
+		if !value.Exists() || value.Type == gjson.Null {
+			return
+		}
+		canonical := gatewayprotocol.NormalizeCompatSeedJSON([]byte(value.Raw))
+		if canonical == "" || canonical == "null" || canonical == "{}" || canonical == "[]" {
+			return
+		}
+		_, _ = h.Write([]byte(canonical))
+	}
+	appendCanonical(tools)
+
+	anchored := strings.TrimSpace(instructions.String()) != "" || (tools.Exists() && tools.IsArray() && len(tools.Array()) > 0)
+	input := gjson.GetBytes(responsesBody, "input")
+	if input.Exists() && input.IsArray() {
+		leading := true
+		inputAnchored := false
+		jsonview.ParseRaw([]byte(input.Raw)).ForEach(func(_, item gjson.Result) bool {
+			role := strings.TrimSpace(item.Get("role").String())
+			if role != "system" && role != "developer" {
+				leading = false
+			}
+			if leading || role == "user" {
+				canonical := gatewayprotocol.NormalizeCompatSeedJSON([]byte(item.Raw))
+				if canonical != "" {
+					_, _ = h.Write([]byte(canonical))
+					inputAnchored = true
+				}
+			}
+			return role != "user"
+		})
+		anchored = anchored || inputAnchored
+	}
 	if !anchored {
 		return ""
 	}

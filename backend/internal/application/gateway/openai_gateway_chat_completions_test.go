@@ -480,6 +480,7 @@ func TestChatCacheKeepsLateSystemInPlace(t *testing.T) {
 	after := forwardOAuthChatCompletionsForUpstreamBody(t, next)
 	key := gjson.GetBytes(before, "prompt_cache_key").String()
 	require.NotEmpty(t, key)
+	require.Equal(t, key, deriveCompatPromptCacheKeyFromResponsesBody(nil, first, before), "cache key must describe the final transformed body")
 	require.Equal(t, key, gjson.GetBytes(after, "prompt_cache_key").String())
 	require.Equal(t, "rules", gjson.GetBytes(after, "instructions").String())
 	require.JSONEq(t, gjson.GetBytes(before, "input.0").Raw, gjson.GetBytes(after, "input.0").Raw)
