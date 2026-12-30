@@ -119,8 +119,8 @@ func Logger() gin.HandlerFunc {
 		if model != "" {
 			fields = append(fields, zap.String("model", model))
 		}
-		if value, ok := c.Get(responsesAffinityLogKey); ok {
-			entry := value.(responsesAffinityLog)
+		value, _ := c.Get(responsesAffinityLogKey)
+		if entry, ok := value.(responsesAffinityLog); ok {
 			fields = append(fields, zap.String("affinity_source", entry.source),
 				zap.String("affinity_id", entry.id), zap.String("sticky_hit", entry.hit),
 				zap.Int("switch_count", entry.switches), zap.Int("turns", entry.turns),

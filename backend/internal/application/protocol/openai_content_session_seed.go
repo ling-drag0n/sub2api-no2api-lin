@@ -169,9 +169,9 @@ func deriveOpenAIContentSessionSeed(c *gin.Context, body []byte, chat bool) stri
 				if !systemPrefixOpen {
 					return true
 				}
-				b.WriteString("|system=")
+				_, _ = b.WriteString("|system=")
 			case "user":
-				b.WriteString("|first_user=")
+				_, _ = b.WriteString("|first_user=")
 			default:
 				systemPrefixOpen = false
 				return true
@@ -183,7 +183,7 @@ func deriveOpenAIContentSessionSeed(c *gin.Context, body []byte, chat bool) stri
 					raw = converted
 				}
 			}
-			b.WriteString(NormalizeCompatSeedJSON(raw))
+			_, _ = b.WriteString(NormalizeCompatSeedJSON(raw))
 			return role != "user"
 		})
 	} else if inp := fields[inputField]; inp.Exists() {
