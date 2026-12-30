@@ -121,15 +121,15 @@ func stageOpenAICompatTurnStateKey(c *gin.Context, account *domain.Account, body
 	c.Set(openAICompatTurnStateBodyContextKey, body)
 }
 
-func openAIHTTPTurnStateSessionHash(s *OpenAIGatewayService, c *gin.Context, account *domain.Account, body []byte) string {
-	if s == nil || account == nil || account.ID <= 0 {
+func openAIHTTPTurnStateSessionHash(c *gin.Context, accountID int64, body []byte) string {
+	if accountID <= 0 {
 		return ""
 	}
-	hash := s.GenerateSessionHash(c, body)
-	if strings.TrimSpace(hash) == "" {
+	hash := openAITransportSessionHash(c, body)
+	if hash == "" {
 		return ""
 	}
-	return "http:" + strconv.FormatInt(account.ID, 10) + ":" + hash
+	return "http:" + strconv.FormatInt(accountID, 10) + ":" + hash
 }
 
 func (s *OpenAIGatewayService) bindOpenAIHTTPSharedTurnState(ctx context.Context, c *gin.Context, account *domain.Account, body []byte, state string) {
@@ -140,7 +140,7 @@ func (s *OpenAIGatewayService) bindOpenAIHTTPSharedTurnState(ctx context.Context
 	if store == nil || openaiws.OpenAIWSStateStoreIsProcessLocal(store) {
 		return
 	}
-	sessionHash := openAIHTTPTurnStateSessionHash(s, c, account, body)
+	sessionHash := openAIHTTPTurnStateSessionHash(c, account.ID, body)
 	if sessionHash == "" {
 		return
 	}
@@ -173,7 +173,7 @@ func (s *OpenAIGatewayService) getOpenAIHTTPSharedTurnState(ctx context.Context,
 	if store == nil || openaiws.OpenAIWSStateStoreIsProcessLocal(store) {
 		return ""
 	}
-	sessionHash := openAIHTTPTurnStateSessionHash(s, c, account, body)
+	sessionHash := openAIHTTPTurnStateSessionHash(c, account.ID, body)
 	if sessionHash == "" {
 		return ""
 	}

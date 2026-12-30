@@ -32,6 +32,7 @@ issued client 时，returning 回调才可省略 `client_id`；提供不同值�
 | token 兑换与刷新 | `https://auth.openai.com/api/accounts/oauth/token`，发送已签发 `client_id` 和 `resource=https://api.openai.com/v1` |
 | 账号凭据 | 继续保存为 OpenAI OAuth 账号，`credentials.auth_mode=siwc`，保留 `client_id`、scope、设备 UUID、access token、refresh token 与过期时间 |
 | 模型请求 | 默认通过 `https://api.openai.com/v1/responses`；WebSocket 使用相同源的 `wss` 地址；账号自定义上游继续使用已有地址校验策略 |
+| 提示缓存 | 原生 Responses 保留客户端的 `prompt_cache_key`。HTTP 和透传没有显式会话时，使用首问摘要补出站会话头，按调用方 Key 和账号隔离。内容推导值不进入客户端用量记录的会话字段，也不作为 WS 续接依据。 |
 | 请求适配 | HTTP/SSE、非流式收集和 WS 使用对应协议字段；独立 compact 端点不对 SIWC 开放；不压缩请求，不发送 ChatGPT workspace、Codex 模拟与桌面证明头 |
 | 用量与重置 | 管理端 OpenAI 额度卡对 SIWC 账号查询 WHAM 5 小时/7 天等官方窗口、reset credit 数量/过期时间，并调用 reset-credit consume；请求使用 SIWC agent UA、Bearer token 和账号 principal |
 
@@ -70,8 +71,9 @@ authguard 重试复用同一 registration；提交结果不明时先读取 durab
 客户端配置、权限/资格、额度和 token 失效分别处理，前几类不循环账密重登。Codex/PAT 刷新路径不变。
 SIWC token 不用于 ChatGPT 后台账号信息和训练隐私设置请求。
 
-SIWC 账号用于直接模型请求。现有图片生成/编辑代码会转发到标准 `/v1/images/generations`、`/v1/images/edits`，
-但官方 SIWC 文档仅列出 Responses 端点，本轮没有验证独立 Images API 的授权支持或真实成功率；该转发路径的存在不代表官方支持。SIWC 不使用普通 OAuth 的
+独立 `/v1/images/generations` 和 `/v1/images/edits` 选号时排除使用官方公共端点的 SIWC，
+避免图片操作的 401 使同一账号的文本请求进入冷却。显式配置的自定义中转按原有图片能力判断。
+Responses 中的图片输入、独立图片接口和账号手动测试各自处理。SIWC 不使用普通 OAuth 的
 ChatGPT App conversation、Sentinel 或全局 Codex 中转覆盖。Live、Excel/BPS 与 Spark 影子账号功能不适用于此认证模式；额度查询和 reset credit 是独立的 WHAM 管理路径，不依赖这些功能。
 
 ## Responses 请求与工具历史

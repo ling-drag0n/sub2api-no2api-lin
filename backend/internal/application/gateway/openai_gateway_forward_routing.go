@@ -118,8 +118,12 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 			writeSIWCPlanError(c, planErr)
 			return ctx, openAIResponsesRoute{}, planErr
 		}
+		var cacheSession string
+		if transport == siwcTransportHTTP {
+			cacheSession = siwcResponsesCacheSession(c, body)
+		}
+		stageSIWCRequestPlan(c, account, plan, cacheSession)
 		body = plan.body
-		stageSIWCRequestPlan(c, account, plan)
 	} else {
 		if normalizedBody, _, changed := NormalizeCodexCallOutputBootstrapForRequest(c, body); changed {
 			body = normalizedBody
@@ -214,7 +218,7 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 	if cacheKeyModel == "" {
 		cacheKeyModel = reqModel
 	}
-	if promptCacheKey == "" && account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && !compactPath && ShouldAutoInjectPromptCacheKeyForCompat(cacheKeyModel) {
+	if !requestView.hasPromptCacheKey && account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && !compactPath && ShouldAutoInjectPromptCacheKeyForCompat(cacheKeyModel) {
 		if derivedKey := deriveClaudeCodeOpenAIPromptCacheKey(body); derivedKey != "" {
 			if updatedBody, setErr := sjson.SetBytes(body, "prompt_cache_key", derivedKey); setErr == nil {
 				body = updatedBody

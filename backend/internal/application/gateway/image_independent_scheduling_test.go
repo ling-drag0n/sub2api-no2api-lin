@@ -66,6 +66,44 @@ func TestImageIndependentSchedulingLegacyAndAdvanced(t *testing.T) {
 	}
 }
 
+func TestImagesSchedulingSkipsPublicSIWCAndShadow(t *testing.T) {
+	for _, advanced := range []bool{false, true} {
+		t.Run("advanced="+strconv.FormatBool(advanced), func(t *testing.T) {
+			scheduler.ResetOpenAIAdvancedSchedulerSettingCacheForTest()
+			t.Cleanup(scheduler.ResetOpenAIAdvancedSchedulerSettingCacheForTest)
+			groupID, parentID := int64(51), int64(1)
+			accounts := []domain.Account{
+				{ID: parentID, Type: domain.AccountTypeOAuth, Credentials: map[string]any{"auth_mode": domain.OpenAIAuthModeSIWC}},
+				{ID: 2, Type: domain.AccountTypeOAuth, ParentAccountID: &parentID},
+				{ID: 3, Type: domain.AccountTypeAPIKey, Priority: 100},
+			}
+			for i := range accounts {
+				a := &accounts[i]
+				a.Platform, a.Status, a.Schedulable, a.Concurrency = domain.PlatformOpenAI, domain.StatusActive, true, 1
+				a.GroupIDs = []int64{groupID}
+				a.AccountGroups = []domain.AccountGroup{{GroupID: groupID}}
+			}
+			svc := &OpenAIGatewayService{
+				accountRepo:        schedulerTestOpenAIAccountRepo{accounts: accounts},
+				cfg:                &config.Config{},
+				cache:              &schedulerTestGatewayCache{},
+				rateLimitService:   nilcontract.Normalize[GatewayRateLimitPolicy](newOpenAIAdvancedSchedulerRateLimitService(strconv.FormatBool(advanced))),
+				concurrencyService: nilcontract.Normalize[GatewayConcurrency](scheduler.NewConcurrencyService(schedulerTestConcurrencyCache{})),
+			}
+			for _, capability := range []domain.OpenAIImagesCapability{domain.OpenAIImagesCapabilityBasic, domain.OpenAIImagesCapabilityNative} {
+				selection, _, err := svc.SelectAccountWithSchedulerForImages(t.Context(), &groupID, "images", "gpt-image-2", nil, capability)
+				require.NoError(t, err)
+				selection.ReleaseFunc()
+				require.Equal(t, int64(3), selection.Account.ID)
+			}
+			selection, _, err := svc.SelectAccountWithScheduler(t.Context(), &groupID, "", "", "gpt-5.4", map[int64]struct{}{2: {}, 3: {}}, domain.OpenAIUpstreamTransportAny, false)
+			require.NoError(t, err)
+			selection.ReleaseFunc()
+			require.Equal(t, parentID, selection.Account.ID)
+		})
+	}
+}
+
 func TestImageIndependentSchedulingBypassesBothSnapshotPools(t *testing.T) {
 	for _, engine := range []string{appsettings.SchedulerEngineLegacy, appsettings.SchedulerEngineV2} {
 		t.Run(engine, func(t *testing.T) {

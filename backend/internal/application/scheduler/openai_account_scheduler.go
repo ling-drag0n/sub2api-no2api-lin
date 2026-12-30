@@ -227,7 +227,7 @@ func (s *DefaultOpenAIAccountScheduler) IsAccountTransportCompatible(account *do
 }
 
 func (s *DefaultOpenAIAccountScheduler) lookupShadowParentAccount(ctx context.Context, id int64) *domain.Account {
-	if s == nil || s.service == nil {
+	if s == nil {
 		return nil
 	}
 	if s.schedulerSnapshot != nil {
@@ -291,10 +291,15 @@ func (s *DefaultOpenAIAccountScheduler) IsAccountRequestCompatibleReason(ctx con
 	// 母账号健康联动：影子账号的凭据来自母账号，母账号不可调度时影子也不应被选中。
 	// Parent-health gate: shadow borrows the parent's credentials; an unschedulable
 	// parent must block the shadow across all scheduler paths.
+	var parent *domain.Account
 	if !ParentHealthyForShadow(account, func(id int64) *domain.Account {
-		return s.lookupShadowParentAccount(ctx, id)
+		parent = s.lookupShadowParentAccount(ctx, id)
+		return parent
 	}) {
 		return false, "shadow_parent_unhealthy"
+	}
+	if parent != nil && !parent.SupportsOpenAIImageCapability(req.RequiredImageCapability) {
+		return false, "image_capability_mismatch"
 	}
 	if req.RequestedModel != "" && !SupportsOpenAIRequestModel(ctx, account, req.RequestedModel, req.RequireCompact) {
 		return false, "model_not_supported"
@@ -449,6 +454,9 @@ func SupportsOpenAIRequestModel(ctx context.Context, account *domain.Account, re
 	}
 	if account.Type == domain.AccountTypeAPIKey || !gatewayprotocol.OpenAIImagesEndpointFromContext(ctx) {
 		return true
+	}
+	if account.IsOpenAISIWC() && !account.SupportsOpenAIImageCapability(domain.OpenAIImagesCapabilityBasic) {
+		return false
 	}
 	return !gatewayprotocol.IsGeminiImageOutputModel(requested) && !gatewayprotocol.IsGeminiImageOutputModel(routed) && !gatewayprotocol.IsGeminiImageOutputModel(account.GetMappedModel(routed))
 }

@@ -713,6 +713,7 @@ type openAIRequestView struct {
 	Model              string
 	Stream             bool
 	PromptCacheKey     string
+	hasPromptCacheKey  bool
 	PreviousResponseID string
 	ServiceTier        string
 	ReasoningEffort    string
@@ -765,6 +766,7 @@ func NewOpenAIRequestView(body []byte) openAIRequestView {
 		case "prompt_cache_key":
 			if seen&promptCacheKeyField == 0 {
 				view.PromptCacheKey = field(value)
+				view.hasPromptCacheKey = true
 				seen |= promptCacheKeyField
 			}
 		case "previous_response_id":

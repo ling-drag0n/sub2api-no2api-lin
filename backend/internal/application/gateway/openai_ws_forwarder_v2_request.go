@@ -193,12 +193,8 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 			httpWSSessionScope = openAIHTTPWSSessionScope(a.c, a.account, "")
 		}
 	} else {
-		sessionHash = a.service.GenerateSessionHash(a.c, nil)
-		if sessionHash == "" {
-			var legacySessionHash string
-			sessionHash, legacySessionHash = openaiws.OpenAIWSSessionHashesFromID(promptCacheKey)
-			attachOpenAILegacySessionHashToGin(a.c, legacySessionHash)
-		}
+		sessionHash, _ = openaiws.OpenAIWSSessionHashesFromID(gatewayprotocol.FirstNonEmptyString(
+			explicitOpenAIRequestSessionID(a.c, nil), promptCacheKey))
 	}
 	if !httpWSSession && turnState == "" && stateStore != nil && sessionHash != "" {
 		savedTurnState, ok, stateErr := stateStore.GetSessionTurnState(a.ctx, groupID, sessionHash)

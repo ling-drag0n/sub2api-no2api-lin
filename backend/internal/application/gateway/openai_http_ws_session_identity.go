@@ -14,7 +14,7 @@ import (
 
 // 只认客户端声明的线程或会话。内容前缀和 prompt_cache_key 仅参与调度。
 func httpWSSessionIdentity(c *gin.Context, body []byte) string {
-	flat := gjson.GetBytes(body, "client_metadata")
+	flat := gatewayprotocol.OpenAIRequestBodyIndexFor(c, body).Lookup("client_metadata")
 	turn := gjson.Parse(flat.Get("x-codex-turn-metadata").String())
 	header := gjson.Parse(c.GetHeader(openaiws.OpenAIWSTurnMetadataHeader))
 	field := func(key string) string {

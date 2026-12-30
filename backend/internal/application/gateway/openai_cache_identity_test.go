@@ -37,6 +37,10 @@ func forwardChatCacheRequest(t *testing.T, kind, raw, session string, delegated 
 		ID: 2, Platform: domain.PlatformOpenAI, Type: kind,
 		Credentials: map[string]any{"api_key": "test", "access_token": "test", "chatgpt_account_id": "account"},
 	}
+	if kind == "siwc" {
+		account.Type = domain.AccountTypeOAuth
+		account.Credentials["auth_mode"] = "siwc"
+	}
 	var hint string
 	if !delegated {
 		hint = svc.ExtractSessionID(c, body)
@@ -65,6 +69,35 @@ func TestChatCacheKeyIndependentOfClientSession(t *testing.T) {
 					require.Equal(t, want, upstream.LastReq.Header.Get("session_id"), "delegated=%v", delegated)
 				}
 			})
+		}
+	}
+}
+
+func TestSIWCChatKeepsExplicitCacheKeyAndScopesExplicitSession(t *testing.T) {
+	const plain = `{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}]}`
+	const keyed = `{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}],"prompt_cache_key":"workspace"}`
+	forward := func(body, header, want string, delegated bool) string {
+		t.Helper()
+		up := forwardChatCacheRequest(t, "siwc", body, header, delegated)
+		key := gjson.GetBytes(up.LastBody, "prompt_cache_key")
+		require.Equal(t, want != "", key.Exists())
+		require.Equal(t, want, key.Str)
+		session := up.LastReq.Header.Get("session_id")
+		require.NotEmpty(t, session)
+		return session
+	}
+	a := forward(keyed, "thread-a", "workspace", false)
+	require.Equal(t, a, forward(plain, "thread-a", "", true))
+	require.NotEqual(t, a, forward(keyed, "thread-b", "workspace", true))
+	require.Equal(t, forward(keyed, "", "workspace", true), forward(plain, "workspace", "", false))
+}
+
+func TestChatExplicitEmptyCacheKeyPreventsInjection(t *testing.T) {
+	const body = `{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}],"prompt_cache_key":""}`
+	for _, kind := range []string{domain.AccountTypeAPIKey, domain.AccountTypeOAuth, "siwc"} {
+		for _, session := range []string{"", "conversation"} {
+			upstream := forwardChatCacheRequest(t, kind, body, session, false)
+			require.Empty(t, gjson.GetBytes(upstream.LastBody, "prompt_cache_key").Str, kind)
 		}
 	}
 }

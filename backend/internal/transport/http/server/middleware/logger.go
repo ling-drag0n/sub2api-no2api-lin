@@ -1,14 +1,52 @@
 package middleware
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"time"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/ctxkey"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/ip"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/logger"
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
+
+const responsesAffinityLogKey = "responses_affinity_log"
+
+type responsesAffinityLog struct {
+	source, id, hit string
+	switches, turns int
+	input, cached   int
+}
+
+// RecordResponsesAffinity 复用一条访问日志。原生 WS 按连接累计已结算轮次，
+// 选路结果取最后一次成功的尝试。上游 input_tokens 已包含 cached_tokens。
+func RecordResponsesAffinity(c *gin.Context, source, sessionHash string, decision domain.OpenAIAccountScheduleDecision, switches int, result *domain.OpenAIForwardResult) {
+	if source == "" {
+		return
+	}
+	previous, _ := c.Get(responsesAffinityLogKey)
+	entry, _ := previous.(responsesAffinityLog)
+	if entry.turns == 0 && sessionHash != "" && source != "none" {
+		sum := sha256.Sum256([]byte(sessionHash))
+		entry.id = hex.EncodeToString(sum[:8])
+	}
+	entry.source, entry.switches = source, switches
+	switch {
+	case decision.StickyPreviousHit:
+		entry.hit = "previous"
+	case decision.StickySessionHit:
+		entry.hit = "session"
+	default:
+		entry.hit = "none"
+	}
+	entry.turns++
+	entry.input += result.Usage.InputTokens
+	entry.cached += result.Usage.CacheReadInputTokens
+	c.Set(responsesAffinityLogKey, entry)
+}
 
 // Logger 请求日志中间件
 func Logger() gin.HandlerFunc {
@@ -80,6 +118,13 @@ func Logger() gin.HandlerFunc {
 		}
 		if model != "" {
 			fields = append(fields, zap.String("model", model))
+		}
+		if value, ok := c.Get(responsesAffinityLogKey); ok {
+			entry := value.(responsesAffinityLog)
+			fields = append(fields, zap.String("affinity_source", entry.source),
+				zap.String("affinity_id", entry.id), zap.String("sticky_hit", entry.hit),
+				zap.Int("switch_count", entry.switches), zap.Int("turns", entry.turns),
+				zap.Int("input_tokens", entry.input), zap.Int("cached_tokens", entry.cached))
 		}
 
 		l := logger.FromContext(c.Request.Context()).With(fields...)

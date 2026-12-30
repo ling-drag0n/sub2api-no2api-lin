@@ -8,10 +8,12 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/ctxkey"
 	clientip "github.com/DR-lin-eng/sub2api-no2api/internal/shared/ip"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/logger"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/require"
 )
 
 type testLogSink struct {
@@ -199,6 +201,32 @@ func TestLogger_AccessLogIncludesCoreFields(t *testing.T) {
 	if !found {
 		t.Fatalf("access log event not found")
 	}
+}
+
+func TestLoggerResponsesAffinity(t *testing.T) {
+	sink := initMiddlewareTestLogger(t)
+	r := gin.New()
+	r.Use(Logger())
+	r.GET("/v1/responses", func(c *gin.Context) {
+		for i := range 2 {
+			result := &domain.OpenAIForwardResult{
+				Usage: domain.OpenAIUsage{InputTokens: 2048, CacheReadInputTokens: i * 1024},
+			}
+			RecordResponsesAffinity(c, "header", "private-session", domain.OpenAIAccountScheduleDecision{StickySessionHit: true}, i, result)
+		}
+	})
+	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/v1/responses", nil))
+	events := sink.list()
+	require.Len(t, events, 1)
+	fields := events[0].Fields
+	require.Equal(t, "header", fields["affinity_source"])
+	require.Len(t, fields["affinity_id"], 16)
+	require.NotEqual(t, "private-session", fields["affinity_id"])
+	require.Equal(t, "session", fields["sticky_hit"])
+	require.EqualValues(t, 1, fields["switch_count"])
+	require.EqualValues(t, 2, fields["turns"])
+	require.EqualValues(t, 4096, fields["input_tokens"])
+	require.EqualValues(t, 1024, fields["cached_tokens"])
 }
 
 func TestLogger_IngressRejectRemainsInStandardAccessLog(t *testing.T) {

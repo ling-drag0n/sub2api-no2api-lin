@@ -99,34 +99,105 @@ func (s *OpenAIGatewayService) GenerateExplicitSessionHash(c *gin.Context, body 
 //  8. Body:   Claude metadata session identity
 //  9. Body:   content-based fallback (model + system + tools + first user message)
 func (s *OpenAIGatewayService) GenerateSessionHash(c *gin.Context, body []byte) string {
-	return s.generateSessionHash(c, nil, body, false)
+	return s.generateSessionHash(c, nil, body, false, gatewayprotocol.DeriveOpenAIRequestContentSessionSeed)
+}
+
+// 转发阶段只读协议身份，不能用出站请求覆盖选号时的粘性和并发跟踪信息。
+func openAITransportSessionHash(c *gin.Context, body []byte) string {
+	seed, _ := openAIRequestSessionSeed(c, body, gatewayprotocol.DeriveOpenAIRequestContentSessionSeed)
+	return gatewayprotocol.DeriveSessionHashFromSeed(seed)
 }
 
 // GenerateSessionHashForRequest derives the normal session hash and, when the
 // burst-balance setting is enabled, tracks overlapping content-derived requests.
 // Callers must pair a non-empty result with ReleaseOpenAIContentSessionRequest.
 func (s *OpenAIGatewayService) GenerateSessionHashForRequest(c *gin.Context, groupID *int64, body []byte) string {
-	return s.generateSessionHash(c, groupID, body, true)
+	return s.generateSessionHash(c, groupID, body, true, gatewayprotocol.DeriveOpenAIRequestContentSessionSeed)
 }
 
-func (s *OpenAIGatewayService) generateSessionHash(c *gin.Context, groupID *int64, body []byte, trackContentRequest bool) string {
+// GenerateResponsesSessionHashForRequest 在选号前从原始请求取一次软亲和信号。
+// 来源用于完成日志。哈希不传给上游，也不授予任何历史续接权限。
+func (s *OpenAIGatewayService) GenerateResponsesSessionHashForRequest(c *gin.Context, groupID *int64, body []byte) (string, string) {
+	seed, source := responsesConversationSignal(c, body)
+	if seed == "" {
+		seed, source = gatewayprotocol.DeriveResponsesAffinitySeed(c, body), "content"
+		if seed == "" {
+			source = "none"
+		}
+	}
+	// 只保留固定长度的摘要。换号和协议转换都从同一个入站快照出发。
+	scoped := isolateOpenAISessionID(gatewayprotocol.GetAPIKeyIDFromContext(c), seed)
+	c.Set(responsesSessionContextKey, responsesSession{source, scoped})
+	return s.trackSessionHash(c, groupID, scoped, source == "content", true), source
+}
+
+const responsesSessionContextKey = "openai_responses_session"
+
+type responsesSession struct {
+	source string
+	scoped string
+}
+
+func responsesSessionFromContext(c *gin.Context) responsesSession {
+	if c == nil {
+		return responsesSession{}
+	}
+	value, _ := c.Get(responsesSessionContextKey)
+	session, _ := value.(responsesSession)
+	return session
+}
+
+func responsesConversationSignal(c *gin.Context, body []byte) (string, string) {
+	if session := gatewayprotocol.ExplicitOpenAIHeaderSessionID(c); session != "" {
+		return session, "header"
+	}
+	if thread := httpWSSessionIdentity(c, body); thread != "" {
+		return "codex:" + thread, "codex_conversation"
+	}
+	if metadata := deriveClaudeCodeMetadataRequestSessionSeed(c, body); metadata != "" {
+		return metadata, "claude_metadata"
+	}
+	if key := strings.TrimSpace(openAIRequestBodyFieldView(c, body, "prompt_cache_key").Str); key != "" {
+		return key, "prompt_cache_key"
+	}
+	return "", ""
+}
+
+// GenerateChatSessionHashForRequest 与普通请求共用显式身份优先级和并发跟踪，
+// 只有 Chat 的内容回退使用转换后的工具。
+func (s *OpenAIGatewayService) GenerateChatSessionHashForRequest(c *gin.Context, groupID *int64, body []byte) string {
+	return s.generateSessionHash(c, groupID, body, true, gatewayprotocol.DeriveOpenAIChatContentSessionSeed)
+}
+
+// CompositeOpenAIChatSessionHash 用于按 group + hash 绑定的通用混合池。
+// 使用相同的会话信号，但保留通用池的调用方隔离。
+func CompositeOpenAIChatSessionHash(c *gin.Context, body []byte) string {
+	seed, _ := openAIRequestSessionSeed(c, body, gatewayprotocol.DeriveOpenAIChatContentSessionSeed)
+	return isolateOpenAISessionID(gatewayprotocol.GetAPIKeyIDFromContext(c), seed)
+}
+
+type openAIContentSeedFunc func(*gin.Context, []byte) string
+
+func openAIRequestSessionSeed(c *gin.Context, body []byte, contentSeed openAIContentSeedFunc) (string, bool) {
+	if explicit := explicitOpenAIRequestSessionID(c, body); explicit != "" {
+		return explicit, false
+	}
+	if metadata := deriveClaudeCodeMetadataRequestSessionSeed(c, body); metadata != "" {
+		return metadata, false
+	}
+	return contentSeed(c, body), true
+}
+
+func (s *OpenAIGatewayService) generateSessionHash(c *gin.Context, groupID *int64, body []byte, trackContentRequest bool, contentSeed openAIContentSeedFunc) string {
 	if c == nil {
 		return ""
 	}
 
-	sessionID := explicitOpenAIRequestSessionID(c, body)
-	contentDerived := false
-	if sessionID == "" && len(body) > 0 {
-		// Claude Code's metadata identity is a real conversation signal. It must
-		// win over the content-derived fallback, whose stable-prefix assumptions
-		// are not guaranteed for Claude Code's evolving instructions/tool state.
-		if metadataSeed := deriveClaudeCodeMetadataRequestSessionSeed(c, body); metadataSeed != "" {
-			sessionID = metadataSeed
-		} else {
-			sessionID = gatewayprotocol.DeriveOpenAIRequestContentSessionSeed(c, body)
-			contentDerived = sessionID != ""
-		}
-	}
+	sessionID, contentDerived := openAIRequestSessionSeed(c, body, contentSeed)
+	return s.trackSessionHash(c, groupID, sessionID, contentDerived, trackContentRequest)
+}
+
+func (s *OpenAIGatewayService) trackSessionHash(c *gin.Context, groupID *int64, sessionID string, contentDerived, trackContentRequest bool) string {
 	if sessionID == "" {
 		return ""
 	}
@@ -1019,14 +1090,12 @@ func (s *OpenAIGatewayService) selectAccountWithLoadAwareness(ctx context.Contex
 	// Per-pass parent-health cache to avoid repeated DB calls when multiple shadow
 	// accounts share the same parent.
 	parentCacheL2 := make(map[int64]*domain.Account)
+	lookupParent := s.parentAccountLookup(ctx)
 	parentLookupL2 := func(id int64) *domain.Account {
 		if a, ok := parentCacheL2[id]; ok {
 			return a
 		}
-		if s.accountRepo == nil {
-			return nil
-		}
-		a, _ := s.accountRepo.GetByID(ctx, id)
+		a := lookupParent(id)
 		parentCacheL2[id] = a
 		return a
 	}
@@ -1386,13 +1455,16 @@ func (s *OpenAIGatewayService) ResolveFreshSchedulableOpenAIAccount(ctx context.
 // parentAccountLookup 返回供 parentHealthyForShadow 使用的母账号解析闭包:经 accountRepo
 // 按 ID 取当前 Account(repo 为空时 fail-closed 返回 nil)。统一调度/粘连各路径的母账号解析,
 // 取代各调用点重复内联的同一闭包(历史上 recheck 等路径还漏写过 accountRepo==nil 守卫)。
-// L2 候选循环改用带 per-pass 缓存的 parentLookupL2,不走此方法。
+// 独立 Images 请求同时检查真正发出请求的母账号，L2 在本轮内缓存结果。
 func (s *OpenAIGatewayService) parentAccountLookup(ctx context.Context) func(int64) *domain.Account {
 	return func(id int64) *domain.Account {
 		if s.accountRepo == nil {
 			return nil
 		}
 		a, _ := s.accountRepo.GetByID(ctx, id)
+		if gatewayprotocol.OpenAIImagesEndpointFromContext(ctx) && a != nil && !a.SupportsOpenAIImageCapability(domain.OpenAIImagesCapabilityBasic) {
+			return nil
+		}
 		return a
 	}
 }

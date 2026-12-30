@@ -104,6 +104,10 @@ func (a *Account) IsOpenAIIgnoreDefaultServiceTierDowngradeEnabled() bool {
 }
 
 func IsCustomOpenAIServiceTierEndpoint(raw string) bool {
+	return isCustomOpenAIEndpoint(raw)
+}
+
+func isCustomOpenAIEndpoint(raw string) bool {
 	endpoint, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (!strings.EqualFold(endpoint.Scheme, "https") && !strings.EqualFold(endpoint.Scheme, "http")) {
 		return false

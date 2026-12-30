@@ -503,6 +503,44 @@ func TestAccountSupportsOpenAIImageCapability_OAuthSupportsNative(t *testing.T) 
 	require.True(t, forced.SupportsOpenAIImageCapability(domain.OpenAIImagesCapabilityForcedAPI))
 }
 
+func TestAccountSupportsOpenAIImageCapability_SIWCBoundary(t *testing.T) {
+	capabilities := []domain.OpenAIImagesCapability{
+		domain.OpenAIImagesCapabilityBasic,
+		domain.OpenAIImagesCapabilityNative,
+	}
+	for _, capability := range capabilities {
+		t.Run(string(capability), func(t *testing.T) {
+			publicSIWC := &domain.Account{
+				Platform:    domain.PlatformOpenAI,
+				Type:        domain.AccountTypeOAuth,
+				Credentials: map[string]any{"auth_mode": domain.OpenAIAuthModeSIWC},
+			}
+			require.False(t, publicSIWC.SupportsOpenAIImageCapability(capability),
+				"public SIWC must not enter the image scheduler")
+
+			customRelaySIWC := &domain.Account{
+				Platform:    domain.PlatformOpenAI,
+				Type:        domain.AccountTypeOAuth,
+				Credentials: map[string]any{"auth_mode": domain.OpenAIAuthModeSIWC},
+				Extra: map[string]any{
+					"custom_base_url_enabled": true,
+					"custom_base_url":         "https://relay.example/v1",
+				},
+			}
+			require.True(t, customRelaySIWC.SupportsOpenAIImageCapability(capability),
+				"explicit custom relay keeps SIWC image compatibility")
+			for _, endpoint := range []string{"", "https://api.openai.com/v1", "https://API.OPENAI.COM.:443/"} {
+				customRelaySIWC.Extra["custom_base_url"] = endpoint
+				require.False(t, customRelaySIWC.SupportsOpenAIImageCapability(capability), endpoint)
+			}
+		})
+	}
+
+	apiKey := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey}
+	require.True(t, apiKey.SupportsOpenAIImageCapability(domain.OpenAIImagesCapabilityBasic))
+	require.True(t, apiKey.SupportsOpenAIImageCapability(domain.OpenAIImagesCapabilityNative))
+}
+
 func TestAccountSupportsOpenAIImageCapability_EmptyRequirementDoesNotRejectGrok(t *testing.T) {
 	account := &domain.Account{
 		Platform: domain.PlatformGrok,

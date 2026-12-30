@@ -215,29 +215,21 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 		normalizeResponsesRequestServiceTier(responsesReq)
 	}
 
-	// 混合池委托可能没有传入会话提示。正文缓存键与会话头同时存在时分别保留。
+	// 会话头标识对话，正文键标识缓存。SIWC 只透传显式正文键。
 	sessionID := strings.TrimSpace(sessionHint)
 	promptCacheKey := sessionID
-	compatPromptCacheInjected := false
-	autoCompatPromptCacheKey := false
-	deriveCompatSessionIdentity := false
+	var cacheKeyProvided bool
 	if !distillation && account.IsOpenAI() {
 		if sessionID == "" {
 			sessionID = gatewayprotocol.ExplicitOpenAIHeaderSessionID(c)
 		}
-		explicitKey := gatewayprotocol.OpenAIRequestBodyField(c, body, "prompt_cache_key").Str
-		promptCacheKey = gatewayprotocol.FirstNonEmptyString(explicitKey, sessionID)
-		if promptCacheKey == "" && responsesReq != nil && ShouldAutoInjectPromptCacheKeyForCompat(upstreamModel) {
-			if account.IsOpenAISIWC() {
-				// SIWC 不接受由网关生成的公共 prompt_cache_key，但仍需要
-				// 稳定的本地会话身份来保持同一账号的调度粘性。
-				deriveCompatSessionIdentity = true
-			} else {
-				autoCompatPromptCacheKey = true
-			}
-		}
+		key := openAIRequestBodyFieldView(c, body, "prompt_cache_key")
+		cacheKeyProvided = key.Exists()
+		promptCacheKey = strings.TrimSpace(key.Str)
 		if sessionID == "" {
 			sessionID = promptCacheKey
+		} else if !cacheKeyProvided && !account.IsOpenAISIWC() {
+			promptCacheKey = sessionID
 		}
 	}
 
@@ -291,7 +283,7 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 			responsesReq.Reasoning = &apicompat.ResponsesReasoning{Effort: effort}
 		}
 	} else {
-		if account.Type == domain.AccountTypeAPIKey {
+		if account.Type == domain.AccountTypeAPIKey || account.IsOpenAISIWC() {
 			responsesReq.PromptCacheKey = promptCacheKey
 		}
 		responsesBody, err = jsonx.Marshal(responsesReq)
@@ -310,16 +302,6 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 		// fields are read from here on, so drop the body-sized input.
 		responsesReq.Input = nil
 	}
-
-	logFields := []zap.Field{
-		zap.Int64("account_id", account.ID),
-		zap.String("original_model", originalModel),
-		zap.String("billing_model", billingModel),
-		zap.String("upstream_model", upstreamModel),
-		zap.Bool("stream", clientStream),
-		zap.Bool("responses_shape", isResponsesShape),
-	}
-	logger.L().Debug("openai chat_completions: model mapping applied", logFields...)
 
 	if account.IsOpenAISIWC() {
 		prepared, planErr := prepareSIWCHTTPRequest(c, account, responsesBody, siwcTransportHTTP)
@@ -394,41 +376,32 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	}
 	responsesBody = updatedBody
 
-	// 自动缓存键必须基于最终出站 body 生成。Codex/SIWC 变换和本地策略
-	// 可能改变 model、instructions、tools 或 input；提前计算会
-	// 让同一上游请求落到不同缓存身份，降低真实命中率。
-	if autoCompatPromptCacheKey || deriveCompatSessionIdentity {
-		derivedIdentity := deriveCompatPromptCacheKeyFromResponsesBody(c, body, responsesBody)
-		if autoCompatPromptCacheKey {
-			promptCacheKey = derivedIdentity
-			if account.IsOpenAIApiKey() && promptCacheKey != "" {
-				// API-key tenants must not share an upstream cache namespace even
-				// when their compatible request prefixes are identical.
-				promptCacheKey = isolateOpenAISessionID(gatewayprotocol.GetAPIKeyIDFromContext(c), promptCacheKey)
-			}
-			compatPromptCacheInjected = promptCacheKey != ""
-			if compatPromptCacheInjected {
-				responsesBody, err = sjson.SetBytes(responsesBody, "prompt_cache_key", promptCacheKey)
-				if err != nil {
-					return nil, fmt.Errorf("set compatible prompt cache key: %w", err)
-				}
-			}
-		}
-		if (deriveCompatSessionIdentity || autoCompatPromptCacheKey) && derivedIdentity != "" && sessionID == "" {
-			sessionID = derivedIdentity
-		}
-		if compatPromptCacheInjected && sessionID == "" {
-			sessionID = promptCacheKey
-		}
+	// 自动身份只从真实 Chat 的最终前缀派生；不替换客户端会话，也不接管原生 Responses。
+	derive := sessionID == "" && !cacheKeyProvided && !distillation && !isResponsesShape && account.IsOpenAI() &&
+		ShouldAutoInjectPromptCacheKeyForCompat(upstreamModel)
+	if derive {
+		sessionID = deriveCompatPromptCacheKeyFromResponsesBody(c, body, responsesBody)
 	}
 	isolatedSessionID := isolateOpenAISessionID(gatewayprotocol.GetAPIKeyIDFromContext(c), sessionID)
-	if compatPromptCacheInjected {
-		logFields = append(logFields,
-			zap.Bool("compat_prompt_cache_key_injected", true),
-			zap.String("compat_prompt_cache_key_sha256", hashSensitiveValueForLog(promptCacheKey)),
-		)
+	if derive && sessionID != "" && !account.IsOpenAISIWC() {
+		promptCacheKey = sessionID
+		if account.IsOpenAIApiKey() {
+			promptCacheKey = isolatedSessionID
+		}
+		responsesBody, err = sjson.SetBytes(responsesBody, "prompt_cache_key", promptCacheKey)
+		if err != nil {
+			return nil, fmt.Errorf("set compatible prompt cache key: %w", err)
+		}
 	}
-	logger.L().Debug("openai chat_completions: final cache identity", logFields...)
+	logger.L().Debug("openai chat_completions: model mapping applied",
+		zap.Int64("account_id", account.ID),
+		zap.String("original_model", originalModel),
+		zap.String("billing_model", billingModel),
+		zap.String("upstream_model", upstreamModel),
+		zap.Bool("stream", clientStream),
+		zap.Bool("responses_shape", isResponsesShape),
+		zap.Bool("compat_prompt_cache_key_injected", derive && promptCacheKey != ""),
+	)
 
 	// 5. Get access token
 	token, _, err := s.openAIInferenceCredential(ctx, account)

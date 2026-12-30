@@ -182,6 +182,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 		}
 	}
 	forceImageTool := !clientVideo && !videoRead && groupForcesOpenAIImageTool(c, apiKey) && isBareOpenAIResponsesPath(c)
+	nativeResponses := requestPlatform == domain.PlatformOpenAI && !forceImageTool && !compactionRoute.requiresResponses() && !videoRead && !clientVideo
 	reqLog = reqLog.With(zap.String("model", reqModel), zap.Bool("stream", reqStream))
 	previousResponseID := strings.TrimSpace(gatewayprotocol.OpenAIRequestBodyField(c, body, "previous_response_id").String())
 	httpWSSessionContinuation := false
@@ -199,7 +200,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			h.errorResponse(c, http.StatusBadRequest, "invalid_request_error", "previous_response_id must be a response.id (resp_*), not a message id")
 			return
 		}
-		if !forceImageTool && requestPlatform == domain.PlatformOpenAI && !compactionRoute.requiresResponses() && !videoRead && !clientVideo {
+		if nativeResponses {
 			continuationCtx, allowed := h.gatewayService.PrepareHTTPWSSessionContinuation(c.Request.Context(), apiKey, previousResponseID)
 			httpWSSessionContinuation = allowed
 			if allowed {
@@ -216,7 +217,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	}
 
 	var toolTurn *gatewaycore.HTTPToolTurn
-	if requestPlatform == domain.PlatformOpenAI && !forceImageTool && !httpWSSessionContinuation && !compactionRoute.requiresResponses() && !videoRead && !clientVideo {
+	if nativeResponses && !httpWSSessionContinuation {
 		before := len(body)
 		var problem gatewaycore.HTTPToolInputProblem
 		body, toolTurn, problem = h.gatewayService.PrepareHTTPToolInput(c, apiKey, subject.UserID, body)
@@ -364,8 +365,12 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	}
 	defer inflightRelease()
 
-	// Generate session hash (header first; fallback to prompt_cache_key)
-	sessionHash := h.gatewayService.GenerateSessionHashForRequest(c, apiKey.GroupID, sessionHashBody)
+	var sessionHash, affinitySource string
+	if nativeResponses {
+		sessionHash, affinitySource = h.gatewayService.GenerateResponsesSessionHashForRequest(c, apiKey.GroupID, sessionHashBody)
+	} else {
+		sessionHash = h.gatewayService.GenerateSessionHashForRequest(c, apiKey.GroupID, sessionHashBody)
+	}
 	defer h.gatewayService.ReleaseOpenAIContentSessionRequest(c.Request.Context(), apiKey.GroupID, sessionHash)
 	if h.rejectIfCyberSessionBlocked(c, apiKey, sessionHashBody, reqModel, cyberBlockFormatResponses) {
 		return
@@ -803,6 +808,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						}
 						lastFailoverErr = failoverErr
 						sessionHash = ""
+						affinitySource = "none"
 						switchCount++
 						h.gatewayService.RecordOpenAIAccountSwitch()
 						continue
@@ -906,6 +912,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}
 		}
 		if result != nil {
+			middleware2.RecordResponsesAffinity(c, affinitySource, sessionHash, scheduleDecision, switchCount, result)
 			// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 			if account.Type == domain.AccountTypeOAuth && !account.IsShadow() {
 				h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(c.Request.Context(), account, result.ResponseHeaders)

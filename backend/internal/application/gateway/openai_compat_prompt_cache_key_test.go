@@ -2,11 +2,14 @@ package gateway
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -37,7 +40,9 @@ func TestDeriveCompatPromptCacheKey(t *testing.T) {
 		req, err := apicompat.ChatCompletionsToResponses(&chat)
 		require.NoError(t, err)
 		req.Model = mappedModel
-		return deriveCompatPromptCacheKeyFromResponsesRequest(nil, []byte(body), req)
+		converted, err := json.Marshal(req)
+		require.NoError(t, err)
+		return deriveCompatPromptCacheKeyFromResponsesBody(nil, []byte(body), converted)
 	}
 	cacheKey := func(body string) string {
 		return keyForModel(body, model)
@@ -62,6 +67,15 @@ func TestDeriveCompatPromptCacheKey(t *testing.T) {
 	require.Empty(t, cacheKey(`{"model":"alias","messages":[]}`))
 }
 
+func TestChatCacheCanonicalFallback(t *testing.T) {
+	const raw = `{"model":"gpt-5.4","tools":[{"type":"web_search"}],"input":[{"role":"user","content":"hello"}]}`
+	// 重复的 JSON 字段会触发解码回退，已写入的工具和半条消息都不应重复计入。
+	duplicate := strings.Replace(raw, `"content":"hello"`, `"content":"old","content":"hello"`, 1)
+	key := deriveCompatPromptCacheKeyFromResponsesBody(nil, nil, []byte(raw))
+	require.NotEmpty(t, key)
+	require.Equal(t, key, deriveCompatPromptCacheKeyFromResponsesBody(nil, nil, []byte(duplicate)))
+}
+
 func BenchmarkChatCacheKeyHistory(b *testing.B) {
 	for _, size := range []int{0, 1 << 20} {
 		name := "short"
@@ -69,16 +83,69 @@ func BenchmarkChatCacheKeyHistory(b *testing.B) {
 			name = "1MiB"
 		}
 		b.Run(name, func(b *testing.B) {
-			req := &apicompat.ResponsesRequest{
-				Model: "gpt-5.4",
-				Input: json.RawMessage(`[{"role":"user","content":"first"},{"role":"assistant","content":"` + strings.Repeat("x", size) + `"}]`),
-			}
+			body := []byte(`{"model":"gpt-5.4","input":[{"role":"user","content":"first"},{"role":"assistant","content":"` + strings.Repeat("x", size) + `"}]}`)
 			b.ReportAllocs()
 			for b.Loop() {
-				deriveCompatPromptCacheKeyFromResponsesRequest(nil, nil, req)
+				deriveCompatPromptCacheKeyFromResponsesBody(nil, nil, body)
 			}
 		})
 	}
+}
+
+func TestChatCacheOAuthWireKeys(t *testing.T) {
+	// 固定已发布的出站键，避免两个实现一起漂移时互相验证通过。
+	for _, tc := range []struct{ fields, want string }{
+		{`"messages":[{"role":"user","content":"hello"}]`, "compat_cc_fa1c013a27807f69"},
+		{`"messages":[{"role":"system","content":"rules"},{"role":"user","content":"hello"}]`, "compat_cc_a8d9d7bf09325857"},
+		{`"tools":[{"type":"function","function":{"name":"lookup"}}],"messages":[{"role":"user","content":"hello"}]`, "compat_cc_f03cb441086c7305"},
+		{`"metadata":{"session_id":"shared"},"messages":[{"role":"user","content":"hello"}]`, "claude-code-session-74ee6b39fcf9edd5"},
+	} {
+		up := forwardChatCacheRequest(t, domain.AccountTypeOAuth, `{"model":"gpt-5.4",`+tc.fields+`}`, "", false)
+		require.Equal(t, tc.want, gjson.GetBytes(up.LastBody, "prompt_cache_key").Str, tc.fields)
+	}
+}
+
+func TestChatCacheToolAffinity(t *testing.T) {
+	const lookup = `"tools":[{"type":"function","function":{"name":"lookup"}}]`
+	hash := func(fields string) string {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}],` + fields + `}`)
+		svc := &OpenAIGatewayService{}
+		hash := svc.GenerateChatSessionHashForRequest(c, nil, body)
+		svc.ReleaseOpenAIContentSessionRequest(c.Request.Context(), nil, hash)
+		return hash
+	}
+	want := hash(lookup)
+	require.NotEmpty(t, want)
+	require.Equal(t, want, hash(`"functions":[{"name":"lookup"}]`))
+	require.Equal(t, want, hash(`"tools":[{"type":"function","function":{"name":"lookup","strict":false,"extra":2}}]`))
+	require.NotEqual(t, want, hash(`"functions":[{"name":"lookup","strict":true}]`))
+	require.NotEqual(t, want, hash(`"functions":[{"name":"other"}]`))
+	require.NotEqual(t, want, hash(lookup+`,"web_search_options":{}`))
+	require.Equal(t, hash(`"tools":[]`), hash(`"functions":[ ]`))
+}
+
+func TestChatCacheStructuredPrefix(t *testing.T) {
+	key := func(content string) (string, string) {
+		t.Helper()
+		raw := `{"model":"gpt-5.4","messages":[{"role":"user","content":` + content + `}]}`
+		up := forwardChatCacheRequest(t, domain.AccountTypeOAuth, raw, "", false)
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		return CompositeOpenAIChatSessionHash(c, []byte(raw)), gjson.GetBytes(up.LastBody, "prompt_cache_key").Str
+	}
+	const plain = `[{"type":"text","text":"hello"},{"type":"image_url","image_url":{"url":"https://example.com/a","detail":"high"}}]`
+	const equivalent = `[{"type":"text","text":"hello","extra":1},{"type":"text","text":""},{"type":"image_url","image_url":{"url":"https://example.com/a","detail":" HIGH "}}]`
+	hash, cacheKey := key(plain)
+	sameHash, sameKey := key(equivalent)
+	require.NotEmpty(t, hash)
+	require.NotEmpty(t, cacheKey)
+	require.Equal(t, cacheKey, sameKey)
+	require.Equal(t, hash, sameHash)
+	otherHash, otherKey := key(strings.Replace(plain, "high", "low", 1))
+	require.NotEqual(t, hash, otherHash)
+	require.NotEqual(t, cacheKey, otherKey)
 }
 
 func TestChatCacheUsesConvertedTools(t *testing.T) {
@@ -119,9 +186,6 @@ func TestDeriveCompatPromptCacheKeyFromFinalResponsesBody(t *testing.T) {
 	const base = `{"model":"gpt-5.4","instructions":"rules","tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],"input":[{"role":"user","content":"hello"},{"role":"assistant","content":"later"}]}`
 	key := deriveCompatPromptCacheKeyFromResponsesBody(nil, nil, []byte(base))
 	require.NotEmpty(t, key)
-	var typed apicompat.ResponsesRequest
-	require.NoError(t, json.Unmarshal([]byte(base), &typed))
-	require.Equal(t, deriveCompatPromptCacheKeyFromResponsesRequest(nil, nil, &typed), key)
 
 	// Canonical JSON keeps equivalent tool/input objects on the same key.
 	equivalent := `{"model":"openai/gpt-5.4","instructions":"rules","tools":[{"parameters":{"type":"object"},"name":"lookup","type":"function"}],"input":[{"content":"hello","role":"user"},{"role":"assistant","content":"changed history"}]}`

@@ -97,12 +97,38 @@ OpenAI OAuth 和 Setup Token 通过 `/backend-api/codex/responses` 或其 `compa
 入口阶段只清理内部消息元数据，断点处理只作用于确定实际出口后的请求副本，
 不增加重试或覆盖换号所用的原始请求。
 
-OpenAI Chat 转 Responses 时，普通入口和混合池委托都优先使用客户端会话头
-标识出站会话，正文的 `prompt_cache_key` 优先用于缓存。仅提供其中一项时
-沿用原有回退规则。两者都缺失时，支持自动补键的路径优先使用 Claude 会话元数据，
-否则按映射后的模型、转换后生效的工具、开头的指令和首条用户消息派生。
-API Key 账号按调用方 Key 隔离自动键，SIWC 只用派生值稳定会话头。
-选账号仍使用入站请求。缓存键不作为 HTTP 转 WS 的历史续接凭据。
+### Responses 选号与缓存
+
+原生 OpenAI Responses 的 HTTP 请求和 WS 首帧使用同一套选号规则。
+依次查找会话头、Codex 线程或会话、Claude 会话元数据、正文 `prompt_cache_key`。
+都没有时，用入站模型、工具、指令、开头的 system/developer 消息和首条有效用户输入计算摘要。
+单个纯文本块和同文字符串使用相同摘要。追加的历史不参与计算，没有首问也没有显式信号时不绑定。
+绑定按调用方 Key 和调度分组隔离。上游的 `previous_response_id`、连接归属和历史续接仍独立校验。
+
+SIWC 出站会话头使用账号隔离的 UUID。仅原生 HTTP 和透传在缺少明确会话时补首问摘要。
+共享 `prompt_cache_key` 还需结合首问，不能单独作为会话。相同调用方、账号和首轮前缀可能得到
+相同的推导值，客户端可通过稳定的 `session-id` 区分。网关不合成 SIWC 指令，不补正文缓存键。
+
+完成日志 `http.access` 的 `affinity_source` 和 `affinity_id` 记录选号来源和脱敏标识，
+`sticky_hit` 区分前序响应、会话粘性和无命中，`switch_count` 记录换号次数。
+原生 WS 每个连接汇总 `turns` 轮，选路字段取最后一次有用量结果的尝试。
+访问日志的 `input_tokens` 已含 `cached_tokens`，加权命中率为 `sum(cached_tokens) / sum(input_tokens)`。
+数据库 `usage_logs` 的输入桶互斥，分母需合计普通输入、缓存读取和缓存创建。
+粘性命中只说明选中了绑定账号。上游返回的缓存读取量才反映实际前缀复用。
+
+### Chat 兼容转换
+
+OpenAI Chat 先选号，再按选中账号转换出站请求。两步使用的身份不同：
+
+- 选号优先使用会话头、正文 `prompt_cache_key`、Claude 会话元数据，最后才按入站模型、
+  生效工具、开头的指令和首条用户消息计算。Chat 的 `tools`、`functions`、搜索选项和
+  结构化内容复用协议转换规则，不随追加历史变化。含 OpenAI 候选的跨平台通用池
+  按调用方 Key 隔离绑定，不参与 OpenAI 专用调度器的并发跟踪。
+- Chat 转 Responses 时，会话头标识对话，正文键标识缓存。显式空键不触发自动补值。仅传正文键时也用于会话；
+  仅传会话头时普通 OAuth 和 API Key 可将其用作缓存键，SIWC 不补正文键。
+  两者都缺失时，支持自动派生的路径先看 Claude 会话元数据，否则读转换后的模型、
+  指令、工具和首条用户消息。API Key 按调用方 Key 隔离自动键；SIWC 只用派生值稳定会话头。
+  原生 Responses 不套用 Chat 的自动派生规则，缓存键也不作为 HTTP 转 WS 的历史续接凭据。
 
 Codex 仅将开头连续的 system 文本提升到 `instructions`。遇到 developer、
 拆出的用户图片或对话内容之后，后续 system 在原位置转为 developer。

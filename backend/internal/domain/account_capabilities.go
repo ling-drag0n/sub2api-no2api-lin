@@ -287,6 +287,10 @@ func (a *Account) SupportsOpenAIImageCapability(capability OpenAIImagesCapabilit
 	case OpenAIImagesCapabilityAPIKey:
 		return a.Type == AccountTypeAPIKey
 	case OpenAIImagesCapabilityBasic, OpenAIImagesCapabilityNative:
+		// 官方 SIWC 的独立图片操作会返回权限错误，不能因此冷却文本账号。
+		if a.IsOpenAISIWC() {
+			return a.IsCustomBaseURLEnabled() && isCustomOpenAIEndpoint(a.GetCustomBaseURL())
+		}
 		return a.Type == AccountTypeOAuth || a.Type == AccountTypeAPIKey
 	case OpenAIImagesCapabilityForcedAPI:
 		return a.ForceOpenAIImageAPI()

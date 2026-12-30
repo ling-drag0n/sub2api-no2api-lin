@@ -103,13 +103,7 @@ func chatCompletionsToResponsesBase(req *ChatCompletionsRequest, opts ChatComple
 		out.Text.Format = format
 	}
 
-	// tools[] and legacy functions[] → ResponsesTool[]
-	if len(req.Tools) > 0 || len(req.Functions) > 0 {
-		out.Tools = convertChatToolsToResponses(req.Tools, req.Functions)
-	}
-	if hasChatWebSearchOptions(req.WebSearchOptions) && !hasResponsesWebSearchTool(out.Tools) {
-		out.Tools = append(out.Tools, ResponsesTool{Type: "web_search"})
-	}
+	out.Tools = req.ResponsesTools()
 
 	// tool_choice: strings and Responses-shaped objects pass through; a named
 	// Chat choice nests the name under "function" and must be flattened.
@@ -258,15 +252,11 @@ func appendChatMessageToResponses(items []ResponsesInputItem, m ChatMessage) ([]
 		if role != "system" && role != "developer" {
 			role = "user"
 		}
-		parsed, err := parseChatMessageContent(m.Content)
+		content, err := ChatInputContentToResponses(m.Content)
 		if err != nil {
 			if role == "user" {
 				return nil, fmt.Errorf("parse user content: %w", err)
 			}
-			return nil, err
-		}
-		content, err := marshalChatInputContent(parsed)
-		if err != nil {
 			return nil, err
 		}
 		return append(items, ResponsesInputItem{Type: "message", Role: role, Content: content}), nil
@@ -407,7 +397,12 @@ func parseChatMessageContent(raw json.RawMessage) (chatMessageContent, error) {
 	return chatMessageContent{}, fmt.Errorf("parse content as string or parts array")
 }
 
-func marshalChatInputContent(content chatMessageContent) (json.RawMessage, error) {
+// ChatInputContentToResponses 转换 system、developer 和 user 的文本及多模态内容。
+func ChatInputContentToResponses(raw json.RawMessage) (json.RawMessage, error) {
+	content, err := parseChatMessageContent(raw)
+	if err != nil {
+		return nil, err
+	}
 	if content.Text != nil {
 		return jsonx.Marshal(*content.Text)
 	}
@@ -474,12 +469,11 @@ func stringPtr(s string) *string {
 	return &s
 }
 
-// convertChatToolsToResponses maps Chat Completions tool definitions and legacy
-// function definitions to Responses API tool definitions.
-func convertChatToolsToResponses(tools []ChatTool, functions []ChatFunction) []ResponsesTool {
+// ResponsesTools 统一 Chat 工具、旧版 functions 和隐式搜索工具的转换规则。
+func (req *ChatCompletionsRequest) ResponsesTools() []ResponsesTool {
 	var out []ResponsesTool
 
-	for _, t := range tools {
+	for _, t := range req.Tools {
 		if strings.EqualFold(strings.TrimSpace(t.Type), "x_search") {
 			out = append(out, ResponsesTool{
 				Type:                     "x_search",
@@ -506,7 +500,7 @@ func convertChatToolsToResponses(tools []ChatTool, functions []ChatFunction) []R
 	}
 
 	// Legacy functions[] are treated as function-type tools.
-	for _, f := range functions {
+	for _, f := range req.Functions {
 		rt := ResponsesTool{
 			Type:        "function",
 			Name:        f.Name,
@@ -517,6 +511,9 @@ func convertChatToolsToResponses(tools []ChatTool, functions []ChatFunction) []R
 		out = append(out, rt)
 	}
 
+	if hasChatWebSearchOptions(req.WebSearchOptions) && !hasResponsesWebSearchTool(out) {
+		out = append(out, ResponsesTool{Type: "web_search"})
+	}
 	return out
 }
 

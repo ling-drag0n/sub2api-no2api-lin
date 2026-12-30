@@ -444,12 +444,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	}
 	defer inflightRelease()
 
-	sessionHash := h.gatewayService.GenerateSessionHashWithFallbackForRequest(
-		c,
-		apiKey.GroupID,
-		firstMessage,
-		openAIWSIngressFallbackSessionSeed(subject.UserID, apiKey.ID, apiKey.GroupID),
-	)
+	var sessionHash, affinitySource string
+	if requestPlatform == domain.PlatformOpenAI && !forceImageTool {
+		sessionHash, affinitySource = h.gatewayService.GenerateResponsesSessionHashForRequest(c, apiKey.GroupID, firstMessage)
+	} else {
+		sessionHash = h.gatewayService.GenerateSessionHashWithFallbackForRequest(
+			c, apiKey.GroupID, firstMessage, openAIWSIngressFallbackSessionSeed(subject.UserID, apiKey.ID, apiKey.GroupID))
+	}
 	defer h.gatewayService.ReleaseOpenAIContentSessionRequest(c.Request.Context(), apiKey.GroupID, sessionHash)
 	ctx = c.Request.Context()
 	if forceImageTool {
@@ -774,6 +775,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		var turnPricing openAIWSTurnPricing
 		var turnBillingAPIKeys openAIWSTurnBillingAPIKeys
 		attemptUsageCtx := openAIWSAttemptUsageContext(wsAttemptCtx)
+		attemptSwitches := switchCount
 		hooks := &openaiws.OpenAIWSIngressHooks{
 			ClientLifecycleContext:      clientLifecycleCtx,
 			InitialRequestModel:         attemptModel,
@@ -1011,6 +1013,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					return
 				}
 				result.BillingModel = openAIWSTurnBillingModel(result, turnMapping, turnRequestedModel, turnUpstreamModel)
+				middleware2.RecordResponsesAffinity(c, affinitySource, sessionHash, scheduleDecision, attemptSwitches, result)
 				reqLog.Debug("openai.websocket_turn_billing",
 					zap.Int("turn", turn),
 					zap.String("turn_requested_model", turnRequestedModel),

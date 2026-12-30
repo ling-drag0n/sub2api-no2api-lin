@@ -199,8 +199,8 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthroughOnce(
 	}
 	promptCacheKey := openAIPassthroughTurnStateKey(c, account, body)
 
-	if account != nil && (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) {
-
+	// SIWC 已按公共 Responses 协议准备请求，不能再次做 Codex 指令和历史改写。
+	if account != nil && !account.IsOpenAISIWC() && (account.Type == domain.AccountTypeOAuth || account.UsesOpenAICodexProtocol()) {
 		if isOpenAICodexModel(reqModel) && !gjson.GetBytes(body, "instructions").Exists() {
 			resolvedModel := domain.NormalizeOpenAIModelForUpstream(account, reqModel)
 			if resolvedModel == "" {

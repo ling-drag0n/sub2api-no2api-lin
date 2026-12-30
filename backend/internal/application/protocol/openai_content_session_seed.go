@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/jsonview"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
@@ -33,6 +34,15 @@ func DeriveOpenAIContentSessionSeed(body []byte) string {
 // the body of the request behind c. The request body index already holds the
 // first occurrence of every top-level member, so the body is not scanned again.
 func DeriveOpenAIRequestContentSessionSeed(c *gin.Context, body []byte) string {
+	return deriveOpenAIContentSessionSeed(c, body, false)
+}
+
+// DeriveOpenAIChatContentSessionSeed 仅用于 Chat 选号；Responses、Messages 保留原生工具语义。
+func DeriveOpenAIChatContentSessionSeed(c *gin.Context, body []byte) string {
+	return deriveOpenAIContentSessionSeed(c, body, true)
+}
+
+func deriveOpenAIContentSessionSeed(c *gin.Context, body []byte, chat bool) string {
 	if len(body) == 0 {
 		return ""
 	}
@@ -44,6 +54,7 @@ func DeriveOpenAIRequestContentSessionSeed(c *gin.Context, body []byte) string {
 		instructionsField
 		messagesField
 		inputField
+		webSearchField
 		contentSessionSeedFieldCount
 		allContentSessionSeedFields = 1<<contentSessionSeedFieldCount - 1
 	)
@@ -64,6 +75,8 @@ func DeriveOpenAIRequestContentSessionSeed(c *gin.Context, body []byte) string {
 			field = messagesField
 		case "input":
 			field = inputField
+		case "web_search_options":
+			field = webSearchField
 		}
 		if field < 0 {
 			return true
@@ -123,12 +136,18 @@ func DeriveOpenAIRequestContentSessionSeed(c *gin.Context, body []byte) string {
 		_, _ = b.WriteString(model)
 	}
 
-	if tools := fields[toolsField]; tools.Exists() && tools.IsArray() && tools.Raw != "[]" {
+	tools, funcs := fields[toolsField], fields[functionsField]
+	if chat && fields[messagesField].IsArray() {
+		if converted, ok := chatSessionTools(tools, funcs, fields[webSearchField]); ok {
+			tools, funcs = converted, gjson.Result{}
+		}
+	}
+	if tools.IsArray() && tools.Raw != "[]" {
 		_, _ = b.WriteString("|tools=")
 		_, _ = b.WriteString(NormalizeCompatSeedJSON(json.RawMessage(tools.Raw)))
 	}
 
-	if funcs := fields[functionsField]; funcs.Exists() && funcs.IsArray() && funcs.Raw != "[]" {
+	if funcs.IsArray() && funcs.Raw != "[]" {
 		_, _ = b.WriteString("|functions=")
 		_, _ = b.WriteString(NormalizeCompatSeedJSON(json.RawMessage(funcs.Raw)))
 	}
@@ -147,25 +166,25 @@ func DeriveOpenAIRequestContentSessionSeed(c *gin.Context, body []byte) string {
 			role := msg.Get("role").String()
 			switch role {
 			case "system", "developer":
-				if systemPrefixOpen {
-					_, _ = b.WriteString("|system=")
-					if c := msg.Get("content"); c.Exists() {
-						_, _ = b.WriteString(NormalizeCompatSeedJSON(json.RawMessage(c.Raw)))
-					}
+				if !systemPrefixOpen {
+					return true
 				}
+				b.WriteString("|system=")
 			case "user":
-				systemPrefixOpen = false
-				if !firstUserCaptured {
-					_, _ = b.WriteString("|first_user=")
-					if c := msg.Get("content"); c.Exists() {
-						_, _ = b.WriteString(NormalizeCompatSeedJSON(json.RawMessage(c.Raw)))
-					}
-					firstUserCaptured = true
-				}
+				b.WriteString("|first_user=")
 			default:
 				systemPrefixOpen = false
+				return true
 			}
-			return !firstUserCaptured
+			content := msg.Get("content")
+			raw := json.RawMessage(content.Raw)
+			if chat && content.IsArray() {
+				if converted, err := apicompat.ChatInputContentToResponses(raw); err == nil {
+					raw = converted
+				}
+			}
+			b.WriteString(NormalizeCompatSeedJSON(raw))
+			return role != "user"
 		})
 	} else if inp := fields[inputField]; inp.Exists() {
 		if inp.Type == gjson.String {
@@ -213,6 +232,24 @@ func DeriveOpenAIRequestContentSessionSeed(c *gin.Context, body []byte) string {
 		return ""
 	}
 	return ContentSessionSeedPrefix + b.String()
+}
+
+// 只解码工具片段，不为选号解析整段历史。格式错误交由原请求校验处理。
+func chatSessionTools(tools, functions, search gjson.Result) (gjson.Result, bool) {
+	if !tools.Exists() && !functions.Exists() && !search.Exists() {
+		return gjson.Result{}, true
+	}
+	req := apicompat.ChatCompletionsRequest{WebSearchOptions: json.RawMessage(search.Raw)}
+	if tools.Exists() && json.Unmarshal([]byte(tools.Raw), &req.Tools) != nil ||
+		functions.Exists() && json.Unmarshal([]byte(functions.Raw), &req.Functions) != nil {
+		return gjson.Result{}, false
+	}
+	converted := req.ResponsesTools()
+	if len(converted) == 0 {
+		return gjson.Result{}, true
+	}
+	raw, err := json.Marshal(converted)
+	return jsonview.ParseRaw(raw), err == nil
 }
 
 // deriveOpenAIAnchoredContentSessionSeed returns the legacy content-derived
@@ -287,8 +324,14 @@ func hasMeaningfulOpenAIContent(content gjson.Result) bool {
 			meaningful = strings.TrimSpace(item.String()) != ""
 		} else if text := item.Get("text"); text.Exists() {
 			meaningful = strings.TrimSpace(text.String()) != ""
+		} else if item.IsObject() || item.IsArray() {
+			// 非文本块只需判断是否非空，图片数据留给摘要计算流式读取。
+			item.ForEach(func(_, _ gjson.Result) bool {
+				meaningful = true
+				return false
+			})
 		} else {
-			_, meaningful = normalizeNonEmptyCompatSeedJSON(item)
+			meaningful = item.Type != gjson.Null
 		}
 		return !meaningful
 	})

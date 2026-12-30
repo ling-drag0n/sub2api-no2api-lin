@@ -11,6 +11,7 @@ import (
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openai"
+	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -18,40 +19,84 @@ import (
 
 const siwcSessionScopeHeader = "X-Sub2API-SIWC-Session-Scope"
 
-// ApplyOpenAISIWCHeadersForAccount supplies an internal, stable account scope
-// before the public SIWC header projection removes account metadata. Callers
-// that already have the selected credential account should use this entry
-// point so a client session alias cannot collide when ChatGPT account headers
-// are absent.
-func ApplyOpenAISIWCHeadersForAccount(headers http.Header, account *domain.Account) {
-	if headers != nil && account != nil && account.ID > 0 {
-		headers.Set(siwcSessionScopeHeader, strconv.FormatInt(account.ID, 10))
+// 仅 HTTP 出口需要内容回退。共享缓存键可以分区，单独使用会合并不同首问。
+func siwcResponsesCacheSession(c *gin.Context, body []byte) string {
+	keyID := gatewayprotocol.GetAPIKeyIDFromContext(c)
+	if keyID <= 0 {
+		return ""
 	}
-	ApplyOpenAISIWCHeaders(headers)
+	session := responsesSessionFromContext(c)
+	switch session.source {
+	case "content":
+		return session.scoped
+	case "prompt_cache_key":
+		if seed := gatewayprotocol.DeriveResponsesAffinitySeed(c, body); seed != "" {
+			return isolateOpenAISessionID(keyID, seed+":"+openAIRequestBodyFieldView(c, body, "prompt_cache_key").Str)
+		}
+	}
+	return ""
+}
+
+// WS 构建器可能多次投影同一握手。只读取原始入站信号，避免重复散列
+// 上一次写入的会话头。内容回退仅来自当前账号的 HTTP 计划。
+func applySIWCResponsesHeaders(headers http.Header, c *gin.Context, account *domain.Account) {
+	session := responsesSessionFromContext(c)
+	if session.source == "" {
+		ApplyOpenAISIWCHeadersForAccount(headers, account)
+		return
+	}
+	id := session.scoped
+	if !validSIWCConversationHeaders(c.Request.Header) {
+		id = ""
+	} else if session.source == "content" || session.source == "prompt_cache_key" {
+		id = stagedSIWCHTTPPlan(c, account).cacheSession
+	}
+	applySIWCHeaders(headers, account, id)
+}
+
+func validSIWCConversationHeaders(headers http.Header) bool {
+	if session, valid := siwcSessionFromHeaders(headers); !valid || session != "" {
+		return valid
+	}
+	var alias string
+	for _, name := range gatewayprotocol.ExplicitOpenAIHeaderSessionNames {
+		values := headers.Values(name)
+		if len(values) == 0 {
+			continue
+		}
+		if len(values) != 1 || !validSIWCSessionHeader(values[0]) || (alias != "" && alias != values[0]) {
+			return false
+		}
+		alias = values[0]
+	}
+	return true
+}
+
+// 以实际账号隔离会话，无需通过临时 HTTP 头传递账号范围。
+func ApplyOpenAISIWCHeadersForAccount(headers http.Header, account *domain.Account) {
+	sessionID, _ := siwcSessionFromHeaders(headers)
+	applySIWCHeaders(headers, account, sessionID)
 }
 
 // SIWC direct grants use a public API identity. Rebuild session IDs at this
 // boundary so client-provided aliases cannot collide across OAuth principals.
 func ApplyOpenAISIWCHeaders(headers http.Header) {
+	ApplyOpenAISIWCHeadersForAccount(headers, nil)
+}
+
+func applySIWCHeaders(headers http.Header, account *domain.Account, sessionID string) {
 	if headers == nil {
 		return
 	}
-	sessionID, sessionValues := "", 0
-	for key, values := range headers {
+	for key := range headers {
 		lower := strings.ToLower(key)
-		if lower == "session_id" || lower == "session-id" {
-			sessionValues += len(values)
-			if len(values) > 0 {
-				sessionID = values[0]
-			}
-		}
 		if strings.HasPrefix(lower, "x-codex-") || strings.HasPrefix(lower, "x-oai-") || strings.HasPrefix(lower, "x-openai-attach-") {
 			delete(headers, key)
 		}
 	}
-	scope := strings.TrimSpace(headers.Get(siwcSessionScopeHeader))
-	if scope == "" {
-		scope = strings.TrimSpace(headers.Get("chatgpt-account-id"))
+	scope := strings.TrimSpace(headers.Get("chatgpt-account-id"))
+	if account != nil && account.ID > 0 {
+		scope = strconv.FormatInt(account.ID, 10)
 	}
 	for _, name := range []string{
 		"originator", "version", "chatgpt-account-id", "x-openai-fedramp", "conversation_id",
@@ -61,7 +106,7 @@ func ApplyOpenAISIWCHeaders(headers http.Header) {
 		deleteOpenAIHeaderEqualFold(headers, name)
 	}
 	headers.Set("User-Agent", fmt.Sprintf("%s (%s; %s)", openai.SIWCAgentNameHint, runtime.GOOS, runtime.GOARCH))
-	if sessionValues == 1 && validSIWCSessionHeader(sessionID) {
+	if sessionID != "" {
 		// SIWC expects a UUID-shaped, stable session identity. Scope it with
 		// the selected account/request namespace before deriving the UUID so the
 		// same client value cannot collide across tenants or OAuth accounts.
@@ -70,6 +115,21 @@ func ApplyOpenAISIWCHeaders(headers http.Header) {
 	}
 	// 与 ranxi 的请求身份保持一致：每次发送独立生成，不复用会话 ID。
 	headers.Set("X-Client-Request-Id", uuid.NewString())
+}
+
+// 缺少会话头时可使用正文信号，重复或无效的头则直接丢弃。
+func siwcSessionFromHeaders(headers http.Header) (string, bool) {
+	var session string
+	for key, values := range headers {
+		if !strings.EqualFold(key, "session-id") && !strings.EqualFold(key, "session_id") {
+			continue
+		}
+		if session != "" || len(values) != 1 || !validSIWCSessionHeader(values[0]) {
+			return "", false
+		}
+		session = values[0]
+	}
+	return session, true
 }
 
 func validSIWCSessionHeader(raw string) bool {

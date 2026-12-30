@@ -253,7 +253,7 @@ func (u *openAIWSIngressSession) prepareFirstPayload(firstClientMessage []byte) 
 }
 
 func (u *openAIWSIngressSession) refreshRoute(payload openAIWSClientPayload) error {
-	u.sessionHash = u.service.GenerateSessionHash(u.c, payload.rawForHash)
+	u.sessionHash = openAITransportSessionHash(u.c, payload.rawForHash)
 	u.preferredConnID = ""
 	u.storeDisabled = u.service.isOpenAIWSStoreDisabledInRequestRaw(payload.payloadRaw, u.account)
 	// Independent HTTP bridges must not inherit another socket's turn state.

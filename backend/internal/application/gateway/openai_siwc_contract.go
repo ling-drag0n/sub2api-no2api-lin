@@ -209,8 +209,9 @@ const siwcHTTPPlanKey = "openai_siwc_http_plan"
 const siwcAgentHistoryKey = "openai_siwc_agent_history"
 
 type siwcHTTPPlan struct {
-	accountID int64
-	mapping   apicompat.ResponsesClientToolMapping
+	accountID    int64
+	mapping      apicompat.ResponsesClientToolMapping
+	cacheSession string
 }
 
 type siwcHTTPMappingContextKey struct{}
@@ -224,7 +225,7 @@ func prepareSIWCHTTPRequest(c *gin.Context, account *domain.Account, body []byte
 	if err != nil {
 		return body, err
 	}
-	stageSIWCRequestPlan(c, account, plan)
+	stageSIWCRequestPlan(c, account, plan, "")
 	if hasAgentMessage && c != nil {
 		// Diagnostics intentionally cap the item list. Agent history is a
 		// semantic protection for dedup and must not disappear merely because
@@ -234,9 +235,9 @@ func prepareSIWCHTTPRequest(c *gin.Context, account *domain.Account, body []byte
 	return plan.body, nil
 }
 
-func stageSIWCRequestPlan(c *gin.Context, account *domain.Account, plan *siwcRequestPlan) {
+func stageSIWCRequestPlan(c *gin.Context, account *domain.Account, plan *siwcRequestPlan, cacheSession string) {
 	if c != nil {
-		c.Set(siwcHTTPPlanKey, siwcHTTPPlan{account.ID, plan.mapping})
+		c.Set(siwcHTTPPlanKey, siwcHTTPPlan{accountID: account.ID, mapping: plan.mapping, cacheSession: cacheSession})
 		if plan.stats.HasAgentMessage {
 			c.Set(siwcAgentHistoryKey, true)
 		}
@@ -247,14 +248,18 @@ func stageSIWCRequestPlan(c *gin.Context, account *domain.Account, plan *siwcReq
 	}
 }
 
-func siwcHTTPMapping(c *gin.Context, account *domain.Account) apicompat.ResponsesClientToolMapping {
+func stagedSIWCHTTPPlan(c *gin.Context, account *domain.Account) siwcHTTPPlan {
 	if c != nil && account != nil && account.IsOpenAISIWC() {
 		value, _ := c.Get(siwcHTTPPlanKey)
 		if current, ok := value.(siwcHTTPPlan); ok && current.accountID == account.ID {
-			return current.mapping
+			return current
 		}
 	}
-	return apicompat.ResponsesClientToolMapping{}
+	return siwcHTTPPlan{}
+}
+
+func siwcHTTPMapping(c *gin.Context, account *domain.Account) apicompat.ResponsesClientToolMapping {
+	return stagedSIWCHTTPPlan(c, account).mapping
 }
 
 func withSIWCHTTPMapping(ctx context.Context, c *gin.Context, account *domain.Account) context.Context {

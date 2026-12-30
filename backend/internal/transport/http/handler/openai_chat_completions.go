@@ -175,7 +175,11 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	}
 	defer inflightRelease()
 
-	sessionHash := h.gatewayService.GenerateSessionHashForRequest(c, apiKey.GroupID, body)
+	sessionHashForRequest := h.gatewayService.GenerateSessionHashForRequest
+	if usesOpenAIChatAffinity(c, effectiveAPIKeyPlatform(c, apiKey)) {
+		sessionHashForRequest = h.gatewayService.GenerateChatSessionHashForRequest
+	}
+	sessionHash := sessionHashForRequest(c, apiKey.GroupID, body)
 	defer h.gatewayService.ReleaseOpenAIContentSessionRequest(c.Request.Context(), apiKey.GroupID, sessionHash)
 	promptCacheKey := h.gatewayService.ExtractSessionID(c, body)
 
