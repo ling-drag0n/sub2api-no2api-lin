@@ -98,7 +98,7 @@ func TestQualityProbeHistoryShowsEditedPresetText(t *testing.T) {
 	require.Equal(t, qualityTiboPrompt, entry["question"])
 }
 
-func TestQualityProbeSkipsSIWCUsagePauseOnly(t *testing.T) {
+func TestQualityProbeSIWCUsagePauseRequiresAutoPause(t *testing.T) {
 	s := DefaultAccountQualitySettings()
 	a := domain.Account{
 		ID: 7, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Status: domain.StatusActive,
@@ -106,11 +106,46 @@ func TestQualityProbeSkipsSIWCUsagePauseOnly(t *testing.T) {
 		Extra:       map[string]any{domain.AccountAutoEnableSourceExtraKey: domain.AccountPauseSourceSIWCUsageLimit},
 	}
 	require.False(t, s.probeEligible(&a))
+	s.ActionMode = qualityActionGroup
+	require.False(t, s.probeEligible(&a))
+	s.ActionMode = qualityActionPause
+	require.True(t, s.probeEligible(&a))
+	s.ActionMode = qualityActionRecord
 	a.Schedulable = true
 	require.True(t, s.probeEligible(&a))
 	a.Schedulable = false
 	a.Extra[domain.AccountAutoEnableSourceExtraKey] = domain.AccountAutoEnableSourceManual
 	require.True(t, s.probeEligible(&a))
+}
+
+func TestQualityProbeSIWCUsageRecovery(t *testing.T) {
+	svc, repo, probe, settings := newProbeFixture()
+	a := &repo.accounts[0]
+	a.Schedulable = false
+	a.Credentials = map[string]any{"auth_mode": domain.OpenAIAuthModeSIWC}
+	a.Extra[domain.AccountAutoEnableSourceExtraKey] = domain.AccountPauseSourceSIWCUsageLimit
+	settings.RecoveryThreshold, settings.Stage2Enabled = 2, true
+	// 共享额度复测只发文字题。答错或没有有效答卷都要重新累计。
+	probe.responses = []string{"21", "20", "21", "", "21", "21", "21"}
+	for i, passes := range []int{1, 0, 1, 0, 1, 1, 2} {
+		switch i {
+		case 5:
+			// 换授权后重新计数。
+			a.Credentials["_oauth_granted_at"] = int64(100)
+		case 6:
+			// 日常刷新不改变授权归属。
+			a.Credentials["_token_version"] = int64(101)
+		}
+		state, err := svc.executeRun(t.Context(), "scheduled", nil, settings)
+		require.NoError(t, err)
+		require.Len(t, state.Results, 1)
+		row := state.Results[0]
+		require.Equal(t, "skipped", row.QualityStage2Status)
+		require.Equal(t, passes, row.QualityConsecutivePasses, "round %d", i+1)
+		require.Equal(t, passes == settings.RecoveryThreshold, a.Schedulable)
+		require.Equal(t, a.Schedulable, row.QualityAction == "auto_resumed")
+	}
+	require.Equal(t, []bool{false}, repo.actions)
 }
 
 func TestQualityProbeWaitsForCooldownButNotManualPause(t *testing.T) {

@@ -153,7 +153,7 @@ func qualityProbeCooldown(ctx context.Context, a *domain.Account, model string, 
 }
 
 // 首测、到期补测和全量巡检只在触发方式上不同，共用范围、模型和冷却规则。
-func (s AccountQualitySettings) planProbes(accounts []domain.Account, now time.Time, trigger string) ([]QualityProbeTarget, []QualityProbeDue) {
+func (s AccountQualitySettings) planProbes(accounts []domain.Account, now time.Time, trigger string, due map[int64]time.Time) ([]QualityProbeTarget, []QualityProbeDue) {
 	queue := make([]QualityProbeTarget, 0, len(accounts))
 	var held []QualityProbeDue
 	for i := range accounts {
@@ -165,12 +165,19 @@ func (s AccountQualitySettings) planProbes(accounts []domain.Account, now time.T
 		if !ok {
 			continue
 		}
+		if account.SIWCUsagePaused() && s.ActionMode != qualityActionPause {
+			// 只延后范围内已有的补测。全量巡检不为关闭中的恢复策略创建任务。
+			if trigger == "targeted" {
+				held = append(held, QualityProbeDue{AccountID: account.ID, DueAt: now.Add(qualityRecheckInterval)})
+			}
+			continue
+		}
 		if until := qualityProbeCooldown(context.Background(), account, requested, now); !until.IsZero() {
 			held = append(held, qualityRecheck(account.ID, until, now))
 			continue
 		}
 		target := QualityProbeTarget{Account: *account, RequestedModel: requested, MappedModel: mapped, targeted: trigger == "targeted"}
-		if recentlyProbed(account, now, trigger) && qualityStreakKey(account.Extra) == s.streakKey(&target) {
+		if s.alreadyProbed(&target, now, due[account.ID], trigger) {
 			continue
 		}
 		queue = append(queue, target)
@@ -184,7 +191,7 @@ func qualityProbeAccountActive(a *domain.Account, now time.Time) bool {
 }
 
 func (s AccountQualitySettings) probeInScope(a *domain.Account, now time.Time) bool {
-	if !qualityProbeAccountActive(a, now) || a.SIWCUsagePaused() {
+	if !qualityProbeAccountActive(a, now) {
 		return false
 	}
 	switch s.AccountScope {
@@ -270,6 +277,10 @@ func (s AccountQualitySettings) streakKey(target *QualityProbeTarget) string {
 	if s.AutoResumeManual && target.Account.ManuallyPaused() {
 		fields = append(fields, "resume_manual")
 	}
+	// 共享额度按本次授权复测。后台轮换令牌不会改变授权时间。
+	if target.Account.SIWCUsagePaused() {
+		fields = append(fields, domain.AccountPauseSourceSIWCUsageLimit, fmt.Sprint(target.Account.GetCredentialAsInt64("_oauth_granted_at")))
+	}
 	if s.Stage1Enabled {
 		fields = append(fields, "text", s.QuestionPreset, s.Stage1Prompt, s.Stage1Answer)
 		if s.ActionMode != qualityActionPause {
@@ -324,7 +335,7 @@ func (s *AccountQualityMonitoringService) saveQualityResult(ctx context.Context,
 	var pause *bool
 	if settings.ActionMode == qualityActionPause {
 		stop := a.Schedulable && next.outcome == "wrong" && next.failures >= settings.FailureThreshold
-		canResume := a.QualityAutoPaused() || (settings.AutoResumeManual && a.ManuallyPaused())
+		canResume := a.QualityAutoPaused() || a.SIWCUsagePaused() || (settings.AutoResumeManual && a.ManuallyPaused())
 		resume := canResume && next.outcome == "passed" && next.passes >= settings.RecoveryThreshold
 		if stop || resume {
 			current, err := s.qualityPolicyCurrent(ctx, settings)

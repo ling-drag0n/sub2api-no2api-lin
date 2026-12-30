@@ -153,6 +153,7 @@ func TestQueuedQualityProbeDropsIneligibleOrAlreadyObservedAccounts(t *testing.T
 				a.Status = domain.StatusError
 			case "already checked":
 				a.Extra[accountQualityLastCheckedExtraKey] = time.Now().UTC().Format(time.RFC3339Nano)
+				a.Extra[domain.AccountQualityAnswerStreakExtraKey] = map[string]any{"policy_key": settings.streakKey(routingProbe(a))}
 			}
 			_, err := svc.UpdateSettings(t.Context(), &settings)
 			require.NoError(t, err)
@@ -291,6 +292,119 @@ func TestQueuedQualityProbeRetainsRequestOnSaveFailure(t *testing.T) {
 	require.ErrorIs(t, svc.runQueuedProbes(), repo.err)
 	require.Len(t, q, 1)
 	require.False(t, svc.running.Load())
+}
+
+func TestQueuedQualityProbeUsesCurrentPolicyAfterFullRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, repo, probe, settings, q := queuedProbeFixture(t)
+		settings.ActionMode = qualityActionRecord
+		_, err := svc.UpdateSettings(t.Context(), &settings)
+		require.NoError(t, err)
+		ScheduleNewAccountProbe(t.Context(), q, &repo.accounts[0])
+		probe.responses = []string{"20", "20"}
+		_, err = svc.RunNow(t.Context(), "scheduled")
+		require.NoError(t, err)
+		require.Empty(t, repo.actions)
+
+		settings.ActionMode, settings.FailureThreshold = qualityActionPause, 1
+		_, err = svc.UpdateSettings(t.Context(), &settings)
+		require.NoError(t, err)
+		require.NoError(t, svc.runQueuedProbes())
+		require.Equal(t, []bool{true}, repo.actions)
+		require.Len(t, probe.prompts, 2)
+		require.Empty(t, q)
+	})
+}
+
+func TestQueuedQualityProbeKeepsNewCooldownBeforeDeduplication(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, repo, probe, _, q := queuedProbeFixture(t)
+		a := &repo.accounts[0]
+		probe.responses = []string{"21", "21"}
+		_, err := svc.RunNow(t.Context(), "scheduled")
+		require.NoError(t, err)
+		time.Sleep(time.Second)
+		ScheduleNewAccountProbe(t.Context(), q, a)
+		reset := time.Now().Add(time.Minute)
+		a.RateLimitResetAt = &reset
+		require.NoError(t, svc.runQueuedProbes())
+		require.Equal(t, reset.UTC(), q[a.ID])
+		require.Len(t, probe.prompts, 1)
+		time.Sleep(time.Minute)
+		require.NoError(t, svc.runQueuedProbes())
+		require.Empty(t, q)
+		require.Len(t, probe.prompts, 2)
+	})
+}
+
+func TestQueuedQualityProbeDefersSIWCOnlyWhileInScope(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, repo, probe, settings, q := queuedProbeFixture(t)
+		a := &repo.accounts[0]
+		a.Schedulable = false
+		a.Credentials = map[string]any{"auth_mode": domain.OpenAIAuthModeSIWC}
+		a.Extra[domain.AccountAutoEnableSourceExtraKey] = domain.AccountPauseSourceSIWCUsageLimit
+		settings.ActionMode = qualityActionRecord
+		_, err := svc.UpdateSettings(t.Context(), &settings)
+		require.NoError(t, err)
+		ScheduleNewAccountProbe(t.Context(), q, a)
+		expired := *a
+		past := time.Now().Add(-time.Hour)
+		expired.ID, expired.ExpiresAt = 8, &past
+		repo.accounts = append(repo.accounts, expired)
+		a = &repo.accounts[0]
+		q[expired.ID] = time.Now()
+		require.NoError(t, svc.runQueuedProbes())
+		require.NotContains(t, q, expired.ID)
+		require.True(t, q[a.ID].After(time.Now()))
+		require.Empty(t, probe.prompts)
+
+		settings.ActionMode, settings.RecoveryThreshold = qualityActionPause, 1
+		_, err = svc.UpdateSettings(t.Context(), &settings)
+		require.NoError(t, err)
+		time.Sleep(qualityRecheckInterval)
+		probe.responses = []string{"21"}
+		original := q[a.ID]
+		require.NoError(t, svc.runQueuedProbes())
+		require.True(t, a.Schedulable)
+		require.Len(t, probe.prompts, 1)
+		require.Empty(t, q)
+
+		// 恢复已提交，Redis 未确认时重领同一排期。
+		q[a.ID] = original
+		time.Sleep(2 * qualityRecheckInterval)
+		require.NoError(t, svc.runQueuedProbes())
+		require.Empty(t, q)
+		require.Len(t, probe.prompts, 1)
+	})
+}
+
+func TestQueuedQualityProbePartialFailureOnlyRetriesFailedAccount(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc, repo, _, settings, q := queuedProbeFixture(t)
+		settings.MaxConcurrent, settings.FailureThreshold = 2, 1
+		_, err := svc.UpdateSettings(t.Context(), &settings)
+		require.NoError(t, err)
+		// 仓储桩拒绝停调写入。只有可调度的账号会在答错后触发该错误。
+		svc.accountRepo = repo.qualityRepoStub
+		probe := &inspectionRecoveryProbeStub{result: &domain.ScheduledTestResult{Status: "success", ResponseText: "20"}}
+		svc.accountTestSvc = probe
+		second := repo.accounts[0]
+		second.ID, second.Schedulable, second.Extra = 8, false, map[string]any{}
+		repo.accounts = append(repo.accounts, second)
+		repo.extra[second.ID] = second.Extra
+		for i := range repo.accounts {
+			ScheduleNewAccountProbe(t.Context(), q, &repo.accounts[i])
+		}
+		require.ErrorContains(t, svc.runQueuedProbes(), "unexpected scheduling change")
+		require.ElementsMatch(t, []int64{7, 8}, probe.calls)
+		time.Sleep(time.Minute)
+		probe.result.ResponseText = "21"
+		require.NoError(t, svc.runQueuedProbes())
+		require.ElementsMatch(t, []int64{7, 8, 7}, probe.calls)
+		require.Len(t, second.Extra[accountQualityHistoryExtraKey], 1)
+		require.Empty(t, q)
+	})
 }
 
 func TestQueuedQualityProbeCoalescesFreshFullRunAfterEarlyRecovery(t *testing.T) {

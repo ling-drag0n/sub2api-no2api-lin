@@ -834,16 +834,17 @@ func (r *accountRepository) PauseSIWCUsageLimit(ctx context.Context, observed *d
 	if subject == "" || clientID == "" || hostID == "" {
 		return domain.ErrAccountPauseSuperseded
 	}
-	identityJSON, err := json.Marshal(map[string]string{
-		"siwc_subject": subject,
-		"client_id":    clientID,
-		"siwc_host_id": hostID,
+	identityJSON, err := json.Marshal(map[string]any{
+		"siwc_subject":   subject,
+		"client_id":      clientID,
+		"siwc_host_id":   hostID,
+		"_token_version": observed.Credentials["_token_version"],
 	})
 	if err != nil {
 		return err
 	}
 	identity := string(identityJSON)
-	return r.setSchedulingState(ctx, observed.ID, false, "SIWC 共享额度已用尽，待人工恢复",
+	return r.setSchedulingState(ctx, observed.ID, false, "SIWC 共享额度已用尽",
 		domain.AccountPauseSourceSIWCUsageLimit, nil, identity)
 }
 
@@ -878,7 +879,8 @@ func (r *accountRepository) setSchedulingState(ctx context.Context, id int64, sc
 				AND ($11::jsonb IS NULL OR (
 					a.schedulable AND a.status = 'active' AND a.platform = 'openai' AND a.type = 'oauth'
 					AND lower(btrim(a.credentials->>'auth_mode')) = 'siwc'
-					AND a.credentials @> $11::jsonb
+					AND a.credentials @> ($11::jsonb - '_token_version')
+					AND (a.credentials->>'_token_version') IS NOT DISTINCT FROM ($11::jsonb->>'_token_version')
 				))
 				-- 请求返回时账号可能已被人工或其他策略停调。熔断只可首次停调或续写自己的暂停。
 				AND ($6 <> '`+domain.AccountAutoEnableSourceOpenAIOAuthFailure+`' OR (
@@ -933,6 +935,8 @@ func (r *accountRepository) setQualityProbePaused(ctx context.Context, observed 
 	source := domain.AccountAutoEnableSourceQualityProbe
 	if !paused && observed.ManuallyPaused() {
 		source = domain.AccountAutoEnableSourceManual
+	} else if !paused && observed.SIWCUsagePaused() {
+		source = domain.AccountPauseSourceSIWCUsageLimit
 	}
 	result, err := r.sql.ExecContext(ctx, `
 		WITH updated AS (

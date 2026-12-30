@@ -217,10 +217,13 @@ func (s *Service) reconcileCommitFailure(ctx context.Context, job Job, commitErr
 	if err != nil {
 		return commitErr
 	}
-	if current.Stage == "sync" {
-		return s.synchronize(recoveryCtx, current)
+	if current.Status != "running" || current.LeaseToken != job.LeaseToken {
+		return ErrLeaseLost
 	}
-	if current.Status == "running" && current.Stage == "authorize" && current.LeaseToken == job.LeaseToken {
+	switch current.Stage {
+	case "sync":
+		return s.synchronize(recoveryCtx, current)
+	case "authorize":
 		return s.finish(recoveryCtx, current, "action_required", "storage_unavailable")
 	}
 	return commitErr
@@ -324,9 +327,9 @@ func (s *Service) synchronize(ctx context.Context, job Job) error {
 		err = s.accounts.AfterCommit(ctx, account)
 	}
 	if err != nil {
-		job.Stage, job.Status, job.Reason = "sync", "running", "cache_sync_pending"
+		job.Reason = "cache_sync_pending"
 		job.NextRunAt = time.Now().Add(5 * time.Second)
-		return s.store.SaveJob(ctx, job)
+		return s.store.SaveJob(ctx, job, job.Stage)
 	}
 	reason := "completed"
 	if !account.Schedulable {
@@ -343,7 +346,7 @@ func (s *Service) authorizationFailure(ctx context.Context, job Job, cfg StoredS
 			job.Attempt++
 			job.Status, job.Reason = "retry_wait", reason
 			job.NextRunAt = time.Now().Add(time.Duration(job.Attempt*job.Attempt) * 15 * time.Second)
-			return s.store.SaveJob(ctx, job)
+			return s.store.SaveJob(ctx, job, job.Stage)
 		}
 		return s.finish(ctx, job, "action_required", reason)
 	}
@@ -352,7 +355,8 @@ func (s *Service) authorizationFailure(ctx context.Context, job Job, cfg StoredS
 }
 
 func (s *Service) finish(ctx context.Context, job Job, status, reason string) error {
+	expectedStage := job.Stage
 	job.Status, job.Stage, job.Reason = status, "done", Reason(reason)
 	job.BaselineCiphertext = ""
-	return s.store.SaveJob(ctx, job)
+	return s.store.SaveJob(ctx, job, expectedStage)
 }

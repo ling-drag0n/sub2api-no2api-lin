@@ -107,12 +107,34 @@ func TestAccountRepositoryPauseSIWCUsageLimitUsesCompleteGrantIdentity(t *testin
 	require.Len(t, exec.execArgs, 1)
 	identity, ok := exec.execArgs[0][10].(string)
 	require.True(t, ok)
-	require.JSONEq(t, `{"siwc_subject":"subject-1","client_id":"client-1","siwc_host_id":"host-1"}`, identity)
+	require.JSONEq(t, `{"siwc_subject":"subject-1","client_id":"client-1","siwc_host_id":"host-1","_token_version":null}`, identity)
 	normalized := normalizeSQLWhitespace(exec.execQueries[0])
-	require.Contains(t, normalized, "a.credentials @> $11::jsonb")
+	require.Contains(t, normalized, "a.credentials @> ($11::jsonb - '_token_version')")
 	require.Contains(t, normalized, "a.schedulable AND a.status = 'active'")
 	require.Equal(t, domain.AccountPauseSourceSIWCUsageLimit, exec.execArgs[0][5])
 	require.Equal(t, int64(0), exec.execArgs[0][6])
+
+	account.Credentials["_token_version"] = int64(101)
+	account.Credentials["access_token"] = "not-part-of-identity"
+	require.NoError(t, repo.PauseSIWCUsageLimit(t.Context(), account))
+	require.JSONEq(t, `{"siwc_subject":"subject-1","client_id":"client-1","siwc_host_id":"host-1","_token_version":101}`, exec.execArgs[1][10].(string))
+}
+
+func TestQualityResumeMatchesSIWCUsagePause(t *testing.T) {
+	exec := &recordingSQLExecutor{result: rowsAffectedResult(1)}
+	repo := newAccountRepositoryWithSQL(nil, exec, nil)
+	a := &domain.Account{ID: 42, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+		Credentials: map[string]any{"auth_mode": domain.OpenAIAuthModeSIWC},
+		Extra:       map[string]any{domain.AccountAutoEnableSourceExtraKey: domain.AccountPauseSourceSIWCUsageLimit}}
+	changed, err := repo.setQualityProbePaused(t.Context(), a, false)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, domain.AccountPauseSourceSIWCUsageLimit, exec.execArgs[0][2])
+	require.Contains(t, exec.execQueries[0], "INSERT INTO scheduler_outbox")
+	exec.result = rowsAffectedResult(0)
+	changed, err = repo.setQualityProbePaused(t.Context(), a, false)
+	require.NoError(t, err)
+	require.False(t, changed)
 }
 
 func TestAccountRepositoryPauseSIWCUsageLimitRejectsIncompleteIdentity(t *testing.T) {

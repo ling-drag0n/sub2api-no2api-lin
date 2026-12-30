@@ -24,7 +24,7 @@ func (s AccountQualitySettings) probeEligible(account *domain.Account) bool {
 }
 
 func (s AccountQualitySettings) probeQueue(accounts []domain.Account, now time.Time) []QualityProbeTarget {
-	queue, _ := s.planProbes(accounts, now, "manual")
+	queue, _ := s.planProbes(accounts, now, "manual", nil)
 	return queue
 }
 

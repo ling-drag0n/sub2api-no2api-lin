@@ -411,7 +411,7 @@ func (s *fakeStore) Claim(_ context.Context, leaseToken string, now time.Time) (
 	return Job{}, Registration{}, ErrNotFound
 }
 
-func (s *fakeStore) SaveJob(_ context.Context, job Job) error {
+func (s *fakeStore) SaveJob(_ context.Context, job Job, expectedStage string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current, ok := s.jobs[job.ID]
@@ -428,6 +428,12 @@ func (s *fakeStore) SaveJob(_ context.Context, job Job) error {
 		}
 		return nil
 	}
+	if current.Status != "running" || current.Stage != expectedStage ||
+		current.LeaseToken != job.LeaseToken || current.ConfigVersion != job.ConfigVersion ||
+		current.SecretVersion != job.SecretVersion {
+		return ErrLeaseLost
+	}
+	job.LeaseToken, job.LeaseUntil = "", nil
 	s.jobs[job.ID] = job
 	return nil
 }

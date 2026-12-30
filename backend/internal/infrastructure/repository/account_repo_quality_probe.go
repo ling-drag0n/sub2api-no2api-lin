@@ -169,6 +169,8 @@ func (r *accountRepository) SaveQualityProbeResult(ctx context.Context, target *
 			client = tx.Client()
 		}
 	}
+	// 复测失败可能已写入冷却。允许同一停调来源清零成功次数，累计或恢复仍须通过冷却检查。
+	resetSIWC := pause == nil && observed.SIWCUsagePaused() && updates[domain.AccountQualityPassesExtraKey] == 0
 	result, err := client.ExecContext(ctx, `
 		UPDATE accounts AS a
 		SET extra = COALESCE(a.extra, '{}'::jsonb) || $1::jsonb ||
@@ -179,19 +181,21 @@ func (r *accountRepository) SaveQualityProbeResult(ctx context.Context, target *
 			updated_at = NOW()
 		WHERE `+qualityProbeTargetSQL+` AND a.status = $8 AND a.schedulable = $9
 			AND (a.expires_at IS NULL OR a.expires_at > NOW())
-			AND (a.overload_until IS NULL OR a.overload_until <= NOW())
-			AND `+accountSchedulableRateLimitSQL()+`
-			AND `+accountSchedulableTempUnschedulableSQL()+`
 			AND jsonb_build_object(
 				'owner', a.extra -> '`+domain.AccountAutoEnableSourceExtraKey+`',
 				'streak', a.extra -> '`+domain.AccountQualityAnswerStreakExtraKey+`',
 				'checked', a.extra -> '`+domain.AccountQualityLastCheckedExtraKey+`'
 			) = $7::jsonb -> 'quality'
-			AND NOT EXISTS (
-				SELECT 1 FROM jsonb_each($7::jsonb -> 'limits') AS scope
-				WHERE COALESCE(a.extra -> 'model_rate_limits' -> scope.key, 'null'::jsonb) <> scope.value
-			)
-	`, append(args, domain.StatusActive, observed.Schedulable)...)
+			AND ($10::boolean OR (
+				(a.overload_until IS NULL OR a.overload_until <= NOW())
+				AND `+accountSchedulableRateLimitSQL()+`
+				AND `+accountSchedulableTempUnschedulableSQL()+`
+				AND NOT EXISTS (
+					SELECT 1 FROM jsonb_each($7::jsonb -> 'limits') AS scope
+					WHERE COALESCE(a.extra -> 'model_rate_limits' -> scope.key, 'null'::jsonb) <> scope.value
+				)
+			))
+	`, append(args, domain.StatusActive, observed.Schedulable, resetSIWC)...)
 	if err != nil {
 		return appaccounts.QualityProbeSkipped, err
 	}

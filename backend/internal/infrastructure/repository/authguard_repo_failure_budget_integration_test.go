@@ -31,7 +31,7 @@ func TestAuthorizationGuardIntegration_FailureWaitsForExplicitRetry(t *testing.T
 			require.True(t, handled)
 			job := f.claimAuthorize(t, reg.ID)
 			job.Status, job.Stage, job.Reason = terminal, "done", "invalid_credentials"
-			require.NoError(t, f.store.SaveJob(f.ctx, job))
+			require.NoError(t, f.store.SaveJob(f.ctx, job, "authorize"))
 
 			for range 2 {
 				current, err := f.accounts.GetByID(f.ctx, accountID)
@@ -54,6 +54,33 @@ func TestAuthorizationGuardIntegration_FailureWaitsForExplicitRetry(t *testing.T
 			require.Equal(t, manual.ID, queued.ID, "explicit retry must remain available")
 		})
 	}
+}
+
+func TestAuthorizationGuardIntegration_RepeatedTerminalFailureDuringIndependentPause(t *testing.T) {
+	f := newAuthGuardIntegrationFixture(t, true)
+	reg, _ := f.createRegistration(t, &f.account.ID, "manual-pause", "import", "succeeded", "done")
+	require.NoError(t, f.accounts.SetSchedulableWithReasonAndAutoEnable(f.ctx, f.account.ID, false, "手动暂停", "manual", nil))
+	guard := authguard.NewService(f.store, nil, nil, nil, false)
+	for _, reason := range []string{"workspace_deactivated", "workspace_deactivated", "refresh_failed", "account_disabled", "account_disabled"} {
+		handled, err := guard.HandleAuthorizationFailure(f.ctx, f.account, reason)
+		require.NoError(t, err)
+		require.True(t, handled)
+	}
+	var total, deactivated, disabled int
+	require.NoError(t, integrationDB.QueryRowContext(f.ctx, `
+		SELECT COUNT(*), COUNT(*) FILTER (WHERE reason='workspace_deactivated'),
+		       COUNT(*) FILTER (WHERE reason='account_disabled')
+		  FROM external_authorization_jobs WHERE registration_id=$1 AND kind='automatic'
+	`, reg.ID).Scan(&total, &deactivated, &disabled))
+	require.Equal(t, 2, total, "刷新失败不能重开等待人工处理的任务")
+	require.Equal(t, 1, deactivated)
+	require.Equal(t, 1, disabled)
+	updated, err := f.store.GetRegistration(f.ctx, reg.ID)
+	require.NoError(t, err)
+	require.Equal(t, "account_disabled", updated.LastReason)
+	current, err := f.accounts.GetByID(f.ctx, f.account.ID)
+	require.NoError(t, err)
+	require.True(t, current.ManuallyPaused())
 }
 
 func TestAuthorizationGuardIntegration_ChangedLoginReopensFailureBudget(t *testing.T) {

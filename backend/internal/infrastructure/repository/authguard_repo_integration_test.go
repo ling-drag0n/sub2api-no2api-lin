@@ -160,7 +160,7 @@ func (f *authGuardIntegrationFixture) claimAuthorize(t *testing.T, registrationI
 	claimed.Status = "running"
 	claimed.Stage = "authorize"
 	claimed.NextRunAt = time.Now().UTC().Add(-time.Second)
-	require.NoError(t, f.store.SaveJob(f.ctx, claimed))
+	require.NoError(t, f.store.SaveJob(f.ctx, claimed, "authorize"))
 	claimed, _, err = f.store.Claim(f.ctx, uuid.NewString(), time.Now().UTC())
 	require.NoError(t, err)
 	require.Equal(t, "authorize", claimed.Stage)
@@ -205,7 +205,7 @@ func TestAuthorizationGuardIntegration_ClaimSaveJobAndConcurrentClaim(t *testing
 	first.Status = "running"
 	first.Stage = "authorize"
 	first.NextRunAt = time.Now().UTC().Add(-time.Second)
-	require.NoError(t, f.store.SaveJob(f.ctx, first))
+	require.NoError(t, f.store.SaveJob(f.ctx, first, "authorize"))
 
 	second, _, err := f.store.Claim(f.ctx, uuid.NewString(), time.Now().UTC())
 	require.NoError(t, err)
@@ -725,6 +725,29 @@ func TestAuthorizationGuardIntegration_CompleteCASAndSyncCancellation(t *testing
 		})
 	}
 
+	t.Run("only sync may finish a deleted account after commit", func(t *testing.T) {
+		f := newAuthGuardIntegrationFixture(t, true)
+		accountID := f.account.ID
+		reg, _ := f.createRegistration(t, &accountID, "sync-delete", "import", "queued", "authorize")
+		job := f.claimAuthorize(t, reg.ID)
+		_, err := f.store.Complete(f.ctx, job, authguard.CommitPlan{
+			Expected: f.account, Account: f.newCandidate(f.account, "sync-delete-access"),
+		})
+		require.NoError(t, err)
+		job.Stage, job.Status, job.Reason = "done", "superseded", "unsupported_account"
+		require.ErrorIs(t, f.store.SaveJob(f.ctx, job, "authorize"), authguard.ErrLeaseLost)
+		_, err = integrationDB.ExecContext(f.ctx, "DELETE FROM accounts WHERE id=$1", accountID)
+		require.NoError(t, err)
+		// 账号在工作线程读取后被删除，保存旧快照也不能重新写入已清空的绑定。
+		require.NoError(t, f.store.SaveJob(f.ctx, job, "sync"))
+		saved, err := f.store.GetJob(f.ctx, job.ID)
+		require.NoError(t, err)
+		require.Nil(t, saved.AccountID)
+		require.Equal(t, "done", saved.Stage)
+		require.Equal(t, "superseded", saved.Status)
+		require.Empty(t, saved.LeaseToken)
+	})
+
 	t.Run("sync checkpoint can be reclaimed and cannot be cancelled", func(t *testing.T) {
 		f := newAuthGuardIntegrationFixture(t, true)
 		accountID := f.account.ID
@@ -740,11 +763,14 @@ func TestAuthorizationGuardIntegration_CompleteCASAndSyncCancellation(t *testing
 			 WHERE id=$1
 		`, job.ID)
 		require.NoError(t, err)
+		job.Stage = "sync"
+		require.ErrorIs(t, f.store.SaveJob(f.ctx, job, "sync"), authguard.ErrLeaseLost)
 		reclaimed, _, err := f.store.Claim(f.ctx, uuid.NewString(), time.Now().UTC())
 		require.NoError(t, err)
 		require.Equal(t, "sync", reclaimed.Stage)
+		require.ErrorIs(t, f.store.SaveJob(f.ctx, job, "sync"), authguard.ErrLeaseLost)
 		reclaimed.NextRunAt = time.Now().UTC().Add(time.Minute)
-		require.NoError(t, f.store.SaveJob(f.ctx, reclaimed))
+		require.NoError(t, f.store.SaveJob(f.ctx, reclaimed, "sync"))
 		cancelled, err := f.store.Cancel(f.ctx, job.ID)
 		require.NoError(t, err)
 		require.Equal(t, "sync", cancelled.Stage)
