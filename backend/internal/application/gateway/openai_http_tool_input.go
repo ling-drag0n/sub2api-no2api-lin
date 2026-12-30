@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"maps"
 	"slices"
 	"strings"
 
@@ -251,12 +252,36 @@ func normalizeHTTPChatResult(item gjson.Result) (string, bool) {
 	return `{"type":"function_call_output","call_id":` + id.Raw + `,"output":` + content.Raw + `}`, true
 }
 
+// 只在 Chat 消息展开或历史去重改变下标时记录客户端的 input 位置。
+type toolInputPositions []int
+
+func (p toolInputPositions) original(i int) int {
+	if p == nil {
+		return i
+	}
+	return p[i]
+}
+
 // 同时展开 Chat 的调用和结果，防止后置 role:tool 转换产生未校验的孤儿回执。
 // Chat tool_call.id 是调用 ID，Responses item.id 则永远不能用作调用 ID。
-func normalizeHTTPToolItems(body []byte, input gjson.Result) ([]byte, HTTPToolInputProblem) {
+func normalizeHTTPToolItems(body []byte, input gjson.Result) ([]byte, toolInputPositions, HTTPToolInputProblem) {
 	var items []string
+	var sourcePositions toolInputPositions
 	changed, valid := false, true
-	input.ForEach(func(_, item gjson.Result) bool {
+	input.ForEach(func(index, item gjson.Result) bool {
+		source := int(index.Int())
+		appendItem := func(raw string) {
+			if sourcePositions == nil && source != len(items) {
+				sourcePositions = make(toolInputPositions, len(items), cap(items))
+				for i := range sourcePositions {
+					sourcePositions[i] = i
+				}
+			}
+			if sourcePositions != nil {
+				sourcePositions = append(sourcePositions, source)
+			}
+			items = append(items, raw)
+		}
 		if hasDuplicateJSONObjectKeys(item) {
 			valid = false
 			return false
@@ -264,18 +289,18 @@ func normalizeHTTPToolItems(body []byte, input gjson.Result) ([]byte, HTTPToolIn
 		if item.Get("role").Str == "tool" {
 			raw, ok := normalizeHTTPChatResult(item)
 			valid, changed = ok, true
-			items = append(items, raw)
+			appendItem(raw)
 			return valid
 		}
 		if item.Get("type").Str == "function_call" {
 			raw, ok := normalizeHTTPFunctionAliases(item)
 			valid, changed = ok, changed || raw != item.Raw
-			items = append(items, raw)
+			appendItem(raw)
 			return valid
 		}
 		calls := item.Get("tool_calls")
 		if item.Get("role").Str != "assistant" || !calls.IsArray() || calls.Get("#").Int() == 0 {
-			items = append(items, item.Raw)
+			appendItem(item.Raw)
 			return true
 		}
 		if typ := item.Get("type"); typ.Exists() && typ.Str != "message" {
@@ -288,7 +313,7 @@ func normalizeHTTPToolItems(body []byte, input gjson.Result) ([]byte, HTTPToolIn
 				valid = false
 				return false
 			}
-			items = append(items, text)
+			appendItem(text)
 		} else if !httpToolFieldsOnly(item, "role", "type", "content", "tool_calls") {
 			// 无正文时只可移除空包装，不能悄悄丢失推理内容或其他扩展字段。
 			valid = false
@@ -303,79 +328,101 @@ func normalizeHTTPToolItems(body []byte, input gjson.Result) ([]byte, HTTPToolIn
 				valid = false
 				return false
 			}
-			items = append(items, `{"type":"function_call","call_id":`+id.Raw+`,"name":`+name.Raw+`,"arguments":`+args.Raw+`}`)
+			appendItem(`{"type":"function_call","call_id":` + id.Raw + `,"name":` + name.Raw + `,"arguments":` + args.Raw + `}`)
 			return true
 		})
 		changed = true
 		return valid
 	})
 	if !valid {
-		return body, httpToolAmbiguous
+		return body, nil, httpToolAmbiguous
 	}
 	if !changed {
-		return body, ""
+		return body, nil, ""
 	}
-	return replaceOpenAIRawInput(body, input, items), ""
+	return replaceOpenAIRawInput(body, input, items), sourcePositions, ""
 }
 
-// 只在配对失败时处理完整历史的重复副本。比较原始 JSON，保留大整数、
-// 加密内容和扩展字段。缺一半或内容不同就交回原校验器，绝不补造结果。
-func deduplicateToolHistory(body []byte, input gjson.Result) ([]byte, bool) {
+// 数字按原文比较，字符串不再解析为 JSON。只允许对象字段顺序、空白和
+// 字符串转义不同，保留数组顺序，避免把大整数或重键对象误判为同一结果。
+func sameToolReplayValue(a, b gjson.Result) bool {
+	if a.Raw == b.Raw {
+		return true
+	}
+	switch {
+	case a.Type == gjson.String && b.Type == gjson.String:
+		return a.Str == b.Str
+	case a.IsArray() && b.IsArray():
+		return slices.EqualFunc(a.Array(), b.Array(), sameToolReplayValue)
+	case a.IsObject() && b.IsObject():
+		return !hasDuplicateJSONObjectKeys(a) && !hasDuplicateJSONObjectKeys(b) &&
+			maps.EqualFunc(a.Map(), b.Map(), sameToolReplayValue)
+	default:
+		return false
+	}
+}
+
+// 只在配对失败时合并等价副本。保留不同的调用或结果，让原校验器
+// 报告真正的冲突。只有已完成的回执才能确认前面的重复调用。
+func deduplicateToolHistory(body []byte, input gjson.Result, source toolInputPositions) ([]byte, toolInputPositions) {
 	type pair struct {
 		call, result string
-		repeating    bool
+		pending      int // 首个待确认的重复调用，其下标必定大于 0。
 	}
 	pairs := make(map[httpToolIDOwner]pair)
 	var items []string
-	changed, valid := false, true
+	removed := 0
 	input.ForEach(func(_, item gjson.Result) bool {
-		id := item.Get("call_id").Str
-		if id != "" {
-			kind := item.Get("type").Str
-			key := httpToolIDOwner{id, strings.TrimSuffix(kind, "_output")}
-			p := pairs[key]
-			switch kind {
-			case "function_call", "custom_tool_call":
-				if p.call == "" {
-					pairs[key] = pair{call: item.Raw}
+		i := len(items)
+		items = append(items, item.Raw)
+		kind := item.Get("type").Str
+		key := httpToolIDOwner{item.Get("call_id").Str, strings.TrimSuffix(kind, "_output")}
+		if key.id == "" || (key.family != "function_call" && key.family != "custom_tool_call") || !httpToolCompleted(item) {
+			return true
+		}
+
+		p := pairs[key]
+		switch {
+		case kind == key.family:
+			if p.call == "" {
+				p.call = item.Raw
+			} else if sameToolReplayValue(gjson.Parse(p.call), item) {
+				if p.pending != 0 {
+					items[i] = ""
+					removed++
 				} else {
-					if p.result == "" || p.repeating || p.call != item.Raw {
-						valid = false
-						return false
-					}
-					p.repeating = true
-					pairs[key] = p
-					return true
-				}
-			case "function_call_output", "custom_tool_call_output":
-				if p.repeating {
-					if p.result != item.Raw {
-						valid = false
-						return false
-					}
-					p.repeating = false
-					pairs[key] = p
-					changed = true
-					return true
-				}
-				if p.call != "" && p.result == "" {
-					p.result = item.Raw
-					pairs[key] = p
+					p.pending = i
 				}
 			}
+		case p.call != "": // 不推测仅有增量回执时的调用。
+			if p.pending != 0 {
+				items[p.pending] = ""
+				removed++
+				p.pending = 0
+			}
+			if p.result == "" {
+				p.result = item.Raw
+			} else if sameToolReplayValue(gjson.Parse(p.result), item) {
+				items[i] = ""
+				removed++
+			}
 		}
-		items = append(items, item.Raw)
+		pairs[key] = p
 		return true
 	})
-	if !valid || !changed {
-		return body, false
+	if removed == 0 {
+		return body, nil
 	}
-	for _, p := range pairs {
-		if p.repeating {
-			return body, false
+
+	// 最后一次性移除副本，保留原下标，避免逐项移动后面的消息。
+	positions := make(toolInputPositions, 0, len(items)-removed)
+	for i, raw := range items {
+		if raw != "" {
+			items[len(positions)] = raw
+			positions = append(positions, source.original(i))
 		}
 	}
-	return replaceOpenAIRawInput(body, input, items), true
+	return replaceOpenAIRawInput(body, input, items[:len(positions)]), positions
 }
 
 func prepareInlineHTTPToolInput(body []byte) ([]byte, []string, HTTPToolInputProblem) {
@@ -441,7 +488,7 @@ func prepareInlineHTTPToolInput(body []byte) ([]byte, []string, HTTPToolInputPro
 	}
 	if normalize {
 		var problem HTTPToolInputProblem
-		body, problem = normalizeHTTPToolItems(body, input)
+		body, _, problem = normalizeHTTPToolItems(body, input)
 		if problem != "" {
 			return body, nil, problem
 		}
@@ -449,7 +496,7 @@ func prepareInlineHTTPToolInput(body []byte) ([]byte, []string, HTTPToolInputPro
 	}
 	ids, problem := checkHTTPToolPairs(input, false)
 	if problem == httpToolBadPair {
-		if compact, changed := deduplicateToolHistory(body, input); changed {
+		if compact, positions := deduplicateToolHistory(body, input, nil); positions != nil {
 			body = compact
 			ids, problem = checkHTTPToolPairs(jsonview.ParseRaw(body).Get("input"), false)
 		}

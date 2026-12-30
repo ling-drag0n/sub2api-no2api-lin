@@ -449,6 +449,8 @@ ID，指定自己的 Key 观察。`GET` / `PUT /api/v1/admin/settings/http-tool-
 **启用后的工具结果续接与失败重试是两件事。** 普通 `/v1/responses` 首次转发按
 `call_id` 逐个匹配前面的调用与 `function_call_output`，不会因为存在任意一个调用就放行
 其他孤立结果。允许并行调用逆序返回、其他异步调用尚未完成以及结果之后继续发消息。
+同一请求的等价工具回放与 [SIWC 输入](OPENAI_SIWC.md#请求适配)共用配对逻辑。
+仅当配对失败时才尝试合并，随后重新校验。此过程不跨请求查找结果，也不重发请求。
 单对象形式的 `function_call_output` 或 `role:tool` 与单元素数组使用同一套配对规则，
 不会因为透传在后续阶段才包装数组而跳过校验。普通单对象消息保持原样。
 混用 Chat 格式的 `assistant.tool_calls` 仅在调用原文完整且转换不丢字段时展开。

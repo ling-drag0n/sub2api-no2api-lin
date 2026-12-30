@@ -84,10 +84,15 @@ SIWC 账号会跳过 Codex 自动画图桥接。只上传图片不会附带 `ima
 `call_id` 配对，区分函数、自定义工具与客户端搜索，保留并行回执、密文和附件。
 只有独立出现的文本、图片、文件内容块会被包装为消息。工具参数对象转为字符串时保留
 JSON 数字原文。未被引用的消息、推理和工具回放 ID 会被清理。
-同一请求内，已完整配对的 `function_call` 或 `custom_tool_call` 再次出现，只有在原始
-`call_id` 相同且归一后的调用和回执 JSON 分别逐字节相同时才合并。仅重复回执、
-内容不同、工具族冲突或悬空引用仍返回 `invalid_request_error`，例如
-`error.param=input[2].call_id`。WS 增量帧可以依赖上一轮，转 HTTP 后会复核合并历史。
+同一请求内，`function_call` 和 `custom_tool_call` 按工具族与原始 `call_id` 分别配对。
+调用、回执或整对历史重复时，内容等价且重复调用之后有匹配回执，才保留首份调用和
+首份回执。明确标记为未完成的项不参与合并。对象字段顺序、排版和等价字符串转义
+不影响判断。数字原文、数组顺序、参数和结果字符串、扩展字段必须一致。
+不同 `call_id` 的并行调用保持原顺序。
+冲突、重复调用后缺回执或仅有重复增量回执时仍返回 `invalid_tool_pair`。
+`error.param` 使用原始 `input` 下标，例如 `input[45].call_id`。混入 Chat 格式的
+`assistant.tool_calls` 展开为多项后，仍按展开和去重前的位置报错。WS 增量帧可依赖上一轮，
+转 HTTP 后会复核合并历史。上述处理不依赖下方的旧工具输出去重请求头。
 客户端搜索检查回执配对与结果结构，仍使用原生搜索协议。Chat Completions 转给
 Responses 时保留合法的工具 ID，避免 `call_x` 和 `fc_x` 被合并。
 
@@ -132,7 +137,7 @@ Responses 的 HTTP 错误和首次语义输出前的 SSE 错误按结构化错�
 - 请求 `none` 或 `minimal` 时，按上游模型 ID 依次查账号覆盖、已同步的 `supported_reasoning_levels`、内置 API 目录，缺失时沿用已知模型规则。支持原值就保留，否则依次尝试目录声明的 `none`、`minimal`、`low`。未声明可用低档、明确禁用推理或未知模型缺少能力信息时保留原值，上游仍可能拒绝。请求过程中不发探测或重试。
 - 账号目录明确支持 `max` 时保留原值。声明了 `xhigh` 且未列出 `max` 时使用 `xhigh`。没有档位声明时沿用协议的旧模型兼容规则。分组配置为超限拒绝时优先拒绝。有效档位到达分组上限时，按最终模型声明的已知档位选取不超过上限的最高档。比如模型只支持 `low/high`，上限为 `medium` 时选 `low`。上限低于全部已知档位时返回错误。缺少可识别的档位时保留分组策略结果。
 - 后台同步对普通 OAuth 账号仍更新支持模型 ID。OpenAI 显式映射或透传账号只刷新 `upstream_model_metadata`，保留管理员映射、支持模型 ID 和原 ID 同步时间。仅返回 ID 的上游目录没有提供推理档位。
-- 输入按原始 `call_id` 核对调用与回执，允许并行调用乱序返回。仅回执重复、工具族冲突、无从解析的引用在出站前报错。`agent_message` 的纯文本片段转为普通 user 消息，合法 `input_image`/`input_file` 按原顺序保留；`encrypted_content` 始终按原生 Codex opaque payload 处理，不解密、不猜测、不透传。存在可见文本或媒体时，在原位置替换为固定说明 marker；只有 opaque 内容的 agent 消息返回 `opaque_history`，避免静默丢失或把密文误当正文。
+- 输入按原始 `call_id` 核对调用与回执，允许并行调用乱序返回。等价回放按上文规则合并，内容冲突、工具族不匹配或无从解析的引用在出站前报错。`agent_message` 的纯文本片段转为普通 user 消息，合法 `input_image`/`input_file` 按原顺序保留；`encrypted_content` 始终按原生 Codex opaque payload 处理，不解密、不猜测、不透传。存在可见文本或媒体时，在原位置替换为固定说明 marker；只有 opaque 内容的 agent 消息返回 `opaque_history`，避免静默丢失或把密文误当正文。
 - 账号 Extra 的 `openai_siwc_agent_plaintext_compat` 默认关闭。仅当上游明确约定 `agent_message.encrypted_content` 实际是明文时才开启；开启后只改写 `agent_message` 的 nested/top-level 字符串字段为 `input_text`，不影响普通 `message`、`reasoning` 或 `compaction` 的原生 opaque 字段。
 - 普通 HTTP 请求携带完整所需历史，未解析的 `previous_response_id` 返回明确错误，避免删除锚点后丢失上下文。WS→HTTP bridge 先合并本地完整历史，再按独立请求复核；原生 WS 的显式续接 ID 必须等于当前客户端连接成功交付的上一响应 ID，再由原有物理连接租约处理上游续接。仅格式正确的外部 ID 不构成证明。续接身份只校验终态协议对象，长正文或内容块较多不应使已成功交付的 ID 失效；帧大小仍受原有传输配置约束。
 - Codex prewarm continuation 的账号开关和全局 force 不作用于 SIWC，包括 HTTP 转上游 WS 与本地 429 调度豁免；SIWC 仍保留自己的 HTTP、原生 WS 和额度边界。

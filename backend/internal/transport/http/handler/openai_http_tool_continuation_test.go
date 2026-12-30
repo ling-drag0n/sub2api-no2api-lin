@@ -166,7 +166,10 @@ func TestHTTPToolContinuationInline(t *testing.T) {
 		{"second_orphan", toolRetryCall + "," + toolRetryResult + "," + outputB, 400},
 		{"wrong_family", `{"type":"custom_tool_call","call_id":"call_fixture","name":"read","input":"{}"},` + toolRetryResult, 400},
 		{"forward_reference", toolRetryResult + "," + toolRetryCall, 400},
-		{"duplicate", toolRetryCall + "," + toolRetryResult + "," + toolRetryResult, 400},
+		{"replayed_result", toolRetryCall + "," + toolRetryResult + "," + toolRetryResult, 200},
+		{"replayed_call", toolRetryCall + "," + toolRetryCall + "," + toolRetryResult, 200},
+		{"replayed_then_conflicting", toolRetryCall + "," + toolRetryResult + "," + toolRetryCall + "," + strings.Replace(toolRetryResult, "already read once", "other result", 1), 400},
+		{"conflicting_result", toolRetryCall + "," + toolRetryResult + "," + strings.Replace(toolRetryResult, "already read once", "different", 1), 400},
 		{"duplicate_call", toolRetryCall + "," + toolRetryResult + "," + toolRetryCall, 400},
 		{"ambiguous", toolRetryCall + "," + strings.Replace(toolRetryResult, `"call_fixture"`, `"call_fixture","call_id":"other"`, 1), 400},
 		{"missing_arguments", `{"type":"function_call","call_id":"call_fixture","name":"read"},` + toolRetryResult, 400},
@@ -199,6 +202,7 @@ func TestHTTPToolContinuationInline(t *testing.T) {
 					switch item.Get("type").Str {
 					case "function_call":
 						require.NotEmpty(t, id)
+						require.False(t, calls[id], "replayed function call reached upstream")
 						calls[id] = true
 					case "function_call_output":
 						require.True(t, calls[id])
