@@ -135,20 +135,20 @@ func prepareSIWCInputWithOptions(body []byte, continuation bool, options siwcReq
 		input = jsonview.ParseRaw(body).Get("input")
 	}
 	// 复用 Chat 别名展开及逐项重键检查，在通用转换前检查实际的配对。
-	normalized, issue := normalizeHTTPToolItems(body, input)
+	normalized, positions, issue := normalizeHTTPToolItems(body, input)
 	if issue != "" {
 		return body, &siwcInputError{"input", string(issue), "send complete tool calls with unambiguous fields"}
 	}
-	prepared, problem := prepareNormalizedSIWCInput(normalized, continuation, options, nil)
+	prepared, problem := prepareNormalizedSIWCInput(normalized, continuation, options, positions)
 	if problem != nil && problem.code == "invalid_tool_pair" {
-		if compact, positions := deduplicateToolHistory(normalized, jsonview.ParseRaw(normalized).Get("input")); positions != nil {
-			return prepareNormalizedSIWCInput(compact, continuation, options, positions)
+		if compact, kept := deduplicateToolHistory(normalized, jsonview.ParseRaw(normalized).Get("input"), positions); kept != nil {
+			return prepareNormalizedSIWCInput(compact, continuation, options, kept)
 		}
 	}
 	return prepared, problem
 }
 
-func prepareNormalizedSIWCInput(body []byte, continuation bool, options siwcRequestOptions, positions []int) ([]byte, *siwcInputError) {
+func prepareNormalizedSIWCInput(body []byte, continuation bool, options siwcRequestOptions, positions toolInputPositions) ([]byte, *siwcInputError) {
 	input := jsonview.ParseRaw(body).Get("input")
 	owners := make(httpToolIDOwners)
 	consumed := make(map[string]bool)
@@ -158,13 +158,8 @@ func prepareNormalizedSIWCInput(body []byte, continuation bool, options siwcRequ
 	normalizedItems := make([]string, 0)
 	var problem *siwcInputError
 	needsRewrite := false
-	index := 0
-	input.ForEach(func(_, item gjson.Result) bool {
-		i := index
-		if positions != nil {
-			i = positions[index]
-		}
-		index++
+	input.ForEach(func(index, item gjson.Result) bool {
+		i := positions.original(int(index.Int()))
 		if !item.IsObject() {
 			problem = &siwcInputError{fmt.Sprintf("input[%d]", i), "ambiguous_input", "provide an item with unique fields"}
 			return false
@@ -228,11 +223,11 @@ func prepareNormalizedSIWCInput(body []byte, continuation bool, options siwcRequ
 		return body, problem
 	}
 
-	items := make([]string, 0, index)
 	changed := false
-	input.ForEach(func(_, item gjson.Result) bool {
+	input.ForEach(func(index, item gjson.Result) bool {
+		i := int(index.Int())
 		kind := item.Get("type").Str
-		raw := normalizedItems[len(items)]
+		raw := normalizedItems[i]
 		var err error
 		switch kind {
 		case "":
@@ -251,17 +246,17 @@ func prepareNormalizedSIWCInput(body []byte, continuation bool, options siwcRequ
 			raw, err = sjson.Delete(raw, "id")
 		}
 		if err != nil {
-			problem = &siwcInputError{fmt.Sprintf("input[%d]", len(items)), "invalid_input", "invalid replay item"}
+			problem = &siwcInputError{fmt.Sprintf("input[%d]", positions.original(i)), "invalid_input", "invalid replay item"}
 			return false
 		}
 		changed = changed || raw != item.Raw
-		items = append(items, raw)
+		normalizedItems[i] = raw
 		return true
 	})
 	if problem != nil || !changed {
 		return body, problem
 	}
-	return replaceOpenAIRawInput(body, input, items), nil
+	return replaceOpenAIRawInput(body, input, normalizedItems), nil
 }
 
 // normalizeSIWCInputItemsForWireWithOptions is the final, context-free item contract

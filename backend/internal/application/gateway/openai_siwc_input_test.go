@@ -129,6 +129,11 @@ func TestSIWCInvalidHistoryStopsBeforeDispatch(t *testing.T) {
 		{"wrong family", call + `,{"type":"custom_tool_call_output","call_id":"private_id","output":"private_result"}`, "input[1].call_id"},
 		{"duplicate call", call + "," + call, "input[1].call_id"},
 		{"conflicting output", call + "," + result + "," + strings.Replace(result, "private_result", "private_other", 1), "input[2].call_id"},
+		{"conflict after Chat expansion and replay", `{"role":"assistant","content":"checking","tool_calls":[{"type":"function","id":"private_id","function":{"name":"inspect","arguments":"{}"}}]},` +
+			result + "," + result + "," + strings.Replace(result, "private_result", "private_other", 1), "input[3].call_id"},
+		{"orphan after parallel Chat calls", `{"role":"user","content":"check"},{"role":"assistant","tool_calls":[
+			{"type":"function","id":"call_a","function":{"name":"a","arguments":"{}"}},
+			{"type":"function","id":"call_b","function":{"name":"b","arguments":"{}"}}]},` + result, "input[2].call_id"},
 		{"missing ID", `{"type":"function_call","id":"fc_private_id","name":"a","arguments":"{}"}`, "input[0].call_id"},
 		{"legacy tool ID", `{"type":"tool_call","id":"fc_private_id","name":"a","arguments":"{}"}`, "input[0].type"},
 		{"local shell ID", `{"type":"local_shell_call","id":"fc_private_id","action":{"type":"exec","command":["pwd"]}}`, "input[0].type"},
@@ -358,6 +363,7 @@ func TestSIWCEquivalentHistoricalToolPairDedup(t *testing.T) {
 		body []byte
 	}{
 		{"output_before_call", []byte(`{"input":[` + out + `,` + call + `,` + out + `]}`)},
+		{"incomplete_result", []byte(`{"input":[` + call + `,` + call + `,{"type":"function_call_output","call_id":"call_dup","status":"incomplete","output":"partial"}]}`)},
 		{"different_result", []byte(`{"input":[` + call + `,` + out + `,` + call + `,` + strings.Replace(out, "ok", "changed", 1) + `]}`)},
 		{"unmatched_repeat", []byte(`{"input":[` + call + `,` + out + `,` + call + `,` + out + `,` + call + `]}`)},
 		{"different_family", []byte(`{"input":[` + call + `,` + out + `,` + strings.ReplaceAll(call+","+out, "function_call", "custom_tool_call") + `]}`)},
