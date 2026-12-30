@@ -36,15 +36,14 @@ type openAIResponsesHTTPForward struct {
 	reasoningEffortValue string
 	firstOutputTimeout   time.Duration
 
-	filteredHost                string
-	filteredRetry               bool
-	encryptedContentRetryTried  bool
-	encryptedTargetedRetryTried bool
-	agentTaskRecoveryTried      bool
-	compactModelFallbackTried   bool
-	authRecoveryTried           bool
-	tlsRecovery                 *openAITLSHandshakeRecovery
-	rejectedFields              *openAIResponsesRejectedFieldRetryState
+	filteredHost               string
+	filteredRetry              bool
+	encryptedContentRetryTried bool
+	agentTaskRecoveryTried     bool
+	compactModelFallbackTried  bool
+	authRecoveryTried          bool
+	tlsRecovery                *openAITLSHandshakeRecovery
+	rejectedFields             *openAIResponsesRejectedFieldRetryState
 }
 
 func (s *OpenAIGatewayService) forwardOpenAIResponsesHTTP(ctx context.Context, c *gin.Context, account *domain.Account, route *openAIResponsesRoute, protocol openAIResponsesProtocol, p *openAIResponsesForwardPayload, token string) (*domain.OpenAIForwardResult, error) {
@@ -103,6 +102,9 @@ func (f *openAIResponsesHTTPForward) run() (*domain.OpenAIForwardResult, error) 
 
 		response, err := f.collectResponse(resp)
 		_ = resp.Body.Close()
+		if err == errRetryEncryptedHistory {
+			continue
+		}
 		if err != nil {
 			if f.filteredRetry {
 				return nil, err
@@ -299,37 +301,9 @@ func (f *openAIResponsesHTTPForward) handleRejectedResponse(resp *http.Response)
 			strings.Contains(upstreamMsg, "could not be decrypted or parsed"))
 	if resp.StatusCode == http.StatusBadRequest && invalidEncryptedContentError {
 		f.service.markCodexContinuationExternalOnInvalidEncryptedContent(f.ctx, f.c)
-	}
-	if allowRecovery && !f.account.IsOpenAISIWC() && !codexContinuationRecoveryForbidden(f.c) && !f.encryptedContentRetryTried && resp.StatusCode == http.StatusBadRequest && invalidEncryptedContentError {
-		invalidDigests, targeted := collectOpenAIEncryptedContentDigestsForErrorRaw(f.payload.body, upstreamMsg)
-		f.service.markInvalidEncrypted(invalidEncryptedScope(f.c, f.account, f.payload.lineageOriginalBody), invalidDigests, targeted)
-		decoded, decodeErr := f.payload.decode(f.c)
-		if decodeErr != nil {
-			return nil, false, decodeErr
-		}
-		removed, usedTargetedStrip := false, false
-		if targeted && !f.encryptedTargetedRetryTried {
-			removed = stripOpenAIInvalidEncryptedContentItems(decoded, openAIEncryptedDigestSet(invalidDigests)) > 0
-			usedTargetedStrip = removed
-		}
-		if !removed {
-			removed = trimOpenAIEncryptedReasoningItems(decoded)
-		}
-		if removed {
-			f.payload.body, err = gatewayprotocol.MarshalOpenAIUpstreamJSON(decoded)
-			if err != nil {
-				return nil, false, fmt.Errorf("serialize invalid_encrypted_content retry body: %w", err)
-			}
-			if usedTargetedStrip {
-				f.encryptedTargetedRetryTried = true
-			} else {
-				f.encryptedContentRetryTried = true
-			}
-			f.rejectedFields.remember(f.payload.body)
-			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Retrying non-WSv2 request once after invalid_encrypted_content (account: %s)", f.account.Name)
+		if allowRecovery && complete && f.prepareEncryptedRetry(respBody, upstreamMsg) {
 			return nil, true, nil
 		}
-		logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Skip non-WSv2 invalid_encrypted_content retry because encrypted reasoning items are missing (account: %s)", f.account.Name)
 	}
 	if retryBody, reason, changed, retryErr := f.rejectedFieldRetry(resp.StatusCode, respBody); retryErr != nil {
 		return nil, false, fmt.Errorf("normalize rejected Responses field retry body: %w", retryErr)
@@ -377,6 +351,24 @@ func (f *openAIResponsesHTTPForward) handleRejectedResponse(resp *http.Response)
 	return result, false, err
 }
 
+// HTTP 400 和流内失败共用一次修正机会，只重写命中的历史项。
+func (f *openAIResponsesHTTPForward) prepareEncryptedRetry(failure []byte, message string) bool {
+	if f.encryptedContentRetryTried || f.account.IsOpenAISIWC() || codexContinuationRecoveryForbidden(f.c) ||
+		f.ctx.Err() != nil || openAIResponseFailureReportsUsage(failure) || openAIJSONFailureHasSemanticOutput(failure) {
+		return false
+	}
+	digests, targeted := openAIEncryptedRetryDigests(f.payload.body, f.payload.lineageOriginalBody, message)
+	next, count, err := stripOpenAIInvalidEncryptedContentRaw(f.payload.body, openAIEncryptedDigestSet(digests))
+	if err != nil || count == 0 {
+		return false
+	}
+	f.service.markInvalidEncrypted(invalidEncryptedScope(f.c, f.account, f.payload.lineageOriginalBody), digests, targeted)
+	f.payload.openAIResponsesPayload = openAIResponsesPayload{body: next, view: NewOpenAIRequestView(next)}
+	f.encryptedContentRetryTried = true
+	f.rejectedFields.remember(next)
+	return true
+}
+
 func (f *openAIResponsesHTTPForward) collectResponse(resp *http.Response) (openaiStreamingResult, error) {
 	if f.stream {
 		// Capture the immutable request bytes and client context, without retaining retry state.
@@ -385,7 +377,11 @@ func (f *openAIResponsesHTTPForward) collectResponse(resp *http.Response) (opena
 		setOpenAIStreamReplaySafeLazy(c, func() bool {
 			return openAIPassthroughRequestReplaySafe(c, replayModel, replayBody, canonicalBody, false)
 		})
-		result, err := f.service.handleStreamingResponseWithReasoning(f.ctx, resp, c, f.account, f.startTime, f.clientModel, f.payload.upstreamModel, f.reasoningEffortValue)
+		var repair func([]byte, string) bool
+		if f.account.IsOpenAI() && !f.filteredRetry && !f.distillation && !f.encryptedContentRetryTried && !activeHTTPToolTurn(c).Restored() {
+			repair = f.prepareEncryptedRetry
+		}
+		result, err := f.service.handleStreamingResponseWithReasoning(f.ctx, resp, c, f.account, f.startTime, f.clientModel, f.payload.upstreamModel, f.reasoningEffortValue, repair)
 		if result == nil {
 			return openaiStreamingResult{}, err
 		}

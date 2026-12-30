@@ -14,7 +14,7 @@ import (
 // trailing terminal frame for recovery attribution without forwarding another
 // client error or changing the successful streaming path.
 func observeInvalidEncryptedTerminal(scanner *bufio.Scanner, body io.ReadCloser, tracker *openAIInvalidEncryptedTurnTracker) {
-	if tracker == nil || tracker.targeted || len(tracker.pending) == 0 {
+	if tracker == nil || !tracker.pending {
 		return
 	}
 	timer := time.AfterFunc(100*time.Millisecond, func() { _ = body.Close() })

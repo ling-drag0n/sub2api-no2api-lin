@@ -37,7 +37,13 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 		r.httpWSSessionOutput.Observe(original, eventType)
 	}
 	isTerminalEvent := openaiws.IsOpenAIWSTerminalEvent(eventType)
-	control := eventType == "ping" || eventType == "pong" || openaiws.IsOpenAIWSRateLimitsPreamble(eventType)
+	preamble := eventType == "codex.response.metadata" || eventType == "codex.rate_limits"
+	r.upstreamPreambleOnly = r.upstreamPreambleOnly && preamble
+	if preamble && r.httpWSSession {
+		// 控制帧中的用量或输出只用于阻止重放，不作为新的结算来源。
+		r.upstreamProgress = r.upstreamProgress || openAIResponseFailureReportsUsage(message) || openAIJSONFailureHasSemanticOutput(message)
+	}
+	control := preamble || eventType == "ping" || eventType == "pong" || openaiws.IsOpenAIWSRateLimitsPreamble(eventType)
 	if !control && gatewayprotocol.ObserveOpenAIWSUsage(message, eventType, isTerminalEvent, r.usage, r.imageCounter) {
 		r.upstreamProgress = true
 	}
@@ -208,7 +214,8 @@ func (r *openAIWSResponseRelay) handleErrorEvent(message []byte) error {
 	// the same or Ops will misattribute a provider 400 as a provider 502. The
 	// two recovery-shaped errors stay on the reconnect path below because they
 	// have an explicit, replay-safe recovery contract.
-	if fallbackReason != "invalid_encrypted_content" && fallbackReason != "previous_response_not_found" &&
+	recoverableEncryption := fallbackReason == "invalid_encrypted_content" && !isEncryptedFunctionOutputError(errMsg)
+	if !recoverableEncryption && fallbackReason != "previous_response_not_found" &&
 		isOpenAIStreamDeterministicClientError(message, errMsg) {
 		code, _, clientMessage := r.service.markClientTerminal(r.c, r.account, message, errMsg)
 		if _, marked := ops.GetOpsStreamError(r.c); !marked {

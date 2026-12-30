@@ -31,25 +31,36 @@ func openAIToolResultTurn(body []byte) bool {
 		strings.TrimSpace(last.Get("call_id").Str) != ""
 }
 
-// Check the entire result set, including parallel calls. An item_reference
-// alone cannot act as the call on a new upstream connection.
 func openAICompleteToolResultRequest(body []byte) bool {
-	if !openAIToolResultTurn(body) || !openaiws.OpenAIWSHTTPReplaySafeBody(body) {
+	return openAIPairedToolResults(body, false)
+}
+
+// 一次遍历核对所有并行调用和最后一项。恢复工具密文报错时还须有完整的明文结果。
+func openAIPairedToolResults(body []byte, requirePlain bool) bool {
+	if !bytes.Contains(body, []byte("_output")) || !openaiws.OpenAIWSHTTPReplaySafeBody(body) {
 		return false
 	}
 	pending := make(map[string]string)
 	done := make(map[string]bool)
+	var lastIsOutput, hasPlain bool
 	valid := true
 	gjson.Get(gatewayprotocol.RequestJSONReadOnlyString(body), "input").ForEach(func(_, item gjson.Result) bool {
 		kind := item.Get("type").Str
 		id := strings.TrimSpace(item.Get("call_id").Str)
+		lastIsOutput = gatewayprotocol.IsCodexToolCallOutputItemType(kind)
 		switch {
 		case gatewayprotocol.IsCodexToolCallContextItemType(kind):
 			valid = id != "" && !done[id] && pending[id] == ""
 			pending[id] = kind
-		case gatewayprotocol.IsCodexToolCallOutputItemType(kind):
+		case lastIsOutput:
 			call := pending[id]
-			valid = id != "" && call != "" && !done[id] && item.Get("output").Exists()
+			output := item.Get("output")
+			valid = id != "" && call != "" && !done[id] && output.Exists()
+			if requirePlain && (kind == "function_call_output" || kind == "custom_tool_call_output") {
+				// 混合内容中的明文可能只是标题，不足以重建工具正文。
+				valid = valid && output.Type == gjson.String && !item.Get("encrypted_content").Exists()
+				hasPlain = true
+			}
 			switch kind {
 			case "function_call_output":
 				valid = valid && (call == "function_call" || call == "local_shell_call" || call == "tool_call")
@@ -63,7 +74,7 @@ func openAICompleteToolResultRequest(body []byte) bool {
 		}
 		return valid
 	})
-	return valid && len(done) > 0 && len(pending) == 0
+	return valid && lastIsOutput && len(pending) == 0 && (!requirePlain || hasPlain)
 }
 
 // A chained gateway can already have projected the provider error into

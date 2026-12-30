@@ -195,6 +195,11 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 	if openAIStreamDataSignalsOutputProgressTrimmed(trimmedData, eventType) {
 		f.sawOutputProgressEvent = true
 	}
+	// 前置帧可能已上报用量，失败终态未必会再次携带。文本增量无需扫描。
+	if f.repairEncrypted != nil && (f.sawOutputProgressEvent ||
+		openAIStreamEventIsPreambleTrimmed(eventType) && (openAIResponseFailureReportsUsage(dataBytes) || openAIJSONFailureHasSemanticOutput(dataBytes))) {
+		f.repairEncrypted = nil
+	}
 	failureEnvelopeMessage := ""
 	isFailureEnvelope := eventType == "response.failed"
 	if (isFailureEnvelope || eventType == "error") && isOpenAIWorkspaceIPEvent(f.account, dataBytes) {
@@ -461,6 +466,16 @@ func (f *openAIResponsesStream) handleFailureEnvelope(dataBytes []byte, eventTyp
 		})
 	}
 	clientHadSemanticOutput := openAIStreamClientOutputStarted(f.c, f.clientOutputStarted)
+	// 裸 error 后仍可能有带用量的终态，只在明确失败且无执行迹象时重发。
+	if f.repairEncrypted != nil && eventType == "response.failed" && !clientHadSemanticOutput &&
+		!f.clientDisconnected && !f.sawFailedEvent &&
+		!openAIResponseHasReportedUsage(f.usage) && f.imageCounter.BillableCount() == 0 &&
+		gatewayprotocol.OpenAIStreamFailedEventErrorCode(dataBytes) == "invalid_encrypted_content" &&
+		isOpenAIStreamDeterministicClientError(dataBytes, f.failedMessage) && openAIOriginalRequestReplaySafe(f.c) && openAIStreamReplaySafe(f.c) &&
+		f.repairEncrypted(dataBytes, f.failedMessage) {
+		f.earlyErr = errRetryEncryptedHistory
+		return true
+	}
 	if clientHadSemanticOutput {
 		f.failureRules.apply(f.service, f.c, f.account, dataBytes, f.mappedModel)
 		if !openAIStreamFailureIsExplicitlyRetryable(dataBytes, f.failedMessage) {

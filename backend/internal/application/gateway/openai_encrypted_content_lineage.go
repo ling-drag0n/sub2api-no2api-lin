@@ -4,14 +4,15 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"regexp"
+	"strings"
+
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/jsonview"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
-	"regexp"
-	"strings"
 )
 
 // Only identifiers supplied by the upstream error select a rejected item.
@@ -92,7 +93,7 @@ type openAIInvalidEncryptedTurnTracker struct {
 	session   string
 	scopeBody []byte
 	payload   []byte
-	pending   []string
+	pending   bool
 	targeted  bool
 }
 
@@ -100,7 +101,16 @@ func (t *openAIInvalidEncryptedTurnTracker) record(message string) {
 	if t == nil || t.targeted {
 		return
 	}
-	digests, targeted := collectOpenAIEncryptedContentDigestsForErrorRaw(t.payload, message)
+	ids, targeted := openAIEncryptedErrorTargets(message)
+	t.targeted = targeted
+	t.pending = !targeted
+	if len(ids) > 0 {
+		t.mark(ids)
+	}
+}
+
+func (t *openAIInvalidEncryptedTurnTracker) mark(ids map[string]struct{}) {
+	digests := selectOpenAIEncryptedDigests(t.payload, ids)
 	if len(digests) == 0 {
 		return
 	}
@@ -111,13 +121,7 @@ func (t *openAIInvalidEncryptedTurnTracker) record(message string) {
 			t.scope = invalidEncryptedScope(t.c, t.account, t.scopeBody)
 		}
 	}
-	if targeted {
-		t.service.markInvalidEncrypted(t.scope, digests, true)
-		t.targeted = true
-		t.pending = nil
-	} else if len(t.pending) == 0 {
-		t.pending = digests
-	}
+	t.service.markInvalidEncrypted(t.scope, digests, t.targeted)
 }
 
 func (t *openAIInvalidEncryptedTurnTracker) observe(payload []byte) {
@@ -126,33 +130,31 @@ func (t *openAIInvalidEncryptedTurnTracker) observe(payload []byte) {
 	}
 	code := gatewayprotocol.OpenAIStreamFailedEventErrorCode(payload)
 	message := extractOpenAISSEErrorMessage(payload)
-	if code == "invalid_encrypted_content" || (code == "thinking_signature_invalid" && strings.Contains(message, "encrypted content")) {
+	if code == "invalid_encrypted_content" || (code == "thinking_signature_invalid" && (strings.Contains(message, "encrypted content") || isEncryptedFunctionOutputError(message))) {
 		t.record(message)
 	}
 }
 
 func (t *openAIInvalidEncryptedTurnTracker) flush() {
-	if t != nil && !t.targeted && len(t.pending) > 0 {
-		t.service.markInvalidEncrypted(t.scope, t.pending, false)
+	if t != nil && t.pending {
+		t.mark(nil)
 	}
 }
 
-func extractOpenAIInvalidEncryptedItemIDs(errMessage string) []string {
-	matches := openAIInvalidEncryptedItemIDPattern.FindAllStringSubmatch(errMessage, 32)
+// 工具结果被明确拒绝时也终止推测，但不把工具密文加入推理历史缓存。
+func openAIEncryptedErrorTargets(message string) (map[string]struct{}, bool) {
+	if isEncryptedFunctionOutputError(message) {
+		return nil, true
+	}
+	matches := openAIInvalidEncryptedItemIDPattern.FindAllStringSubmatch(message, 32)
 	if len(matches) == 0 {
-		return nil
+		return nil, false
 	}
-	ids := make([]string, 0, len(matches))
-	seen := make(map[string]struct{}, len(matches))
+	ids := make(map[string]struct{}, len(matches))
 	for _, match := range matches {
-		id := match[1]
-		if _, dup := seen[id]; dup {
-			continue
-		}
-		seen[id] = struct{}{}
-		ids = append(ids, id)
+		ids[match[1]] = struct{}{}
 	}
-	return ids
+	return ids, true
 }
 
 func openAIEncryptedContentDigest(encrypted string) string {
@@ -163,7 +165,6 @@ func openAIEncryptedContentDigest(encrypted string) string {
 // openAIEncryptedLineageItemType 限定 lineage 覆盖的项类型，与剥离端
 // sanitizeEncryptedReasoningInputItem 能处理的类型对称；其他类型即使携带
 // encrypted_content 也不收摘要，避免记入永远剥不掉的摘要后每轮空转解码。
-
 func openAIEncryptedLineageItemType(itemType string) bool {
 	switch strings.TrimSpace(itemType) {
 	case "reasoning", "compaction", "compaction_summary":
@@ -173,70 +174,63 @@ func openAIEncryptedLineageItemType(itemType string) bool {
 	}
 }
 
-// collectOpenAIEncryptedContentDigestsRaw 收集 input 中 lineage 覆盖类型所携
-// 密文的摘要。payload 须遵守 replay 所有权不变式（零拷贝视图解析）。
+func isEncryptedFunctionOutputError(message string) bool {
+	return strings.Contains(strings.ToLower(message), "encrypted function output content could not be decrypted or decoded")
+}
 
-func collectOpenAIEncryptedContentDigestsForErrorRaw(payload []byte, errMessage string) ([]string, bool) {
-	if len(payload) == 0 {
-		return nil, false
+func openAIEncryptedRetryDigests(body, original []byte, message string) ([]string, bool) {
+	ids, targeted := openAIEncryptedErrorTargets(message)
+	if targeted && len(ids) == 0 {
+		return nil, true
 	}
-	raw := jsonview.ParseRaw(payload).Raw
-	input := gjson.Get(raw, "input")
-	if !input.Exists() {
-		return nil, false
+	// OAuth 投影可能移除 item.id。点名时按原始 ID 定位，剥离时仍须命中出站密文。
+	if targeted && len(original) > 0 {
+		body = original
 	}
-	candidateIDs := extractOpenAIInvalidEncryptedItemIDs(errMessage)
-	var targetItemIDs map[string]struct{}
-	if len(candidateIDs) > 0 {
-		targetItemIDs = make(map[string]struct{}, len(candidateIDs))
-		for _, id := range candidateIDs {
-			targetItemIDs[id] = struct{}{}
-		}
-	}
+	return selectOpenAIEncryptedDigests(body, ids), targeted
+}
 
-	var allDigests []string
-	var matchedDigests []string
-	seenAll := make(map[string]struct{})
-	seenMatched := make(map[string]struct{})
-	appendItem := func(item gjson.Result) {
-		if !openAIEncryptedLineageItemType(item.Get("type").String()) {
-			return
-		}
-		encrypted := item.Get("encrypted_content")
-		if encrypted.Type != gjson.String || encrypted.String() == "" {
-			return
-		}
-		digest := openAIEncryptedContentDigest(encrypted.String())
-		if _, dup := seenAll[digest]; !dup {
-			seenAll[digest] = struct{}{}
-			allDigests = append(allDigests, digest)
-		}
-		if len(targetItemIDs) > 0 {
-			if _, ok := targetItemIDs[strings.TrimSpace(item.Get("id").String())]; ok {
-				if _, dup := seenMatched[digest]; !dup {
-					seenMatched[digest] = struct{}{}
-					matchedDigests = append(matchedDigests, digest)
-				}
+// 未点名时仅接受唯一密文。工具或消息含密文正文时，无法归因给推理历史。
+func selectOpenAIEncryptedDigests(payload []byte, ids map[string]struct{}) []string {
+	input := jsonview.ParseRaw(payload).Get("input")
+	var digests []string
+	var candidate string
+	visit := func(item gjson.Result) bool {
+		if len(ids) > 0 {
+			if _, ok := ids[strings.TrimSpace(item.Get("id").Str)]; !ok {
+				return true
 			}
+		} else if item.Get("output.#(encrypted_content)").Exists() || item.Get("content.#(encrypted_content)").Exists() {
+			candidate = ""
+			return false
 		}
+		encrypted := item.Get("encrypted_content").Str
+		if encrypted == "" {
+			return true
+		}
+		supported := openAIEncryptedLineageItemType(item.Get("type").Str)
+		if len(ids) > 0 {
+			if supported {
+				digests = append(digests, openAIEncryptedContentDigest(encrypted))
+			}
+			return true
+		}
+		if !supported || candidate != "" && candidate != encrypted {
+			candidate = ""
+			return false
+		}
+		candidate = encrypted
+		return true
 	}
 	if input.IsArray() {
-		input.ForEach(func(_, item gjson.Result) bool {
-			appendItem(item)
-			return true
-		})
+		input.ForEach(func(_, item gjson.Result) bool { return visit(item) })
 	} else if input.IsObject() {
-		appendItem(input)
+		visit(input)
 	}
-	if len(matchedDigests) > 0 {
-		return matchedDigests, true
+	if candidate != "" {
+		return []string{openAIEncryptedContentDigest(candidate)}
 	}
-	if len(allDigests) == 0 {
-		return nil, false
-	}
-	hasPreviousResponseID := strings.TrimSpace(gjson.Get(raw, "previous_response_id").String()) != ""
-	unambiguousSingle := len(allDigests) == 1 && len(targetItemIDs) == 0 && !hasPreviousResponseID
-	return allDigests, unambiguousSingle
+	return digests
 }
 
 func openAIEncryptedDigestSet(digests []string) map[string]struct{} {

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	coderws "github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
 )
@@ -86,6 +87,73 @@ func (c *httpWSSessionDropConn) ReadMessage(ctx context.Context) ([]byte, error)
 		return nil, io.EOF
 	}
 	return raw, err
+}
+
+type httpWSSessionClosingConn struct {
+	*httpWSSessionRecoveryScriptedConn
+}
+
+func (c *httpWSSessionClosingConn) ReadMessage(ctx context.Context) ([]byte, error) {
+	raw, err := c.httpWSSessionRecoveryScriptedConn.ReadMessage(ctx)
+	if string(raw) == "close" {
+		return nil, coderws.CloseError{Code: coderws.StatusNormalClosure}
+	}
+	return raw, err
+}
+
+func TestHTTPWSSessionNormalClosureBeforeGeneration(t *testing.T) {
+	const limits = `{"type":"codex.rate_limits","rate_limits":{"allowed":true}}`
+	const metadata = `{"type":"codex.response.metadata","headers":{"x-codex-turn-state":"test"}}`
+	for _, tc := range []struct {
+		name         string
+		events       []string
+		delta, retry bool
+	}{
+		{"empty", nil, false, true},
+		{"metadata", []string{metadata}, false, true},
+		{"delta", []string{limits, metadata}, true, true},
+		{"created", []string{`{"type":"response.created","response":{"id":"resp_started"}}`, limits}, true, false},
+		{"unknown", []string{`{"type":"upstream.future_notice"}`}, false, false},
+		{"usage", []string{`{"type":"codex.rate_limits","usage":{"input_tokens":7}}`}, true, false},
+		{"metadata_output", []string{`{"type":"codex.response.metadata","response":{"output_text":"started"}}`}, true, false},
+		{"tool", []string{`{"type":"response.output_item.done","item":{"type":"function_call","name":"lookup","call_id":"call1","arguments":"{}"}}`}, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			full := "[" + httpWSSessionFlowUserOne + "]"
+			turns := [][]string{append(tc.events, "close")}
+			if tc.delta {
+				turns = append([][]string{{httpWSSessionFlowCompleted("resp_first", "["+httpWSSessionFlowAnswerOne+"]")}}, turns...)
+			}
+			first := &httpWSSessionClosingConn{newHTTPWSSessionRecoveryScriptedConn(turns...)}
+			fresh := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_rebuilt", "[]"))
+			svc, account, dialer, httpUpstream := newHTTPWSSessionFlowFixture(t, first, fresh)
+			svc.cfg.Gateway.OpenAIWS.RetryBackoffInitialMS = 1
+			if tc.delta {
+				forwardHTTPWSSessionFlowTurn(t, svc, account, httpWSSessionFlowRequest(full, ""))
+				full = "[" + httpWSSessionFlowUserOne + "," + httpWSSessionFlowAnswerOne + "," + httpWSSessionFlowUserTwo + "]"
+			}
+			c, rec := newHTTPWSSessionFlowContext()
+			result, err := svc.Forward(t.Context(), c, account, httpWSSessionFlowRequest(full, ""))
+			require.Empty(t, httpUpstream.Requests)
+			if tc.delta {
+				require.Len(t, first.payloads(), 2)
+				require.Equal(t, "resp_first", gjson.GetBytes(first.payloads()[1], "previous_response_id").Str)
+			}
+			if !tc.retry {
+				require.Equal(t, 1, dialer.callCount())
+				require.Empty(t, fresh.payloads())
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.True(t, result.OpenAIWSMode)
+			require.Equal(t, 2, dialer.callCount())
+			require.Len(t, fresh.payloads(), 1)
+			require.JSONEq(t, full, gjson.GetBytes(fresh.payloads()[0], "input").Raw)
+			require.False(t, gjson.GetBytes(fresh.payloads()[0], "previous_response_id").Exists())
+			require.NotContains(t, rec.Body.String(), "codex.response.metadata")
+		})
+	}
 }
 
 func TestHTTPWSSessionLostDeltaRebuildsFullHistory(t *testing.T) {

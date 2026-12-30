@@ -25,9 +25,8 @@ func (r *openAIWSResponseRelay) repairHTTPWSSession(message []byte, reason, text
 		return nil
 	}
 	if reason == "invalid_encrypted_content" {
-		// OAuth 投影会移除部分 item.id，按原始请求定位，按摘要清理出站副本。
 		original := currentHTTPWSSession(r.c).originalBody
-		digests, targeted := collectOpenAIEncryptedContentDigestsForErrorRaw(original, text)
+		digests, targeted := openAIEncryptedRetryDigests(body, original, text)
 		next, n, stripErr := stripOpenAIInvalidEncryptedContentRaw(body, openAIEncryptedDigestSet(digests))
 		if stripErr != nil || n == 0 {
 			return nil

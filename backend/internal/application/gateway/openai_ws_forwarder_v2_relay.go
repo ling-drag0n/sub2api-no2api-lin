@@ -15,6 +15,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openaitiming"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/responseheaders"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/upstreamerror"
+	coderws "github.com/coder/websocket"
 )
 
 // openAIWSResponseRelay owns the observations and delivery state of the single response
@@ -28,12 +29,15 @@ type openAIWSResponseRelay struct {
 	firstOutputDeadline time.Time
 	firstOutputComplete bool
 
-	flusher                      http.Flusher
-	clientCanceledAt             func() time.Time
-	clientDisconnected           bool
-	disconnectDrainStartedAt     time.Time
-	wroteDownstream              bool
-	upstreamProgress             bool
+	flusher                  http.Flusher
+	clientCanceledAt         func() time.Time
+	clientDisconnected       bool
+	disconnectDrainStartedAt time.Time
+	wroteDownstream          bool
+	upstreamProgress         bool
+	// Only codex.rate_limits and codex.response.metadata are transport
+	// preambles; any other upstream event means the turn may have started.
+	upstreamPreambleOnly         bool
 	streamOutputStarted          bool
 	flushBatchSize               int
 	flushInterval                time.Duration
@@ -77,6 +81,7 @@ func (r *openAIWSResponseRelay) run(reqBody map[string]any) (*domain.OpenAIForwa
 	r.firstOutputDeadline = r.startTime.Add(r.firstOutputTimeout)
 	r.usage = &domain.OpenAIUsage{}
 	r.imageCounter = gatewayprotocol.NewOpenAIImageOutputCounter()
+	r.upstreamPreambleOnly = r.httpWSSession
 	if !r.stream {
 		r.nonStreamResponse = openaiws.NewOpenAIWSNonStreamingResponse(r.service.cfg)
 	}
@@ -314,9 +319,10 @@ readLoop:
 			}
 			if !r.wroteDownstream {
 				reason := openaiws.ClassifyOpenAIWSReadFallbackReason(readErr)
-				// 仅在上游尚未返回任何事件时，允许外层用自包含历史重建自动增量。
-				if r.httpWSSession && (r.httpWSSessionPlan.Delta || r.prewarmContinuation) && r.eventCount == 0 &&
-					reason == "read_event" && r.ctx.Err() == nil && openaiws.IsOpenAIWSClientDisconnectError(readErr) {
+				// 零事件的增量断线沿用原有恢复规则。其他情况仅接受明确的正常关闭。
+				if r.upstreamPreambleOnly && r.canReplay() &&
+					(coderws.CloseStatus(readErr) == coderws.StatusNormalClosure ||
+						r.eventCount == 0 && (r.httpWSSessionPlan.Delta || r.prewarmContinuation) && openaiws.IsOpenAIWSClientDisconnectError(readErr)) {
 					reason = openAIHTTPWSDeltaDisconnect
 				}
 				if !r.httpWSSession && r.prewarmContinuation && reason == "read_event" && r.ctx.Err() == nil {

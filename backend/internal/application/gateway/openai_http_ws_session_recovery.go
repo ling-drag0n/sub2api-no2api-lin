@@ -23,7 +23,8 @@ func (r *openAIWSResponseRelay) recoverHTTPWSSessionRejection(message []byte, ev
 	}
 	code, kind, text := openaiws.ParseOpenAIWSErrorEventFields(message)
 	reason, _ := openaiws.ClassifyOpenAIWSErrorEventFromRaw(code, kind, text)
-	if r.attempt == 1 && openaiws.OpenAIWSPayloadString(r.requestBody, "previous_response_id") == "" {
+	toolRejected := reason == "invalid_encrypted_content" && isEncryptedFunctionOutputError(text)
+	if !toolRejected && r.attempt == 1 && openaiws.OpenAIWSPayloadString(r.requestBody, "previous_response_id") == "" {
 		if repair := r.repairHTTPWSSession(message, reason, text); repair != nil {
 			r.lease.MarkBroken()
 			return false, repair
@@ -35,14 +36,21 @@ func (r *openAIWSResponseRelay) recoverHTTPWSSessionRejection(message []byte, ev
 	if reason != "previous_response_not_found" {
 		// 裸参数错误还可能跟随携带用量的终态。只有真实失败终态，且完整
 		// 原输入中确有被拒绝的调用及结果，才证明本次自动裁剪可以撤销。
-		if !httpWSSessionMissingToolInFullInput(r.requestBody, code, kind, text) {
+		if toolRejected {
+			if r.attempt != 1 || !r.httpWSSessionPlan.Delta || !isOpenAIStreamDeterministicClientError(message, text) ||
+				!openAIOriginalRequestReplaySafe(r.c) || !openAIPairedToolResults(currentHTTPWSSession(r.c).originalBody, true) {
+				return false, nil
+			}
+		} else if !httpWSSessionMissingToolInFullInput(r.requestBody, code, kind, text) {
 			return false, nil
 		}
 		if eventType == "error" {
+			// 等待确认失败，后续终态可能仍带用量。
 			r.pendingHTTPWSSessionError = bytes.Clone(message)
 			return true, nil
 		}
 	}
+	// 外层保留了投影后的完整请求。新连接没有旧 checkpoint，会直接发送完整历史。
 	r.lease.MarkBroken()
 	return false, openaiws.WrapOpenAIWSFallback(openAIHTTPWSSessionReplayReason, errors.New(text))
 }

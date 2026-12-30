@@ -187,6 +187,9 @@ func (s *OpenAIGatewayService) retryHTTPWSSessionTransport(ctx context.Context, 
 		// 预热帧没有业务输入。下一次直接发送完整业务帧。
 		return attempt == 1
 	case openAIHTTPWSDeltaDisconnect:
+		if attempt != 1 {
+			return false
+		}
 		if !openAIOriginalRequestReplaySafe(c) || !openaiws.OpenAIWSHTTPReplaySafeBody(p.body) || !openaiws.OpenAIWSHTTPReplaySafeBody(p.canonicalTransportBody) {
 			return false
 		}

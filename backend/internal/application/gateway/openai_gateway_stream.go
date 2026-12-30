@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -21,6 +22,8 @@ import (
 // upstream account failure or fail over to another account.
 var errOpenAISSEPanic = gatewayprotocol.ErrSSEReaderPanic
 
+var errRetryEncryptedHistory = errors.New("retry corrected encrypted history")
+
 // openaiStreamingResult streaming response result
 type openaiStreamingResult struct {
 	usage            *domain.OpenAIUsage
@@ -33,10 +36,10 @@ type openaiStreamingResult struct {
 }
 
 func (s *OpenAIGatewayService) handleStreamingResponse(ctx context.Context, resp *http.Response, c *gin.Context, account *domain.Account, startTime time.Time, originalModel, mappedModel string) (*openaiStreamingResult, error) {
-	return s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, mappedModel, "")
+	return s.handleStreamingResponseWithReasoning(ctx, resp, c, account, startTime, originalModel, mappedModel, "", nil)
 }
 
-func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.Context, resp *http.Response, c *gin.Context, account *domain.Account, startTime time.Time, originalModel, mappedModel, reasoningEffort string) (*openaiStreamingResult, error) {
+func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.Context, resp *http.Response, c *gin.Context, account *domain.Account, startTime time.Time, originalModel, mappedModel, reasoningEffort string, repair func([]byte, string) bool) (*openaiStreamingResult, error) {
 	s.adaptOpenAIHTTP200JSONError(resp, !isEventStreamResponse(resp.Header) && openAIHTTPToolResultRequest(c))
 	beginOpenAITimingObservation(c)
 	visibleOutputTTFT := s.useOpenAIVisibleOutputTTFT(ctx)
@@ -52,7 +55,8 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 
 	stream := openAIResponsesStream{
 		service: s, ctx: ctx, c: c, account: account,
-		upstreamBody: resp.Body, upstreamHeaders: resp.Header,
+		repairEncrypted: repair,
+		upstreamBody:    resp.Body, upstreamHeaders: resp.Header,
 		startTime: startTime, originalModel: originalModel, mappedModel: mappedModel, reasoningEffort: reasoningEffort,
 		visibleOutputTTFT: visibleOutputTTFT, modelObserver: observer,
 		firstOutputTimeout: firstOutputTimeout, guardFirstOutput: guardFirstOutput,
@@ -124,6 +128,7 @@ type openAIResponsesStream struct {
 	upstreamRequestID                string
 	failedMessage                    string
 	earlyErr                         error
+	repairEncrypted                  func([]byte, string) bool
 
 	usage             *domain.OpenAIUsage
 	responseID        string

@@ -30,6 +30,23 @@ func TestToolResultRetryClassifiesOnlyTransientErrors(t *testing.T) {
 	}
 }
 
+func TestToolResultRetryPlainRecovery(t *testing.T) {
+	const custom = `{"type":"custom_tool_call","name":"find","call_id":"b","input":"x"},{"type":"custom_tool_call_output","call_id":"b","output":"ok"}`
+	for _, tc := range []struct {
+		input string
+		plain bool
+	}{
+		{custom, true},
+		{encryptedFunctionCall + "," + encryptedFunctionResult + "," + custom, false},
+		{encryptedFunctionCall + `,{"type":"function_call_output","call_id":"call_lookup","output":"title","encrypted_content":"opaque"}`, false},
+		{`{"type":"tool_search_call","call_id":"a"},{"type":"tool_search_output","call_id":"a","output":[]}`, false},
+	} {
+		body := []byte(`{"input":[` + tc.input + `]}`)
+		require.True(t, openAICompleteToolResultRequest(body), tc.input)
+		require.Equal(t, tc.plain, openAIPairedToolResults(body, true), tc.input)
+	}
+}
+
 func TestToolResultRetryRequiresCompleteHistory(t *testing.T) {
 	const call = `{"id":"fc_1","type":"function_call","name":"read","call_id":"a","arguments":"{}"}`
 	const output = `{"type":"function_call_output","call_id":"a","output":"result"}`
