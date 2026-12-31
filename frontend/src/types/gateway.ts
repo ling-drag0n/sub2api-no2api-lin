@@ -318,6 +318,39 @@ export interface AccountHourlyUsageStats {
   cache_hit_rate?: number | null
   error_4xx: number
   error_5xx: number
+  performance?: AccountPerformanceStats | null
+}
+
+export interface AccountPerformanceQualityStats {
+  wrong: number
+  total: number
+}
+
+export interface AccountPerformanceTransportStats {
+  http_responses: number
+  http_errors: number
+  ws_turns: number
+  ws_disconnects: number
+}
+
+export interface AccountPerformanceStats {
+  captured_at: string
+  scheduler_delta?: number
+  window_minutes?: number
+  stale?: boolean
+  quality_window?: AccountPerformanceQualityStats | null
+  avg_tps?: number | null
+  tps_samples: number
+  avg_ttft_ms?: number | null
+  p25_ttft_ms?: number | null
+  ttft_samples: number
+  avg_cache_hit_rate?: number | null
+  p95_cache_hit_rate?: number | null
+  cache_samples: number
+  quality_30m?: AccountPerformanceQualityStats | null
+  quality_60m?: AccountPerformanceQualityStats | null
+  quality_180m?: AccountPerformanceQualityStats | null
+  transport?: AccountPerformanceTransportStats | null
 }
 
 export type OllamaCloudUsageStatus = 'ok' | 'unauthorized' | 'failed'
@@ -529,7 +562,7 @@ export interface Account {
   current_window_cost?: number | null // 当前窗口费用
   active_sessions?: number | null // 当前活跃会话数
   current_rpm?: number | null // 当前分钟 RPM 计数
-  hourly_usage?: AccountHourlyUsageStats | null // 最近一小时滚动使用情况（按需返回）
+  hourly_usage?: AccountHourlyUsageStats | null // 滚动窗口账号性能（默认 60 分钟，按需返回）
 
   // 影子账号关系（spark 维度影子）
   parent_account_id?: number | null

@@ -1,4 +1,5 @@
 import accountLabels from './accounts.shared'
+import hourlyUsage from './accounts.performance'
 import accountTools from './accounts.tools'
 import usageWindow from './accounts.usage-window'
 import proxyBalance from './accounts.proxy-balance'
@@ -160,13 +161,8 @@ export default {
         ungrouped: 'Ungrouped',
         hint: 'Displayed as "group / base score / sticky bonus". The base score is computed within the current filtered candidate set and includes priority, load, queue depth, error rate, first-token latency, reset window, quota headroom, billing rate, and related factors. The sticky bonus applies only when sticky weighting is enabled for previous_response_id or session_hash. Higher scores are preferred.'
       },
-      hourlyUsageHint: 'Rolling statistics for the last hour. TTFT is the average time to first token after excluding image and video requests. Success rate is successful requests divided by successful plus recorded error requests.',
-      hourlyUsage: {
-        ttft: 'TTFT',
-        successRate: 'Success',
-        error4xx: '4xx',
-        error5xx: '5xx'
-      },
+      hourlyUsageHint: 'Use the header to collapse all accounts or the arrow for one account. Collapsed rows show the cache hit rate when available. Select a value for sample details.',
+      hourlyUsage,
       usageWindowsHint: 'Dots show the last 24 scored text answers, newest on the right: green for correct, red for incorrect. The 5h / 7d bars show upstream usage and time until reset, independent of model mappings and local counters. With automatic resets on, a query at the threshold may trigger a reset. Resets do not affect probe results.',
       ollamaCloud: {
         mode: 'Quota mode', legacy: 'Legacy 5-hour / 7-day windows', credits: 'Monthly dollar credits', protocol: 'Upstream protocol', adaptive: 'Match inbound protocol',

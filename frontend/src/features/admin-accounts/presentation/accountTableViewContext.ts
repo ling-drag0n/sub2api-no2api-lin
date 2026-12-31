@@ -13,6 +13,7 @@ import type { AccountStatusSummary } from '@/features/admin-accounts/data/dataso
 import type { OpenAIQuotaRefreshResult } from '@/features/admin-accounts/data/dtos/openAIQuotaDtos'
 import type { AccountTableDensity, AccountViewPreset } from '@/features/admin-accounts/presentation/composables/useAccountColumnPreferences'
 import type { useAccountAuthorizationGuard } from './composables/useAccountAuthorizationGuard'
+import type { useAccountPerformanceColumn } from './composables/useAccountPerformanceColumn'
 
 type UpstreamFeedback = 'success' | 'error'
 
@@ -142,6 +143,7 @@ export interface AccountTableViewContext {
     openInspector: (account: Account) => void
   }
   presentation: {
+    performance: ReturnType<typeof useAccountPerformanceColumn>
     accountHomepageUrl: (account: Account) => string
     accountDisplayEmail: (account: Account) => string
     getOpenAIAuthMode: (account: Account) => string | undefined

@@ -57,9 +57,14 @@
         </div>
         <div v-if="account.hourly_usage" class="border-t border-gray-100 pt-3 dark:border-dark-700">
           <div class="mb-1 text-xs font-medium text-gray-500 dark:text-dark-400">
-            {{ t('admin.accounts.columns.hourlyUsage') }}
+            {{ presentation.performance.label.value }}
           </div>
-          <AccountHourlyUsageCell :stats="account.hourly_usage" />
+          <AccountHourlyUsageCell
+            :key="account.id"
+            :stats="account.hourly_usage"
+            :upstream-error-threshold="presentation.performance.upstreamErrorThreshold.value"
+            :can-configure="presentation.performance.canConfigure.value"
+          />
         </div>
       </div>
     </section>

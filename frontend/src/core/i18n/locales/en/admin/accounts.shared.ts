@@ -55,7 +55,7 @@ export default {
     status: 'Status',
     schedulable: 'Schedulable',
     todayStats: 'Today Stats',
-    hourlyUsage: 'Last Hour Usage',
+    hourlyUsage: 'Performance',
     groups: 'Groups',
     usageWindows: 'Usage Windows',
     proxy: 'Proxy',

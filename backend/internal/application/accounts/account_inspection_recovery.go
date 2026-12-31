@@ -3,6 +3,7 @@ package accounts
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strings"
 	"time"
 
@@ -28,7 +29,8 @@ func (s *AccountInspectionService) recoverInspectionAccounts(ctx context.Context
 			break
 		}
 		// 只复核巡检自己的停调。无流量不会直接恢复，仍有健康问题也不提前放行。
-		if !account.InspectionAutoPaused() || !qualityProbeAccountActive(account, time.Now()) || result.Status != "healthy" {
+		if !account.InspectionAutoPaused() || !qualityProbeAccountActive(account, time.Now()) ||
+			result.Status == "unknown" || (result.Status != "healthy" && !onlyReportedPerformance(result, settings.Performance)) {
 			continue
 		}
 		result.Action = appsettings.AccountInspectionActionAlreadyDisabled
@@ -63,7 +65,7 @@ func (s *AccountInspectionService) recoverInspectionAccounts(ctx context.Context
 			}
 			// 探测期间撤销自动处理或改变阈值后，按下一轮的新策略重新判断。
 			current, err := s.GetSettings(probeCtx)
-			if err != nil || current != settings {
+			if err != nil || !reflect.DeepEqual(current, settings) {
 				return nil
 			}
 			enabled, err := s.recoveryRepo.ResumeAccountAfterInspection(probeCtx, account, time.Now().UTC())

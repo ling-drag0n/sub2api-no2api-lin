@@ -37,11 +37,9 @@ export function shouldReplaceAutoRefreshRow(current: Account, next: Account): bo
     current.current_window_cost !== next.current_window_cost ||
     current.active_sessions !== next.active_sessions ||
     !isSameCPACapacity(current.cpa_capacity, next.cpa_capacity) ||
-    current.hourly_usage?.total_requests !== next.hourly_usage?.total_requests ||
-    current.hourly_usage?.avg_first_token_ms !== next.hourly_usage?.avg_first_token_ms ||
-    current.hourly_usage?.success_rate !== next.hourly_usage?.success_rate ||
-    current.hourly_usage?.error_4xx !== next.hourly_usage?.error_4xx ||
-    current.hourly_usage?.error_5xx !== next.hourly_usage?.error_5xx ||
+    JSON.stringify(current.hourly_usage) !== JSON.stringify(next.hourly_usage) ||
+    JSON.stringify(current.scheduler_score) !== JSON.stringify(next.scheduler_score) ||
+    JSON.stringify(current.scheduler_scores) !== JSON.stringify(next.scheduler_scores) ||
     current.schedulable !== next.schedulable ||
     current.status !== next.status ||
     current.rate_limit_reset_at !== next.rate_limit_reset_at ||

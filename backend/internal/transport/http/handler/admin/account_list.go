@@ -243,7 +243,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 	lite := parseBoolQueryWithDefault(c.Query("lite"), false)
 	// 调度分需要跨候选池批量打分并读取负载，默认列表不计算；只有前端列可见时才显式开启。
 	includeSchedulerScore := parseBoolQueryWithDefault(c.Query("include_scheduler_score"), false)
-	// 最近一小时使用情况涉及 usage_logs + ops_error_logs 聚合，也只在对应列可见时查询。
+	// 性能窗口涉及 usage_logs + ops_error_logs 聚合，只在对应列可见时查询。
 	includeHourlyUsage := parseBoolQueryWithDefault(c.Query("include_hourly_usage"), false)
 
 	var groupID int64
@@ -347,10 +347,8 @@ func (h *AccountHandler) List(c *gin.Context) {
 			defer close(hourlyUsageDone)
 			queryCtx, cancel := context.WithTimeout(requestCtx, accountHourlyUsageQueryTimeout)
 			defer cancel()
-			stats, statsErr := h.accountUsageService.GetAccountHourlyUsageStatsBatch(queryCtx, accountIDs, now.Add(-time.Hour), now)
-			if statsErr == nil {
-				hourlyUsage = stats
-			}
+			// 统计超时保留可用快照并标注旧值，缺失行不伪造为 0。
+			hourlyUsage, _ = h.accountUsageService.GetAccountListHourlyUsageStatsBatch(queryCtx, accountIDs, now)
 		}()
 	}
 
@@ -449,7 +447,7 @@ func (h *AccountHandler) List(c *gin.Context) {
 			CPACapacity:              cpaCapacities[acc.ID],
 			SchedulerScore:           schedulerScores[acc.ID],
 			SchedulerScores:          schedulerGroupScores[acc.ID],
-			HourlyUsage:              hourlyUsage[acc.ID],
+			HourlyUsage:              appaccounts.AccountListUsageWithObservations(hourlyUsage[acc.ID], acc, quotaPauseNow),
 			QuotaPause:               buildAccountQuotaPause(acc, quotaPauseSettings, quotaPauseNow),
 		}
 		h.enrichOpenAIStreamDegradation(&item, acc.ID)

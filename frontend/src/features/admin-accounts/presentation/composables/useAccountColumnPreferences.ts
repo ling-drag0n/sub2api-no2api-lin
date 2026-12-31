@@ -25,7 +25,7 @@ const TOGGLEABLE_COLUMN_KEYS = [
 ] as const
 
 export const ACCOUNT_VIEW_PRESET_VISIBLE_COLUMNS: Record<Exclude<AccountViewPreset, 'custom'>, readonly string[]> = {
-  operations: ['platform_type', 'status', 'schedulable', 'usage', 'capacity', 'groups'],
+  operations: ['platform_type', 'status', 'schedulable', 'usage', 'hourly_usage', 'capacity', 'groups'],
   quota: ['platform_type', 'status', 'usage', 'today_stats', 'hourly_usage', 'capacity', 'expires_at'],
   billing: ['platform_type', 'status', 'rate_multiplier', 'upstream_billing_rate', 'today_stats', 'groups']
 }
@@ -76,7 +76,7 @@ export function useAccountColumnPreferences(options: AccountColumnPreferencesOpt
     saveDensityToStorage()
   }
 
-  const estimateRowHeight = computed(() => (rowDensity.value === 'compact' ? 88 : 120))
+  const estimateRowHeight = computed(() => rowDensity.value === 'compact' ? 88 : 120)
 
   const loadSavedColumns = () => {
     loadSavedDensity()

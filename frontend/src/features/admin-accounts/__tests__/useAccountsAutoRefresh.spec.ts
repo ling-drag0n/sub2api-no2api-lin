@@ -39,6 +39,14 @@ const baseAccount = {
 } as unknown as Account
 
 describe('useAccountsAutoRefresh shallow comparisons', () => {
+  it('refreshes the effective scheduler scores even if the cached usage has not changed', () => {
+    const score = { base_score: 3, sticky_weighted_enabled: false }
+    const row = { ...baseAccount, scheduler_score: score, scheduler_scores: [{ ...score, group_id: 1 }] }
+    expect(shouldReplaceAutoRefreshRow(row, structuredClone(row))).toBe(false)
+    expect(shouldReplaceAutoRefreshRow(row, { ...row, scheduler_score: { ...score, base_score: 4 } })).toBe(true)
+    expect(shouldReplaceAutoRefreshRow(row, { ...row, scheduler_scores: [{ ...score, group_id: 1, base_score: 2 }] })).toBe(true)
+  })
+
   afterEach(() => {
     vi.useRealTimers()
     localStorage.removeItem(AUTO_REFRESH_STORAGE_KEY)
@@ -77,6 +85,29 @@ describe('useAccountsAutoRefresh shallow comparisons', () => {
     refresh.setAutoRefreshEnabled(false)
     await vi.advanceTimersByTimeAsync(5000)
     expect(refreshSummary).toHaveBeenCalledTimes(2)
+  })
+
+  it('refreshes cache, quality and transport independently without replacing unchanged rows', () => {
+    const performance = {
+      captured_at: '2026-12-03T10:00:00Z', tps_samples: 1, ttft_samples: 1, cache_samples: 1,
+      avg_cache_hit_rate: 0.8, quality_30m: { wrong: 0, total: 1 },
+      transport: { http_responses: 2, http_errors: 0, ws_turns: 1, ws_disconnects: 0 }
+    }
+    const usage = {
+      total_requests: 1, successful_requests: 1, success_rate: 1, avg_first_token_ms: 125,
+      cache_hit_rate: 0.8, error_4xx: 0, error_5xx: 0, performance
+    }
+    const row = { ...baseAccount, hourly_usage: usage }
+    expect(shouldReplaceAutoRefreshRow(row, { ...row, hourly_usage: structuredClone(usage) })).toBe(false)
+    for (const next of [
+      { ...usage, cache_hit_rate: 0.4 },
+      { ...usage, performance: { ...performance, avg_cache_hit_rate: 0 } },
+      { ...usage, performance: { ...performance, quality_30m: { wrong: 1, total: 2 } } },
+      { ...usage, performance: { ...performance, transport: { ...performance.transport, ws_disconnects: 1 } } },
+      undefined
+    ]) {
+      expect(shouldReplaceAutoRefreshRow(row, { ...row, hourly_usage: next })).toBe(true)
+    }
   })
 
   it('detects a pause changing without a database row update', () => {

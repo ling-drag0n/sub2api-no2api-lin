@@ -106,6 +106,7 @@ func ProvideOpenAIUsageSyncService(quota *OpenAIQuotaService, gateway *OpenAIGat
 func ProvideAccountUsageService(
 	accountRepo AccountRepository,
 	usageLogRepo UsageLogRepository,
+	performanceCache ports.AccountPerformanceCache,
 	usageFetcher ClaudeUsageFetcher,
 	geminiQuotaService *GeminiQuotaService,
 	antigravityQuotaFetcher *AntigravityQuotaFetcher,
@@ -135,6 +136,9 @@ func ProvideAccountUsageService(
 	)
 	service.SetHTTPUpstream(httpUpstream)
 	service.ConfigureGatewayRuntime(openAIGatewayService, settingService, cfg)
+	if settingService != nil {
+		service.ConfigurePerformanceDisplay(performanceCache, settingService.Repository())
+	}
 	return service
 }
 

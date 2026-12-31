@@ -101,7 +101,7 @@ onBeforeUnmount(closeTooltip)
     @click="onClick"
   >
     <!-- Trigger Icon -->
-    <slot name="trigger">
+    <slot name="trigger" :close="closeTooltip">
       <svg
         class="h-4 w-4 cursor-help text-gray-400 transition-colors hover:text-primary-600 dark:text-gray-500 dark:hover:text-primary-400"
         fill="none"
@@ -123,6 +123,7 @@ onBeforeUnmount(closeTooltip)
         ref="tooltip"
         v-show="show"
         role="tooltip"
+        @toggle.capture="updatePosition"
         :class="[
           'fixed z-[99999] max-h-[calc(100dvh-1rem)] max-w-[calc(100vw-1rem)] overflow-auto rounded-lg bg-gray-900 p-3 text-xs leading-relaxed text-white shadow-xl ring-1 ring-white/10 dark:bg-gray-800',
           props.widthClass,

@@ -24,6 +24,7 @@ import (
 	platformegress "github.com/DR-lin-eng/sub2api-no2api/internal/platform/egress"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/codexsimulation"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/tlsfingerprint"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/usagestats"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/xai"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -247,6 +248,24 @@ func newHTTPUpstreamWithStreamTimeout(t *testing.T, cfg *config.Config, seconds 
 	settings.ResponseHeaderTimeoutSeconds = seconds
 	require.NoError(t, settingService.SetStreamTimeoutSettings(t.Context(), settings))
 	return NewHTTPUpstream(cfg, settingService)
+}
+
+func TestHTTPUpstreamRecordsOnlyPOSTResponses(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(target.Close)
+	upstream := NewHTTPUpstream(&config.Config{Security: config.SecurityConfig{URLAllowlist: config.URLAllowlistConfig{AllowPrivateHosts: true, AllowInsecureHTTP: true}}}, nil)
+	id := time.Now().UnixNano()
+	for _, method := range []string{http.MethodGet, http.MethodPost} {
+		req, err := http.NewRequestWithContext(t.Context(), method, target.URL, nil)
+		require.NoError(t, err)
+		resp, err := upstream.Do(req, "", id, 1)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusBadGateway, resp.StatusCode)
+		require.NoError(t, resp.Body.Close())
+	}
+	require.Equal(t, usagestats.AccountTransportStats{HTTPResponses: 1, HTTPErrors: 1}, usagestats.SnapshotAccountTransport(id, time.Now()))
 }
 
 func TestHTTPUpstreamDoCanDisableRedirectsPerRequest(t *testing.T) {

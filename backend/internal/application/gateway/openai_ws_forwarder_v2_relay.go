@@ -16,6 +16,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openaitiming"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/responseheaders"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/upstreamerror"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/usagestats"
 	coderws "github.com/coder/websocket"
 )
 
@@ -68,6 +69,7 @@ type openAIWSResponseRelay struct {
 	eventCount                int
 	tokenEventCount           int
 	terminalEventCount        int
+	upstreamDisconnect        bool
 	firstEventType            string
 	lastEventType             string
 	upstreamTerminalEvent     string
@@ -75,7 +77,21 @@ type openAIWSResponseRelay struct {
 	pendingHTTPWSSessionError []byte
 }
 
+func (r *openAIWSResponseRelay) recordTransportResult(now time.Time) {
+	if r == nil || r.openAIWSForwardAttempt == nil || r.account == nil || !r.requestWriteStarted {
+		return
+	}
+	// 仅在终态前的上游读取中断计断连，排除客户端取消。业务轮次和结果一起记录。
+	disconnected := r.upstreamDisconnect && !r.clientDisconnected && !r.clientRequestCanceled()
+	accountID := r.account.ID
+	if accountID <= 0 {
+		return
+	}
+	usagestats.RecordAccountTransportWSResult(accountID, disconnected, now)
+}
+
 func (r *openAIWSResponseRelay) run(reqBody map[string]any) (*domain.OpenAIForwardResult, error) {
+	defer func() { r.recordTransportResult(time.Now()) }()
 	r.requestBody = reqBody
 	if mapping := siwcHTTPMapping(r.c, r.account); !mapping.Empty() {
 		r.siwcRestorer = apicompat.NewResponsesClientToolStreamRestorer(mapping)
@@ -303,6 +319,10 @@ readLoop:
 		}
 		if readErr != nil {
 			r.lease.MarkBroken()
+			if !r.clientDisconnected && r.requestWriteStarted && r.terminalEventCount == 0 &&
+				!errors.Is(readErr, context.Canceled) && !errors.Is(readErr, context.DeadlineExceeded) {
+				r.upstreamDisconnect = true
+			}
 			closeStatus, closeReason := openaiws.SummarizeOpenAIWSReadCloseError(readErr)
 			requestID, _ := r.ctx.Value(ctxkey.RequestID).(string)
 			openaiws.LogOpenAIWSModeInfo(

@@ -105,6 +105,7 @@ func InternalBuildOpenAIAccountSchedulerScoreSnapshot(
 	}
 
 	result := make(map[int64]OpenAIAccountSchedulerScoreSnapshot, len(candidates))
+	performance := LoadAccountPerformanceScores()
 	for _, candidate := range candidates {
 		priorityFactor := 1.0
 		if maxPriority > minPriority {
@@ -139,7 +140,8 @@ func InternalBuildOpenAIAccountSchedulerScoreSnapshot(
 			weights.TTFT*ttftFactor +
 			weights.Reset*resetFactor +
 			weights.QuotaHeadroom*quotaHeadroomFactor +
-			weights.UpstreamCost*(upstreamCostFactor-appsettings.OpenAIUpstreamCostNeutralFactor)
+			weights.UpstreamCost*(upstreamCostFactor-appsettings.OpenAIUpstreamCostNeutralFactor) +
+			performance.Delta(candidate.Account.ID, now)
 		score := OpenAIAccountSchedulerScoreSnapshot{
 			BaseScore:             baseScore,
 			StickyWeightedEnabled: stickyWeightedEnabled,

@@ -325,7 +325,7 @@ const rowActions = useAccountsRowActions({
   t
 })
 
-const presentation = useAccountTablePresentation(columnPrefs.hiddenColumns)
+const presentation = useAccountTablePresentation(columnPrefs.hiddenColumns, () => accounts.value)
 
 const inspectedAccount = computed<Account | null>(() => {
   if (dialogs.inspectedAccountId.value == null) return null

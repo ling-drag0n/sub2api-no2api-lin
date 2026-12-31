@@ -111,8 +111,16 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		openaiws.LogOpenAIWSModeInfo("prewarm_skip account_id=%d conn_id=%s reason=already_prewarmed", account.ID, connID)
 		return nil
 	}
+	emptyInputPrewarm := codexContinuationEnabled || httpSessionPrewarm
 	var toolContinuation bool
-	if codexContinuationEnabled || httpSessionPrewarm {
+	if emptyInputPrewarm {
+		// json_object 要求输入消息包含 JSON 指令。只跳过会清空输入的预热，保留业务帧原样校验。
+		text, _ := payload["text"].(map[string]any)
+		format, _ := text["format"].(map[string]any)
+		if strings.EqualFold(openaiws.OpenAIWSPayloadString(format, "type"), "json_object") {
+			openaiws.LogOpenAIWSModeInfo("prewarm_skip account_id=%d conn_id=%s reason=json_object_requires_input", account.ID, connID)
+			return nil
+		}
 		// Tool definitions and tool_choice are stable prewarm properties. Only
 		// existing tool-call/output context makes this an in-progress chain that
 		// must not be replaced with a fresh empty prewarm.
@@ -139,7 +147,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 	for k, v := range payload {
 		prewarmPayload[k] = v
 	}
-	if codexContinuationEnabled || httpSessionPrewarm {
+	if emptyInputPrewarm {
 		// Keep the stable request properties (model, instructions, tools, etc.)
 		// while omitting all business input from the warmup request.
 		prewarmPayload["input"] = []any{}

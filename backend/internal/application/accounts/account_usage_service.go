@@ -163,6 +163,8 @@ func (c *boundedAccountCache) Len() int {
 type UsageCache struct {
 	apiCache              boundedAccountCache // accountID -> *apiUsageCache
 	windowStatsCache      boundedAccountCache // accountID -> *windowStatsCache
+	listPerformanceCache  boundedAccountCache // 账号管理展示快照，禁止用于巡检与调度
+	listPerformanceFlight singleflight.Group
 	sevenDayStatsCache    boundedAccountCache // accountID -> *windowStatsCache (7d window)
 	antigravityCache      boundedAccountCache // accountID -> *antigravityUsageCache
 	apiFlight             singleflight.Group  // 防止同一账号的并发请求击穿缓存（Anthropic）
@@ -180,6 +182,7 @@ func NewUsageCache() *UsageCache {
 	return &UsageCache{
 		apiCache:              NewBoundedAccountCache(gatewayprotocol.UsageCacheMaxEntries),
 		windowStatsCache:      NewBoundedAccountCache(gatewayprotocol.UsageCacheMaxEntries),
+		listPerformanceCache:  NewBoundedAccountCache(gatewayprotocol.UsageCacheMaxEntries),
 		sevenDayStatsCache:    NewBoundedAccountCache(gatewayprotocol.UsageCacheMaxEntries),
 		antigravityCache:      NewBoundedAccountCache(gatewayprotocol.UsageCacheMaxEntries),
 		openAIProbeCache:      NewBoundedAccountCache(gatewayprotocol.UsageCacheMaxEntries),
@@ -194,6 +197,7 @@ func (c *UsageCache) DeleteAccount(accountID int64) {
 	}
 	c.apiCache.Delete(accountID)
 	c.windowStatsCache.Delete(accountID)
+	c.listPerformanceCache.Delete(accountID)
 	c.sevenDayStatsCache.Delete(accountID)
 	c.antigravityCache.Delete(accountID)
 	c.openAIProbeCache.Delete(accountID)
@@ -352,6 +356,8 @@ type ClaudeUsageFetcher interface {
 
 // AccountUsageService 账号使用量查询服务
 type AccountUsageService struct {
+	performanceCache        ports.AccountPerformanceCache
+	performanceSettings     ports.SettingRepository
 	accountRepo             ports.AccountRepository
 	usageLogRepo            ports.UsageLogRepository
 	usageFetcher            ClaudeUsageFetcher
@@ -2044,8 +2050,7 @@ func (s *AccountUsageService) GetAccountWindowStatsByStartBatch(ctx context.Cont
 	return result, nil
 }
 
-// GetAccountHourlyUsageStatsBatch keeps the account-list path batch-only. A
-// repository without this optional capability must not degrade into N+1 reads.
+// GetAccountHourlyUsageStatsBatch 供巡检实时读取，不经过账号管理页面的快照。
 func (s *AccountUsageService) GetAccountHourlyUsageStatsBatch(ctx context.Context, accountIDs []int64, startTime, endTime time.Time) (map[int64]*usagestats.AccountHourlyUsageStats, error) {
 	result := make(map[int64]*usagestats.AccountHourlyUsageStats, len(accountIDs))
 	if len(accountIDs) == 0 || s == nil || s.usageLogRepo == nil {

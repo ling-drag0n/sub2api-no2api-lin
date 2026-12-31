@@ -1,5 +1,7 @@
 # Accounts
 
+`account_list_performance.go` 按需读取账号列表的本机与 Redis 用量快照。`account_performance_monitor.go` 独立批量读取巡检证据并判定阈值。`account_performance_refresh.go` 在各网关后台为 OpenAI 调度刷新评分，和巡检停调开关相互独立。三者共用原巡检设置中的 `performance`，取数和保存规则见[请求链路](../../../../docs/REQUEST_LIFECYCLES.md)。
+
 `account_inspection.go` 将原始运维成功率和自动停调健康指标分开；后者不把临时 429/529、客户端和明确兼容性错误升级为持久健康停调。`account_inspection_recovery.go` 在同一巡检轮次复用文本连接测试，只有巡检拥有的停调、健康条件已解除、没有有效冷却且完整测试成功时才条件恢复。恢复边界独立于人工调度、答题探针和鉴权熔断；不以零流量代替恢复证据。
 
 拥有账号生命周期、凭据持久化、手动测试、用量与额度查询、质量巡检、定时测试和上游计费探测。`account_test*`、`account_usage*`、`account_quality*`、`scheduled_test*` 和 `upstream_*` 按各自运行状态维护实现。

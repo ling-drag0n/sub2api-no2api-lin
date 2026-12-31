@@ -246,6 +246,7 @@ func (s *httpUpstreamService) doTrustedRouteWithVirtualClientKey(req *http.Reque
 		s.releaseClient(entry)
 		return nil, err
 	}
+	observeUpstreamHTTPResponse(req, resp, accountID)
 	s.recordOpenAIHTTP2Success(profile, entry.protocolMode, entry.proxyKey)
 
 	// 包装响应体，在关闭时自动减少计数并更新时间戳
@@ -335,6 +336,7 @@ func (s *httpUpstreamService) doTrustedWithTLSRouteAndVirtualClientKey(req *http
 		slog.Debug("tls_fingerprint_request_failed", "account_id", accountID)
 		return nil, err
 	}
+	observeUpstreamHTTPResponse(req, resp, accountID)
 
 	resp.Body = wrapTrackedBody(resp.Body, func() {
 		s.releaseClient(entry)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,22 +37,24 @@ var (
 // AccountInspectionSettings controls the account health inspection runner.
 // A zero API-key cache/multiplier threshold means "display only".
 type AccountInspectionSettings struct {
-	Enabled                 bool    `json:"enabled"`
-	IntervalMinutes         int     `json:"interval_minutes"`
-	AutoDisable             bool    `json:"auto_disable"`
-	LookbackMinutes         int     `json:"lookback_minutes"`
-	MinRequests             int     `json:"min_requests"`
-	TTFTThresholdMs         int     `json:"ttft_threshold_ms"`
-	SuccessRateThreshold    float64 `json:"success_rate_threshold"`
-	OAuthQuotaCheckEnabled  bool    `json:"oauth_quota_check_enabled"`
-	APIKeyQuotaCheckEnabled bool    `json:"api_key_quota_check_enabled"`
-	APIKeyMinCacheHitRate   float64 `json:"api_key_min_cache_hit_rate"`
-	APIKeyMaxRateMultiplier float64 `json:"api_key_max_rate_multiplier"`
-	APIKeyMinRemainingQuota float64 `json:"api_key_min_remaining_quota"`
+	Performance             *appsettings.AccountPerformancePolicy `json:"performance,omitempty"`
+	Enabled                 bool                                  `json:"enabled"`
+	IntervalMinutes         int                                   `json:"interval_minutes"`
+	AutoDisable             bool                                  `json:"auto_disable"`
+	LookbackMinutes         int                                   `json:"lookback_minutes"`
+	MinRequests             int                                   `json:"min_requests"`
+	TTFTThresholdMs         int                                   `json:"ttft_threshold_ms"`
+	SuccessRateThreshold    float64                               `json:"success_rate_threshold"`
+	OAuthQuotaCheckEnabled  bool                                  `json:"oauth_quota_check_enabled"`
+	APIKeyQuotaCheckEnabled bool                                  `json:"api_key_quota_check_enabled"`
+	APIKeyMinCacheHitRate   float64                               `json:"api_key_min_cache_hit_rate"`
+	APIKeyMaxRateMultiplier float64                               `json:"api_key_max_rate_multiplier"`
+	APIKeyMinRemainingQuota float64                               `json:"api_key_min_remaining_quota"`
 }
 
 func DefaultAccountInspectionSettings() AccountInspectionSettings {
 	return AccountInspectionSettings{
+		Performance:             appsettings.DefaultAccountPerformancePolicy(),
 		Enabled:                 false,
 		IntervalMinutes:         appsettings.AccountInspectionDefaultIntervalMinutes,
 		AutoDisable:             true,
@@ -65,6 +68,9 @@ func DefaultAccountInspectionSettings() AccountInspectionSettings {
 }
 
 func (s *AccountInspectionSettings) normalize() {
+	if s.Performance == nil {
+		s.Performance = appsettings.DefaultAccountPerformancePolicy()
+	}
 	if s.IntervalMinutes < appsettings.AccountInspectionMinIntervalMinutes {
 		s.IntervalMinutes = appsettings.AccountInspectionMinIntervalMinutes
 	}
@@ -104,6 +110,11 @@ func (s *AccountInspectionSettings) normalize() {
 }
 
 func (s AccountInspectionSettings) validate() error {
+	if s.Performance != nil {
+		if err := s.Performance.Validate(); err != nil {
+			return err
+		}
+	}
 	if s.IntervalMinutes < appsettings.AccountInspectionMinIntervalMinutes || s.IntervalMinutes > appsettings.AccountInspectionMaxIntervalMinutes {
 		return infraerrors.BadRequest("INVALID_ACCOUNT_INSPECTION_INTERVAL", fmt.Sprintf("interval_minutes must be between %d and %d", appsettings.AccountInspectionMinIntervalMinutes, appsettings.AccountInspectionMaxIntervalMinutes))
 	}
@@ -222,12 +233,14 @@ type AccountInspectionService struct {
 	db                    *sql.DB
 	instanceID            string
 
-	parentCtx    context.Context
-	parentCancel context.CancelFunc
-	startOnce    sync.Once
-	stopOnce     sync.Once
-	wg           sync.WaitGroup
-	running      atomic.Bool
+	parentCtx       context.Context
+	parentCancel    context.CancelFunc
+	startOnce       sync.Once
+	stopOnce        sync.Once
+	wg              sync.WaitGroup
+	running         atomic.Bool
+	performanceWake chan struct{}
+	performanceMu   sync.Mutex
 }
 
 // AccountQualityProbeRunner is the transport-level account probe used by the
@@ -240,12 +253,13 @@ type AccountQualityProbeRunner interface {
 func NewAccountInspectionService(accountRepo ports.AccountRepository, usageService *AccountUsageService, settingRepo ports.SettingRepository) *AccountInspectionService {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &AccountInspectionService{
-		accountRepo:  accountRepo,
-		usageService: usageService,
-		settingRepo:  settingRepo,
-		instanceID:   uuid.NewString(),
-		parentCtx:    ctx,
-		parentCancel: cancel,
+		accountRepo:     accountRepo,
+		usageService:    usageService,
+		settingRepo:     settingRepo,
+		instanceID:      uuid.NewString(),
+		parentCtx:       ctx,
+		parentCancel:    cancel,
+		performanceWake: make(chan struct{}, 1),
 	}
 }
 
@@ -268,12 +282,20 @@ func (s *AccountInspectionService) SetOpenAIQuotaAutoPauseSettingsRefresh(refres
 }
 
 func (s *AccountInspectionService) Start() {
+	s.startLoops(true)
+}
+
+func (s *AccountInspectionService) startLoops(worker bool) {
 	if s == nil {
 		return
 	}
 	s.startOnce.Do(func() {
 		s.wg.Add(1)
-		go s.runLoop()
+		go s.performanceScoreLoop()
+		if worker {
+			s.wg.Add(1)
+			go s.runLoop()
+		}
 	})
 }
 
@@ -328,11 +350,18 @@ func (s *AccountInspectionService) runDue() {
 }
 
 func (s *AccountInspectionService) GetSettings(ctx context.Context) (AccountInspectionSettings, error) {
+	if s == nil {
+		return DefaultAccountInspectionSettings(), nil
+	}
+	return loadInspectionSettings(ctx, s.settingRepo)
+}
+
+func loadInspectionSettings(ctx context.Context, repo ports.SettingRepository) (AccountInspectionSettings, error) {
 	defaults := DefaultAccountInspectionSettings()
-	if s == nil || s.settingRepo == nil {
+	if repo == nil {
 		return defaults, nil
 	}
-	raw, err := s.settingRepo.GetValue(ctx, domain.SettingKeyAccountInspectionSettings)
+	raw, err := repo.GetValue(ctx, domain.SettingKeyAccountInspectionSettings)
 	if err != nil {
 		if errors.Is(err, domain.ErrSettingNotFound) {
 			return defaults, nil
@@ -342,11 +371,14 @@ func (s *AccountInspectionService) GetSettings(ctx context.Context) (AccountInsp
 	if strings.TrimSpace(raw) == "" {
 		return defaults, nil
 	}
-	settings := defaults
+	settings := DefaultAccountInspectionSettings()
 	if err := json.Unmarshal([]byte(raw), &settings); err != nil {
 		return defaults, fmt.Errorf("parse account inspection settings: %w", err)
 	}
 	settings.normalize()
+	if err := settings.Performance.Validate(); err != nil {
+		return defaults, err
+	}
 	return settings, nil
 }
 
@@ -357,7 +389,17 @@ func (s *AccountInspectionService) UpdateSettings(ctx context.Context, settings 
 	if settings == nil {
 		return AccountInspectionSettings{}, infraerrors.BadRequest("INVALID_ACCOUNT_INSPECTION_SETTINGS", "settings cannot be nil")
 	}
+	s.performanceMu.Lock()
+	defer s.performanceMu.Unlock()
 	normalized := *settings
+	// 旧客户端只提交原巡检字段，不会意外清空新策略。
+	if normalized.Performance == nil {
+		current, err := s.GetSettings(ctx)
+		if err != nil {
+			return AccountInspectionSettings{}, err
+		}
+		normalized.Performance = current.Performance
+	}
 	normalized.normalize()
 	if err := normalized.validate(); err != nil {
 		return AccountInspectionSettings{}, err
@@ -368,6 +410,11 @@ func (s *AccountInspectionService) UpdateSettings(ctx context.Context, settings 
 	}
 	if err := s.settingRepo.Set(ctx, domain.SettingKeyAccountInspectionSettings, string(data)); err != nil {
 		return AccountInspectionSettings{}, fmt.Errorf("save account inspection settings: %w", err)
+	}
+	gatewayprotocol.ClearAccountPerformanceScores()
+	select {
+	case s.performanceWake <- struct{}{}:
+	default:
 	}
 	if s.quotaAutoPauseRefresh != nil {
 		_ = s.quotaAutoPauseRefresh(ctx)
@@ -491,8 +538,18 @@ func (s *AccountInspectionService) execute(ctx context.Context, trigger string) 
 		if statsErr != nil {
 			return s.failState(ctx, state, statsErr)
 		}
+		var evidence map[int64]*usagestats.AccountPerformanceStats
+		if settings.Performance.Enabled {
+			evidence, err = s.performanceEvidence(ctx, eligible, settings.Performance.WindowMinutes, now)
+			if err != nil {
+				return s.failState(ctx, state, err)
+			}
+		}
 		for i := range eligible {
 			result := evaluateAccountInspection(&eligible[i], stats[eligible[i].ID], settings, now)
+			if settings.Performance.Enabled {
+				evaluatePerformanceThresholds(&result, settings.Performance, evidence[eligible[i].ID])
+			}
 			results = append(results, result)
 		}
 	} else {
@@ -511,16 +568,13 @@ func (s *AccountInspectionService) execute(ctx context.Context, trigger string) 
 		if !runHealth || !settings.AutoDisable || !result.Schedulable || result.Status != "flagged" {
 			continue
 		}
-		// 额度耗尽由实时调度策略按窗判断；只有独立的健康问题才关闭开关。
-		if result.Platform == domain.PlatformOpenAI && result.Type == domain.AccountTypeOAuth &&
-			len(result.Reasons) == 1 && strings.HasPrefix(result.Reasons[0], "oauth_quota_exhausted:") {
+		if !hasInspectionPauseReason(result, settings.Performance) {
 			continue
 		}
 		flaggedIDs = append(flaggedIDs, result.AccountID)
 	}
 	if len(flaggedIDs) > 0 {
-		falseValue := false
-		if _, err := s.accountRepo.BulkUpdate(ctx, flaggedIDs, domain.AccountBulkUpdate{Schedulable: &falseValue, InspectionPause: true}); err != nil {
+		if err := s.pauseInspectionAccounts(ctx, settings, flaggedIDs); err != nil {
 			return s.failState(ctx, state, err)
 		}
 		updated, getErr := s.accountRepo.GetByIDs(ctx, flaggedIDs)
@@ -582,6 +636,24 @@ func (s *AccountInspectionService) execute(ctx context.Context, trigger string) 
 		return nil, err
 	}
 	return state, nil
+}
+
+func (s *AccountInspectionService) pauseInspectionAccounts(ctx context.Context, settings AccountInspectionSettings, ids []int64) error {
+	if settings.Performance.Enabled {
+		// 只在最终复核和写入期间串行化本进程的策略保存，不阻塞前面的批量取数。
+		s.performanceMu.Lock()
+		defer s.performanceMu.Unlock()
+		current, err := s.GetSettings(ctx)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(current, settings) {
+			return errors.New("inspection settings changed during performance evaluation")
+		}
+	}
+	off := false
+	_, err := s.accountRepo.BulkUpdate(ctx, ids, domain.AccountBulkUpdate{Schedulable: &off, InspectionPause: true})
+	return err
 }
 
 func (s *AccountInspectionService) failState(ctx context.Context, state *AccountInspectionRunState, runErr error) (*AccountInspectionRunState, error) {

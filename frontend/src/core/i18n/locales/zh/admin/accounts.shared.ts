@@ -55,7 +55,7 @@ export default {
     status: '状态',
     schedulable: '调度',
     todayStats: '今日统计',
-    hourlyUsage: '近一小时使用',
+    hourlyUsage: '账号性能',
     groups: '分组',
     usageWindows: '用量窗口',
     proxy: '代理',

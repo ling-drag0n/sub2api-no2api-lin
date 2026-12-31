@@ -281,6 +281,49 @@ func TestAccountHandlerListQueriesHourlyUsageOnlyWhenRequested(t *testing.T) {
 	require.Equal(t, 0.75, payload.Data.Items[0].HourlyUsage.SuccessRate)
 }
 
+type accountListPerformanceRepo struct {
+	accountListWindowStatsRepoStub
+}
+
+func (s *accountListPerformanceRepo) GetAccountListHourlyUsageStatsBatch(_ context.Context, ids []int64, _, end time.Time) (map[int64]*usagestats.AccountHourlyUsageStats, error) {
+	s.hourlyUsageCalls++
+	zero := 0.0
+	return map[int64]*usagestats.AccountHourlyUsageStats{
+		ids[0]: {Performance: &usagestats.AccountPerformanceStats{CapturedAt: end, CacheSamples: 1, AvgCacheHitRate: &zero}},
+	}, nil
+}
+
+func TestAccountHandlerListPerformanceOptIn(t *testing.T) {
+	now := time.Now().UTC()
+	adminSvc := newStubAdminService()
+	adminSvc.accounts = []service.Account{{
+		ID: 81, Name: "performance", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+		Status: service.StatusActive, CreatedAt: now, UpdatedAt: now,
+		Extra: map[string]any{"account_quality_history": []any{
+			map[string]any{"checked_at": now.Format(time.RFC3339Nano), "answer_outcome": "wrong"},
+		}},
+	}}
+	repo := &accountListPerformanceRepo{}
+	usage := service.NewAccountUsageService(nil, repo, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	handler := NewAccountHandler(adminSvc, nil, nil, nil, nil, nil, nil, usage, nil, nil, nil, nil, nil, nil)
+	router := gin.New()
+	router.GET("/accounts", handler.List)
+	list := func(query string) string {
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/accounts?"+query, nil))
+		require.Equal(t, http.StatusOK, rec.Code)
+		return rec.Body.String()
+	}
+	require.NotContains(t, list("lite=1&include_hourly_usage=1"), "hourly_usage")
+	require.NotContains(t, list("include_hourly_usage=0"), "hourly_usage")
+	require.Zero(t, repo.hourlyUsageCalls)
+	body := list("include_hourly_usage=1")
+	require.Equal(t, 1, repo.hourlyUsageCalls)
+	require.Contains(t, body, `"avg_cache_hit_rate":0`)
+	require.Contains(t, body, `"avg_tps":null`)
+	require.Contains(t, body, `"quality_30m":{"wrong":1,"total":1}`)
+}
+
 func TestAccountHandlerListReturnsSchedulerScoresPerGroup(t *testing.T) {
 	router, adminSvc := setupAccountListRouter()
 	now := time.Now().UTC()

@@ -1,5 +1,7 @@
 package usagestats
 
+import "time"
+
 // AccountStats 账号使用统计
 //
 // cost: 账号口径费用（使用 total_cost * account_rate_multiplier）
@@ -28,7 +30,35 @@ type AccountHourlyUsageStats struct {
 	Error4xx            int64    `json:"error_4xx"`
 	Error5xx            int64    `json:"error_5xx"`
 
-	Health *AccountHealthStats `json:"-"`
+	Performance *AccountPerformanceStats `json:"performance,omitempty"`
+	Health      *AccountHealthStats      `json:"-"`
+}
+
+// AccountPerformanceStats 描述窗口内的聚合值。展示和决策分别查询，禁止共用快照。
+type AccountPerformanceStats struct {
+	SchedulerDelta  float64                   `json:"scheduler_delta,omitempty"`
+	CapturedAt      time.Time                 `json:"captured_at"`
+	WindowMinutes   int                       `json:"window_minutes"`
+	Stale           bool                      `json:"stale,omitempty"`
+	AvgTPS          *float64                  `json:"avg_tps"`
+	TPSSamples      int64                     `json:"tps_samples"`
+	AvgTTFTMs       *float64                  `json:"avg_ttft_ms"`
+	P25TTFTMs       *float64                  `json:"p25_ttft_ms"`
+	TTFTSamples     int64                     `json:"ttft_samples"`
+	AvgCacheHitRate *float64                  `json:"avg_cache_hit_rate"`
+	P95CacheHitRate *float64                  `json:"p95_cache_hit_rate"`
+	CacheSamples    int64                     `json:"cache_samples"`
+	Quality30m      AccountPerformanceQuality `json:"quality_30m"`
+	Quality60m      AccountPerformanceQuality `json:"quality_60m"`
+	Quality180m     AccountPerformanceQuality `json:"quality_180m"`
+	QualityWindow   AccountPerformanceQuality `json:"quality_window"`
+	Transport       AccountTransportStats     `json:"transport"`
+}
+
+// AccountPerformanceQuality 只统计已留存的明确答题结果，不包含探针运行错误。
+type AccountPerformanceQuality struct {
+	Wrong int `json:"wrong"`
+	Total int `json:"total"`
 }
 
 // AccountHealthStats is the independent failure metric used by account

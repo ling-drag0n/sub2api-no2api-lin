@@ -148,7 +148,8 @@
             :aria-label="t('admin.accounts.title')"
             :tabindex="desktop ? 0 : undefined"
             :ref="bindDataTableRef"
-            :columns="table.cols.value"
+            :columns="displayColumns"
+            :sticky-actions-column="!performanceVisible || tableWidth >= 800"
             :data="table.accounts.value"
             :loading="toolbar.loading.value && table.accounts.value.length === 0"
             row-key="id"
@@ -160,7 +161,7 @@
             default-sort-key="name"
             default-sort-order="asc"
             :sort-storage-key="table.accountSortStorageKey"
-            :estimate-row-height="desktop ? table.estimateRowHeight.value : 600"
+            :estimate-row-height="estimatedRowHeight"
             :overscan="5"
             :virtualize-threshold="virtualizeThreshold"
             virtual-anchor="end"
@@ -305,12 +306,28 @@
             </template>
             <template #header-hourly_usage="{ column }">
               <div class="flex items-center">
-                <span>{{ column.label }}</span>
+                <button
+                  type="button"
+                  class="inline-flex items-center gap-1 rounded hover:text-primary-700 focus-visible:ring-2 focus-visible:ring-primary-500 dark:hover:text-primary-300"
+                  :aria-expanded="!performanceCollapsed"
+                  :aria-label="performanceToggleLabel"
+                  :title="performanceToggleLabel"
+                  @click.stop="performance.toggleAll"
+                >
+                  {{ column.label }}
+                  <Icon :name="performanceCollapsed ? 'chevronDown' : 'chevronUp'" size="xs" aria-hidden="true" />
+                </button>
                 <HelpTooltip :content="t('admin.accounts.hourlyUsageHint')" width-class="w-80" />
               </div>
             </template>
             <template #cell-hourly_usage="{ row }">
-              <AccountHourlyUsageCell :stats="row.hourly_usage" />
+              <AccountHourlyUsageCell
+                :stats="row.hourly_usage"
+                :upstream-error-threshold="performance.upstreamErrorThreshold.value"
+                :can-configure="performance.canConfigure.value"
+                :collapsed="performance.isCollapsed(row.id)"
+                @update:collapsed="performance.setCollapsed(row.id, $event)"
+              />
             </template>
             <template #cell-groups="{ row }">
               <AccountGroupsCell :groups="row.groups" :max-display="4" />
@@ -510,7 +527,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import { useMediaQuery } from '@vueuse/core'
+import { useElementSize, useMediaQuery } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import TablePageLayout from '@/common/widgets/layout/TablePageLayout.vue'
 import DataTable from '@/common/widgets/data/DataTable.vue'
@@ -558,6 +575,28 @@ const {
 } = useAccountTableViewContext()
 
 const desktop = useMediaQuery('(min-width: 768px)')
+const { width: tableWidth } = useElementSize(table.accountTableRef)
+const { performance } = presentation
+const { visible: performanceVisible, collapsed: performanceCollapsed } = performance
+// 窄桌面上先显示账号名和性能，避免固定操作列盖住右对齐的数值。
+const displayColumns = computed(() => {
+  const columns = table.cols.value
+  if (!desktop.value || tableWidth.value >= 1248 || !performanceVisible.value) return columns
+  const metric = columns.find(column => column.key === 'hourly_usage')
+  if (!metric) return columns
+  const ordered = columns.filter(column => column !== metric)
+  ordered.splice(ordered.findIndex(column => column.key === 'name') + 1, 0, metric)
+  return ordered
+})
+const estimatedRowHeight = computed(() => {
+  if (!desktop.value) return performanceVisible.value ? (performanceCollapsed.value ? 650 : 840) : 600
+  if (!performanceVisible.value || performanceCollapsed.value) return table.estimateRowHeight.value
+  return table.rowDensity.value === 'compact' ? 164 : 178
+})
+const performanceToggleLabel = computed(() => performanceCollapsed.value
+  ? t('admin.accounts.hourlyUsage.expandAll')
+  : t('admin.accounts.hourlyUsage.collapseAll'))
+
 const pageSizeOptions = [...getConfiguredTablePageSizeOptions(), 100, 200]
 const virtualizeThreshold = 50
 const { controls, scrollMargin } = useAccountTableViewport(
@@ -717,7 +756,15 @@ const handleRowClick = (row: Account) => {
   }
 }
 
-/* 手机卡片中的用量窗口独占整行，给点阵和倒计时留出宽度。 */
+/* 手机卡片优先让性能摘要和标题同行，窄屏或长翻译时整组换行。 */
+.accounts-grid :deep([data-field="hourly_usage"]) {
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.5rem;
+}
+.accounts-grid :deep([data-field="hourly_usage"] > div) {
+  margin-left: auto;
+}
 .accounts-grid :deep([data-field="usage"]) {
   flex-direction: column;
   align-items: stretch;

@@ -78,6 +78,34 @@ describe('HelpTooltip', () => {
     wrapper.unmount()
   })
 
+  it('repositions when nested details expand and collapse without a viewport resize', async () => {
+    const wrapper = mount(HelpTooltip, {
+      attachTo: document.body,
+      props: { trigger: 'click' },
+      slots: { default: '<details><summary>Samples</summary>Details</details>' },
+    })
+    try {
+      const trigger = wrapper.get('.group')
+      trigger.element.getBoundingClientRect = () => new DOMRect(20, 400, 100, 40)
+      const tooltip = getTooltipElement()
+      const details = tooltip.querySelector('details')!
+      Object.defineProperty(tooltip, 'offsetHeight', { get: () => details.open ? window.innerHeight - 16 : 100 })
+      await trigger.trigger('click')
+      await nextTick()
+      expect(tooltip.style.top).toBe('292px')
+      details.open = true
+      details.dispatchEvent(new Event('toggle'))
+      await nextTick()
+      expect(tooltip.style.top).toBe('8px')
+      details.open = false
+      details.dispatchEvent(new Event('toggle'))
+      await nextTick()
+      expect(tooltip.style.top).toBe('292px')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
   it('uses viewport coordinates without double-counting window scroll offsets', async () => {
     const origScrollX = window.scrollX
     const origScrollY = window.scrollY

@@ -1,4 +1,5 @@
 import accountLabels from './accounts.shared'
+import hourlyUsage from './accounts.performance'
 import accountTools from './accounts.tools'
 import usageWindow from './accounts.usage-window'
 import proxyBalance from './accounts.proxy-balance'
@@ -125,13 +126,8 @@ export default {
         ungrouped: '未分组',
         hint: '显示格式为“分组名 / 基础分 / 粘性加分”。基础分按当前筛选条件限定的候选账号计算，包含优先级、负载、排队、错误率、首包延迟、重置窗口、额度余量、计费倍率等因子；粘性加分只在开启粘性加权时用于 previous_response_id 或 session_hash。分数越大越优先。'
       },
-      hourlyUsageHint: '最近 1 小时滚动统计。TTFT 为排除图片和视频请求后的平均首字时间；成功率按成功请求数除以成功请求与已记录错误请求总数计算。',
-      hourlyUsage: {
-        ttft: 'TTFT',
-        successRate: '成功',
-        error4xx: '4xx',
-        error5xx: '5xx'
-      },
+      hourlyUsageHint: '点击表头可折叠全部账号，点击行内箭头只折叠该账号。收起后优先显示缓存命中率。点击数值查看样本详情。',
+      hourlyUsage,
       usageWindowsHint: '圆点只显示最近 24 次判定明确的文字答题，最新在右：绿为答对，红为答错。5h / 7d 显示上游账号的已用比例和重置倒计时，与模型映射、本地统计无关。开启自动用卡后，查询到额度达标时后台可能用卡。用卡不改变探针判定。',
       ollamaCloud: {
         mode: '额度模式', legacy: '传统 5 小时 / 7 日窗口', credits: '月度美元额度', protocol: '出站协议', adaptive: '按入站协议',

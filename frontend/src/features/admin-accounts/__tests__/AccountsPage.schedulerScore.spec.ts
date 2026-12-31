@@ -6,6 +6,7 @@ import AccountsView from '@/features/admin-accounts/presentation/pages/AccountsP
 
 const {
   listAccounts,
+  getMetricThresholds,
   listWithEtag,
   setSchedulable,
   getBatchTodayStats,
@@ -13,12 +14,15 @@ const {
   getAllGroups
 } = vi.hoisted(() => ({
   listAccounts: vi.fn(),
+  getMetricThresholds: vi.fn(),
   listWithEtag: vi.fn(),
   setSchedulable: vi.fn(),
   getBatchTodayStats: vi.fn(),
   getAllProxies: vi.fn(),
   getAllGroups: vi.fn()
 }))
+
+vi.mock('@/features/admin-ops/data/datasources/opsSettingsQueries', () => ({ getMetricThresholds }))
 
 vi.mock('@/features/admin-accounts/data/datasources/adminAccountQueries', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/features/admin-accounts/data/datasources/adminAccountQueries')>()
@@ -55,6 +59,7 @@ vi.mock('@/core/stores/appStore', () => ({
 
 vi.mock('@/features/auth/presentation/stores/authStore', () => ({
   useAuthStore: () => ({
+    isAdmin: true,
     token: 'test-token'
   })
 }))
@@ -74,6 +79,7 @@ const DataTableStub = {
   props: ['columns', 'data'],
   template: `
     <div data-test="data-table">
+      <slot v-if="columns.some(column => column.key === 'hourly_usage')" name="header-hourly_usage" :column="{ label: 'Performance' }" />
       <div v-for="row in data" :key="row.id" :data-test="'scheduler-score-' + row.id">
         <slot name="cell-scheduler_score" :row="row" />
       </div>
@@ -103,7 +109,8 @@ function mountView() {
           template: '<div><slot name="filters" /><slot name="table" /><slot name="pagination" /></div>'
         },
         DataTable: DataTableStub,
-        HelpTooltip: true,
+        HelpTooltip: { template: '<div><slot name="trigger" /></div>' },
+        RouterLink: { props: ['to'], template: '<a :href="to"><slot /></a>' },
         Pagination: true,
         ConfirmDialog: true,
         AccountTableActions: { template: '<div><slot name="beforeCreate" /><slot name="after" /></div>' },
@@ -154,6 +161,7 @@ describe('admin AccountsView scheduler score column', () => {
     localStorage.clear()
 
     listAccounts.mockReset()
+    getMetricThresholds.mockReset().mockResolvedValue({ upstream_error_rate_percent_max: 5 })
     listWithEtag.mockReset()
     getBatchTodayStats.mockReset()
     getAllProxies.mockReset()
@@ -219,7 +227,7 @@ describe('admin AccountsView scheduler score column', () => {
 
     expect(listAccounts.mock.calls[0]?.[2]).toEqual(expect.objectContaining({
       include_scheduler_score: '0',
-      include_hourly_usage: '0'
+      include_hourly_usage: '1'
     }))
 
     const ungroupedCell = wrapper.find('[data-test="scheduler-score-1"]')
@@ -335,13 +343,17 @@ describe('admin AccountsView scheduler score column', () => {
     wrapper.unmount()
   })
 
-  it('loads hourly usage only after the hidden column is enabled', async () => {
+  it('respects a saved hidden performance column and only loads metrics when enabled', async () => {
+    localStorage.setItem('account-hidden-columns', JSON.stringify(['hourly_usage', 'scheduler_score']))
+    localStorage.setItem('account-hourly-usage-column-version', 'hidden-by-default-v1')
     const wrapper = mountView()
     await flushPromises()
 
     const initialColumns = wrapper.findComponent(DataTableStub).props('columns') as Array<{ key: string }>
     expect(initialColumns.some(column => column.key === 'hourly_usage')).toBe(false)
     expect(listAccounts).toHaveBeenCalledTimes(1)
+    expect(listAccounts.mock.calls[0]?.[2].include_hourly_usage).toBe('0')
+    expect(getMetricThresholds).not.toHaveBeenCalled()
 
     listAccounts.mockResolvedValue({
       items: [
@@ -371,6 +383,7 @@ describe('admin AccountsView scheduler score column', () => {
     await flushPromises()
 
     expect(listAccounts).toHaveBeenCalledTimes(2)
+    expect(getMetricThresholds).toHaveBeenCalledTimes(1)
     expect(listAccounts.mock.calls[1]?.[2]).toEqual(expect.objectContaining({
       include_hourly_usage: '1'
     }))
@@ -379,7 +392,46 @@ describe('admin AccountsView scheduler score column', () => {
     const cell = wrapper.find('[data-test="hourly-usage-1"]')
     expect(cell.text()).toContain('1.25s')
     expect(cell.text()).toContain('80.0%')
-    expect(cell.text()).toContain('1')
+    expect(cell.text()).not.toContain('admin.accounts.hourlyUsage.error4xx')
+  })
+
+  it('shows performance by default and folds individual rows or the table without reloading data', async () => {
+    const items = [1, 2].map(id => ({
+      ...baseAccount, id, name: 'account-' + id,
+      hourly_usage: {
+        total_requests: 2, successful_requests: 2, success_rate: 1, error_4xx: 0, error_5xx: 0,
+        performance: {
+          avg_ttft_ms: 1300, ttft_samples: 2, avg_tps: 33, tps_samples: 2,
+          avg_cache_hit_rate: 0.8, cache_samples: 2,
+          transport: { http_responses: 20, http_errors: 1, ws_turns: 0, ws_disconnects: 0 },
+        },
+      },
+    }))
+    listAccounts.mockResolvedValue({ items, total: 2, page: 1, page_size: 20, pages: 1 })
+    const wrapper = mountView()
+    await flushPromises()
+
+    const first = wrapper.get('[data-test="hourly-usage-1"]')
+    const second = wrapper.get('[data-test="hourly-usage-2"]')
+    const header = wrapper.get('[aria-label="admin.accounts.hourlyUsage.collapseAll"]')
+    expect(first.get('[data-testid="performance-configure"]').attributes('href')).toBe('/admin/account-inspection#account-performance')
+    expect(first.get('[data-metric="upstream"] button[title] span').classes()).toContain('text-red-600')
+    await first.get('[aria-expanded]').trigger('click')
+    expect(first.text()).toContain('80.0%')
+    expect(first.text()).not.toContain('1.30s')
+    expect(second.text()).toContain('1.30s')
+    await header.trigger('click')
+    expect(header.attributes('aria-expanded')).toBe('false')
+    expect(second.text()).not.toContain('33.0 t/s')
+    await second.get('[aria-expanded]').trigger('click')
+    expect(second.text()).toContain('33.0 t/s')
+    expect(first.text()).not.toContain('1.30s')
+    await header.trigger('click')
+    expect(first.text()).toContain('1.30s')
+    expect(second.text()).toContain('1.30s')
+    expect(listAccounts).toHaveBeenCalledTimes(1)
+    expect(getMetricThresholds).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
   })
 
   it('migrates existing saved layouts with hourly usage hidden', async () => {

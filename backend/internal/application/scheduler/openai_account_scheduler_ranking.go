@@ -411,6 +411,7 @@ func (s *DefaultOpenAIAccountScheduler) BuildOpenAIAccountLoadPlan(
 		}
 	}
 
+	performance := gatewayprotocol.LoadAccountPerformanceScores()
 	for i := range candidates {
 		item := &candidates[i]
 		priorityFactor := 1.0
@@ -451,7 +452,8 @@ func (s *DefaultOpenAIAccountScheduler) BuildOpenAIAccountLoadPlan(
 			weights.TTFT*ttftFactor +
 			weights.Reset*resetFactor +
 			weights.QuotaHeadroom*quotaHeadroomFactor +
-			weights.UpstreamCost*(upstreamCostFactor-appsettings.OpenAIUpstreamCostNeutralFactor)
+			weights.UpstreamCost*(upstreamCostFactor-appsettings.OpenAIUpstreamCostNeutralFactor) +
+			performance.Delta(item.Account.ID, now)
 		if req.StickyWeighted {
 			if req.PreviousResponseCanMove && req.StickyPreviousAccountID > 0 && item.Account.ID == req.StickyPreviousAccountID {
 				item.Score += weights.Previous

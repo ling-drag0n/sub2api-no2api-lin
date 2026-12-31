@@ -21,7 +21,7 @@
           <button
             type="button"
             class="btn btn-secondary inline-flex items-center gap-2"
-            :disabled="loading || running"
+            :disabled="loading || running || saving"
             :title="t('admin.accountInspection.refresh')"
             @click="loadOverview"
           >
@@ -31,7 +31,7 @@
           <button
             type="button"
             class="btn btn-primary inline-flex items-center gap-2"
-            :disabled="running || loading"
+            :disabled="running || loading || saving || !overview"
             @click="runNow"
           >
             <Icon name="play" size="sm" :class="{ 'animate-pulse': running }" />
@@ -50,7 +50,7 @@
             <h2 id="inspection-settings-title" class="text-sm font-semibold text-gray-900 dark:text-white">{{ t('admin.accountInspection.settings.title') }}</h2>
             <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accountInspection.settings.caption') }}</p>
           </div>
-          <button type="button" class="btn btn-primary inline-flex items-center gap-2" :disabled="saving || loading" @click="saveSettings">
+          <button type="button" class="btn btn-primary inline-flex items-center gap-2" data-test="save-inspection" :disabled="saving || loading || !overview" @click="saveSettings">
             <Icon name="check" size="sm" />
             <span>{{ saving ? t('admin.accountInspection.saving') : t('admin.accountInspection.save') }}</span>
           </button>
@@ -110,6 +110,11 @@
             <input v-model.number="settings.api_key_min_remaining_quota" class="input" type="number" min="0" step="0.01" />
           </label>
         </div>
+        <AccountPerformancePolicyPanel
+          v-model="settings.performance"
+          :can-disable="settings.auto_disable"
+          :errors="showValidation ? performanceError(settings.performance) : null"
+        />
       </section>
 
       <section aria-label="Inspection summary" class="grid grid-cols-2 overflow-hidden rounded-lg border border-gray-200 bg-white dark:border-dark-700 dark:bg-dark-800 sm:grid-cols-3" :class="summary.enabled != null ? 'xl:grid-cols-7' : 'xl:grid-cols-6'">
@@ -151,7 +156,7 @@
         </div>
 
         <div class="overflow-x-auto rounded-lg border border-gray-200 bg-white dark:border-dark-700 dark:bg-dark-800">
-          <table class="min-w-[1180px] w-full table-fixed text-left text-sm">
+          <table class="w-full table-fixed text-left text-sm" :class="hasPerformance ? 'min-w-[1630px]' : 'min-w-[1180px]'">
             <thead class="bg-gray-50 text-xs text-gray-500 dark:bg-dark-900/60 dark:text-gray-400">
               <tr>
                 <th class="w-64 px-4 py-3 font-medium">{{ t('admin.accountInspection.results.account') }}</th>
@@ -161,6 +166,7 @@
                 <th class="w-32 px-4 py-3 font-medium">{{ t('admin.accountInspection.results.cache') }}</th>
                 <th class="w-28 px-4 py-3 font-medium">{{ t('admin.accountInspection.results.multiplier') }}</th>
                 <th class="w-36 px-4 py-3 font-medium">{{ t('admin.accountInspection.results.remaining') }}</th>
+                <th v-if="hasPerformance" class="w-72 px-4 py-3 font-medium">{{ t('admin.accountInspection.performance.evidence') }}</th>
                 <th class="px-4 py-3 font-medium">{{ t('admin.accountInspection.results.reason') }}</th>
                 <th class="w-28 px-4 py-3 font-medium">{{ t('admin.accountInspection.results.action') }}</th>
               </tr>
@@ -177,6 +183,10 @@
                 <td class="px-4 py-3 tabular-nums text-gray-700 dark:text-gray-200">{{ row.type === 'oauth' ? '-' : formatPercent(row.cache_hit_rate) }}</td>
                 <td class="px-4 py-3 tabular-nums text-gray-700 dark:text-gray-200">{{ row.rate_multiplier == null ? '-' : row.rate_multiplier.toFixed(2) }}</td>
                 <td class="px-4 py-3 tabular-nums text-gray-700 dark:text-gray-200">{{ formatRemaining(row) }}</td>
+                <td v-if="hasPerformance" class="px-4 py-3">
+                  <AccountPerformanceEvidence v-if="row.performance" :stats="row.performance" :reasons="row.reasons" />
+                  <span v-else>—</span>
+                </td>
                 <td class="px-4 py-3"><div v-if="row.reasons?.length" class="flex flex-wrap gap-1"><span v-for="reason in row.reasons ?? []" :key="reason" class="rounded bg-red-50 px-1.5 py-0.5 text-xs text-red-700 dark:bg-red-950/40 dark:text-red-300">{{ reasonLabel(reason) }}</span></div><span v-else class="text-gray-400">-</span></td>
                 <td class="px-4 py-3 text-xs" :class="actionClass(row.action)">{{ actionLabel(row.action) }}</td>
               </tr>
@@ -203,6 +213,9 @@ import { formatDateTime } from '@/core/utils/format'
 import { getOverview, runInspection, updateSettings } from '../../data/datasources/accountInspectionDatasource'
 import type { AccountInspectionOverview, AccountInspectionResult, AccountInspectionSettings } from '../../data/dtos/accountInspectionDtos'
 import QuotaUsageDistributionChart from '../widgets/QuotaUsageDistributionChart.vue'
+import AccountPerformancePolicyPanel from '../widgets/AccountPerformancePolicyPanel.vue'
+import AccountPerformanceEvidence from '../widgets/AccountPerformanceEvidence.vue'
+import { performanceDraft, performanceError, performanceMetrics } from '../widgets/performancePolicy'
 
 const { t } = useI18n()
 const appStore = useAppStore()
@@ -214,7 +227,9 @@ const search = ref('')
 const statusFilter = ref('all')
 const typeFilter = ref('all')
 const overview = ref<AccountInspectionOverview | null>(null)
-const settings = reactive<AccountInspectionSettings>({
+const showValidation = ref(false)
+const settings = reactive({
+  performance: performanceDraft(),
   enabled: false,
   interval_minutes: 60,
   auto_disable: true,
@@ -235,6 +250,7 @@ let refreshTimer: ReturnType<typeof setInterval> | null = null
 
 const run = computed(() => overview.value?.run)
 const results = computed(() => overview.value?.results?.items ?? [])
+const hasPerformance = computed(() => results.value.some(row => row.performance))
 const runStatusLabel = computed(() => {
   const status = run.value?.status
   if (status === 'running') return t('admin.accountInspection.status.running')
@@ -284,13 +300,21 @@ const resultRangeLabel = computed(() => {
   return t('admin.accountInspection.results.range', { from, to, total })
 })
 
+let savedDraft = ''
+function setSettings(saved: AccountInspectionSettings) {
+  Object.assign(settings, saved, { performance: performanceDraft(saved.performance) })
+  savedDraft = JSON.stringify(settings)
+  showValidation.value = false
+}
+
 async function loadOverview(): Promise<void> {
   loading.value = true
   errorMessage.value = ''
   try {
     const data = await getOverview({ page: pagination.page, page_size: pagination.page_size, status: statusFilter.value, type: typeFilter.value, search: search.value.trim() })
     overview.value = data
-    Object.assign(settings, data.settings)
+    // 翻页和轮询只同步未编辑的表单，避免覆盖尚未保存的阈值。
+    if (!savedDraft || savedDraft === JSON.stringify(settings)) setSettings(data.settings)
     pagination.total = data.results.total
     running.value = data.run.status === 'running'
   } catch (error) {
@@ -307,11 +331,14 @@ async function reloadResults(): Promise<void> {
 
 async function saveSettings(): Promise<void> {
   if (saving.value) return
+  showValidation.value = true
+  if (performanceError(settings.performance)) return
   saving.value = true
   errorMessage.value = ''
   try {
-    const saved = await updateSettings({ ...settings })
-    Object.assign(settings, saved)
+    const saved = await updateSettings({ ...settings, performance: performanceDraft(settings.performance) })
+    setSettings(saved)
+    if (overview.value) overview.value = { ...overview.value, settings: saved }
     appStore.showSuccess(t('admin.accountInspection.saved'))
   } catch (error) {
     errorMessage.value = extractApiErrorMessage(error, t('admin.accountInspection.saveFailed'))
@@ -322,13 +349,12 @@ async function saveSettings(): Promise<void> {
 
 async function runNow(): Promise<void> {
   if (running.value) return
-  if (settings.auto_disable && !window.confirm(t('admin.accountInspection.confirmAutoDisable'))) return
+  if (overview.value?.settings.auto_disable && !window.confirm(t('admin.accountInspection.confirmAutoDisable'))) return
   running.value = true
   errorMessage.value = ''
   try {
     const data = await runInspection()
     overview.value = data
-    Object.assign(settings, data.settings)
     pagination.total = data.results.total
     appStore.showSuccess(t('admin.accountInspection.runCompleted', { count: data.run.summary.flagged }))
   } catch (error) {
@@ -429,6 +455,14 @@ function actionClass(action: string): string {
 }
 
 function reasonLabel(reason: string): string {
+  if (reason.startsWith('performance_')) {
+    for (const { key } of performanceMetrics) {
+      if (!reason.startsWith(`performance_${key}_`)) continue
+      const metric = t(`admin.accountInspection.performance.metrics.${key}`)
+      if (reason.endsWith('_below_min')) return t('admin.accountInspection.performance.below', { metric })
+      if (reason.endsWith('_above_max')) return t('admin.accountInspection.performance.above', { metric })
+    }
+  }
   if (reason.startsWith('oauth_quota_exhausted')) return t('admin.accountInspection.reasons.oauthQuota')
   if (reason === 'first_token_over_threshold') return t('admin.accountInspection.reasons.ttft')
   if (reason === 'success_rate_below_threshold') return t('admin.accountInspection.reasons.successRate')

@@ -1,5 +1,7 @@
 # Scheduler
 
+OpenAI 候选评分与管理端预览均从 `protocol/account_performance_score.go` 读取进程内只读快照。每轮排名固定一份快照，不在选号时访问性能统计库。加权默认关闭，过期或缺少有效样本时保留原评分。详见[请求链路](../../../../docs/REQUEST_LIFECYCLES.md)。
+
 持有账号候选评分、Top-K 与加权排序、粘性会话选择、利润准入状态、并发槽位、优先级准入、CPA/Live/WS 租约、错误限流和调度快照。账号快照、退休分组、写入 epoch、outbox 水位与后台重建由同一 SchedulerSnapshotService 管理。
 
 账号选择只通过候选读取、粘性会话、策略快照、流恢复和槽位五个消费方接口调用网关策略。构造器复用原仓储、快照、并发服务及统计对象，不复制计数器、锁、重试预算或释放回调。AccountSelectionResult 的利润门与粘性命中状态保持私有；请求内的评分计划仅公开用于检查的值字段，并排除 JSON/YAML 序列化。

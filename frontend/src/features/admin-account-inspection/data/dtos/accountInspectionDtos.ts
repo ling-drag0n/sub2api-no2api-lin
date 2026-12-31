@@ -1,4 +1,49 @@
+export interface PerformanceBounds {
+  min: number | null
+  max: number | null
+}
+
+export interface AccountPerformancePolicy {
+  window_minutes: number
+  min_samples: number
+  enabled: boolean
+  auto_disable: boolean
+  tps: PerformanceBounds
+  ttft_ms: PerformanceBounds
+  cache_percent: PerformanceBounds
+  quality_error_percent: PerformanceBounds
+  http_error_percent: PerformanceBounds
+  ws_disconnect_percent: PerformanceBounds
+  scheduling_enabled: boolean
+  tps_weight: number
+  ttft_weight: number
+  cache_weight: number
+  quality_weight: number
+  http_error_weight: number
+  ws_disconnect_weight: number
+  target_tps: number
+  target_ttft_ms: number
+}
+
+export interface AccountInspectionPerformance {
+  window_minutes: number
+  avg_tps?: number | null
+  avg_ttft_ms?: number | null
+  avg_cache_hit_rate?: number | null
+  tps_samples: number
+  ttft_samples: number
+  cache_samples: number
+  quality_window?: { wrong: number; total: number } | null
+  transport?: {
+    http_responses: number
+    http_errors: number
+    ws_turns: number
+    ws_disconnects: number
+  } | null
+}
+
 export interface AccountInspectionSettings {
+  performance?: AccountPerformancePolicy | null
   enabled: boolean
   interval_minutes: number
   auto_disable: boolean
@@ -60,6 +105,7 @@ export interface AccountInspectionHealth {
 }
 
 export interface AccountInspectionResult {
+  performance?: AccountInspectionPerformance | null
   account_id: number
   name: string
   platform: string

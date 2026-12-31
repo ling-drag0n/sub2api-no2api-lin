@@ -77,8 +77,9 @@ func ProvideAccountInspectionService(
 		svc.SetOpenAIQuotaAutoPauseSettingsRefresh(settingService.WarmOpenAIQuotaAutoPauseSettings)
 	}
 	svc.SetLeaderLock(lockCache, db)
-	if cfg != nil && cfg.Deployment.WorkerEnabledResolved() {
-		svc.Start()
+	if cfg != nil {
+		// 评分只读且属于当前网关进程；只有 worker 节点可实际执行定时巡检。
+		svc.startLoops(cfg.Deployment.WorkerEnabledResolved())
 	}
 	return svc
 }

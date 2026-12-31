@@ -7,12 +7,14 @@ import { sanitizeUrl } from '@/core/utils/url'
 import type { Account, AccountSchedulerGroupScore, Proxy as AccountProxy } from '@/types'
 import { resolveAccountPlanType } from '../grokPlanResolver'
 import { getAntigravityTier } from '../antigravityQuotaDisplay'
+import { useAccountPerformanceColumn } from './useAccountPerformanceColumn'
 
 type OpenAICompactBadgeState = 'active' | 'blocked' | 'auto'
 
-export function useAccountTablePresentation(hiddenColumns: Reactive<Set<string>>) {
+export function useAccountTablePresentation(hiddenColumns: Reactive<Set<string>>, getAccounts: () => Account[]) {
   const { t } = useI18n()
   const authStore = useAuthStore()
+  const performance = useAccountPerformanceColumn(getAccounts, () => !hiddenColumns.has('hourly_usage'), () => authStore.isAdmin)
 
   const getAccountPlanType = (row: Account): string | undefined =>
     resolveAccountPlanType(row)
@@ -170,8 +172,8 @@ export function useAccountTablePresentation(hiddenColumns: Reactive<Set<string>>
         sortable: true,
         class: 'w-px whitespace-nowrap text-center'
       },
-      { key: 'today_stats', label: t('admin.accounts.columns.todayStats'), sortable: false },
-      { key: 'hourly_usage', label: t('admin.accounts.columns.hourlyUsage'), sortable: false }
+      { key: 'hourly_usage', label: performance.label.value, sortable: false },
+      { key: 'today_stats', label: t('admin.accounts.columns.todayStats'), sortable: false }
     ]
     if (!authStore.isSimpleMode) {
       columns.push({ key: 'groups', label: t('admin.accounts.columns.groups'), sortable: false })
@@ -203,6 +205,7 @@ export function useAccountTablePresentation(hiddenColumns: Reactive<Set<string>>
   )
 
   return {
+    performance,
     accountDisplayEmail,
     accountHomepageUrl,
     getAccountPlanType,
