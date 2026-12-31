@@ -59,6 +59,13 @@ const auditedDynamicCalls: Record<string, number> = {
   'features/activity-center/presentation/pages/AdminActivityRecordsPage.vue :: `admin.activityCenter.types.${value}`': 1,
 
   'features/admin-account-inspection/presentation/widgets/QuotaUsageDistributionChart.vue :: `admin.accountInspection.quotaUsage.buckets.${bucket.key}`': 1,
+  'features/admin-account-inspection/presentation/pages/AccountInspectionPage.vue :: `admin.accountInspection.performance.metrics.${key}`': 1,
+  'features/admin-account-inspection/presentation/widgets/AccountPerformanceEvidence.vue :: `admin.accountInspection.performance.metrics.${key}`': 1,
+  'features/admin-account-inspection/presentation/widgets/AccountPerformancePolicyPanel.vue :: `admin.accountInspection.performance.${bound}`': 1,
+  'features/admin-account-inspection/presentation/widgets/AccountPerformancePolicyPanel.vue :: `admin.accountInspection.performance.${field.key}`': 1,
+  'features/admin-account-inspection/presentation/widgets/AccountPerformancePolicyPanel.vue :: `admin.accountInspection.performance.${key}`': 3,
+  'features/admin-account-inspection/presentation/widgets/AccountPerformancePolicyPanel.vue :: `admin.accountInspection.performance.metrics.${key}`': 3,
+  'features/admin-account-inspection/presentation/widgets/AccountPerformancePolicyPanel.vue :: `admin.accountInspection.performance.validation.${errors}`': 1,
   'features/admin-accounts/presentation/accountEditUpdatePayload.ts :: `admin.accounts.headerOverride.${headerError}`': 2,
   'features/admin-accounts/presentation/widgets/BulkEditAccountDialog.vue :: `admin.accounts.headerOverride.${headerError}`': 1,
   'features/admin-accounts/presentation/widgets/CNProviderUsageCell.vue :: `admin.accounts.cnProvider.window.${window}`': 1,
