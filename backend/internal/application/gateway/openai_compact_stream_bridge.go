@@ -118,6 +118,13 @@ func writeOpenAICompactSSEFailureMessage(c *gin.Context, statusCode int, errType
 		return
 	}
 	ops.MarkOpsStreamError(c, errType, message, statusCode)
+	writeOpenAIResponsesFailureEvent(c, errType, message, openAIResponsesStreamPosition{})
+}
+
+func writeOpenAIResponsesFailureEvent(c *gin.Context, code, message string, pos openAIResponsesStreamPosition) {
+	if pos.responseID == "" {
+		pos.responseID = "resp_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	}
 	model := c.GetString("ops_model")
 	if c.Request != nil {
 		requested, _ := c.Request.Context().Value(ctxkey.Model).(string)
@@ -125,16 +132,16 @@ func writeOpenAICompactSSEFailureMessage(c *gin.Context, statusCode int, errType
 	}
 	payload, err := json.Marshal(map[string]any{
 		"type":            "response.failed",
-		"sequence_number": 0,
+		"sequence_number": pos.next,
 		"response": map[string]any{
-			"id":         "resp_" + strings.ReplaceAll(uuid.NewString(), "-", ""),
+			"id":         pos.responseID,
 			"object":     "response",
 			"created_at": time.Now().Unix(),
 			"model":      model,
 			"status":     "failed",
 			"output":     []any{},
 			"error": map[string]any{
-				"code":    errType,
+				"code":    code,
 				"message": message,
 			},
 		},

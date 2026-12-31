@@ -58,8 +58,10 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 	clearOpenAIResponsesNamespaceNames(c)
 	startTime := time.Now()
 	var err error
+	var fullInput, replaySafe bool
 	if c != nil && account != nil && account.IsOpenAI() {
-		c.Set(openAIOriginalRequestReplaySafeKey, !activeHTTPToolTurn(c).Restored() && openaiws.OpenAIWSHTTPReplaySafeBody(body))
+		fullInput, replaySafe = openaiws.ClassifyOpenAIWSHTTPBody(body)
+		c.Set(openAIOriginalRequestReplaySafeKey, !activeHTTPToolTurn(c).Restored() && replaySafe)
 		c.Set(openAIOriginalRequestStreamKey, gjson.GetBytes(body, "stream").Bool())
 		c.Set(openAIOriginalRequestStreamPresentKey, gjson.GetBytes(body, "stream").Exists())
 	}
@@ -99,7 +101,7 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 		siwcConversation, cacheSession = siwcResponsesAffinity(c, body, siwcFullSession)
 	}
 	if isOpenAIHTTPWSClientBridgeDecision(wsDecision) {
-		wsDecision = s.routeHTTPWSSession(ctx, c, account, body, startTime, wsDecision, siwcConversation)
+		wsDecision = s.routeHTTPWSSession(ctx, c, account, body, fullInput, startTime, wsDecision, siwcConversation)
 	}
 	if clientTransport == OpenAIClientTransportHTTP && previous.String() != "" && !isOpenAIHTTPWSSessionDecision(wsDecision) {
 		_, locallyIssued := s.getOpenAIWSStateStore().GetResponseConn(previous.String())

@@ -210,7 +210,16 @@ wsRetryLoop:
 				wsLastFailureReason = openAIHTTPWSSessionReplayReason
 				continue
 			}
-			if !hasPreviousResponseID && s.retryHTTPWSSessionTransport(ctx, c, p, wsErr, reason, attempt, retryStartedAt) {
+			retry, decision := false, "explicit_parent"
+			if !hasPreviousResponseID {
+				retry, decision = s.retryHTTPWSSessionTransport(ctx, c, p, wsErr, reason, attempt, retryStartedAt)
+			}
+			if reason == openAIHTTPWSDeltaDisconnect {
+				if frame := currentHTTPWSSession(c).firstFrame; frame != nil && frame.Disconnect == "" {
+					frame.Disconnect = decision
+				}
+			}
+			if retry {
 				wsLastFailureReason = reason
 				continue
 			}
@@ -418,6 +427,9 @@ wsRetryLoop:
 		// replaying an ambiguous response.create on the same or another account.
 		var failoverErr *domain.UpstreamFailoverError
 		if errors.As(wsErr, &failoverErr) {
+			if fullSession && failoverErr.StreamUsageLimitReached && failoverErr.NextAccountAction == domain.NextAccountRetry {
+				return nil, failoverErr, false
+			}
 			return nil, stopOpenAIWSFailover(failoverErr), false
 		}
 		s.writeOpenAIWSFallbackErrorResponse(c, account, wsErr)

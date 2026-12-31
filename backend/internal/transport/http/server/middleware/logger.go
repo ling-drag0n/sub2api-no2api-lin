@@ -127,6 +127,16 @@ func Logger() gin.HandlerFunc {
 				zap.Int("input_tokens", entry.input), zap.Int("cached_tokens", entry.cached))
 		}
 
+		value, _ = c.Get(domain.OpsHTTPWSFirstFrameKey)
+		if turn, ok := value.(*domain.HTTPWSFirstFrame); ok {
+			fields = append(fields, zap.String("ws_plan", turn.Plan), zap.Bool("ws_reused", turn.Reused),
+				zap.Bool("ws_preferred_hit", turn.PreferredHit), zap.String("ws_parent", turn.Parent),
+				zap.String("ws_image_tool", turn.ImageTool), zap.String("ws_tool_choice", turn.ToolChoice))
+			if turn.Disconnect != "" {
+				fields = append(fields, zap.String("ws_disconnect", turn.Disconnect))
+			}
+		}
+
 		l := logger.FromContext(c.Request.Context()).With(fields...)
 		l.Info("http request completed", zap.Time("completed_at", endTime))
 

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	coderws "github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
@@ -101,6 +102,116 @@ func (c *httpWSSessionClosingConn) ReadMessage(ctx context.Context) ([]byte, err
 	return raw, err
 }
 
+func TestHTTPWSSessionEmptyParentDoesNotBlockRecovery(t *testing.T) {
+	for _, parent := range []string{`null`, `""`} {
+		t.Run(parent, func(t *testing.T) {
+			first := &httpWSSessionClosingConn{newHTTPWSSessionRecoveryScriptedConn([]string{
+				`{"type":"codex.rate_limits"}`, `{"type":"codex.response.metadata"}`, "close",
+			})}
+			fresh := newHTTPWSSessionFlowRecoverySuccessConn("resp_recovered")
+			svc, account, _, upstream := newHTTPWSSessionFlowFixture(t, first, fresh)
+			svc.cfg.Gateway.OpenAIWS.RetryBackoffInitialMS = 1
+			body := httpWSSessionFlowRequest("["+httpWSSessionFlowUserOne+"]", `,"previous_response_id":`+parent)
+			forwardHTTPWSSessionFlowTurn(t, svc, account, body)
+			require.Len(t, first.payloads(), 1)
+			require.Len(t, fresh.payloads(), 1)
+			require.Empty(t, upstream.Requests)
+		})
+	}
+}
+
+func TestHTTPWSSessionSecondCloseKeepsFirstRetryDecision(t *testing.T) {
+	closed := []string{`{"type":"codex.rate_limits"}`, `{"type":"codex.response.metadata"}`, "close"}
+	first := &httpWSSessionClosingConn{newHTTPWSSessionRecoveryScriptedConn(closed)}
+	second := &httpWSSessionClosingConn{newHTTPWSSessionRecoveryScriptedConn(closed)}
+	svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, first, second)
+	svc.cfg.Gateway.OpenAIWS.RetryBackoffInitialMS = 1
+	c, rec := newHTTPWSSessionFlowContext()
+	_, err := svc.Forward(t.Context(), c, account, httpWSSessionFlowRequest("["+httpWSSessionFlowUserOne+"]", ""))
+	require.ErrorContains(t, err, openAIHTTPWSDeltaDisconnect)
+	require.Equal(t, 2, dialer.callCount())
+	require.Empty(t, upstream.Requests)
+	require.Equal(t, "retry_ws", currentHTTPWSSession(c).firstFrame.Disconnect)
+	require.Equal(t, http.StatusBadGateway, rec.Code)
+	require.Contains(t, rec.Header().Get("Content-Type"), "application/json")
+	require.Equal(t, OpenAIUpstreamStreamTruncatedCode, gjson.Get(rec.Body.String(), "error.code").Str)
+	require.NotContains(t, rec.Body.String(), "codex.")
+}
+
+func TestHTTPWSSessionTruncatedAfterKeepalive(t *testing.T) {
+	c, rec := newHTTPWSSessionFlowContext()
+	c.Header("Content-Type", "text/event-stream")
+	_, err := c.Writer.WriteString(": heartbeat\n\n")
+	require.NoError(t, err)
+	ops.InternalSetOpsUpstreamError(c, http.StatusTooManyRequests, "previous attempt", "")
+	svc := &OpenAIGatewayService{}
+	account := &domain.Account{ID: 19, Platform: domain.PlatformOpenAI}
+	require.True(t, svc.writeOpenAIWSFallbackErrorResponse(c, account, ErrOpenAIUpstreamStreamTruncated))
+	require.False(t, svc.writeOpenAIWSFallbackErrorResponse(c, account, ErrOpenAIUpstreamStreamTruncated))
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Zero(t, c.GetInt(ops.OpsUpstreamStatusCodeKey))
+	require.Equal(t, 1, strings.Count(rec.Body.String(), `"type":"response.failed"`))
+}
+
+func TestHTTPWSSessionMalformedEventAfterOutput(t *testing.T) {
+	conn := newHTTPWSSessionRecoveryScriptedConn([]string{
+		`{"type":"response.output_text.delta","response_id":"resp_partial","sequence_number":6,"delta":"hello"}`,
+		`{"type":"response.completed"`,
+	})
+	svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, conn)
+	c, rec := newHTTPWSSessionFlowContext()
+	_, err := svc.Forward(t.Context(), c, account, httpWSSessionFlowRequest("["+httpWSSessionFlowUserOne+"]", ""))
+	require.ErrorIs(t, err, ErrOpenAIUpstreamStreamTruncated)
+	require.Equal(t, 1, dialer.callCount())
+	require.Empty(t, upstream.Requests)
+	_, terminal, ok := strings.Cut(rec.Body.String(), "event: response.failed\ndata: ")
+	require.True(t, ok && gjson.Valid(terminal))
+	require.Equal(t, "resp_partial", gjson.Get(terminal, "response.id").Str)
+	require.Equal(t, int64(7), gjson.Get(terminal, "sequence_number").Int())
+}
+
+func TestHTTPWSSessionTruncatedMeteredTurn(t *testing.T) {
+	for _, mode := range []string{"stream", "json"} {
+		t.Run(mode, func(t *testing.T) {
+			conn := &httpWSSessionClosingConn{newHTTPWSSessionRecoveryScriptedConn([]string{
+				`{"type":"codex.rate_limits","id":"evt_not_a_response"}`,
+				`{"type":"response.in_progress","sequence_number":11,"response":{"id":"resp_partial","usage":{"input_tokens":9,"output_tokens":2}}}`,
+				`{"type":"response.output_text.delta","sequence_number":12,"delta":"partial answer"}`,
+				"close",
+			})}
+			svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, conn)
+			c, rec := newHTTPWSSessionFlowContext()
+			result, err := svc.Forward(t.Context(), c, account, httpWSSessionFlowRequestWithStream("["+httpWSSessionFlowUserOne+"]", "", mode == "stream"))
+			require.Error(t, err)
+			require.NotNil(t, result)
+			require.False(t, result.SucceededForScheduling())
+			require.Equal(t, 9, result.Usage.InputTokens)
+			require.Equal(t, 2, result.Usage.OutputTokens)
+			require.Equal(t, 1, dialer.callCount())
+			require.Empty(t, upstream.Requests)
+			require.True(t, ops.IsResponseCommitted(c))
+			wire := rec.Body.String()
+			if mode == "json" {
+				require.Equal(t, http.StatusBadGateway, rec.Code)
+				require.True(t, gjson.Valid(wire))
+				require.Equal(t, OpenAIUpstreamStreamTruncatedCode, gjson.Get(wire, "error.code").Str)
+				return
+			}
+			require.Equal(t, http.StatusOK, rec.Code)
+			require.Contains(t, wire, "partial answer")
+			require.Equal(t, 1, strings.Count(wire, `"type":"response.failed"`))
+			_, terminal, ok := strings.Cut(wire, "event: response.failed\ndata: ")
+			require.True(t, ok)
+			require.Equal(t, "resp_partial", gjson.Get(terminal, "response.id").Str)
+			require.Equal(t, int64(13), gjson.Get(terminal, "sequence_number").Int())
+			require.Equal(t, OpenAIUpstreamStreamTruncatedCode, gjson.Get(terminal, "response.error.code").Str)
+			failure, ok := ops.GetOpsStreamError(c)
+			require.True(t, ok && failure.CountTowardsSLA)
+			require.Equal(t, http.StatusBadGateway, failure.IntendedStatus)
+		})
+	}
+}
+
 func TestHTTPWSSessionNormalClosureBeforeGeneration(t *testing.T) {
 	const limits = `{"type":"codex.rate_limits","rate_limits":{"allowed":true}}`
 	const metadata = `{"type":"codex.response.metadata","headers":{"x-codex-turn-state":"test"}}`
@@ -138,6 +249,10 @@ func TestHTTPWSSessionNormalClosureBeforeGeneration(t *testing.T) {
 			if tc.delta {
 				require.Len(t, first.payloads(), 2)
 				require.Equal(t, "resp_first", gjson.GetBytes(first.payloads()[1], "previous_response_id").Str)
+				frame := currentHTTPWSSession(c).firstFrame
+				require.True(t, frame.Reused)
+				require.True(t, frame.PreferredHit)
+				require.Equal(t, "delta", frame.Parent)
 			}
 			if !tc.retry {
 				require.Equal(t, 1, dialer.callCount())

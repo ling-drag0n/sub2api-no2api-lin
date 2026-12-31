@@ -203,6 +203,30 @@ func TestLogger_AccessLogIncludesCoreFields(t *testing.T) {
 	}
 }
 
+func TestLoggerHTTPWSFirstFrame(t *testing.T) {
+	sink := initMiddlewareTestLogger(t)
+	r := gin.New()
+	r.Use(Logger())
+	r.POST("/v1/responses", func(c *gin.Context) {
+		c.Set(domain.OpsHTTPWSFirstFrameKey, &domain.HTTPWSFirstFrame{
+			Plan: "history_prefix_delta", Parent: "delta", Reused: true, PreferredHit: true,
+			ImageTool: "injected", ToolChoice: "auto", Disconnect: "prepared_unsafe",
+		})
+		c.Status(http.StatusBadGateway)
+	})
+	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/v1/responses", nil))
+	events := sink.list()
+	require.Len(t, events, 1)
+	fields := events[0].Fields
+	require.Equal(t, "history_prefix_delta", fields["ws_plan"])
+	require.Equal(t, true, fields["ws_reused"])
+	require.Equal(t, true, fields["ws_preferred_hit"])
+	require.Equal(t, "delta", fields["ws_parent"])
+	require.Equal(t, "injected", fields["ws_image_tool"])
+	require.Equal(t, "auto", fields["ws_tool_choice"])
+	require.Equal(t, "prepared_unsafe", fields["ws_disconnect"])
+}
+
 func TestLoggerResponsesAffinity(t *testing.T) {
 	sink := initMiddlewareTestLogger(t)
 	r := gin.New()

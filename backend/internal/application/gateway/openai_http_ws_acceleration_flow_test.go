@@ -281,8 +281,12 @@ func TestHTTPWSSessionInjectedImageToolRouting(t *testing.T) {
 			frames := conn.payloads()
 			require.Len(t, frames, 1)
 			require.True(t, gjson.GetBytes(frames[0], `tools.#(type=="image_generation")`).Exists())
+			frame := currentHTTPWSSession(c).firstFrame
+			require.Equal(t, "injected", frame.ImageTool)
+			require.Equal(t, "auto", frame.ToolChoice)
 			if tc.disconnect {
 				require.ErrorContains(t, err, openAIHTTPWSDeltaDisconnect)
+				require.Equal(t, "prepared_unsafe", frame.Disconnect)
 				return
 			}
 			require.NoError(t, err)
@@ -290,6 +294,60 @@ func TestHTTPWSSessionInjectedImageToolRouting(t *testing.T) {
 			require.True(t, res.OpenAIWSMode)
 			require.Equal(t, tc.stream == "false", gjson.Valid(rec.Body.String()))
 			require.Contains(t, rec.Body.String(), "resp_image")
+		})
+	}
+}
+
+func TestHTTPWSSessionToolChoiceNoneSkipsImageBridge(t *testing.T) {
+	for _, tc := range []struct {
+		name, tools    string
+		stream, hosted bool
+	}{
+		{"stream", "", true, false},
+		{"json_function", `,"tools":[{"type":"function","name":"weather","parameters":{"type":"object","properties":{}}}]`, false, false},
+		{"caller_image", `,"tools":[{"type":"image_generation"}]`, true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := &httpWSSessionClosingConn{newHTTPWSSessionRecoveryScriptedConn([]string{
+				`{"type":"codex.rate_limits"}`, `{"type":"codex.response.metadata"}`, "close",
+			})}
+			fresh := newHTTPWSSessionFlowRecoverySuccessConn("resp_recovered")
+			svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, first, fresh)
+			svc.cfg.Gateway.CodexImageGenerationBridgeEnabled = true
+			svc.cfg.Gateway.OpenAIWS.RetryBackoffInitialMS = 1
+			c, rec := newHTTPWSSessionFlowContext()
+			c.Request.Header.Set("User-Agent", "codex_cli_rs/0.100.0")
+			c.Request.Header.Set("originator", "codex_cli_rs")
+			body := httpWSSessionFlowRequestWithStream("["+httpWSSessionFlowUserOne+"]", `,"tool_choice":"none"`+tc.tools, tc.stream)
+			res, err := svc.Forward(t.Context(), c, account, body)
+
+			require.Empty(t, upstream.Requests)
+			require.Len(t, first.payloads(), 1)
+			for _, payload := range append(first.payloads(), fresh.payloads()...) {
+				frame := gjson.ParseBytes(payload)
+				require.Equal(t, "none", frame.Get("tool_choice").Str)
+				require.NotContains(t, frame.Raw, strings.Trim(codexImageGenerationBridgeMarker, "<>"))
+				require.Equal(t, tc.hosted, frame.Get(`tools.#(type=="image_generation")`).Exists())
+				require.Equal(t, gjson.GetBytes(body, "tools.0.name").Str, frame.Get("tools.0.name").Str)
+			}
+			frame := currentHTTPWSSession(c).firstFrame
+			require.Equal(t, "none", frame.ToolChoice)
+			if tc.hosted {
+				require.ErrorContains(t, err, openAIHTTPWSDeltaDisconnect)
+				require.Equal(t, "provided", frame.ImageTool)
+				require.Equal(t, "original_unsafe", frame.Disconnect)
+				require.Equal(t, 1, dialer.callCount())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "none", frame.ImageTool)
+			require.Equal(t, "retry_ws", frame.Disconnect)
+			require.NotNil(t, res)
+			require.True(t, res.OpenAIWSMode)
+			require.Equal(t, 2, dialer.callCount())
+			require.Len(t, fresh.payloads(), 1)
+			require.Equal(t, !tc.stream, gjson.Valid(rec.Body.String()))
+			require.Contains(t, rec.Body.String(), "resp_recovered")
 		})
 	}
 }

@@ -98,6 +98,8 @@ type OpenAIWSAcquireRequest struct {
 	// 同模板的不同对话可以共享缓存提示，不能覆盖彼此的连接检查点。
 	SIWCBridgeMode  string
 	SIWCBridgeScope string
+	// IndependentSession 是可独立提交的会话范围。只选本会话首选或空白连接。
+	IndependentSession string
 }
 
 type OpenAIWSConnLease struct {
@@ -313,6 +315,7 @@ type openAIWSConn struct {
 	createdAtNano atomic.Int64
 	lastUsedNano  atomic.Int64
 	prewarmed     atomic.Bool
+	preDialFor    atomic.Pointer[string] // 仅同一会话尚未写入的备用 socket
 }
 
 func (c *openAIWSConn) httpWSSessionCheckpoint() (HTTPWSSessionCheckpoint, bool) {
@@ -609,6 +612,9 @@ func (c *openAIWSConn) writeJSON(value any, writeCtx context.Context) error {
 	defer c.writeMu.Unlock()
 	// Native WS, prewarm and HTTP bridge turns all share the socket. Once any
 	// new write starts, its previous HTTP history baseline is no longer valid.
+	if c.preDialFor.Load() != nil {
+		c.preDialFor.Store(nil)
+	}
 	c.clearHTTPWSSessionCheckpoint()
 	if c.ws == nil {
 		return ErrOpenAIWSConnClosed
@@ -1219,37 +1225,49 @@ retryAcquire:
 	pickStartedAt := time.Now()
 	allowReuse := !req.ForceNewConn
 	preferredConnID := stringsTrim(req.PreferredConnID)
-	forcePreferredConn := allowReuse && req.ForcePreferredConn
+	preferOrNew := req.IndependentSession != "" && preferredConnID != "" && !req.ForcePreferredConn
 
 	if allowReuse {
-		if forcePreferredConn {
+		if req.ForcePreferredConn || preferOrNew {
 			if preferredConnID == "" {
 				p.recordConnPickDuration(time.Since(pickStartedAt))
 				ap.mu.Unlock()
 				closeOpenAIWSConns(evicted)
 				return nil, ErrOpenAIWSPreferredConnUnavailable
 			}
-			preferredConn, ok := ap.conns[preferredConnID]
-			if preferredConn != nil && req.SIWCBridgeMode != "" && compatibility.siwcSessionID == "" {
+			preferredConn := ap.conns[preferredConnID]
+			if p.dropDeadConnLocked(ap, preferredConn, &evicted) {
+				preferredConn = nil
+			}
+			if req.ForcePreferredConn && preferredConn != nil && req.SIWCBridgeMode != "" && compatibility.siwcSessionID == "" {
 				// 显式 parent 可以省略会话头，归属和交付点在原连接租约上复核。
 				compatibility.siwcSessionID = preferredConn.handshakeCompatibility.siwcSessionID
 				if compatibility.siwcScope == "" {
 					compatibility.siwcScope = preferredConn.handshakeCompatibility.siwcScope
 				}
 			}
-			if !ok || preferredConn == nil || preferredConn.isClosed() || preferredConn.isUnusable() || !preferredConn.matchesHandshakeCompatibility(compatibility) {
-				if ok && preferredConn != nil && (preferredConn.isClosed() || preferredConn.isUnusable()) {
-					delete(ap.conns, preferredConn.id)
-					delete(ap.pinnedConns, preferredConn.id)
-					evicted = append(evicted, preferredConn)
-					ap.signalChangedLocked()
-				}
+			compatible := preferredConn != nil && preferredConn.matchesHandshakeCompatibility(compatibility)
+			if !compatible && req.ForcePreferredConn {
 				p.recordConnPickDuration(time.Since(pickStartedAt))
 				ap.mu.Unlock()
 				closeOpenAIWSConns(evicted)
 				return nil, ErrOpenAIWSPreferredConnUnavailable
 			}
-			if preferredConn.tryAcquire() {
+			acquired := compatible && preferredConn.tryAcquire()
+			if !acquired && preferOrNew {
+				if spare := p.tryAcquireUnusedLocked(ap, req.IndependentSession, compatibility, routingAffinity); spare != nil {
+					preferredConn, acquired = spare, true
+				} else if !compatible || len(ap.conns)+ap.creating < effectiveMaxConns {
+					// 满池时只置换自己的不兼容连接；丢失的绑定不能淘汰别人的检查点。
+					if !compatible && len(ap.conns)+ap.creating == effectiveMaxConns && p.canEvictIdleLocked(ap, preferredConn) {
+						delete(ap.conns, preferredConnID)
+						evicted = append(evicted, preferredConn)
+						p.metrics.scaleDownTotal.Add(1)
+					}
+					goto dialNew
+				}
+			}
+			if acquired {
 				connPick := time.Since(pickStartedAt)
 				p.recordConnPickDuration(connPick)
 				ap.mu.Unlock()
@@ -1463,6 +1481,7 @@ retryAcquire:
 		}
 	}
 
+dialNew:
 	if len(ap.conns)+ap.creating < effectiveMaxConns {
 		connPick := time.Since(pickStartedAt)
 		p.recordConnPickDuration(connPick)
@@ -1528,7 +1547,7 @@ retryAcquire:
 		return lease, nil
 	}
 
-	if req.ForceNewConn {
+	if req.ForceNewConn || preferOrNew {
 		p.recordConnPickDuration(time.Since(pickStartedAt))
 		ap.mu.Unlock()
 		closeOpenAIWSConns(evicted)
@@ -1622,13 +1641,31 @@ func (p *OpenAIWSConnPool) recordLastSuccessfulAcquire(accountID int64, generati
 	ap.mu.Unlock()
 }
 
+func (p *OpenAIWSConnPool) canEvictIdleLocked(ap *openAIWSAccountPool, conn *openAIWSConn) bool {
+	return conn != nil && conn.waiters.Load() == 0 && !conn.IsLeased() && !p.isConnPinnedLocked(ap, conn.id)
+}
+
+func (p *OpenAIWSConnPool) tryAcquireUnusedLocked(ap *openAIWSAccountPool, session string, compatibility openAIWSHandshakeCompatibilityKey, affinity string) *openAIWSConn {
+	for _, conn := range ap.conns {
+		if !p.canEvictIdleLocked(ap, conn) {
+			continue
+		}
+		owner := conn.preDialFor.Load()
+		if owner != nil && *owner == session && conn.matchesHandshakeCompatibility(compatibility) &&
+			conn.matchesRoutingAffinity(affinity) && conn.tryAcquire() {
+			return conn
+		}
+	}
+	return nil
+}
+
 func (p *OpenAIWSConnPool) pickOldestIdleConnLocked(ap *openAIWSAccountPool) *openAIWSConn {
 	if ap == nil || len(ap.conns) == 0 {
 		return nil
 	}
 	var oldest *openAIWSConn
 	for _, conn := range ap.conns {
-		if conn == nil || conn.IsLeased() || conn.waiters.Load() > 0 || p.isConnPinnedLocked(ap, conn.id) {
+		if !p.canEvictIdleLocked(ap, conn) {
 			continue
 		}
 		if oldest == nil || conn.lastUsedAt().Before(oldest.lastUsedAt()) {
@@ -2091,6 +2128,10 @@ func (p *OpenAIWSConnPool) PrewarmConns(accountID int64, req OpenAIWSAcquireRequ
 			ap.mu.Unlock()
 			conn.close()
 			continue
+		}
+		if req.IndependentSession != "" {
+			session := req.IndependentSession
+			conn.preDialFor.Store(&session)
 		}
 		ap.conns[conn.id] = conn
 		ap.prewarmFails = 0

@@ -117,6 +117,10 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesPayload(ctx context.Context
 		if decodeErr != nil {
 			return openAIResponsesForwardPayload{}, decodeErr
 		}
+		// Full 会话明确禁用工具时，不额外注入生图工具或提示；保留客户端声明。
+		if isOpenAIHTTPWSSessionDecision(wsDecision) && decoded["tool_choice"] == "none" {
+			codexImageGenerationBridgeEnabled = false
+		}
 		if _, provided := decoded["prompt_cache_key"]; !provided {
 			if key := responsesHeaderPromptCacheKey(c, account, gatewayprotocol.GetAPIKeyIDFromContext(c)); key != "" {
 				decoded["prompt_cache_key"] = key
@@ -270,6 +274,9 @@ func (p *openAIResponsesPayload) applyImageTools(c *gin.Context, account *domain
 			return "", false, decodeErr
 		}
 		if codexImageGenerationBridgeEnabled && ensureOpenAIResponsesImageGenerationTool(decoded) {
+			if frame := currentHTTPWSSession(c).firstFrame; frame != nil {
+				frame.ImageTool = "injected"
+			}
 			p.markDecodedModified()
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Injected /responses image_generation tool for Codex client")
 		}

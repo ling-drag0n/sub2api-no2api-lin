@@ -71,6 +71,9 @@ func (r *openAIWSResponseRelay) writeStreamMessage(message []byte, forceFlush bo
 	frame = append(frame, '\n', '\n')
 	_, wErr := r.c.Writer.Write(frame)
 	if wErr == nil {
+		if r.httpWSSession {
+			r.delivered.observe(message)
+		}
 		observeSIWCSuccessfulTerminal(r.c, message, true)
 		r.wroteDownstream = true
 		r.pendingFlushEvents++

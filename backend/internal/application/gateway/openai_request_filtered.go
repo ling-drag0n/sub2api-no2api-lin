@@ -210,6 +210,11 @@ func OpenAIRequestFilteredReplaySafe(c *gin.Context, body []byte) bool {
 			return false
 		}
 	}
+	return openAIPlainTextReplayBody(body)
+}
+
+// 仅允许自包含的文本请求；不得携带原账号的历史引用、工具或其他私有状态。
+func openAIPlainTextReplayBody(body []byte) bool {
 	if !gjson.ValidBytes(body) {
 		return false
 	}

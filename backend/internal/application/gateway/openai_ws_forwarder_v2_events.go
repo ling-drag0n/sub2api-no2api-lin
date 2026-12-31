@@ -30,6 +30,7 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 	}
 	isTerminalEvent := openaiws.IsOpenAIWSTerminalEvent(eventType)
 	preamble := eventType == "codex.response.metadata" || eventType == "codex.rate_limits"
+	onlyPreambleBefore := r.upstreamPreambleOnly
 	r.upstreamPreambleOnly = r.upstreamPreambleOnly && preamble
 	if preamble && r.httpWSSession {
 		// 控制帧中的用量或输出只用于阻止重放，不作为新的结算来源。
@@ -173,6 +174,9 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 		// 沿用本轮已核验的计量，避免从策略错误的请求回显中再次取数。
 		if mark := openAICyberPolicyEvent(r.c, message, http.StatusOK); mark != nil {
 			recordOpenAICyberPolicyUsage(r.c, *mark, r.usage)
+		}
+		if r.httpWSSession && r.stream && explicitHTTPWSQuotaRejection(message) {
+			return false, r.handleHTTPWSQuotaRejection(message, eventType, onlyPreambleBefore)
 		}
 	}
 

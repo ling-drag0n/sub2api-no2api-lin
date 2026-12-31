@@ -26,13 +26,15 @@ import (
 
 type httpWSSessionHandlerUpstream struct {
 	service.HTTPUpstream
-	imageBridge bool
-	siwc        bool
-	mu          sync.Mutex
-	requests    [][]byte
-	responses   []string
-	wsDials     atomic.Int32
-	httpCalls   atomic.Int32
+	backup         *httpWSSessionHandlerUpstream
+	imageBridge    bool
+	siwc           bool
+	closeAfterTurn bool
+	mu             sync.Mutex
+	requests       [][]byte
+	responses      []string
+	wsDials        atomic.Int32
+	httpCalls      atomic.Int32
 }
 
 func (u *httpWSSessionHandlerUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -60,6 +62,10 @@ func (u *httpWSSessionHandlerUpstream) ServeHTTP(w http.ResponseWriter, r *http.
 			if err := conn.Write(r.Context(), coderws.MessageText, []byte(event)); err != nil {
 				return
 			}
+		}
+		if u.closeAfterTurn {
+			_ = conn.Close(coderws.StatusNormalClosure, "fixture upstream truncation")
+			return
 		}
 	}
 }
@@ -503,6 +509,14 @@ func newHTTPWSSessionHandler(t *testing.T, upstream *httpWSSessionHandlerUpstrea
 	})
 	require.NoError(t, err)
 	repo := &openAIWSFailoverHandlerAccountRepoStub{accounts: []service.Account{account}}
+	if upstream.backup != nil {
+		backup := account
+		backup.ID++
+		backup.Priority++
+		configureHTTPWSHandler(t, cfg, &backup, upstream.backup, domain.OpenAIHTTPWSSessionModeFullSession, domain.OpenAIWSIngressModeOff)
+		backup.Credentials["chatgpt_account_id"] = "fixture-backup"
+		repo.accounts = append(repo.accounts, backup)
+	}
 	usage := &openAIWSUsageHandlerUsageLogRepoStub{created: make(chan *service.UsageLog, 3)}
 	billing := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billing.Stop)

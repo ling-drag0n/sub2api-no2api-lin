@@ -27,7 +27,9 @@ const (
 type httpWSSessionRoute struct {
 	identity, scope, edgeKey, dialKey string
 	originalBody                      []byte
+	fullInput                         bool
 	recovering                        bool
+	firstFrame                        *domain.HTTPWSFirstFrame
 }
 
 func currentHTTPWSSession(c *gin.Context) httpWSSessionRoute {
@@ -140,14 +142,18 @@ func (s *OpenAIGatewayService) planHTTPWSSessionRoute(ctx context.Context, c *gi
 	return route, ""
 }
 
-func (s *OpenAIGatewayService) routeHTTPWSSession(ctx context.Context, c *gin.Context, account *domain.Account, body []byte, now time.Time, decision domain.OpenAIWSProtocolDecision, siwcAffinity string) domain.OpenAIWSProtocolDecision {
+func (s *OpenAIGatewayService) routeHTTPWSSession(ctx context.Context, c *gin.Context, account *domain.Account, body []byte, fullInput bool, now time.Time, decision domain.OpenAIWSProtocolDecision, siwcAffinity string) domain.OpenAIWSProtocolDecision {
 	route, key := s.planHTTPWSSessionRoute(ctx, c, account, body, decision, siwcAffinity)
 	if key != "" {
 		reason, resume := s.httpWSSessions.lookup(key, now)
-		if reason != "" && openaiws.OpenAIWSHTTPFullInputBody(body) {
+		if reason != "" && fullInput {
 			return openaiws.OpenAIWSHTTPDecision("ws_session_fallback:" + reason)
 		}
 		route.recovering = resume
+	}
+	if isOpenAIHTTPWSSessionDecision(decision) {
+		route.fullInput = fullInput
+		route.firstFrame = &domain.HTTPWSFirstFrame{}
 	}
 	c.Set(openAIHTTPWSSessionKey, route)
 	return decision
@@ -208,25 +214,28 @@ func httpWSSessionRetryAfter(err error) time.Duration {
 	return 0
 }
 
-func (s *OpenAIGatewayService) retryHTTPWSSessionTransport(ctx context.Context, c *gin.Context, p *openAIResponsesForwardPayload, err error, reason string, attempt int, started time.Time) bool {
+func (s *OpenAIGatewayService) retryHTTPWSSessionTransport(ctx context.Context, c *gin.Context, p *openAIResponsesForwardPayload, err error, reason string, attempt int, started time.Time) (retry bool, decision string) {
 	switch reason {
 	case "prewarm_read_event", "prewarm_write", "prewarm_invalid_completion":
 		// 预热帧没有业务输入。下一次直接发送完整业务帧。
-		return attempt == 1
+		return attempt == 1, "prewarm"
 	case openAIHTTPWSDeltaDisconnect:
 		if attempt != 1 {
-			return false
+			return false, "attempt_limit"
 		}
-		if !openAIOriginalRequestReplaySafe(c) || !openaiws.OpenAIWSHTTPReplaySafeBody(p.body) || !openaiws.OpenAIWSHTTPReplaySafeBody(p.canonicalTransportBody) {
-			return false
+		if !openAIOriginalRequestReplaySafe(c) {
+			return false, "original_unsafe"
+		}
+		if !openaiws.OpenAIWSHTTPReplaySafeBody(p.body) || !openaiws.OpenAIWSHTTPReplaySafeBody(p.canonicalTransportBody) {
+			return false, "prepared_unsafe"
 		}
 	case "dial_failed", "upstream_5xx":
 		var dial *openaiws.OpenAIWSDialError
 		if !errors.As(err, &dial) || (dial.StatusCode != 0 && dial.StatusCode < 500) || s.openAIWSRetryTotalBudget() <= 0 {
-			return false
+			return false, "dial"
 		}
 	default:
-		return false
+		return false, "not_retryable"
 	}
 	advice := httpWSSessionRetryAfter(err)
 	delay := s.openAIWSRetryBackoff(attempt)
@@ -236,13 +245,16 @@ func (s *OpenAIGatewayService) retryHTTPWSSessionTransport(ctx context.Context, 
 	budget := s.openAIWSRetryTotalBudget()
 	if budget > 0 && delay > budget-time.Since(started) || budget == 0 && advice > 0 {
 		s.recordOpenAIWSRetryExhausted()
-		return false
+		return false, "retry_budget"
 	}
 	if deadline, ok := ctx.Deadline(); ok && delay >= time.Until(deadline) {
-		return false
+		return false, "deadline"
 	}
 	s.recordOpenAIWSRetryAttempt(delay)
-	return waitOpenAITransportRetry(ctx, delay) == nil
+	if waitOpenAITransportRetry(ctx, delay) != nil {
+		return false, "canceled"
+	}
+	return true, "retry_ws"
 }
 
 // 在请求提交前处理建连失败。上游给出的等待期限同样约束本次 HTTP 重试。
