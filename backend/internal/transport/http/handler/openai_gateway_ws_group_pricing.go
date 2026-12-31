@@ -3,12 +3,55 @@ package handler
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/identity"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/ctxkey"
+
+	"github.com/google/uuid"
 )
+
+type openAIWSTurnPricing struct {
+	mu sync.Mutex
+	at time.Time
+}
+
+func openAIWSAttemptUsageContext(parent context.Context) context.Context {
+	if parent == nil {
+		parent = context.Background()
+	}
+	// Relay turn numbers restart on account failover. Give every upstream proxy
+	// attempt its own namespace so completed turns cannot collide after a retry.
+	return context.WithValue(parent, ctxkey.UsageBillingRequestID, uuid.NewString())
+}
+
+func openAIWSTurnUsageContext(parent context.Context, turn int) context.Context {
+	if parent == nil {
+		parent = context.Background()
+	}
+	requestID, _ := parent.Value(ctxkey.UsageBillingRequestID).(string)
+	if strings.TrimSpace(requestID) == "" {
+		requestID = uuid.NewString()
+	}
+	// The turn number is assigned by the relay, never taken from client frames.
+	return context.WithValue(parent, ctxkey.UsageBillingRequestID, fmt.Sprintf("%s:turn:%d", requestID, turn))
+}
+
+func (p *openAIWSTurnPricing) freeze(at time.Time) {
+	p.mu.Lock()
+	p.at = at
+	p.mu.Unlock()
+}
+
+func (p *openAIWSTurnPricing) current() time.Time {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.at
+}
 
 // openAIWSTurnAPIKeyLookup 是后续 turn 重取 API Key 认证快照的入口
 // （APIKeyService.GetByKey：经 L1/L2 认证缓存，未命中才回源）。
