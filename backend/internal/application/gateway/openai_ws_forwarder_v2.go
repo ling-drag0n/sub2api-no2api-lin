@@ -69,5 +69,10 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 	if err := attemptState.sendRequest(lease, reqBody); err != nil {
 		return nil, err
 	}
-	return relay.run(reqBody)
+	result, err := relay.run(reqBody)
+	// 已输出的轮次不再重试。等投影器排空后，以客户端实际收到的序号收尾。
+	if relay.wroteDownstream && !relay.clientDisconnected && errors.Is(err, ErrOpenAIUpstreamStreamTruncated) {
+		writeHTTPWSTruncatedResponse(c, account, relay.delivered)
+	}
+	return result, err
 }

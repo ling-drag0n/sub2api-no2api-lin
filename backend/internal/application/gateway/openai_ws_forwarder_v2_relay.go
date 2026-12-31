@@ -35,6 +35,7 @@ type openAIWSResponseRelay struct {
 	clientDisconnected       bool
 	disconnectDrainStartedAt time.Time
 	wroteDownstream          bool
+	delivered                openAIResponsesStreamPosition
 	upstreamProgress         bool
 	// Only codex.rate_limits and codex.response.metadata are transport
 	// preambles; any other upstream event means the turn may have started.
@@ -108,12 +109,7 @@ func (r *openAIWSResponseRelay) run(reqBody map[string]any) (*domain.OpenAIForwa
 			return nil, openaiws.WrapOpenAIWSFallback("streaming_not_supported", errors.New("streaming not supported"))
 		}
 		r.flusher = f
-		defer func() {
-			if r.wroteDownstream {
-				_ = r.messageProjection.Finish(func(ev openAIResponsesDeliveryEvent) error { r.emitStreamMessageRaw(ev.data, false); return nil })
-				r.flushStreamWriter(true)
-			}
-		}()
+		defer r.finishStreamProjection()
 	}
 	// Upstream reads do not end on client cancellation: the pooled reader aborts
 	// the socket when its context ends, which would lose the terminal usage. The
@@ -156,6 +152,13 @@ func (r *openAIWSResponseRelay) run(reqBody map[string]any) (*domain.OpenAIForwa
 		}
 	}
 	return nil, err
+}
+
+func (r *openAIWSResponseRelay) finishStreamProjection() {
+	if r.wroteDownstream {
+		_ = r.messageProjection.Finish(func(ev openAIResponsesDeliveryEvent) error { r.emitStreamMessageRaw(ev.data, false); return nil })
+		r.flushStreamWriter(true)
+	}
 }
 
 func (r *openAIWSResponseRelay) hasMeteredWork() bool {
@@ -290,6 +293,9 @@ readLoop:
 			if !r.wroteDownstream {
 				return openaiws.WrapOpenAIWSFallback("invalid_event_json", errors.New("upstream websocket returned malformed Responses event JSON"))
 			}
+			if r.httpWSSession {
+				return fmt.Errorf("%w: malformed Responses event JSON after downstream output", ErrOpenAIUpstreamStreamTruncated)
+			}
 			return errors.New("upstream websocket returned malformed Responses event JSON after downstream output")
 		}
 		if readErr != nil {
@@ -323,8 +329,12 @@ readLoop:
 				// EOF/超时只允许交付已暂存的参数错误，不证明请求可以重放。
 				return r.handleErrorEvent(r.pendingHTTPWSSessionError)
 			}
+			reason := openaiws.ClassifyOpenAIWSReadFallbackReason(readErr)
+			if r.httpWSSession && reason == "read_event" && isOpenAIUpstreamStreamReadFailure(readErr, r.ctx) {
+				// 仅标记真实读断流；保留关闭码和原始错误链供外层判定是否可恢复。
+				readErr = fmt.Errorf("%w: %w", ErrOpenAIUpstreamStreamTruncated, readErr)
+			}
 			if !r.wroteDownstream {
-				reason := openaiws.ClassifyOpenAIWSReadFallbackReason(readErr)
 				// 零事件的增量断线沿用原有恢复规则。其他情况仅接受明确的正常关闭。
 				if r.upstreamPreambleOnly && r.canReplay() &&
 					(coderws.CloseStatus(readErr) == coderws.StatusNormalClosure ||
@@ -336,7 +346,9 @@ readLoop:
 				}
 				return openaiws.WrapOpenAIWSFallback(reason, readErr)
 			}
-			ops.InternalSetOpsUpstreamError(r.c, 0, upstreamerror.SanitizeUpstreamErrorMessage(readErr.Error()), "")
+			if !errors.Is(readErr, ErrOpenAIUpstreamStreamTruncated) {
+				ops.InternalSetOpsUpstreamError(r.c, 0, upstreamerror.SanitizeUpstreamErrorMessage(readErr.Error()), "")
+			}
 			return fmt.Errorf("openai ws read event: %w", readErr)
 		}
 

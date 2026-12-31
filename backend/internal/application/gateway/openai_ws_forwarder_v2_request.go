@@ -373,7 +373,13 @@ func (a *openAIWSForwardAttempt) acquire(acquireCtx context.Context, agentTaskRe
 	}
 	var edgeKey string
 	if a.httpWSSession {
-		edgeKey = currentHTTPWSSession(a.c).edgeKey
+		route := currentHTTPWSSession(a.c)
+		if route.fullInput && a.previousResponseID == "" && !request.ForcePreferredConn {
+			request.IndependentSession = route.scope
+		} else if request.PreferredConnID != "" {
+			request.ForcePreferredConn = true
+		}
+		edgeKey = route.edgeKey
 		if edgeKey != "" {
 			request.HeadersFactory = func(_ context.Context, h http.Header) (http.Header, error) {
 				if reason, _ := service.httpWSSessions.lookup(edgeKey, time.Now()); reason != "" {
@@ -393,7 +399,7 @@ func (a *openAIWSForwardAttempt) acquire(acquireCtx context.Context, agentTaskRe
 		if errors.Is(err, errHTTPWSEdgeCooling) {
 			return nil, openaiws.WrapOpenAIWSFallback("edge_backoff", err)
 		}
-		if request.ForcePreferredConn {
+		if request.ForcePreferredConn && (!a.httpWSSession || errors.Is(err, openaiws.ErrOpenAIWSPreferredConnUnavailable)) {
 			if a.ctx != nil && a.ctx.Err() != nil {
 				return nil, a.ctx.Err()
 			}
@@ -594,6 +600,9 @@ func (a *openAIWSForwardAttempt) sendRequest(lease *openaiws.OpenAIWSConnLease, 
 			a.resolvePayloadBytes(),
 		)
 		return openaiws.WrapOpenAIWSFallback("write_request", err)
+	}
+	if a.httpWSSession {
+		a.recordHTTPWSFirstFrame(lease)
 	}
 	if a.debug {
 		openaiws.LogOpenAIWSModeDebug(

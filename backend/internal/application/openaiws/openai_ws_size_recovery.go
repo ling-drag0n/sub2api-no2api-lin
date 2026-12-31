@@ -21,8 +21,18 @@ func OpenAIWSHTTPFullInputBody(body []byte) bool {
 }
 
 func OpenAIWSHTTPReplaySafeBody(body []byte) bool {
-	if !OpenAIWSHTTPFullInputBody(body) ||
-		(gjson.GetBytes(body, "store").Exists() && gjson.GetBytes(body, "store").Type != gjson.False) ||
+	_, replaySafe := ClassifyOpenAIWSHTTPBody(body)
+	return replaySafe
+}
+
+// 完整历史允许在提交前独立建连；已提交后的重放还要排除托管工具等副作用。
+func ClassifyOpenAIWSHTTPBody(body []byte) (fullInput, replaySafe bool) {
+	fullInput = OpenAIWSHTTPFullInputBody(body)
+	return fullInput, fullInput && openAIWSHTTPReplaySafeOptions(body)
+}
+
+func openAIWSHTTPReplaySafeOptions(body []byte) bool {
+	if (gjson.GetBytes(body, "store").Exists() && gjson.GetBytes(body, "store").Type != gjson.False) ||
 		(gjson.GetBytes(body, "background").Exists() && gjson.GetBytes(body, "background").Type != gjson.False) ||
 		gjson.GetBytes(body, "conversation").Exists() {
 		return false

@@ -58,8 +58,10 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 	clearOpenAIResponsesNamespaceNames(c)
 	startTime := time.Now()
 	var err error
+	var fullInput, replaySafe bool
 	if c != nil && account != nil && account.IsOpenAI() {
-		c.Set(openAIOriginalRequestReplaySafeKey, !activeHTTPToolTurn(c).Restored() && openaiws.OpenAIWSHTTPReplaySafeBody(body))
+		fullInput, replaySafe = openaiws.ClassifyOpenAIWSHTTPBody(body)
+		c.Set(openAIOriginalRequestReplaySafeKey, !activeHTTPToolTurn(c).Restored() && replaySafe)
 		c.Set(openAIOriginalRequestStreamKey, gjson.GetBytes(body, "stream").Bool())
 		c.Set(openAIOriginalRequestStreamPresentKey, gjson.GetBytes(body, "stream").Exists())
 	}
@@ -90,7 +92,7 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 		wsDecision = openaiws.OpenAIWSHTTPDecision("ws_fallback_cooling")
 	}
 	if isOpenAIHTTPWSClientBridgeDecision(wsDecision) {
-		wsDecision = s.routeHTTPWSSession(ctx, c, account, body, startTime, wsDecision)
+		wsDecision = s.routeHTTPWSSession(ctx, c, account, body, fullInput, startTime, wsDecision)
 	}
 	if GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP &&
 		gjson.GetBytes(body, "previous_response_id").String() != "" &&

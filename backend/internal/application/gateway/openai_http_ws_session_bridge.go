@@ -96,6 +96,43 @@ func (a *openAIWSForwardAttempt) prepareHTTPWSSessionTurn(lease *openaiws.OpenAI
 	return a.checkHTTPWSSessionFrameSize()
 }
 
+// 在预热和裁剪都完成后读实际业务帧；不记录工具名、会话标识或请求内容。
+func (a *openAIWSForwardAttempt) recordHTTPWSFirstFrame(lease *openaiws.OpenAIWSConnLease) {
+	frame := currentHTTPWSSession(a.c).firstFrame
+	if frame == nil || frame.Parent != "" {
+		return
+	}
+	frame.Plan = a.httpWSSessionPlan.Reason
+	frame.Reused = lease.Reused()
+	frame.PreferredHit = a.preferredConnID != "" && a.preferredConnID == lease.ConnID()
+	switch {
+	case a.prewarmContinuation:
+		frame.Parent = "prewarm"
+	case a.httpWSSessionPlan.Delta:
+		frame.Parent = "delta"
+	case a.previousResponseID != "":
+		frame.Parent = "explicit"
+	default:
+		frame.Parent = "none"
+	}
+	if !hasOpenAIImageGenerationTool(a.payload) {
+		frame.ImageTool = "none"
+	} else if frame.ImageTool == "" {
+		frame.ImageTool = "provided"
+	}
+	frame.ToolChoice = "default"
+	if raw := a.payload["tool_choice"]; raw != nil {
+		choice, _ := raw.(string)
+		switch choice {
+		case "auto", "required", "none":
+			frame.ToolChoice = choice
+		default:
+			frame.ToolChoice = "other"
+		}
+	}
+	a.c.Set(domain.OpsHTTPWSFirstFrameKey, frame)
+}
+
 func (a *openAIWSForwardAttempt) checkHTTPWSSessionFrameSize() error {
 	if a.service.openAIWSHTTPBridgeEnabled() && int64(a.resolvePayloadBytes()) >= a.service.openAIWSHTTPBridgeThresholdBytesForAccount(a.account) {
 		return openaiws.WrapOpenAIWSFallback(openAIHTTPWSSessionSizeReason, errors.New("HTTP WebSocket request exceeds the upstream frame limit"))

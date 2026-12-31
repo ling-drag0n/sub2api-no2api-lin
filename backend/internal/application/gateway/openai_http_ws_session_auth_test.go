@@ -287,3 +287,80 @@ func TestHTTPWSSessionForwardOrdinary429DoesNotMarkUsageLimit(t *testing.T) {
 	require.Equal(t, 1, dialer.callCount())
 	require.Empty(t, httpUpstream.Requests)
 }
+
+func TestHTTPWSSessionStreamQuotaRejection(t *testing.T) {
+	const quota = `{"type":"error","status":429,"error":{"code":"usage_limit_reached","message":"quota exhausted"}}`
+	const failed = `{"type":"response.failed","response":{"status":"failed","error":{"type":"usage_limit_reached","resets_at":2000000000}}}`
+	for _, tc := range []struct {
+		name, before, event, extra string
+		retry                      bool
+	}{
+		{"clear refusal", "", quota, "", true},
+		{"control only", `{"type":"codex.rate_limits"}`, failed, "", true},
+		{"generic limit", "", `{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"usage_limit_reached"}}`, "", false},
+		{"status conflict", "", `{"type":"error","status":403,"error":{"status":429,"type":"usage_limit_reached"}}`, "", false},
+		{"duplicate code", "", `{"type":"error","error":{"code":"usage_limit_reached","code":"unrelated"}}`, "", false},
+		{"prior usage", `{"type":"codex.response.metadata","usage":{"total_tokens":2}}`, quota, "", false},
+		{"metered", "", `{"type":"response.failed","response":{"usage":{"input_tokens":4},"error":{"code":"usage_limit_reached"}}}`, "", false},
+		{"tool output", "", `{"type":"response.failed","response":{"output":[{"type":"function_call","name":"f"}],"error":{"code":"usage_limit_reached"}}}`, "", false},
+		{"already started", `{"type":"response.created","response":{"id":"resp_started"}}`, quota, "", false},
+		{"already delivered", `{"type":"response.output_text.delta","response_id":"resp_partial","delta":"answer","sequence_number":4}`, quota, "", false},
+		{"hosted tool", "", quota, `,"tools":[{"type":"web_search"}]`, false},
+		{"turn state", "", quota, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := &openAIWSCaptureConn{}
+			if tc.before != "" {
+				conn.events = append(conn.events, []byte(tc.before))
+			}
+			conn.events = append(conn.events, []byte(tc.event))
+			headers := make(http.Header)
+			headers.Set(openaiws.OpenAIWSTurnStateHeader, "rejected-account")
+			dialer := &accelerationSequenceDialer{results: []accelerationDialResult{{conn: conn, status: http.StatusSwitchingProtocols, headers: headers}}}
+			httpUpstream := &testutil.HttpUpstreamRecorder{}
+			svc, account, c, rec := newHTTPWSSSEAccelerationFlowFixture(t, dialer, httpUpstream)
+			account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey] = domain.OpenAIHTTPWSSessionModeFullSession
+			if tc.name == "turn state" {
+				c.Request.Header.Set(openaiws.OpenAIWSTurnStateHeader, "client-bound")
+			}
+			result, err := svc.Forward(t.Context(), c, account, []byte(`{"model":"gpt-5.6","stream":true,"store":false,"input":"hello"`+tc.extra+`}`))
+			require.Len(t, conn.writes, 1)
+			require.Empty(t, httpUpstream.Requests)
+			var failure *domain.UpstreamFailoverError
+			require.Equal(t, tc.retry, errors.As(err, &failure) && failure.ShouldRetryNextAccount())
+			if tc.retry {
+				require.Nil(t, result)
+				require.Equal(t, http.StatusTooManyRequests, failure.StatusCode)
+				require.True(t, failure.StreamUsageLimitReached)
+				require.False(t, c.Writer.Written())
+				require.Empty(t, rec.Header().Get(openaiws.OpenAIWSTurnStateHeader))
+				require.Contains(t, string(failure.ResponseBody), "usage_limit_reached")
+			}
+			if tc.name == "metered" {
+				require.NotNil(t, result)
+				require.Equal(t, 4, result.Usage.InputTokens)
+			}
+			if tc.name == "already delivered" {
+				require.Contains(t, rec.Body.String(), `"type":"response.failed"`)
+				require.Contains(t, rec.Body.String(), `"id":"resp_partial"`)
+				require.Contains(t, rec.Body.String(), `"sequence_number":5`)
+			}
+		})
+	}
+}
+
+func TestHTTPWSSessionBoundQuotaStaysOnOriginalAccount(t *testing.T) {
+	conn := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_parent", "[]"),
+		`{"type":"error","error":{"code":"usage_limit_reached"}}`)
+	svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, conn)
+	forwardHTTPWSSessionFlowTurn(t, svc, account, httpWSSessionFlowRequest("["+httpWSSessionFlowUserOne+"]", ""))
+	c, rec := newHTTPWSSessionFlowContext()
+	_, err := svc.Forward(t.Context(), c, account, httpWSSessionFlowRequest("["+httpWSSessionFlowUserTwo+"]", `,"previous_response_id":"resp_parent"`))
+	require.Error(t, err)
+	var failure *domain.UpstreamFailoverError
+	require.False(t, errors.As(err, &failure) && failure.ShouldRetryNextAccount())
+	require.Contains(t, rec.Body.String(), "usage_limit_reached")
+	require.Len(t, conn.payloads(), 2)
+	require.Equal(t, 1, dialer.callCount())
+	require.Empty(t, upstream.Requests)
+}

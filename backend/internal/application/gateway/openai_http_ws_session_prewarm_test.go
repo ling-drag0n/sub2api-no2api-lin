@@ -31,6 +31,7 @@ func TestHTTPWSSessionPrewarmGlobalFlagUsesEmptyInputAndAnchorsBusinessTurn(t *t
 	require.Equal(t, gjson.False, gjson.GetBytes(payloads[0], "generate").Type)
 	require.JSONEq(t, "[]", gjson.GetBytes(payloads[0], "input").Raw)
 	require.Equal(t, "resp_session_warm", gjson.GetBytes(payloads[1], "previous_response_id").String())
+	require.Equal(t, "prewarm", currentHTTPWSSession(c).firstFrame.Parent)
 	require.JSONEq(t, httpWSSessionFlowUserOne, gjson.GetBytes(payloads[1], "input.0").Raw)
 	require.False(t, gjson.GetBytes(payloads[1], "generate").Exists())
 }

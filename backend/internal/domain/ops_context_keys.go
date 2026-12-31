@@ -1,5 +1,12 @@
 package domain
 
+// HTTPWSFirstFrame 只记录 Full 首次业务帧的固定分类，重拨不覆盖原始现场。
+type HTTPWSFirstFrame struct {
+	Plan, Parent, ImageTool, ToolChoice string
+	Reused, PreferredHit                bool
+	Disconnect                          string
+}
+
 const (
 	OpsUpstreamStatusCodeKey   = "ops_upstream_status_code"
 	OpsUpstreamErrorMessageKey = "ops_upstream_error_message"
@@ -17,6 +24,7 @@ const (
 	OpsOpenAIWSConnPickMsKey  = "ops_openai_ws_conn_pick_ms"
 	OpsOpenAIWSConnReusedKey  = "ops_openai_ws_conn_reused"
 	OpsOpenAIWSConnIDKey      = "ops_openai_ws_conn_id"
+	OpsHTTPWSFirstFrameKey    = "ops_http_ws_first_frame"
 
 	// OpsSkipPassthroughKey 由 applyErrorPassthroughRule 在命中 skip_monitoring=true 的规则时设置。
 	// ops_error_logger 中间件检查此 key，为 true 时跳过错误记录。
