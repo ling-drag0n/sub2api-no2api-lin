@@ -539,20 +539,25 @@ func (s *OpenAIGatewayService) IsOpenAIAccountTransportCompatible(account *domai
 	if s == nil || account == nil {
 		return false
 	}
-	if requiredTransport == domain.OpenAIUpstreamTransportResponsesWebsocketV2Ingress {
-		if !s.isOpenAIWSModeRouterV2Enabled(context.Background()) {
-			return s.getOpenAIWSProtocolResolver().Resolve(account).Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2
-		}
-		if s.cfg == nil {
+	switch requiredTransport {
+	case domain.OpenAIUpstreamTransportResponsesWebsocketV2HTTPBridgeFallback:
+		// WS 配置无效不是切换协议的理由。off 和显式 HTTP 不受 WS 池并发约束。
+		if account.Concurrency <= 0 && s.getOpenAIWSProtocolResolver().ResolveAccountMode(account).Reason == "account_concurrency_invalid" {
 			return false
 		}
-		mode := account.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault)
-		switch mode {
-		case domain.OpenAIWSIngressModeCtxPool, domain.OpenAIWSIngressModePassthrough, domain.OpenAIWSIngressModeHTTPBridge, domain.OpenAIWSIngressModeShared, domain.OpenAIWSIngressModeDedicated:
+		// 这里选的是 HTTP 上游，不以客户端 WS 模式过滤；off 也可参与。
+		return (account.IsOpenAIOAuth() || account.IsOpenAIApiKey()) && !account.IsOpenAISIWC() &&
+			!account.IsExcelBPSEnabled() && account.SupportsOpenAIEndpointCapability(domain.OpenAIEndpointCapabilityResponses)
+	case domain.OpenAIUpstreamTransportResponsesWebsocketV2Ingress:
+		if openAIWSCooling(&s.openaiWSIngressHandshakeUntil, account.ID) || account.IsExcelBPSEnabled() || domain.ShouldForwardOpenAIResponsesViaRawChatCompletions(account) {
+			return false
+		}
+		// 原生入口和实际转发共用协议决策。显式 HTTP 桥接不需要上游 WS。
+		if s.getOpenAIWSProtocolResolver().ResolveAccountMode(account).Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 {
 			return true
-		default:
-			return false
 		}
+		return s.cfg != nil && s.isOpenAIWSModeRouterV2Enabled(context.Background()) &&
+			account.ResolveOpenAIResponsesWebSocketV2Mode(s.cfg.Gateway.OpenAIWS.IngressModeDefault) == domain.OpenAIWSIngressModeHTTPBridge
 	}
 	return s.getOpenAIWSProtocolResolver().Resolve(account).Transport == requiredTransport
 }

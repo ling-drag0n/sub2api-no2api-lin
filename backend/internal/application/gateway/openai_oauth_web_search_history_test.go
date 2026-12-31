@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -217,7 +218,7 @@ func TestEnsureOpenAIOAuthWebSearchToolForHistory(t *testing.T) {
 			require.Equal(t, "web_search", tools[len(tools)-1].Get("type").String())
 			require.Equal(t, tt.toolChoice, gjson.GetBytes(out, "tool_choice").String())
 			if tt.lite {
-				require.False(t, gjsonToolsContainWebSearch(gjson.GetBytes(out, "tools")), "Lite rejects top-level hosted tools")
+				require.False(t, gatewayprotocol.OpenAIToolsContainWebSearch(gjson.GetBytes(out, "tools")), "Lite rejects top-level hosted tools")
 				var types []string
 				for _, item := range gjson.GetBytes(out, "input").Array() {
 					types = append(types, item.Get("type").String())

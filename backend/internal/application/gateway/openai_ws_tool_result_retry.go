@@ -119,9 +119,8 @@ func (h *openAIWSToolHistory) isToolTurn() bool {
 }
 
 func (h *openAIWSToolHistory) observe(eventType string, message []byte) {
-	switch eventType {
-	case "response.output_item.done", "response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
-	default:
+	terminal := openaiws.IsOpenAIWSTerminalEvent(eventType)
+	if !terminal && eventType != "response.output_item.done" && replayFragmentType(eventType) == "" {
 		return
 	}
 	h.mu.Lock()
@@ -134,7 +133,7 @@ func (h *openAIWSToolHistory) observe(eventType string, message []byte) {
 		h.invalidate()
 		return
 	}
-	if eventType == "response.output_item.done" {
+	if !terminal {
 		return
 	}
 	h.budget.release(int64(cap(h.current)))

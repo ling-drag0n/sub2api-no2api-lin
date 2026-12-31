@@ -40,41 +40,27 @@ func openAIPairedToolResults(body []byte, requirePlain bool) bool {
 	if !bytes.Contains(body, []byte("_output")) || !openaiws.OpenAIWSHTTPReplaySafeBody(body) {
 		return false
 	}
-	pending := make(map[string]string)
-	done := make(map[string]bool)
+	var pairs gatewayprotocol.ReplayToolPairs
 	var lastIsOutput, hasPlain bool
 	valid := true
 	gjson.Get(gatewayprotocol.RequestJSONReadOnlyString(body), "input").ForEach(func(_, item gjson.Result) bool {
 		kind := item.Get("type").Str
-		id := strings.TrimSpace(item.Get("call_id").Str)
 		lastIsOutput = gatewayprotocol.IsCodexToolCallOutputItemType(kind)
-		switch {
-		case gatewayprotocol.IsCodexToolCallContextItemType(kind):
-			valid = id != "" && !done[id] && pending[id] == ""
-			pending[id] = kind
-		case lastIsOutput:
-			call := pending[id]
+		if lastIsOutput || gatewayprotocol.IsCodexToolCallContextItemType(kind) {
+			valid = pairs.Add(kind, item.Get("call_id").Str)
+		}
+		if lastIsOutput {
 			output := item.Get("output")
-			valid = id != "" && call != "" && !done[id] && output.Exists()
+			valid = valid && output.Exists()
 			if requirePlain && (kind == "function_call_output" || kind == "custom_tool_call_output") {
 				// 混合内容中的明文可能只是标题，不足以重建工具正文。
 				valid = valid && output.Type == gjson.String && !item.Get("encrypted_content").Exists()
 				hasPlain = true
 			}
-			switch kind {
-			case "function_call_output":
-				valid = valid && (call == "function_call" || call == "local_shell_call" || call == "tool_call")
-			case "tool_search_output":
-				valid = valid && call == "tool_search_call"
-			default:
-				valid = valid && kind == call+"_output"
-			}
-			delete(pending, id)
-			done[id] = true
 		}
 		return valid
 	})
-	return valid && lastIsOutput && len(pending) == 0 && (!requirePlain || hasPlain)
+	return valid && lastIsOutput && pairs.Complete() && (!requirePlain || hasPlain)
 }
 
 // A chained gateway can already have projected the provider error into

@@ -19,7 +19,7 @@ import type {
   OpenCodeProtocolRule,
   QuotaThresholdType,
 } from '@/core/constants/account'
-import type { OpenAIWSMode } from '@/core/utils/openaiWsMode'
+import type { OpenAIWSMode, OpenAIWSModeSelection } from '@/core/utils/openaiWsMode'
 import type { NumericInputValue } from '@/core/utils/numberInput'
 import type { HeaderOverrideRow } from './credentialsBuilder'
 import type {
@@ -77,7 +77,7 @@ interface SharedTempUnschedContext {
   tempUnschedRules: Ref<TempUnschedRuleForm[]>
 }
 
-interface SharedOpenAIOptionsContext {
+interface SharedOpenAIOptionsContext<Mode extends OpenAIWSModeSelection = OpenAIWSMode> {
   codexFingerprintMode: Ref<CodexFingerprintMode>
   codexFingerprintModeOptions: ComputedRef<Array<SelectOption<CodexFingerprintMode>>>
   codexPrewarmContinuationEnabled: Ref<boolean>
@@ -94,13 +94,13 @@ interface SharedOpenAIOptionsContext {
   openAIResponsesModeOptions: ComputedRef<Array<SelectOption<OpenAIResponsesMode>>>
   openAITextGenerationCapabilityEnabled: ComputedRef<boolean>
   openAIWSModeConcurrencyHintKey: ComputedRef<string>
-  openAIWSModeOptions: ComputedRef<Array<SelectOption<OpenAIWSMode>>>
+  openAIWSModeOptions: ComputedRef<Array<SelectOption<Mode>>>
   openaiHTTPWSMode: Ref<OpenAIHTTPWSMode>
   openaiPassthroughEnabled: Ref<boolean>
   openaiPassthroughModelFilterEnabled: Ref<boolean>
   openAISiwcAgentPlaintextCompatEnabled?: Ref<boolean>
   openaiFlattenNamespacesEnabled: Ref<boolean>
-  openaiResponsesWebSocketV2Mode: WritableComputedRef<OpenAIWSMode>
+  openaiResponsesWebSocketV2Mode: Ref<Mode>
   toggleOpenAIEndpointCapability: (
     capability: OpenAIEndpointCapability,
     event?: Event,
@@ -396,7 +396,7 @@ export interface EditAccountCredentialContext extends SharedMappingActions {
 export interface EditAccountAdvancedContext
   extends SharedTempUnschedContext,
     Omit<
-      SharedOpenAIOptionsContext,
+      SharedOpenAIOptionsContext<OpenAIWSModeSelection>,
       | 'addOpenAICompactModelMapping'
       | 'getOpenAICompactModelMappingKey'
       | 'openAICompactMode'

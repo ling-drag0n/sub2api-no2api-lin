@@ -66,7 +66,44 @@ func TestSIWCHTTPWSImplicitAffinityRequiresExtendedHistory(t *testing.T) {
 	}
 }
 
-func TestSIWCHTTPWSSeparatesTemplateFromConversation(t *testing.T) {
+func TestSIWCHTTPWSSameSessionAcrossTransports(t *testing.T) {
+	const user = `{"type":"message","role":"user","content":"question"}`
+	const developer = `{"type":"message","role":"developer","content":"policy"},`
+	const tools = `,"tools":[{"type":"function","name":"lookup"}]`
+	for _, tc := range []struct{ name, mode, input, extra string }{
+		{"first_turn", domain.OpenAIHTTPWSSessionModeFirstTurn, user, `,"instructions":"policy","prompt_cache_key":"chosen"`},
+		{"instructions", domain.OpenAIHTTPWSSessionModeFullSession, user, `,"instructions":"policy"`},
+		{"key_and_tools", domain.OpenAIHTTPWSSessionModeFullSession, developer + user, `,"prompt_cache_key":"chosen"` + tools},
+		{"tools_only", domain.OpenAIHTTPWSSessionModeFullSession, user, tools},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_ws", "[]"))
+			svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, conn)
+			account.Credentials["auth_mode"] = "siwc"
+			body := httpWSSessionFlowRequest("["+tc.input+"]", tc.extra)
+			account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey] = domain.OpenAIHTTPWSSessionModeOff
+			upstream.Resp = &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/event-stream"}},
+				Body:       io.NopCloser(strings.NewReader("data: " + httpWSSessionFlowCompleted("resp_http", "[]") + "\n\n")),
+			}
+			require.False(t, forwardSIWCAnonymous(t, svc, account, 7, body).OpenAIWSMode)
+			httpSession := upstream.LastReq.Header.Get("session_id")
+			require.NotEmpty(t, httpSession)
+			account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey] = tc.mode
+			require.True(t, forwardSIWCAnonymous(t, svc, account, 7, body).OpenAIWSMode)
+			require.Len(t, dialer.headers, 1)
+			require.Equal(t, httpSession, dialer.headers[0].Get("session_id"))
+			frame := conn.payloads()[0]
+			require.JSONEq(t, gjson.GetBytes(upstream.LastBody, "input").Raw, gjson.GetBytes(frame, "input").Raw)
+			for _, sent := range [][]byte{upstream.LastBody, frame} {
+				require.Equal(t, gjson.GetBytes(body, "prompt_cache_key").Raw, gjson.GetBytes(sent, "prompt_cache_key").Raw)
+			}
+		})
+	}
+}
+
+func TestSIWCHTTPWSIsolatesConversationsWithSharedPrefix(t *testing.T) {
 	for _, mode := range []string{domain.OpenAIHTTPWSSessionModeFullSession, domain.OpenAIHTTPWSSessionModeFirstTurn} {
 		t.Run(mode, func(t *testing.T) {
 			conn := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_a", "[]"))
@@ -87,11 +124,7 @@ func TestSIWCHTTPWSSeparatesTemplateFromConversation(t *testing.T) {
 			require.Equal(t, 3, dialer.callCount())
 			a, b, c := dialer.headers[0], dialer.headers[1], dialer.headers[2]
 			require.NotEmpty(t, a.Get("session_id"))
-			if mode == domain.OpenAIHTTPWSSessionModeFullSession {
-				require.Equal(t, a.Get("session_id"), b.Get("session_id"))
-			} else {
-				require.NotEqual(t, a.Get("session_id"), b.Get("session_id"))
-			}
+			require.NotEqual(t, a.Get("session_id"), b.Get("session_id"))
 			require.NotEqual(t, b.Get("session_id"), c.Get("session_id"))
 			require.NotEqual(t, a.Get("X-Client-Request-Id"), b.Get("X-Client-Request-Id"))
 			require.False(t, gjson.GetBytes(other.payloads()[0], "previous_response_id").Exists())
@@ -137,30 +170,25 @@ func TestSIWCHTTPWSExplicitParentRequiresOriginalLease(t *testing.T) {
 	require.False(t, ok)
 }
 
-func TestSIWCHTTPWSCachePartitionIsNotASocketKey(t *testing.T) {
-	derive := func(raw string, key int64) (string, string) {
-		t.Helper()
-		c, _ := newHTTPWSSessionFlowContext()
-		c.Request.Header.Del("session_id")
+func TestSIWCResponsesAffinityWithSharedCacheKey(t *testing.T) {
+	derive := func(raw string, key int64) string {
+		c := newHTTPWSSessionIdentityContext()
 		c.Set("api_key", &domain.APIKey{ID: key})
-		return siwcResponsesAffinity(c, []byte(raw), true)
+		return siwcResponsesAffinity(c, []byte(raw))
 	}
 	const first = `{"model":"model-a","prompt_cache_key":"shared","instructions":"policy","tools":[{"type":"function","name":"cost"}],"input":"question A"}`
-	socket, cache := derive(first, 7)
-	require.NotEmpty(t, cache)
-	other, same := derive(strings.Replace(first, "question A", "question B", 1), 7)
-	require.NotEqual(t, socket, other)
-	require.Equal(t, cache, same)
-	for _, part := range []string{"policy", "shared", "cost", "model-a"} {
-		_, changed := derive(strings.Replace(first, part, "changed", 1), 7)
+	want := derive(first, 7)
+	require.NotEmpty(t, want)
+	require.Equal(t, want, derive(strings.Replace(first, `"question A"`, `{"role":"user","content":"question A"}`, 1), 7))
+	const history = `[{"role":"user","content":"question A"},{"role":"assistant","content":"answer"},{"role":"user","content":"next"}]`
+	require.Equal(t, want, derive(strings.Replace(first, `"question A"`, history, 1), 7))
+	for _, part := range []string{"question A", "policy", "shared", "cost", "model-a"} {
+		changed := derive(strings.Replace(first, part, "changed", 1), 7)
 		require.NotEmpty(t, changed)
-		require.NotEqual(t, cache, changed, part)
+		require.NotEqual(t, want, changed, part)
 	}
-	_, foreign := derive(first, 8)
-	require.NotEqual(t, cache, foreign)
-	noQuestion, noCache := derive(`{"model":"m","prompt_cache_key":"shared","instructions":"policy","input":[]}`, 7)
-	require.Empty(t, noQuestion)
-	require.Empty(t, noCache)
+	require.NotEqual(t, want, derive(first, 8))
+	require.Empty(t, derive(`{"model":"m","prompt_cache_key":"shared","instructions":"policy","input":[]}`, 7))
 }
 
 func TestSIWCHTTPWSLostSoftBindingNeverBorrowsAnotherKeysHandshake(t *testing.T) {
@@ -226,6 +254,8 @@ func TestSIWCHTTPWSDisabledKeepsHTTPPlan(t *testing.T) {
 	}
 	cache, input := plan(domain.OpenAIHTTPWSSessionModeOff)
 	require.NotEmpty(t, cache)
+	require.Equal(t, "additional_tools", gjson.Get(input, "0.type").Str)
+	require.Equal(t, "message", gjson.Get(input, "1.type").Str)
 	for _, disable := range []string{"global", "forced", "passthrough"} {
 		svc.cfg.Gateway.OpenAIWS.Enabled = disable != "global"
 		svc.cfg.Gateway.OpenAIWS.ForceHTTP = disable == "forced"

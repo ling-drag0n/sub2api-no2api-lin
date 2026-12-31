@@ -20,6 +20,28 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestOpenAIUsageIngress(t *testing.T) {
+	for _, tc := range []struct {
+		ws             bool
+		protocol, want string
+	}{
+		{false, "http", "http"},
+		{true, "http", "ws-bridged"},
+		{true, "ws", "ws-native"},
+		{true, "", "ws-native"},
+	} {
+		result := &domain.OpenAIForwardResult{OpenAIWSMode: tc.ws, UpstreamProtocol: tc.protocol}
+		require.Equal(t, tc.want, openAIUsageIngress(result))
+	}
+
+	const payload = `{"type":"response.create","model":"gpt-5","input":"hi"}`
+	const stream = `data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[],"usage":{"input_tokens":8,"output_tokens":4}}}` + "\n\n"
+	_, result, _, err := runOpenAIWSHTTPBridgeSSE(t, 1, payload, stream)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Equal(t, "ws-bridged", openAIUsageIngress(result))
+}
+
 func TestRequiresBillableGrokChatUsage(t *testing.T) {
 	tests := []struct {
 		name    string

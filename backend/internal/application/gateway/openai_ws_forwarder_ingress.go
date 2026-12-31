@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
@@ -44,6 +46,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 	if err := openaiws.ValidateOpenAIWSBearerToken(account, token); err != nil {
 		return err
 	}
+	SetOpenAIClientTransport(c, OpenAIClientTransportWS)
 
 	// 预取一次 OpenAI Fast Policy settings，绑定到 ctx，让该 WS session
 	// 内所有帧的 evaluateOpenAIFastPolicy 调用复用同一份快照，避免每帧
@@ -71,7 +74,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		return err
 	}
 	if session.bridgeHTTP {
-		return session.relayHTTP(firstPayload)
+		return session.relayHTTP(firstPayload, firstClientMessage)
 	}
 	upstream := openAIWSIngressPooledSession{openAIWSIngressSession: &session, turn: 1, current: firstPayload}
 	if err := upstream.preparePool(); err != nil {
@@ -116,13 +119,42 @@ type openAIWSIngressSession struct {
 	storeDisabled         bool
 }
 
+// 仅处理业务帧写入前的握手失败。依赖原连接的续接不得改走 HTTP。
+func (u *openAIWSIngressSession) fallbackOnHandshake(err error, parent, mode string) bool {
+	var dial *openaiws.OpenAIWSDialError
+	if !errors.As(err, &dial) || dial == nil || u.ctx.Err() != nil || parent != "" ||
+		codexContinuationRecoveryForbidden(u.c) || codexContinuationRequiresExactConnection(u.c) ||
+		!u.service.IsOpenAIAccountTransportCompatible(u.account, domain.OpenAIUpstreamTransportResponsesWebsocketV2HTTPBridgeFallback) {
+		return false
+	}
+	if !appsettings.OpenAIWSAdaptiveIngressFromContext(u.ctx) &&
+		(u.service.settingService == nil || u.service.settingService.ResolveOpenAIWebSocketIngressMode(u.ctx) != appsettings.OpenAIWebSocketIngressModeAuto) {
+		return false
+	}
+	ttl := u.service.openAIWSFallbackCooldown()
+	if ttl < 30*time.Second {
+		ttl = 30 * time.Second
+	}
+	switch dial.StatusCode {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUpgradeRequired, http.StatusNotImplemented:
+		ttl = 10 * time.Minute
+	case 0:
+		if openaiws.OpenAIWSDialAuthStatus(err) == http.StatusUnauthorized {
+			return false
+		}
+	case http.StatusForbidden, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+	default:
+		return false
+	}
+	u.service.openaiWSIngressHandshakeUntil.Store(u.account.ID, time.Now().Add(ttl))
+	openaiws.LogOpenAIWSModeInfo("ingress_ws_fallback_http_bridge account_id=%d mode=%s dial_status=%d cooldown=%s",
+		u.account.ID, mode, dial.StatusCode, ttl)
+	return true
+}
+
 func (u *openAIWSIngressSession) selectRoute(firstClientMessage []byte) (handled bool, err error) {
-	wsDecision := u.service.getOpenAIWSProtocolResolver().Resolve(u.account)
-	forcedHTTPBridgeFallbackValue, _ := u.c.Get("openai_ws_force_http_bridge_fallback")
-	forcedHTTPBridgeFallback, _ := forcedHTTPBridgeFallbackValue.(bool)
-	forceHTTPBridge := u.account.Platform == domain.PlatformGrok ||
-		forcedHTTPBridgeFallback ||
-		u.service.isOpenAIWSFallbackCooling(u.account.ID)
+	wsDecision := u.service.getOpenAIWSProtocolResolver().ResolveAccountMode(u.account)
+	forceHTTPBridge := (u.hooks != nil && u.hooks.ForceHTTPBridge) || u.account.Platform == domain.PlatformGrok
 	modeRouterV2Enabled := u.service != nil && u.service.cfg != nil && u.service.isOpenAIWSModeRouterV2Enabled(u.ctx)
 	ingressMode := domain.OpenAIWSIngressModeCtxPool
 	if modeRouterV2Enabled && !forceHTTPBridge {
@@ -166,18 +198,10 @@ func (u *openAIWSIngressSession) selectRoute(firstClientMessage []byte) (handled
 			if denied := openAIWSDialWorkspaceIPFailure(u.account, passthroughErr); denied != nil {
 				return true, denied
 			}
-			fallbackReason, canFallback := classifyOpenAIWSDialHTTPFallback(passthroughErr)
-			if !canFallback {
+			if passthroughErr == nil || !u.fallbackOnHandshake(passthroughErr, strings.TrimSpace(gjson.GetBytes(firstClientMessage, "previous_response_id").String()), ingressMode) {
 				return true, passthroughErr
 			}
-			u.service.markOpenAIWSFallbackCooling(u.account.ID, fallbackReason)
-			u.c.Set("openai_ws_force_http_bridge_fallback", true)
-			openaiws.LogOpenAIWSModeInfo(
-				"ingress_ws_fallback_http_bridge account_id=%d mode=passthrough reason=%s",
-				u.account.ID,
-				openaiws.NormalizeOpenAIWSLogValue(fallbackReason),
-			)
-			return true, u.service.ProxyResponsesWebSocketFromClient(u.ctx, u.c, u.clientConn, u.account, u.token, firstClientMessage, u.hooks)
+			forceHTTPBridge = true
 		case domain.OpenAIWSIngressModeHTTPBridge:
 			forceHTTPBridge = true
 		case domain.OpenAIWSIngressModeCtxPool, domain.OpenAIWSIngressModeShared, domain.OpenAIWSIngressModeDedicated:

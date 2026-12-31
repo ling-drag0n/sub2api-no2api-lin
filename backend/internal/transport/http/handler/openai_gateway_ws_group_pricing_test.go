@@ -195,6 +195,43 @@ func (f wsTurnAPIKeyLookupFunc) GetByKey(ctx context.Context, key string) (*serv
 	return f(ctx, key)
 }
 
+func TestOpenAIWSBridgeTurnKeepsSelectedGroupAndFreshRate(t *testing.T) {
+	binding := func(id int64, rate float64) domain.APIKeyRuntimeGroupBinding {
+		return domain.APIKeyRuntimeGroupBinding{
+			APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: id},
+			Group:              &domain.Group{ID: id, Status: domain.StatusActive, Platform: domain.PlatformOpenAI, Hydrated: true},
+			BillingRateKnown:   true, EffectiveRateMultiplier: rate,
+		}
+	}
+	conn := &domain.APIKey{ID: 17, UserID: 19}
+	conn.SetGroupBindings([]domain.APIKeyRuntimeGroupBinding{binding(1, 1), binding(2, 2), binding(3, 3)})
+	base := domain.WithAPIKeyGroupRouting(t.Context(), conn)
+	domain.MarkAPIKeyGroupRoutingSelected(base, 2)
+	latest := conn.CloneForRequest()
+	latest.GroupBindings[1] = binding(2, 2.5)
+	latest.Group = latest.GroupBindings[1].Group
+	ctx, turn := openAIWSBridgeTurn(base, latest)
+	candidates, ok := domain.ApiKeyGroupRoutingCandidates(ctx, turn.GroupID)
+	require.True(t, ok)
+	require.Len(t, candidates, 1)
+	require.Equal(t, int64(2), candidates[0].GroupID)
+	require.Same(t, turn.Group, domain.SelectedAPIKeyRoutingGroup(ctx, 2))
+	rate, ok := turn.BillingRate(19, 2)
+	require.True(t, ok)
+	require.Equal(t, 2.5, rate)
+	domain.MarkAPIKeyGroupRoutingSelected(ctx, 3)
+	require.Equal(t, int64(2), *turn.GroupID)
+	require.Equal(t, int64(2), *conn.GroupID)
+	require.Len(t, latest.GroupBindings, 3)
+	// 刷新成旧格式的单组 Key 也不能重新暴露握手时的备选组。
+	latest.GroupBindings = nil
+	ctx, turn = openAIWSBridgeTurn(base, latest)
+	candidates, ok = domain.ApiKeyGroupRoutingCandidates(ctx, turn.GroupID)
+	require.True(t, ok)
+	require.Len(t, candidates, 1)
+	require.Equal(t, int64(2), candidates[0].GroupID)
+}
+
 func TestRefreshOpenAIWSTurnBillingAPIKey(t *testing.T) {
 	groupID := int64(77)
 	conn := &service.APIKey{

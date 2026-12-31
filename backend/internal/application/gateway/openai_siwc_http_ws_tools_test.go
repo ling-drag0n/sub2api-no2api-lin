@@ -60,7 +60,8 @@ func TestSIWCHTTPWSRestoresClientToolSearch(t *testing.T) {
 			require.Empty(t, upstream.Requests)
 			frames := conn.payloads()
 			require.Len(t, frames, 1)
-			tool := gjson.GetBytes(frames[0], `input.#(type=="additional_tools").tools.0`)
+			require.Equal(t, "additional_tools", gjson.GetBytes(frames[0], "input.0.type").Str)
+			tool := gjson.GetBytes(frames[0], "input.0.tools.0")
 			require.Equal(t, "function", tool.Get("type").Str)
 			require.Equal(t, "tool_search", tool.Get("name").Str)
 			if stream {
@@ -96,13 +97,12 @@ func TestSIWCHTTPWSLeavesExplicitToolsAndErrorPositionsIntact(t *testing.T) {
 	const tool = `{"type":"function","name":"lookup"}`
 	const group = `{"type":"additional_tools","tools":[` + tool + `]}`
 	const extra = `,"tools":[` + tool + `]`
-	opts := siwcRequestOptions{prefixGeneratedTools: true}
 	body := httpWSSessionFlowRequest("["+httpWSSessionFlowUserOne+","+group+"]", extra)
-	plan, err := prepareSIWCRequestPlanWithOptions(body, siwcTransportWebSocket, false, nil, opts)
+	plan, err := prepareSIWCRequestPlan(body, siwcTransportWebSocket, false, nil)
 	require.NoError(t, err)
 	require.JSONEq(t, group, gjson.GetBytes(plan.body, "input.1").Raw)
 	body = httpWSSessionFlowRequest(`[{"type":"function_call_output","call_id":"call_a","output":"orphan"}]`, extra)
-	_, err = prepareSIWCRequestPlanWithOptions(body, siwcTransportWebSocket, false, nil, opts)
+	_, err = prepareSIWCRequestPlan(body, siwcTransportWebSocket, false, nil)
 	var problem *siwcInputError
 	require.ErrorAs(t, err, &problem)
 	require.Equal(t, "input[0].call_id", problem.param)

@@ -35,6 +35,8 @@ func TestResponsesAffinityStableFirstInput(t *testing.T) {
 	want := hash(1, first)
 	require.NotEmpty(t, want)
 	for _, raw := range []string{
+		`{"model":"m","input":{"role":"user","content":"你好"}}`,
+		`{"model":"m","input":{"type":"input_text","text":"你好"}}`,
 		`{"model":"m","input":[{"role":"user","content":"你好"}]}`,
 		`{"model":"m","input":[{"type":"input_text","text":"你好"}]}`,
 		`{"model":"m","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"你好"}]},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}]}`,
@@ -53,6 +55,9 @@ func TestResponsesAffinityStableFirstInput(t *testing.T) {
 	}
 	const developer = `{"model":"m","input":[{"role":"developer","content":"base"},{"role":"user","content":"hi"}]}`
 	require.NotEqual(t, hash(1, developer), hash(1, strings.Replace(developer, "developer", "system", 1)))
+	configured := strings.Replace(developer, `"input":[`, `"input":[{"type":"configuration_update","reasoning":{"effort":"high"}},`, 1)
+	require.Equal(t, hash(1, developer), hash(1, configured))
+	require.NotEqual(t, hash(1, configured), hash(1, strings.Replace(configured, "base", "other", 1)))
 	require.Equal(t, hash(1, `{"model":"m","tools":[{"type":"function","name":"x"}],"input":"hi"}`),
 		hash(1, `{"model":"m","tools":[{"name":"x", "type":"function"}],"input":"hi"}`))
 }
@@ -66,18 +71,15 @@ func TestResponsesAffinityAdditionalToolsPrefix(t *testing.T) {
 	}
 	want := derive(first)
 	require.NotEmpty(t, want.scoped)
-	require.NotEmpty(t, want.template)
 	require.Equal(t, want, derive(strings.Replace(first, `"type":"additional_tools"`, `"role":"developer","type":"additional_tools"`, 1)))
 	require.Equal(t, want, derive(strings.Replace(first, `"type":"function","name":"lookup"`, `"name":"lookup", "type":"function"`, 1)))
 	require.Equal(t, want, derive(prefix+`,`+strings.Replace(tool, "lookup", "later", 1)+`]}`))
 	for _, field := range []string{"lookup", "rules"} {
 		changed := derive(strings.Replace(first, field, "changed", 1))
 		require.NotEqual(t, want.scoped, changed.scoped, field)
-		require.NotEqual(t, want.template, changed.template, field)
 	}
 	other := derive(strings.Replace(first, "hello", "another question", 1))
 	require.NotEqual(t, want.scoped, other.scoped)
-	require.Equal(t, want.template, other.template)
 }
 
 func TestResponsesAffinityToolLoop(t *testing.T) {
@@ -139,6 +141,7 @@ func TestResponsesAffinityNoSharedModelBinding(t *testing.T) {
 	svc := &OpenAIGatewayService{}
 	for _, raw := range []string{
 		`{"model":"m"}`, `{"model":"m","input":"   "}`, `{"model":"m","input":[]}`,
+		`{"model":"m","input":{"type":"function_call_output","call_id":"abc","output":"hello"}}`,
 		`{"model":"m","input":[{"type":"function_call_output","call_id":"abc","output":"hello"}]}`,
 		`{"model":"m","input":[{"role":"user","content":[{"type":"input_text","text":""}]}]}`,
 	} {
@@ -255,7 +258,7 @@ func BenchmarkResponsesAffinity(b *testing.B) {
 			for b.Loop() {
 				c.Request = req
 				svc.GenerateResponsesSessionHashForRequest(c, nil, body)
-				siwcResponsesAffinity(c, body, true)
+				siwcResponsesAffinity(c, body)
 			}
 		})
 	}

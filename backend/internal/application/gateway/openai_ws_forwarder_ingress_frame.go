@@ -36,6 +36,16 @@ type openAIWSClientPayload struct {
 	requestedReasoningEffort *string
 }
 
+// 在请求钩子之后、提取历史之前统一输入，避免重建时把字符串直接拼入数组。
+func (p *openAIWSClientPayload) normalizeStringInput(account *domain.Account) error {
+	payload, err := openaiws.NormalizeOpenAIWSCodexStringInput(account, p.payloadRaw)
+	if err != nil {
+		return openaiws.WrapOpenAIWSIngressTurnError("normalize_input", err, false)
+	}
+	p.payloadRaw, p.payloadBytes = payload, len(payload)
+	return nil
+}
+
 func wrapCodexContinuationIngressError(err error) error {
 	var terminalErr *CodexContinuationTerminalError
 	if errors.As(err, &terminalErr) {
@@ -189,8 +199,9 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 			nil,
 		)
 	}
-	frameTurnMetadata := strings.TrimSpace(gjson.GetBytes(normalized, "client_metadata."+openaiws.OpenAIWSTurnMetadataHeader).String())
-	frameWindowID := strings.TrimSpace(gjson.GetBytes(normalized, "client_metadata.x-codex-window-id").String())
+	frameMeta := gjson.Get(gatewayprotocol.RequestJSONReadOnlyString(normalized), "client_metadata")
+	frameTurnMetadata := strings.TrimSpace(frameMeta.Get(openaiws.OpenAIWSTurnMetadataHeader).String())
+	frameWindowID := strings.TrimSpace(frameMeta.Get("x-codex-window-id").String())
 	if frameTurnMetadata != "" {
 		u.activeTurnMetadata = frameTurnMetadata
 		if window := strings.TrimSpace(gjson.Get(frameTurnMetadata, "window_id").String()); window != "" {
@@ -385,7 +396,12 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 		normalized = fingerprinted
 	}
 	if u.account.IsOpenAIOAuth() && (turnFingerprintIDs == nil || turnFingerprintIDs.mode == domain.CodexFingerprintOff) {
-		ids := resolveCodexOutboundSessionIDs(u.c, u.account, normalized, promptCacheKey)
+		// 从补默认值前的帧读取身份。继承的轮次元数据仅补缺失字段。
+		inheritedTurn := ""
+		if frameTurnMetadata == "" {
+			inheritedTurn = u.activeTurnMetadata
+		}
+		ids := codexSessionIDsFromMetadata(u.c, u.account, frameMeta, promptCacheKey, inheritedTurn)
 		rewritten, rewriteErr := rewriteCodexOutboundSessionMetadata(normalized, u.account, ids, u.c)
 		if rewriteErr != nil {
 			return openAIWSClientPayload{}, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", rewriteErr)

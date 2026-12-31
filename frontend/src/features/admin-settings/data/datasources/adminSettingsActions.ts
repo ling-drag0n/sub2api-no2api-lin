@@ -11,6 +11,8 @@ import {
   type OverloadCooldownSettings,
   type OAuth401CleanupSettings,
   type OpenAIImagesOAuthUnavailableCooldownSettings,
+  type OpenAIWebSocketIngressMode,
+  type OpenAIWebSocketIngressSettings,
   type PanelRateLimitSettings,
   type PreviewEmailTemplateRequest,
   type RateLimit429CooldownSettings,
@@ -182,6 +184,16 @@ export async function updateOpenAIImagesOAuthUnavailableCooldownSettings(
       "/admin/settings/openai-images-oauth-unavailable-cooldown",
       settings,
     );
+  return data;
+}
+
+export async function updateOpenAIWebSocketIngressSettings(
+  settings: { mode: OpenAIWebSocketIngressMode },
+): Promise<OpenAIWebSocketIngressSettings> {
+  const { data } = await apiClient.put<OpenAIWebSocketIngressSettings>(
+    "/admin/settings/openai-websocket-ingress",
+    settings,
+  );
   return data;
 }
 

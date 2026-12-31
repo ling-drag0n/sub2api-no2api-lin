@@ -39,6 +39,7 @@ type CodexSessionImportRequest struct {
 	AutoPauseOnExpired      *bool          `json:"auto_pause_on_expired"`
 	CredentialExtras        map[string]any `json:"credential_extras"`
 	Extra                   map[string]any `json:"extra"`
+	PrewarmOnCreate         bool           `json:"prewarm_on_create,omitempty"`
 	UpdateExisting          *bool          `json:"update_existing"`
 	SkipDefaultGroupBind    *bool          `json:"skip_default_group_bind"`
 	ConfirmMixedChannelRisk *bool          `json:"confirm_mixed_channel_risk"`
@@ -335,6 +336,9 @@ func (h *AccountHandler) importCodexSessions(ctx context.Context, req CodexSessi
 			continue
 		}
 
+		if req.PrewarmOnCreate && !item.IsAgentIdentity && extra[domain.CodexPrewarmContinuationExtraKey] == nil {
+			extra[domain.CodexPrewarmContinuationExtraKey] = true
+		}
 		account, createErr := h.adminService.CreateAccount(ctx, &appadmin.CreateAccountInput{
 			Name:                  accountName,
 			Notes:                 req.Notes,

@@ -85,10 +85,10 @@ func TestDefaultCodexSynthInstructionsModelAware(t *testing.T) {
 func TestApplyInstructionsReplacesOnlyGenericFallback(t *testing.T) {
 	model := "gpt-5.6-sol"
 	generic := map[string]any{"model": model, "instructions": openai.DefaultInstructions}
-	require.True(t, applyInstructions(generic, true))
+	require.True(t, applyInstructions(generic, model))
 	require.Equal(t, DefaultCodexSynthInstructions(model), generic["instructions"])
 
 	custom := map[string]any{"model": model, "instructions": "Keep the user's custom policy."}
-	require.False(t, applyInstructions(custom, true))
+	require.False(t, applyInstructions(custom, model))
 	require.Equal(t, "Keep the user's custom policy.", custom["instructions"])
 }

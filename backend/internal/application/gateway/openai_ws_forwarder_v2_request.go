@@ -130,13 +130,6 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 	previousResponseIDKind := ClassifyOpenAIPreviousResponseIDKind(previousResponseID)
 	promptCacheKey := openaiws.OpenAIWSPayloadString(payload, "prompt_cache_key")
 	usesCodexProjection := a.usesCodexRequestProjection()
-	if usesCodexProjection && (a.fingerprintIDs == nil || a.fingerprintIDs.mode == domain.CodexFingerprintOff) {
-		ids := resolveCodexOutboundSessionIDs(a.c, a.account, openaiws.PayloadAsJSONBytes(payload), promptCacheKey)
-		sanitizeOpenAICodexClientMetadataPayload(payload, a.account, ids)
-		if metadata, ok := payload["client_metadata"].(map[string]any); ok {
-			stageCodexMetadataProjection(metadata, a.account, ids, nil, a.c)
-		}
-	}
 	_, hasTools := payload["tools"]
 	debugEnabled := openaiws.IsOpenAIWSModeDebugEnabled()
 
@@ -152,12 +145,15 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 		turnMetadata = strings.TrimSpace(a.c.GetHeader(openaiws.OpenAIWSTurnMetadataHeader))
 	}
 	httpWSSession := isOpenAIHTTPWSSessionDecision(a.decision)
-	if !a.account.IsOpenAISIWC() {
+	if usesCodexProjection && (a.fingerprintIDs == nil || a.fingerprintIDs.mode == domain.CodexFingerprintOff) {
+		turnMetadata = projectOpenAIWSClientMetadata(a.c, a.account, payload, turnMetadata, promptCacheKey)
+	} else if !a.account.IsOpenAISIWC() {
 		turnMetadata = rewriteCodexTurnMetadataValue(turnMetadata, a.fingerprintIDs)
 		openaiws.SetOpenAIWSTurnMetadata(payload, turnMetadata)
-		if httpWSSession {
-			projectHTTPWSSessionLite(payload, isOpenAIResponsesLiteHeader(a.c.GetHeader(gatewayprotocol.ResponsesLiteHeader)))
-		}
+	}
+	projectLite := isOpenAIHTTPWSClientBridgeDecision(a.decision) && !a.account.IsOpenAISIWC()
+	if projectLite {
+		projectHTTPWSSessionLite(payload, isOpenAIResponsesLiteHeader(a.c.GetHeader(gatewayprotocol.ResponsesLiteHeader)))
 	}
 	payloadEventType := openaiws.OpenAIWSPayloadString(payload, "type")
 	if payloadEventType == "" {
@@ -300,7 +296,7 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 		applyCodexOutboundSessionHeaders(a.c, a.account, headerPayload, promptCacheKey, wsHeaders, a.fingerprintIDs)
 		applyCodexFingerprintWSHeaders(wsHeaders, a.fingerprintIDs)
 	}
-	if httpWSSession {
+	if httpWSSession || projectLite {
 		wsHeaders.Del(gatewayprotocol.ResponsesLiteHeader)
 	}
 	applyOpenAIResponsesLiteWebSocketHeader(wsHeaders, headerPayload)
@@ -469,7 +465,8 @@ func (a *openAIWSForwardAttempt) acquire(acquireCtx context.Context, agentTaskRe
 			(!a.httpWSSession || !gatewayprotocol.IsOpenAIUsageLimitReachedError(dialErr.ResponseBody)) {
 			service.persistOpenAIWSRateLimitSignal(a.ctx, a.account, dialErr.ResponseHeaders, dialErr.ResponseBody, "rate_limit_exceeded", "rate_limit_error", strings.TrimSpace(err.Error()))
 		}
-		if !a.httpWSSession && a.account.IsCodexPrewarmContinuationEnabled() && dialErr != nil && openaiws.ShouldFailoverOpenAIWSPreOutputFailure(dialErr.StatusCode, dialErr.ResponseBody) {
+		// HTTP→WS 的握手回退由入口统一判断，旧预热流程不能提前丢掉拨号错误。
+		if !isOpenAIHTTPWSClientBridgeDecision(a.decision) && a.account.IsCodexPrewarmContinuationEnabled() && dialErr != nil && openaiws.ShouldFailoverOpenAIWSPreOutputFailure(dialErr.StatusCode, dialErr.ResponseBody) {
 			return nil, openaiws.NewOpenAIWSPreOutputFailoverError(
 				dialErr.StatusCode,
 				dialErr.ResponseHeaders,
@@ -586,9 +583,9 @@ func (a *openAIWSForwardAttempt) sendRequest(lease *openaiws.OpenAIWSConnLease, 
 	a.prewarmContinuation = a.prewarmContinuation && a.previousResponseID != "" && a.usesCodexRequestProjection() && (a.httpWSSession || a.account.IsCodexPrewarmContinuationEnabled())
 	if a.prewarmContinuation {
 		a.payloadJSON = nil
-		if a.httpWSSession {
+		if isOpenAIHTTPWSClientBridgeDecision(a.decision) {
 			// 预热成功后业务帧新增了 parent，按实际大小复核一次。
-			if err := a.checkHTTPWSSessionFrameSize(); err != nil {
+			if err := a.service.checkHTTPWSFrameSize(lease, a.account, a.decision, a.resolvePayloadJSON()); err != nil {
 				return err
 			}
 		}

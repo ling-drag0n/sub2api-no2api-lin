@@ -183,6 +183,8 @@ func (r *openAIWSResponseRelay) buildResult(reqBody map[string]any) *domain.Open
 		ReasoningEffort:               extractOpenAIWSReasoningEffort(r.account, reqBody, r.mappedModel, r.originalModel),
 		Stream:                        r.stream,
 		OpenAIWSMode:                  true,
+		ClientProtocol:                string(GetOpenAIClientTransport(r.c)),
+		UpstreamProtocol:              "ws",
 		UpstreamTerminalEvent:         r.upstreamTerminalEvent,
 		ResponseHeaders:               r.lease.HandshakeHeaders(),
 		Duration:                      time.Since(r.startTime),

@@ -39,6 +39,15 @@ func (u *openAIWSIngressSession) writeClientMessage(message []byte) error {
 
 func (u *openAIWSIngressSession) readClientMessage() ([]byte, error) {
 	idleTimeout := u.service.openAIWSIngressInterTurnIdleTimeout()
+	if u.forceHTTPBridge && u.hooks != nil && !u.hooks.BridgeDeadline.IsZero() {
+		remaining := time.Until(u.hooks.BridgeDeadline)
+		if remaining <= 0 {
+			return nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusNormalClosure, "websocket lifetime reached", nil)
+		}
+		if idleTimeout <= 0 || remaining < idleTimeout {
+			idleTimeout = remaining
+		}
+	}
 	msgType, payload, readErr := openaiws.ReadOpenAIWSClientMessage(
 		u.ctx,
 		u.clientConn,

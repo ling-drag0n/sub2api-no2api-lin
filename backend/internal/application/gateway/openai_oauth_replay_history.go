@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
@@ -52,6 +53,28 @@ func normalizeOAuthReplay(c *gin.Context, body []byte, account *domain.Account, 
 	return normalized, idsChanged || contentChanged || toolsChanged, nil
 }
 
+func needsReasoningContentStrip(item gjson.Result) bool {
+	if !item.IsObject() || item.Get("type").String() != "reasoning" {
+		return false
+	}
+	content := item.Get("content")
+	return content.IsArray() && content.Get("#").Int() > 0
+}
+
+// 客户端输入在入站时已处理。只对本轮新增输出做一次同样的投影，不扫描整段历史。
+func prepareOAuthReplayOutputs(items []json.RawMessage) bool {
+	for i, raw := range items {
+		if needsReasoningContentStrip(jsonview.ParseRaw(raw)) {
+			clean, err := sjson.DeleteBytes(raw, "content")
+			if err != nil {
+				return false
+			}
+			items[i] = clean
+		}
+	}
+	return true
+}
+
 // Reasoning content is response-only on Codex OAuth: a non-empty array is
 // rejected as array_above_max_length (maximum zero). Keep the item, summary,
 // encrypted_content and IDs, and leave message/tool content byte-exact.
@@ -60,15 +83,8 @@ func stripOpenAIOAuthReasoningContent(body []byte) ([]byte, bool, error) {
 		return body, false, nil
 	}
 	input := jsonview.ParseRaw(body).Get("input")
-	needsStrip := func(item gjson.Result) bool {
-		if !item.IsObject() || item.Get("type").String() != "reasoning" {
-			return false
-		}
-		content := item.Get("content")
-		return content.IsArray() && content.Get("#").Int() > 0
-	}
 	if !input.IsArray() {
-		if !needsStrip(input) {
+		if !needsReasoningContentStrip(input) {
 			return body, false, nil
 		}
 		normalized, err := sjson.Delete(input.Raw, "content")
@@ -79,7 +95,7 @@ func stripOpenAIOAuthReasoningContent(body []byte) ([]byte, bool, error) {
 	}
 	changed := false
 	input.ForEach(func(_, item gjson.Result) bool {
-		changed = needsStrip(item)
+		changed = needsReasoningContentStrip(item)
 		return !changed
 	})
 	if !changed {
@@ -91,7 +107,7 @@ func stripOpenAIOAuthReasoningContent(body []byte) ([]byte, bool, error) {
 	var stripErr error
 	input.ForEach(func(_, item gjson.Result) bool {
 		raw := item.Raw
-		if needsStrip(item) {
+		if needsReasoningContentStrip(item) {
 			raw, stripErr = sjson.Delete(raw, "content")
 			if stripErr != nil {
 				return false

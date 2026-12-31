@@ -32,12 +32,13 @@ func TestCompositeHTTPWSResponses(t *testing.T) {
 	}{
 		{"full_native_off", "full_session", "off", false, success, 1, http.StatusOK},
 		{"off_native_pool", "off", "ctx_pool", false, success, 0, http.StatusOK},
-		{"first_turn_stream", "first_turn", "off", true, success, 1, http.StatusOK},
+		{"first_turn_native_off", "first_turn", "off", true, success, 0, http.StatusOK},
+		{"first_turn_stream", "first_turn", "ctx_pool", true, success, 1, http.StatusOK},
 		{"first_turn_json", "first_turn", "ctx_pool", false, success, 0, http.StatusOK},
 		{"overload_json", "full_session", "ctx_pool", false, overload, 1, http.StatusServiceUnavailable},
 		{"overload_stream", "full_session", "off", true, overload, 1, http.StatusServiceUnavailable},
 		{"failed_response", "full_session", "off", false, failed, 1, http.StatusServiceUnavailable},
-		{"overload_standalone", "first_turn", "off", true, overload, 1, http.StatusServiceUnavailable},
+		{"overload_standalone", "first_turn", "ctx_pool", true, overload, 1, http.StatusServiceUnavailable},
 		{"no_response", "full_session", "off", false, incomplete, 1, http.StatusBadGateway},
 		{"after_delta", "full_session", "off", true, delta + "\n" + failure, 1, http.StatusOK},
 	} {

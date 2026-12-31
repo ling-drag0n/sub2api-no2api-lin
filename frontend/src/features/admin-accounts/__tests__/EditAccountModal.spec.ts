@@ -1410,6 +1410,60 @@ describe('EditAccountModal', () => {
     expect(updateAccountMock.mock.calls[0]?.[1]?.extra).not.toHaveProperty('codex_image_generation_bridge')
   })
 
+  it.each(['oauth', 'apikey'])('keeps inherited WS routing on rename and saves explicit modes for %s', async type => {
+    const account = buildAccount()
+    account.type = type
+    if (type === 'oauth') account.credentials = { auth_mode: 'oauth', access_token: 'token' }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    const mode = wrapper.get<HTMLSelectElement>('[data-testid="edit-openai-ws-mode-select"]')
+    const prefix = `openai_${type}_responses_websockets_v2`
+    const save = async () => {
+      const count = updateAccountMock.mock.calls.length
+      await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+      await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(count + 1))
+      return updateAccountMock.mock.calls[count][1].extra
+    }
+
+    await wrapper.get('[data-tour="edit-account-form-name"]').setValue('renamed')
+    const inherited = await save()
+    expect(inherited).not.toHaveProperty(`${prefix}_mode`)
+    expect(inherited).not.toHaveProperty(`${prefix}_enabled`)
+    expect(mode.element.value).toBe('inherit')
+    for (const value of ['off', 'ctx_pool']) {
+      await mode.setValue(value)
+      expect(await save()).toMatchObject({ [`${prefix}_mode`]: value, [`${prefix}_enabled`]: value !== 'off' })
+    }
+  })
+
+  it('resets explicit and legacy WS overrides together without touching HTTP acceleration', async () => {
+    const account = buildAccount()
+    account.type = 'oauth'
+    account.credentials = { auth_mode: 'oauth', access_token: 'token' }
+    account.extra = {
+      openai_oauth_responses_websockets_v2_mode: 'off',
+      openai_oauth_responses_websockets_v2_enabled: false,
+      responses_websockets_v2_enabled: true,
+      openai_ws_enabled: true,
+      openai_http_ws_session_mode: 'full_session',
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    const mode = wrapper.get<HTMLSelectElement>('[data-testid="edit-openai-ws-mode-select"]')
+    expect(mode.element.value).toBe('off')
+    await mode.setValue('inherit')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
+    const saved = updateAccountMock.mock.calls[0][1].extra
+    expect(saved.openai_http_ws_session_mode).toBe('full_session')
+    expect(saved).not.toHaveProperty('openai_oauth_responses_websockets_v2_mode')
+    expect(saved).not.toHaveProperty('openai_oauth_responses_websockets_v2_enabled')
+    expect(saved).not.toHaveProperty('responses_websockets_v2_enabled')
+    expect(saved).not.toHaveProperty('openai_ws_enabled')
+  })
+
   it('setup-token account can select and submit OAuth WS mode', async () => {
     const account = buildOpenAISetupTokenAccount()
     updateAccountMock.mockReset()

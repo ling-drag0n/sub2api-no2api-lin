@@ -20,9 +20,8 @@ import {
 } from '@/core/constants/account'
 import { formatDateTimeLocalInput, parseDateTimeLocalInput } from '@/core/utils/format'
 import {
-  OPENAI_WS_MODE_OFF,
   resolveOpenAIWSModeConcurrencyHintKey,
-  type OpenAIWSMode,
+  type OpenAIWSModeSelection,
 } from '@/core/utils/openaiWsMode'
 import { createStableObjectKeyResolver } from '@/core/utils/stableObjectKey'
 import type { NumericInputValue } from '@/core/utils/numberInput'
@@ -242,8 +241,7 @@ const ollamaCloudAccountMode = ref<'ollama_legacy' | 'ollama_credits'>('ollama_l
   const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>(['chat_completions', 'embeddings', 'decisions'])
   const openAIForceImageAPIEnabled = ref(false)
   const codexWebSearchEnabled = ref(true)
-  const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
-  const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
+  const openaiResponsesWebSocketV2Mode = ref<OpenAIWSModeSelection>('inherit')
   const openaiHTTPWSMode = ref<OpenAIHTTPWSMode>('off')
   const codexFingerprintMode = ref<CodexFingerprintMode>('off')
   const codexPrewarmContinuationEnabled = ref(false)
@@ -279,18 +277,11 @@ const codexRequestCompressionEnabled = ref(true)
   const editResetTimezone = ref<string | null>(null)
 
   // Computed OpenAI options & status keys
-  const openAIWSModeOptions = computed(() => getOpenAIWSModeOptions(t))
+  const openAIWSModeOptions = computed(() => [
+    { value: 'inherit' as const, label: t('admin.accounts.openai.wsModeInherit') },
+    ...getOpenAIWSModeOptions(t),
+  ])
   const codexFingerprintModeOptions = computed(() => getCodexFingerprintModeOptions(t))
-  const openaiResponsesWebSocketV2Mode = computed({
-    get: () => (account()?.type === 'apikey' ? openaiAPIKeyResponsesWebSocketV2Mode.value : openaiOAuthResponsesWebSocketV2Mode.value),
-    set: (mode: OpenAIWSMode) => {
-      if (account()?.type === 'apikey') {
-        openaiAPIKeyResponsesWebSocketV2Mode.value = mode
-        return
-      }
-      openaiOAuthResponsesWebSocketV2Mode.value = mode
-    },
-  })
   const openAIWSModeConcurrencyHintKey = computed(() =>
     resolveOpenAIWSModeConcurrencyHintKey(openaiResponsesWebSocketV2Mode.value)
   )
@@ -588,9 +579,7 @@ const codexRequestCompressionEnabled = ref(true)
     openAITextGenerationCapabilityEnabled,
     openAIWSModeConcurrencyHintKey,
     openAIWSModeOptions,
-    openaiAPIKeyResponsesWebSocketV2Mode,
     openaiFlattenNamespacesEnabled,
-    openaiOAuthResponsesWebSocketV2Mode,
     openaiHTTPWSMode,
     openaiPassthroughEnabled,
     openaiPassthroughModelFilterEnabled,

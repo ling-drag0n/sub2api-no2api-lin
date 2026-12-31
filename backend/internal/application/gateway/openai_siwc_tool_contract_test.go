@@ -143,6 +143,14 @@ func TestSIWCToolContractDiscoveryKeepsHistory(t *testing.T) {
 	body := `{"tools":[` + siwcSearchTestDeclaration + `,` + siwcSearchTestTool + `],"input":[{"role":"user","content":"find"},` + siwcSearchTestCall + `,` + output + `]}`
 	plan, err := prepareSIWCRequestPlan([]byte(body), siwcTransportHTTP, false, nil)
 	require.NoError(t, err)
+	// 搜索返回了已经声明的同一个工具，声明仍是静态前缀，回执保留原文。
+	require.JSONEq(t, "["+found+"]", gjson.GetBytes(plan.body, "input.3.output").Str)
+	require.Len(t, gjson.GetBytes(plan.body, "input.0.tools").Array(), 2)
+	require.Equal(t, "list_issues", gjson.GetBytes(plan.body, "input.0.tools.1.name").Str)
+
+	// 从顶层去掉该声明后，这个工具直到搜索完成才可用。
+	plan, err = prepareSIWCRequestPlan([]byte(strings.Replace(body, ","+siwcSearchTestTool, "", 1)), siwcTransportHTTP, false, nil)
+	require.NoError(t, err)
 	require.JSONEq(t, "["+found+"]", gjson.GetBytes(plan.body, "input.2.output").Str)
 	require.Len(t, gjson.GetBytes(plan.body, "input.3.tools").Array(), 2)
 	require.Equal(t, "list_issues", gjson.GetBytes(plan.body, "input.3.tools.1.name").Str)

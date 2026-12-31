@@ -9,6 +9,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/gin-gonic/gin"
 )
 
@@ -58,7 +59,7 @@ func (a *openAIWSForwardAttempt) prepareHTTPWSSessionTurn(lease *openaiws.OpenAI
 	// 显式续接仍须走下方的父响应归属校验。
 	if input, _ := a.payload["input"].([]any); len(input) > httpWSSessionMaxBaseline && a.previousResponseID == "" {
 		a.httpWSSessionPlan = &HTTPWSSessionTurnPlan{Payload: a.resolvePayloadJSON(), Reason: "baseline_too_large"}
-		return a.checkHTTPWSSessionFrameSize()
+		return nil
 	}
 	var previous *openaiws.HTTPWSSessionCheckpoint
 	if checkpoint, ok := lease.HTTPWSSessionCheckpoint(); ok {
@@ -92,10 +93,8 @@ func (a *openAIWSForwardAttempt) prepareHTTPWSSessionTurn(lease *openaiws.OpenAI
 		a.previousResponseIDKind = ClassifyOpenAIPreviousResponseIDKind(a.previousResponseID)
 	}
 	a.httpWSSessionPlan = &planned
-	// 全会话先按当前 socket 的真实 checkpoint 裁剪，再检查实际出站帧。
-	// 超限发生在写入前，原连接和完整 HTTP 历史都仍可使用。
 	openaiws.LogOpenAIWSModeDebug("http_session_turn account_id=%d conn_id=%s incremental=%v reason=%s", a.account.ID, lease.ConnID(), planned.Delta, planned.Reason)
-	return a.checkHTTPWSSessionFrameSize()
+	return nil
 }
 
 // 在预热和裁剪都完成后读实际业务帧；不记录工具名、会话标识或请求内容。
@@ -135,9 +134,31 @@ func (a *openAIWSForwardAttempt) recordHTTPWSFirstFrame(lease *openaiws.OpenAIWS
 	a.c.Set(domain.OpsHTTPWSFirstFrameKey, frame)
 }
 
-func (a *openAIWSForwardAttempt) checkHTTPWSSessionFrameSize() error {
-	if a.service.openAIWSHTTPBridgeEnabled() && int64(a.resolvePayloadBytes()) >= a.service.openAIWSHTTPBridgeThresholdBytesForAccount(a.account) {
-		return openaiws.WrapOpenAIWSFallback(openAIHTTPWSSessionSizeReason, errors.New("HTTP WebSocket request exceeds the upstream frame limit"))
+var errHTTPWSFrameTooLarge = errors.New("HTTP WebSocket request exceeds the upstream frame limit")
+
+func (s *OpenAIGatewayService) checkHTTPWSFrameSize(lease *openaiws.OpenAIWSConnLease, account *domain.Account, decision domain.OpenAIWSProtocolDecision, encoded []byte) error {
+	// wsjson.Write 的 JSON 编码器在帧尾额外写一个换行。
+	frameBytes := int64(len(encoded)) + 1
+	if isOpenAIHTTPWSSSEAccelerationDecision(decision) && !account.IsOpenAISIWC() {
+		limit := s.openAIHTTPWSSSEAccelerationConfig().SSEAccelerationMaxPayloadBytes
+		if limit <= 0 {
+			limit = config.DefaultOpenAIWSSSEAccelerationMaxPayloadBytes
+		}
+		if frameBytes > limit {
+			return openaiws.WrapOpenAIWSFallback(openAIHTTPWSSessionSizeReason, errHTTPWSFrameTooLarge)
+		}
+	}
+	if !s.openAIWSHTTPBridgeEnabled() {
+		return nil
+	}
+	var threshold int64
+	if limit, ok := lease.UpstreamMessageLimit(); ok {
+		threshold, _ = openAIWSBridgeThresholdForLimit(s.openAIWSHTTPBridgeLocalThresholdBytesForAccount(account), limit)
+	} else {
+		threshold = s.openAIWSHTTPBridgeThresholdBytesForAccount(account)
+	}
+	if frameBytes >= threshold {
+		return openaiws.WrapOpenAIWSFallback(openAIHTTPWSSessionSizeReason, errHTTPWSFrameTooLarge)
 	}
 	return nil
 }

@@ -33,11 +33,8 @@ type codexOutboundSessionIDs struct {
 	subagent        string
 }
 
-// resolveCodexOutboundSessionIDs follows the same precedence as the Codex
-// client: explicit protocol headers first, then client_metadata, then the
-// prompt-cache signal. Values are namespaced by the account's stable virtual
-// client key so spoofed device/session projections remain stable across API-key
-// entry points while still diverging across OAuth accounts.
+// 显式会话和线程头优先。元数据按字段回退，正文只更新 turn_id 时仍能读取头中的线程。
+// 出站 ID 按账号隔离，缓存键只在缺少会话和线程时参与推导。
 func resolveCodexOutboundSessionIDs(
 	c *gin.Context,
 	account *domain.Account,
@@ -48,68 +45,83 @@ func resolveCodexOutboundSessionIDs(
 		return nil
 	}
 
-	sessionRaw := codexInboundHeaderValue(c, "session-id", "session_id", gatewayprotocol.ClaudeCodeSessionHeader, "x-session-id", "conversation_id")
-	threadRaw := codexInboundHeaderValue(c, "thread-id", "thread_id")
-	clientRequestRaw := codexInboundHeaderValue(c, "x-client-request-id")
-	parentThreadRaw := codexBodyMetadataValue(body, "x-codex-parent-thread-id")
-	parentTurnRaw := codexBodyMetadataValue(body, "parent_turn_id", "parentTurnId")
-	rootTurnRaw := codexBodyMetadataValue(body, "root_turn_id", "rootTurnId")
+	meta := openAIRequestBodyFieldView(c, body, "client_metadata")
+	if strings.TrimSpace(promptCacheKey) == "" {
+		promptCacheKey = openAIRequestBodyFieldView(c, body, "prompt_cache_key").Str
+	}
+	return codexSessionIDsFromMetadata(c, account, meta, promptCacheKey, "")
+}
 
-	if sessionRaw == "" {
-		sessionRaw = codexBodyMetadataValue(body, "session_id", "session-id")
+// X-Session-Affinity 只参与选路和缓存，不是声明的会话归属。
+func codexDeclaredSessionHeader(c *gin.Context) string {
+	return codexInboundHeaderValue(c, "session-id", "session_id", "conversation_id", gatewayprotocol.ClaudeCodeSessionHeader,
+		gatewayprotocol.OpenCodeSessionIDHeader, gatewayprotocol.OpenCodeNativeSessionHeader, gatewayprotocol.CodeBuddyConversationHeader)
+}
+
+// 续接归属和出站投影共用客户端声明的标识。
+func codexClientMetadataIDs(c *gin.Context, meta gjson.Result, sessionHeader, inheritedTurn string) (session, thread string, turn gjson.Result) {
+	first := gatewayprotocol.FirstNonEmptyString
+	var header gjson.Result
+	if raw := meta.Get(openaiws.OpenAIWSTurnMetadataHeader).String(); gjson.Valid(raw) {
+		turn = gjson.Parse(raw)
 	}
-	if threadRaw == "" {
-		threadRaw = codexBodyMetadataValue(body, "thread_id", "thread-id")
+	if inheritedTurn == "" {
+		inheritedTurn = codexInboundHeaderValue(c, openaiws.OpenAIWSTurnMetadataHeader)
 	}
-	if clientRequestRaw == "" {
-		clientRequestRaw = codexBodyMetadataValue(body, "turn_id", "x-client-request-id")
+	if gjson.Valid(inheritedTurn) {
+		header = gjson.Parse(inheritedTurn)
 	}
-	turnMetadata := codexBodyMetadataValue(body, "x-codex-turn-metadata")
-	if parentThreadRaw == "" && gjson.Valid(turnMetadata) {
-		parentThreadRaw = strings.TrimSpace(gjson.Get(turnMetadata, "parent_thread_id").String())
+	session = first(sessionHeader,
+		turn.Get("session_id").Str, meta.Get("session_id").Str, meta.Get("session-id").Str, header.Get("session_id").Str)
+	thread = first(codexInboundHeaderValue(c, "thread-id", "thread_id"),
+		turn.Get("thread_id").Str, meta.Get("thread_id").Str, meta.Get("thread-id").Str, header.Get("thread_id").Str)
+	// 父级字段仍只选一份轮次元数据，优先读正文。
+	if !turn.Exists() {
+		turn = header
 	}
-	if turnMetadata == "" {
-		turnMetadata = codexInboundHeaderValue(c, openaiws.OpenAIWSTurnMetadataHeader)
-	}
-	if gjson.Valid(turnMetadata) {
-		if parentTurnRaw == "" {
-			parentTurnRaw = strings.TrimSpace(gjson.Get(turnMetadata, "parent_turn_id").String())
+	return session, thread, turn
+}
+
+// Full 和 WS 桥接按同一条线程和任务边界复用历史，不使用已投影的出站 ID。
+func codexClientConversation(c *gin.Context, meta gjson.Result) (session, thread, lane string) {
+	session, thread, turn := codexClientMetadataIDs(c, meta, codexDeclaredSessionHeader(c), "")
+	first := gatewayprotocol.FirstNonEmptyString
+	switch kind := strings.ToLower(first(turn.Get("request_kind").Str, meta.Get("request_kind").Str)); kind {
+	case "", "turn", "prewarm", "compaction":
+		if strings.TrimSpace(turn.Get("thread_id").Str) == "" {
+			if agent := first(codexInboundHeaderValue(c, "x-openai-subagent"), meta.Get("x-openai-subagent").Str); agent != "" {
+				lane = "subagent=" + strings.ToLower(agent)
+			}
 		}
-		if rootTurnRaw == "" {
-			rootTurnRaw = strings.TrimSpace(gjson.Get(turnMetadata, "root_turn_id").String())
-		}
+	default:
+		lane = "kind=" + kind
 	}
-	if parentThreadRaw == "" {
-		parentThreadRaw = codexInboundHeaderValue(c, "x-codex-parent-thread-id")
-	}
-	subagent := strings.TrimSpace(gjson.GetBytes(body, "client_metadata.x-openai-subagent").String())
-	if subagent == "" && gjson.Valid(turnMetadata) {
-		subagent = strings.TrimSpace(gjson.Get(turnMetadata, "subagent_kind").String())
-	}
+	return session, thread, lane
+}
+
+func codexSessionIDsFromMetadata(c *gin.Context, account *domain.Account, meta gjson.Result, promptCacheKey, inheritedTurn string) *codexOutboundSessionIDs {
+	first := gatewayprotocol.FirstNonEmptyString
+	sessionRaw, threadRaw, turn := codexClientMetadataIDs(c, meta, codexDeclaredSessionHeader(c), inheritedTurn)
+	parentThreadRaw := first(meta.Get("x-codex-parent-thread-id").Str, turn.Get("parent_thread_id").Str, codexInboundHeaderValue(c, "x-codex-parent-thread-id"))
+	parentTurnRaw := first(meta.Get("parent_turn_id").Str, meta.Get("parentTurnId").Str, turn.Get("parent_turn_id").Str)
+	rootTurnRaw := first(meta.Get("root_turn_id").Str, meta.Get("rootTurnId").Str, turn.Get("root_turn_id").Str)
+	subagent := first(meta.Get("x-openai-subagent").Str, turn.Get("subagent_kind").Str)
 	if !validCodexSubagentValue(subagent) {
 		subagent = ""
 	}
 
-	cacheRaw := strings.TrimSpace(promptCacheKey)
-	if cacheRaw == "" {
-		cacheRaw = strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())
+	// request ID 和 turn_id 每轮都会变，不能用作会话或线程标识。
+	if sessionRaw == "" {
+		sessionRaw = first(threadRaw, codexInboundHeaderValue(c, gatewayprotocol.OpenCodeSessionAffinityHeader), promptCacheKey)
+	}
+	if sessionRaw == "" && isNativeResponsesHTTP(c) {
+		// 只复用原始入站摘要，不从已改写的历史再推导，也不写回正文。
+		session := responsesSessionFromContext(c)
+		if session.source == "content" || session.source == "claude_metadata" {
+			sessionRaw = session.scoped
+		}
 	}
 	if sessionRaw == "" {
-		sessionRaw = cacheRaw
-	}
-	if threadRaw == "" {
-		// x-client-request-id is a useful legacy thread signal, but the
-		// upstream contract always emits x-client-request-id from the final
-		// thread ID, so it is never forwarded verbatim.
-		threadRaw = clientRequestRaw
-	}
-	if threadRaw == "" {
-		threadRaw = sessionRaw
-	}
-	if sessionRaw == "" {
-		sessionRaw = threadRaw
-	}
-	if sessionRaw == "" && threadRaw == "" {
 		// Keep the spoofed device/session projection stable per OAuth account
 		// instead of generating a new identity on every request with no client
 		// session header. Explicit client sessions still receive account-scoped
@@ -119,7 +131,9 @@ func resolveCodexOutboundSessionIDs(
 			stableSession = codexOutboundRequestSeed(c)
 		}
 		sessionRaw = stableSession
-		threadRaw = stableSession
+	}
+	if threadRaw == "" {
+		threadRaw = sessionRaw
 	}
 
 	namespace := codexOutboundSessionNamespace(c, account)

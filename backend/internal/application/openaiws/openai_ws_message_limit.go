@@ -66,6 +66,14 @@ func parseOpenAIWSMaxMessageBytes(headers http.Header) (int64, bool) {
 	return value, true
 }
 
+// The account-wide hint may already refer to a different concurrent dial.
+func (l *OpenAIWSConnLease) UpstreamMessageLimit() (int64, bool) {
+	if l == nil || l.conn == nil {
+		return 0, false
+	}
+	return parseOpenAIWSMaxMessageBytes(l.conn.handshakeHeaders)
+}
+
 // record stores the limit announced by a successful handshake. A handshake
 // without a valid limit clears the stored value so the account falls back to
 // the configured threshold.

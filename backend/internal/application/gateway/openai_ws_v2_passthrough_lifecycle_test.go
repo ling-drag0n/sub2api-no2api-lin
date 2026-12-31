@@ -848,13 +848,19 @@ func TestPassthroughLifecycle_BeforeTurnRejectionDoesNotForward(t *testing.T) {
 }
 
 func TestPassthroughLifecycle_ActiveFollowUpClientCloseReleasesOnce(t *testing.T) {
+	t.Run("silent", func(t *testing.T) { testFollowUpClientClose(t, false) })
+	t.Run("progress", func(t *testing.T) { testFollowUpClientClose(t, true) })
+}
 
+func testFollowUpClientClose(t *testing.T, progress bool) {
+	t.Helper()
 	controlCtx, cancelControl := context.WithCancelCause(context.Background())
 	defer cancelControl(context.Canceled)
 	upstream := newStagedPassthroughConn()
 	var hookMu sync.Mutex
 	var beforeTurns []int
 	var afterTurns []int
+	var settlements []*domain.OpenAIForwardResult
 	hooks := &openaiws.OpenAIWSIngressHooks{
 		BeforeTurn: func(turn int) error {
 			hookMu.Lock()
@@ -862,9 +868,10 @@ func TestPassthroughLifecycle_ActiveFollowUpClientCloseReleasesOnce(t *testing.T
 			hookMu.Unlock()
 			return nil
 		},
-		AfterTurn: func(turn int, _ *domain.OpenAIForwardResult, _ error) {
+		AfterTurn: func(turn int, result *domain.OpenAIForwardResult, _ error) {
 			hookMu.Lock()
 			afterTurns = append(afterTurns, turn)
+			settlements = append(settlements, result)
 			hookMu.Unlock()
 		},
 	}
@@ -885,6 +892,11 @@ func TestPassthroughLifecycle_ActiveFollowUpClientCloseReleasesOnce(t *testing.T
 	cancelWrite()
 	require.NoError(t, err)
 	require.Equal(t, "response.create", gjson.GetBytes(requirePassthroughUpstreamWrite(t, upstream, time.Second), "type").String())
+	if progress {
+		upstream.Send(`{"type":"response.in_progress","response":{"id":"resp_second","usage":{"input_tokens":7,"output_tokens":3}}}`)
+		_, err = readPassthroughLifecycleFrame(t, clientConn, time.Second)
+		require.NoError(t, err)
+	}
 	require.NoError(t, clientConn.Close(coderws.StatusNormalClosure, "done"))
 	select {
 	case <-serverErr:
@@ -892,9 +904,23 @@ func TestPassthroughLifecycle_ActiveFollowUpClientCloseReleasesOnce(t *testing.T
 		t.Fatal("passthrough cancellation server did not exit")
 	}
 	hookMu.Lock()
+	defer hookMu.Unlock()
 	require.Equal(t, []int{2}, beforeTurns)
 	require.Equal(t, []int{1, 2}, afterTurns)
-	hookMu.Unlock()
+	require.Len(t, settlements, 2)
+	require.Equal(t, "resp_cancel_first", settlements[0].RequestID)
+	if !progress {
+		require.Nil(t, settlements[1], "第二轮未收到上游用量，不能再结算第一轮")
+		return
+	}
+	second := settlements[1]
+	require.NotNil(t, second)
+	require.Equal(t, "resp_second", second.RequestID)
+	require.Equal(t, 7, second.Usage.InputTokens)
+	require.Equal(t, 3, second.Usage.OutputTokens)
+	require.True(t, second.ClientDisconnect)
+	require.Empty(t, second.UpstreamTerminalEvent)
+	require.False(t, second.SucceededForScheduling())
 }
 
 func TestPassthroughLifecycle_UpstreamExitWaitsForActiveBeforeTurn(t *testing.T) {

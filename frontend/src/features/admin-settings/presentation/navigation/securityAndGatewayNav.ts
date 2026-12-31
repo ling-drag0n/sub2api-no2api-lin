@@ -262,6 +262,13 @@ export const SECURITY_AND_GATEWAY_NAV_GROUPS: readonly SettingsNavGroup[] = [
         keywords: ["relay", "timezone", "location", "ttft", "ws", "prompt", "antigravity", "转发", "时区", "缓存"],
       },
       {
+        id: "gateway-openai-ws-ingress",
+        tab: "gateway",
+        labelKey: "admin.settings.gatewayForwarding.wsIngress.title",
+        keywords: ["ws", "websocket", "responses", "http bridge", "426", "入站", "桥接", "握手"],
+        saveMode: "independent",
+      },
+      {
         id: "gateway-web-search",
         tab: "gateway",
         labelKey: "admin.settings.webSearchEmulation.title",

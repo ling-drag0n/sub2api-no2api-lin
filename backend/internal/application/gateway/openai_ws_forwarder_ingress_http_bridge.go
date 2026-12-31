@@ -11,6 +11,8 @@ import (
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	coderws "github.com/coder/websocket"
+	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 func (s *OpenAIGatewayService) openAIWSHTTPBridgeKeepaliveInterval(imageIntent bool) time.Duration {
@@ -27,7 +29,7 @@ func (s *OpenAIGatewayService) openAIWSHTTPBridgeKeepaliveInterval(imageIntent b
 	return time.Duration(seconds) * time.Second
 }
 
-func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload) error {
+func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload, clientFrame []byte) error {
 	bridgeThreshold, bridgeThresholdSource := u.service.openAIWSHTTPBridgeThreshold(u.account)
 	openaiws.LogOpenAIWSModeInfo(
 		"ingress_ws_http_bridge_start account_id=%d account_type=%s payload_bytes=%d threshold_bytes=%d threshold_source=%s has_session_hash=%v store_disabled=%v",
@@ -56,13 +58,92 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload) e
 	var bridgeReplayInput []json.RawMessage
 	bridgeReplayInputExists := false
 	bridgeLastResponseID := ""
-	lastBridgeWindowID := ""
+	lastResponseStored := false
+	var replayBase string // 本地增量之前已由原账号存储的父响应。
+	var owner string
+	if u.account.IsOpenAIApiKey() {
+		owner = httpWSResponseOwner(gatewayprotocol.GetAPIKeyFromContext(u.c), u.account)
+	}
 	var bridgeAccountFailoverInput []json.RawMessage
 	bridgeAccountFailoverInputExists := false
+	var bridgeTools json.RawMessage
+	canDispatch := u.account.IsOpenAIApiKey() && u.hooks != nil && u.hooks.DispatchBridgeTurn != nil
+	checkIdentity := usesOpenAIWSBridgeHistory(u.account)
+	frameIdentity := func(raw []byte) openAIWSBridgeIdentity {
+		var id openAIWSBridgeIdentity
+		if checkIdentity {
+			id = openAIWSBridgeFrameIdentity(u.c, raw)
+		}
+		id.window = openaiws.OpenAIWSPayloadCodexWindowID(raw)
+		return id
+	}
+	previous, _ := u.c.Get(openAIWSBridgeIdentityKey)
+	identity, resumed := previous.(openAIWSBridgeIdentity)
+	if !resumed {
+		identity = frameIdentity(clientFrame)
+		if identity.window == "" {
+			identity.window = gatewayprotocol.FirstNonEmptyString(u.activeWindowID, gjson.Get(u.activeTurnMetadata, "window_id").Str)
+		}
+	}
+	var warmup openAIWSHTTPWarmup
 	for turn := 1; ; turn++ {
-		if turn > 1 && u.hooks != nil && u.hooks.BeforeRequest != nil {
-			if err := u.hooks.BeforeRequest(turn, currentBridgePayload.payloadRaw, currentBridgePayload.originalModel); err != nil {
+		if turn > 1 {
+			next, err := u.readClientMessage()
+			if err != nil {
+				if openaiws.IsOpenAIWSClientDisconnectError(err) {
+					closeStatus, closeReason := openaiws.SummarizeOpenAIWSReadCloseError(err)
+					openaiws.LogOpenAIWSModeInfo(
+						"ingress_ws_http_bridge_client_closed account_id=%d close_status=%s close_reason=%s",
+						u.account.ID,
+						closeStatus,
+						openaiws.TruncateOpenAIWSLogValue(closeReason, openaiws.OpenAIWSHeaderValueMaxLen),
+					)
+					return nil
+				}
+				return fmt.Errorf("read client websocket request: %w", err)
+			}
+			frame, reset, err := identity.advance(frameIdentity(next), next)
+			if err != nil {
 				return err
+			}
+			if reset {
+				warmup = openAIWSHTTPWarmup{}
+				// 桥接串行处理各轮。换窗后不能用旧的 lastID 推断搜索结果归属。
+				u.siwcSearch = siwcWSSearchState{}
+				bridgeReplayInput, bridgeAccountFailoverInput, bridgeTools = nil, nil, nil
+				bridgeReplayInputExists, bridgeAccountFailoverInputExists = false, false
+				historyUnavailable, failoverHistoryUnavailable = false, false
+				bridgeLastResponseID, lastResponseStored, replayBase = "", false, ""
+				historyBudget.reset()
+				u.turnState, u.activeTurnMetadata, u.activeWindowID = "", "", ""
+				u.c.Request.Header.Del(openaiws.OpenAIWSTurnStateHeader)
+			}
+			clientFrame, err = warmup.nextFrame(frame, openaiws.ResolveOpenAIWSClientReadLimitBytes(u.service.cfg))
+			if err != nil {
+				return err
+			}
+			// 尚未获取本轮槽位。后续预热帧留在原连接校验，避免重调度后被当成首次预热。
+			if canDispatch && gjson.GetBytes(clientFrame, "generate").Type != gjson.False {
+				frame, err := portableBridgeFrame(clientFrame, u.originalModel, bridgeLastResponseID, bridgeAccountFailoverInput,
+					bridgeTools, lastResponseStored || historyUnavailable || failoverHistoryUnavailable)
+				if err != nil {
+					return err
+				}
+				if frame != nil {
+					u.c.Request.Header.Del(openaiws.OpenAIWSTurnStateHeader)
+					u.c.Set(openAIWSBridgeIdentityKey, identity)
+					u.hooks.DispatchBridgeTurn(frame, turn-1)
+					return nil
+				}
+			}
+			currentBridgePayload, err = u.parseClientPayload(turn, clientFrame)
+			if err != nil {
+				return err
+			}
+			if u.hooks != nil && u.hooks.BeforeRequest != nil {
+				if err := u.hooks.BeforeRequest(turn, currentBridgePayload.payloadRaw, currentBridgePayload.originalModel); err != nil {
+					return err
+				}
 			}
 		}
 		if u.hooks != nil && u.hooks.BeforeTurn != nil {
@@ -70,51 +151,58 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload) e
 				return err
 			}
 		}
-		if u.turnState != "" && u.c != nil && u.c.Request != nil {
-			u.c.Request.Header.Set(openaiws.OpenAIWSTurnStateHeader, u.turnState)
-		}
-		boundaryPayload, boundary, err := openaiws.NormalizeOpenAIWSContextWindowBoundary(currentBridgePayload.payloadRaw, currentBridgePayload.clientWindowID, lastBridgeWindowID)
-		if err != nil {
-			return fmt.Errorf("normalize bridge context window: %w", err)
-		}
-		if boundary.Changed {
-			if boundary.PreviousResponseIDRemoved && u.account.IsOpenAISIWC() {
-				// 已降级的请求只需在移除锚点后重查完整历史；再次 prepare
-				// 会把普通函数代理误当成未启用搜索，清掉当前轮回程映射。
-				prepared, problem := prepareSIWCInputWithOptions(boundaryPayload, false, siwcRequestOptionsForAccount(u.account))
-				if problem != nil {
-					return problem
+		if u.account.IsOpenAIApiKey() {
+			if handled, err := warmup.accept(clientFrame, currentBridgePayload.originalModel, turn, u.writeClientMessage); handled {
+				// 本地预热只释放本轮资源，不计费、不写回放历史或上游归属。
+				if u.hooks != nil && u.hooks.AfterTurn != nil {
+					u.hooks.AfterTurn(turn, nil, err)
 				}
-				boundaryPayload = prepared
-			} else if boundary.PreviousResponseIDRemoved {
-				requestedEffort := currentBridgePayload.requestedReasoningEffort
-				parsed, err := u.parseClientPayload(turn, boundaryPayload)
 				if err != nil {
 					return err
 				}
-				currentBridgePayload = parsed
-				if requestedEffort != nil {
-					currentBridgePayload.requestedReasoningEffort = requestedEffort
-				}
-				boundaryPayload = parsed.payloadRaw
+				continue
 			}
-			currentBridgePayload.payloadRaw, currentBridgePayload.payloadBytes = boundaryPayload, len(boundaryPayload)
-			currentBridgePayload.previousResponseID = ""
-			bridgeReplayInput, bridgeAccountFailoverInput = nil, nil
-			bridgeReplayInputExists, bridgeAccountFailoverInputExists = false, false
-			historyUnavailable, failoverHistoryUnavailable = false, false
-			bridgeLastResponseID = ""
-			historyBudget.reset()
+		}
+		if u.turnState != "" && u.c != nil && u.c.Request != nil {
+			u.c.Request.Header.Set(openaiws.OpenAIWSTurnStateHeader, u.turnState)
+		}
+		if u.account.IsOpenAIOAuth() && !u.account.IsOpenAISIWC() {
+			if err := currentBridgePayload.normalizeStringInput(u.account); err != nil {
+				return err
+			}
 		}
 		bridgePayloadRaw := currentBridgePayload.payloadRaw
 		bridgePayloadBytes := currentBridgePayload.payloadBytes
+		// 存储型 API Key 续接只发本轮增量。重连核对用户、分组与账号；
+		// 同一连接只接受上一轮成功交付的 ID，不重复拼接已存储的历史。
+		parent := currentBridgePayload.previousResponseID
+		storedParent := ""
+		storeResponse := owner != "" && gjson.GetBytes(bridgePayloadRaw, "store").Type == gjson.True
+		if parent != "" && !u.account.IsGrok() {
+			switch {
+			case turn == 1 && storeResponse && u.stateStore != nil:
+				saved, ok, err := u.stateStore.GetHTTPResponseOwner(u.ctx, u.groupID, parent)
+				if err == nil && ok && saved == owner {
+					storedParent = parent
+				}
+			case parent == bridgeLastResponseID && lastResponseStored:
+				storedParent = parent
+			}
+			if storedParent == "" && (parent != bridgeLastResponseID || !bridgeReplayInputExists || len(bridgeReplayInput) == 0) {
+				return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "previous_response_id cannot be resolved on this connection; resend full input without previous_response_id", nil)
+			}
+		}
 		toolOutputCoverage := gatewayprotocol.AnalyzeToolCallOutputContextCoverageBytes(currentBridgePayload.payloadRaw)
-		needsBridgeReplay := currentBridgePayload.previousResponseID != "" ||
-			(toolOutputCoverage.HasFunctionCallOutput && !toolOutputCoverage.ContextCoversAllCallIDs)
+		needsBridgeReplay := storedParent == "" && (parent != "" ||
+			(toolOutputCoverage.HasFunctionCallOutput && !toolOutputCoverage.ContextCoversAllCallIDs))
 		if !needsBridgeReplay {
 			bridgeReplayInput, bridgeAccountFailoverInput = nil, nil
 			bridgeReplayInputExists, bridgeAccountFailoverInputExists = false, false
-			historyUnavailable, failoverHistoryUnavailable = false, false
+			// store 只决定本轮是否存储。未存储的后续轮可在原账号回放尾部，
+			// 但尾部缺少上游已存的前缀，不能用于换号。
+			replayBase = storedParent
+			historyUnavailable = storedParent != "" && storeResponse
+			failoverHistoryUnavailable = storedParent != ""
 			historyBudget.reset()
 		}
 		if !historyUnavailable && !historyBudget.reserveInput(bridgePayloadRaw) {
@@ -122,17 +210,6 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload) e
 		}
 		if needsBridgeReplay && historyUnavailable {
 			return openAIWSBridgeHistoryCloseError()
-		}
-		if parent := currentBridgePayload.previousResponseID; parent != "" {
-			local := parent == bridgeLastResponseID && bridgeReplayInputExists && len(bridgeReplayInput) > 0
-			bound := false
-			if turn == 1 && u.account.IsOpenAIApiKey() && !u.service.isOpenAIWSStoreDisabledInRequestRaw(currentBridgePayload.payloadRaw, u.account) && u.stateStore != nil {
-				id, err := u.stateStore.GetResponseAccount(u.ctx, u.groupID, parent)
-				bound = err == nil && id == u.account.ID
-			}
-			if !local && !bound && !u.account.IsGrok() {
-				return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "previous_response_id cannot be resolved on this connection; resend full input without previous_response_id", nil)
-			}
 		}
 		var turnReplayInput, turnAccountFailoverInput []json.RawMessage
 		var turnReplayInputExists, turnAccountFailoverInputExists bool
@@ -145,7 +222,7 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload) e
 				bridgeReplayInput, bridgeReplayInputExists, items, exists, needsBridgeReplay,
 			)
 			if !failoverHistoryUnavailable {
-				if u.account.IsOpenAI() && needsBridgeReplay && toolOutputCoverage.HasFunctionCallOutput {
+				if u.account.IsOpenAI() && needsBridgeReplay {
 					turnAccountFailoverInput = openaiws.MergeOpenAIWSFailoverInput(bridgeAccountFailoverInput, items)
 					turnAccountFailoverInputExists = bridgeAccountFailoverInputExists || exists
 				} else {
@@ -179,6 +256,7 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload) e
 		if u.account.Platform == domain.PlatformGrok {
 			model := openaiws.ResolveGrokWSUpstreamModel(u.account, currentBridgePayload.payloadRaw, currentBridgePayload.originalModel)
 			if !seedReady || model != cachedModel {
+				var err error
 				cachedIdentity, err = openaiws.ResolveGrokWSCacheIdentity(
 					u.c,
 					u.account,
@@ -198,11 +276,11 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload) e
 			u.clientConn,
 			u.service.openAIWSHTTPBridgeKeepaliveInterval(currentBridgePayload.imageBillingModel != ""),
 		)
+		// persistent 在原账号也须保留完整时钟与推理项，不能因禁止换号而停收。
+		persistent := u.account.IsOpenAIApiKey() && usesGPT63PersistentReasoning(bridgePayloadRaw, "")
 		replayCollector := &openAIWSToolCallReplayCollector{
-			budget: &historyBudget, disabled: historyUnavailable, allTruncated: failoverHistoryUnavailable,
-			// Stateless persistent continuations need the original deadline,
-			// clock events and encrypted reasoning, in output order.
-			allOnly: u.account.IsOpenAIApiKey() && usesGPT63PersistentReasoning(bridgePayloadRaw, ""),
+			budget: &historyBudget, disabled: historyUnavailable,
+			allOnly: persistent, allTruncated: failoverHistoryUnavailable && !persistent,
 		}
 		result, bridgeErr := u.service.proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			u.ctx,
@@ -219,6 +297,7 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload) e
 			turn,
 			currentBridgePayload.fingerprintIDs,
 			replayCollector,
+			replayBase,
 			u.writeClientMessage,
 		)
 		stopBridgeKeepalive()
@@ -230,9 +309,28 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload) e
 		}
 		if bridgeErr != nil {
 			var failoverErr *domain.UpstreamFailoverError
+			if replayBase != "" && errors.As(bridgeErr, &failoverErr) {
+				return openaiws.NewOpenAIWSCurrentTurnFailoverError(bridgeErr, nil)
+			}
 			if turn > 1 && errors.As(bridgeErr, &failoverErr) && failoverErr != nil {
+				// 保留客户端的原始工具声明，不能因本轮省略 tools 而丢掉账号绑定。
+				tools := gjson.GetBytes(clientFrame, "tools")
+				if !tools.Exists() && len(bridgeTools) > 0 {
+					tools = gjson.ParseBytes(bridgeTools)
+				}
+				if !openaiws.ReplayToolsPortable(tools) {
+					return openaiws.NewOpenAIWSCurrentTurnFailoverError(bridgeErr, nil)
+				}
+				retrySource := bridgePayloadRaw
+				if tools.Exists() {
+					var err error
+					retrySource, err = sjson.SetRawBytes(retrySource, "tools", []byte(tools.Raw))
+					if err != nil {
+						return fmt.Errorf("restore websocket retry tool declarations: %w", err)
+					}
+				}
 				retryPayload, retrySafe, retryPayloadErr := openaiws.BuildOpenAIWSCurrentTurnRetryPayload(
-					bridgePayloadRaw,
+					retrySource,
 					turnAccountFailoverInput,
 					turnAccountFailoverInputExists,
 					currentBridgePayload.originalModel,
@@ -248,6 +346,9 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload) e
 						!openAICompleteToolResultRequest(retryPayload)) {
 					retryPayload = nil
 				}
+				if retryPayload != nil && checkIdentity {
+					u.c.Set(openAIWSBridgeIdentityKey, identity)
+				}
 				return openaiws.NewOpenAIWSCurrentTurnFailoverError(bridgeErr, retryPayload)
 			}
 			return bridgeErr
@@ -255,14 +356,17 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload) e
 		if result == nil {
 			return errors.New("websocket http bridge turn result is nil")
 		}
+		if tools := gjson.GetBytes(clientFrame, "tools"); tools.Exists() {
+			bridgeTools = append(bridgeTools[:0], tools.Raw...)
+		}
 		responseID := strings.TrimSpace(result.RequestID)
-		if u.account.IsOpenAIOAuth() {
+		if u.account.IsOpenAI() {
 			responseID = result.ResponseID
 		}
 		if result.SucceededForScheduling() && responseID != "" {
 			u.service.completeCodexSimulationSuccess(u.ctx, u.c, u.account, responseID, "")
 		}
-		if replayCollector.toolOverflow || (replayCollector.allOnly && replayCollector.allTruncated) || (u.account.IsOpenAIOAuth() && responseID == "") {
+		if replayCollector.toolOverflow || (replayCollector.allOnly && replayCollector.allTruncated) || (u.account.IsOpenAI() && responseID == "") {
 			historyUnavailable = true
 			bridgeReplayInput, bridgeAccountFailoverInput = nil, nil
 			bridgeReplayInputExists, bridgeAccountFailoverInputExists = false, false
@@ -275,8 +379,14 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload) e
 			alternateOutput := result.WsAccountFailoverReplayInput
 			if u.account.IsOpenAI() && (result.UpstreamTerminalEvent == "response.completed" || result.UpstreamTerminalEvent == "response.done") {
 				var compacted bool
-				turnReplayInput, turnAccountFailoverInput, compacted = historyBudget.compact(turnReplayInput, turnAccountFailoverInput, alternateOutput)
+				// 原账号按完整输出压缩，换号副本可能已因尺寸上限被舍弃。
+				completeOutput := alternateOutput
+				if replayCollector.allTruncated {
+					completeOutput = output
+				}
+				turnReplayInput, turnAccountFailoverInput, compacted = historyBudget.compact(turnReplayInput, turnAccountFailoverInput, completeOutput)
 				if compacted {
+					replayBase = ""
 					output, alternateOutput = nil, nil
 				}
 			}
@@ -294,35 +404,17 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload) e
 			// Keep this connection's state local, while account affinity remains shared.
 			u.turnState = bridgeTurnState
 		}
-		if boundary.WindowID != "" {
-			lastBridgeWindowID = boundary.WindowID
-		}
 		bridgeLastResponseID = ""
 		if result.UpstreamTerminalEvent == "response.completed" || result.UpstreamTerminalEvent == "response.done" {
 			bridgeLastResponseID = responseID
 		}
-		if responseID != "" && u.stateStore != nil {
+		lastResponseStored = storeResponse && bridgeLastResponseID != ""
+		if bridgeLastResponseID != "" && u.stateStore != nil {
 			ttl := u.service.openAIWSResponseStickyTTL()
+			if lastResponseStored {
+				openaiws.LogOpenAIWSBindResponseAccountWarn(u.groupID, u.account.ID, responseID, u.stateStore.BindHTTPResponseOwner(u.ctx, u.groupID, responseID, owner, ttl))
+			}
 			openaiws.LogOpenAIWSBindResponseAccountWarn(u.groupID, u.account.ID, responseID, u.stateStore.BindResponseAccount(u.ctx, u.groupID, responseID, u.account.ID, ttl))
 		}
-		nextClientMessage, readErr := u.readClientMessage()
-		if readErr != nil {
-			if openaiws.IsOpenAIWSClientDisconnectError(readErr) {
-				closeStatus, closeReason := openaiws.SummarizeOpenAIWSReadCloseError(readErr)
-				openaiws.LogOpenAIWSModeInfo(
-					"ingress_ws_http_bridge_client_closed account_id=%d close_status=%s close_reason=%s",
-					u.account.ID,
-					closeStatus,
-					openaiws.TruncateOpenAIWSLogValue(closeReason, openaiws.OpenAIWSHeaderValueMaxLen),
-				)
-				return nil
-			}
-			return fmt.Errorf("read client websocket request: %w", readErr)
-		}
-		nextPayload, parseErr := u.parseClientPayload(turn+1, nextClientMessage)
-		if parseErr != nil {
-			return parseErr
-		}
-		currentBridgePayload = nextPayload
 	}
 }

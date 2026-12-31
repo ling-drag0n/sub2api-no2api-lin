@@ -555,9 +555,10 @@ export default {
         responsesWebsocketsV2: 'Responses WebSocket v2',
         responsesWebsocketsV2Desc:
           'Disabled by default. Enable to allow responses_websockets_v2 capability (still gated by global and account-type switches).',
-        wsMode: 'WS mode',
+        wsMode: 'Client WS mode',
         wsModeDesc:
-          'Only applies to the current OpenAI account type; account WS modes, including http_bridge, take effect only when the global gateway.openai_ws.mode_router_v2_enabled=true.',
+          'Context Pool does not upgrade HTTP requests. Off disables native WS, but a Responses-capable account can still serve as an HTTP bridge if the first selection finds no account. With mode_router_v2_enabled off, only the legacy flag applies, not modes such as http_bridge.',
+        wsModeInherit: 'Use gateway default',
         wsModeOff: 'Off (off)',
         wsModeCtxPool: 'Context Pool (ctx_pool)',
         wsModePassthrough: 'Passthrough (passthrough)',
@@ -565,11 +566,12 @@ export default {
         wsModeShared: 'Shared (shared)',
         wsModeDedicated: 'Dedicated (dedicated)',
         wsModeConcurrencyHint:
-          'When WS mode is enabled, account concurrency becomes the WS connection pool limit for this account.',
+          'Dynamic pool size is account concurrency × the configured factor, rounded up and capped by the global per-account limit.',
         wsModePassthroughHint: 'Passthrough mode does not use the WS connection pool.',
+        wsModeHttpBridgeHint: 'The client uses WS and the gateway connects to the upstream over HTTP.',
         httpWSSSEAcceleration: 'HTTP → WS mode',
         httpWSSSEAccelerationDesc:
-          'Requires global OpenAI WS capability, independently of account WS mode. Clients keep HTTP/SSE. First-turn acceleration handles ordinary initial streaming requests; full-session mode also supports multiple turns and tool continuations.',
+          'Clients keep HTTP. Regular OAuth first-turn acceleration requires WS on the account and supports complete streaming requests with tools. Full-session WS independently supports multi-turn and tool continuations. Auto passthrough disables acceleration.',
         httpWSModeOff: 'Off',
         httpWSModeFirstTurn: 'First-turn acceleration',
         httpWSModeFullSession: 'Full-session WS',

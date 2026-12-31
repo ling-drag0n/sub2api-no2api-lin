@@ -125,7 +125,13 @@ func SkipOpenAIWSJSONValue(payload []byte, i int) int {
 }
 
 func PrepareOpenAIWSHTTPBridgeBody(payload []byte) ([]byte, error) {
-	var body map[string]any
+	return PrepareOpenAIWSHTTPBridgeSessionBody(payload, "")
+}
+
+// storedParent 由入口核对 API Key 归属后传入，不直接信任客户端帧里的指针。
+func PrepareOpenAIWSHTTPBridgeSessionBody(payload []byte, storedParent string) ([]byte, error) {
+	// 只改 WS 信封，不将用户输入或工具参数中的大整数转换为 float64。
+	var body map[string]json.RawMessage
 	if err := json.Unmarshal(payload, &body); err != nil {
 		return nil, err
 	}
@@ -134,8 +140,12 @@ func PrepareOpenAIWSHTTPBridgeBody(payload []byte) ([]byte, error) {
 	}
 	delete(body, "type")
 	delete(body, "generate")
-	delete(body, "previous_response_id")
-	body["stream"] = true
+	if storedParent == "" {
+		delete(body, "previous_response_id")
+	} else {
+		body["previous_response_id"], _ = json.Marshal(storedParent)
+	}
+	body["stream"] = json.RawMessage("true")
 	return json.Marshal(body)
 }
 

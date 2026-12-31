@@ -763,6 +763,8 @@ func registerSettingsRoutes(admin *gin.RouterGroup, h *handler.Handlers, stepUpA
 		// Responses HTTP tool compatibility rollout
 		adminSettings.GET("/http-tool-compat", h.Admin.Setting.GetHTTPToolCompatSettings)
 		adminSettings.PUT("/http-tool-compat", middleware.AdminSessionOnly(), h.Admin.Setting.UpdateHTTPToolCompatSettings)
+		adminSettings.GET("/openai-websocket-ingress", h.Admin.Setting.GetOpenAIWebSocketIngress)
+		adminSettings.PUT("/openai-websocket-ingress", h.Admin.Setting.UpdateOpenAIWebSocketIngress)
 		// 面板 API 限流配置
 		adminSettings.GET("/panel-rate-limit", h.Admin.Setting.GetPanelRateLimitSettings)
 		adminSettings.PUT("/panel-rate-limit", h.Admin.Setting.UpdatePanelRateLimitSettings)

@@ -2,9 +2,11 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { flushPromises } from "@vue/test-utils";
 import {
   baseSettingsResponse,
+  getOpenAIWebSocketIngressSettings,
   getSettings,
   mountView,
   resetSettingsPageMocks,
+  updateOpenAIWebSocketIngressSettings,
   updateSettings,
 } from "./helpers/settingsPageTestHarness";
 import { openGatewayTab } from "./helpers/settingsPageTestFixtures";
@@ -12,6 +14,52 @@ import { openGatewayTab } from "./helpers/settingsPageTestFixtures";
 describe("admin SettingsView gateway forwarding controls", () => {
   beforeEach(() => {
     resetSettingsPageMocks();
+  });
+
+  it("loads WS ingress on demand and saves its three modes independently", async () => {
+    const wrapper = mountView();
+    await flushPromises();
+    expect(getOpenAIWebSocketIngressSettings).not.toHaveBeenCalled();
+    await openGatewayTab(wrapper);
+    expect(getOpenAIWebSocketIngressSettings).toHaveBeenCalledOnce();
+    const save = wrapper.get('[data-testid="openai-ws-ingress-save"]');
+    expect(save.attributes("disabled")).toBeDefined();
+    for (const mode of ["disabled", "enabled", "auto"]) {
+      const radio = wrapper.get<HTMLInputElement>(`[data-testid="openai-ws-ingress-mode-${mode}"] input`);
+      await radio.setValue(true);
+      await save.trigger("click");
+      await flushPromises();
+      expect(updateOpenAIWebSocketIngressSettings).toHaveBeenLastCalledWith({ mode });
+      expect(radio.element.checked).toBe(true);
+      expect(save.attributes("disabled")).toBeDefined();
+    }
+    expect(updateOpenAIWebSocketIngressSettings).toHaveBeenCalledTimes(3);
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(getOpenAIWebSocketIngressSettings).toHaveBeenCalledOnce();
+  });
+
+  it("retries failed ingress reads and shows the mode actually returned by the server", async () => {
+    getOpenAIWebSocketIngressSettings.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({ enabled: false });
+    const wrapper = mountView();
+    await flushPromises();
+    await openGatewayTab(wrapper);
+    const card = wrapper.get('[data-testid="openai-ws-ingress-settings"]');
+    expect(card.find('[data-testid="openai-ws-ingress-save"]').exists()).toBe(false);
+    await card.get('[data-testid="openai-ws-ingress-retry"]').trigger("click");
+    await flushPromises();
+    const radio = (mode: string) => card.get<HTMLInputElement>(`[data-testid="openai-ws-ingress-mode-${mode}"] input`);
+    expect(radio("disabled").element.checked).toBe(true);
+    updateOpenAIWebSocketIngressSettings.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce({ mode: "auto", enabled: true });
+    await radio("enabled").setValue(true);
+    const save = card.get('[data-testid="openai-ws-ingress-save"]');
+    await save.trigger("click");
+    await flushPromises();
+    expect(card.get('[role="alert"]').text()).toContain("saveFailed");
+    expect(radio("enabled").element.checked).toBe(true);
+    await save.trigger("click");
+    await flushPromises();
+    expect(card.get('[role="status"]').text()).toContain("mismatch");
+    expect(radio("auto").element.checked).toBe(true);
   });
 
   it("controls the OpenAI WS account mode router from gateway settings", async () => {

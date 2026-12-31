@@ -82,15 +82,18 @@ func prepareSIWCRequestPlanWithOptions(body []byte, transport siwcRequestTranspo
 		return invalid("background", "unsupported_request", "use foreground generation")
 	}
 	websocket := transport == siwcTransportWebSocket
+	declared, _ := request["tools"].([]any)
 	clientSearch, err := lowerSIWCClientSearch(request, prior)
 	if err != nil {
 		return nil, err
 	}
+	// 搜索只会追加本轮新发现的工具。仅声明 tool_search 不会改变静态前缀。
+	resolved, _ := request["tools"].([]any)
 	toolChange, err := normalizeSIWCTools(request)
 	if err != nil {
 		return nil, err
 	}
-	options.prefixGeneratedTools = options.prefixGeneratedTools && toolChange == siwcToolsAppended
+	options.prefixGeneratedTools = toolChange == siwcToolsAppended && !continuation && len(resolved) == len(declared)
 	if clientSearch || toolChange != siwcToolsUnchanged || singleInput {
 		body, err = json.Marshal(request)
 		if err != nil {

@@ -32,9 +32,31 @@ OpenAI OAuth 账号创建或完整重授权后由后台 HTTP 首查，空闲时�
 
 网关实现入口在 `application/gateway`；`scheduler` 提供相同的账号快照、并发槽位和限流对象，`openaiws` 管理连接池与租约。入口转发和逐轮编排通过这些消费接口协作；用量继续交给 `billing` 的持久、幂等结算。OAuth 同步与定时刷新分别由 `upstream` 和 `tokenrefresh` 拥有；依赖装配保留原启动顺序。
 
-普通 OpenAI OAuth 与 SIWC 的 HTTP → WS 模式可在创建、编辑和批量编辑账号时选择。`first_turn` 保持首轮流式加速，`full_session` 让后续 HTTP 及工具轮次继续使用上游 WS，下行保留 SSE 或 JSON。网关取得独占 socket 后核对历史前缀和请求属性，匹配时只发送新增输入。普通 OAuth 允许同组同用户换 Key，原连接失效时保留显式父响应 ID 尝试新 WS。SIWC 显式续接只认同 Key、原连接的最新交付点。跨平台混合分组委派给 OpenAI 时同样按 HTTP 模式选路。混合分组入口要求完整历史，显式传入 `previous_response_id` 仍返回 400。见[网关实现索引](../backend/internal/application/gateway/README.md)。
+新建普通 OpenAI OAuth 和 API Key 默认选择客户端 WS 上下文池。普通 OAuth 独立写入 HTTP → WS 的 `off`，开启预热也不自动升级 HTTP。管理端创建、批量创建、JSON 导入、Codex 会话导入、授权守护和 CRS 首次同步共用 `ApplyOpenAIWSCreateDefaults`，保留显式模式和旧开关。复制、存量更新不补默认值；Codex 的 `prewarm_on_create` 也只对新增账号生效。
 
-在 `full_session` 中，网关自动添加 `image_generation` 不改变已经选定的传输协议。已发送的请求含托管工具时，即使只收到控制帧就断开，也不据此重放。
+系统设置 → 网关服务 → 转发与扩展 → OpenAI WebSocket 入站路由通过 `GET/PUT /api/v1/admin/settings/openai-websocket-ingress` 独立读写。默认 `auto` 允许符合条件的上游握手失败改走 HTTP；`enabled` 允许升级但不启用自适应握手降级；`disabled` 令新 WS 升级请求返回 426，不影响普通 POST。入口模式和账号 HTTP → WS 加速是两个方向。
+
+客户端 WS 首轮优先调度原生 WS 和显式 HTTP 桥接账号。仅 OpenAI 入口返回 `ErrNoAvailableAccounts` 时，按原分组、模型、排除集和 Responses 能力补选 HTTP 账号。安全切号后仍属首轮；`auto` 与 `enabled` 都可补选。账号 `off` 禁止原生 WS，不排除 HTTP 桥接。携带 `previous_response_id` 的 OpenAI 首帧未命中归属时返回 `previous_response_not_found`，不会因看似带有完整历史而静默删除锚点。
+
+API Key 桥接中，只有未发送且能独立转发的新帧才交还入口，释放上一轮资源后在原组内重选 HTTP 账号，并刷新权限、计费倍率和并发槽位。需回放时按上一轮响应 ID、线程、历史完整性和工具配对重建。换号前保留所有并行调用，缺结果、重复回执或工具类型不匹配时不移交；同连接的历史修复不作为换号依据。依赖上游文件、托管工具、加密内容或存储型父响应时由原连接解析，不跨账号拼接。
+
+用量日志 `openai.usage_transport` 分别记录客户端入口 `ingress` 和上游协议 `upstream`。HTTP → WS 加速是 `http / ws`，客户端原生 WS 直连是 `ws-native / ws`，WS → HTTP 桥接是 `ws-bridged / http`。原用量记录的 WS 分类不变。
+
+普通 OAuth 和 API Key 桥接在填充预热默认值、重选账号和拼接历史前，先核对客户端窗口、线程和会话。`prompt_cache_key` 和 `X-Session-Affinity` 用于选路，不证明会话归属。换窗口时移除旧父响应并清空历史、工具和轮次状态；同一窗口切换线程或会话时，独立请求可直接开始，引用旧链的增量须重发完整输入。
+
+普通 OAuth 和非存储型 API Key 以成功交付的完整输出续接，包括托管工具场景的助手回答。终态快照为空时，按 `output_index` 还原已交付的 `output_item.done`；缺索引时保留交付顺序。API Key 的换号回放限额不裁剪原账号历史，也不影响已交付摘要替换旧历史；persistent 仍保留原始时钟和推理项。断连仍采集用量，不建立续接历史。
+
+WS → HTTP 桥接的 API Key 账号只有显式 `store:true` 且成功交付终态时才登记存储型响应归属。重连携带 `store:true` 和 `previous_response_id` 时核对分组、用户和上游账号。同一连接只认上一轮响应；本轮省略 `store` 或设为 `false` 不改变父响应的存储事实。接在已存储响应之后的未存储轮次，只在原账号回放该响应之后的增量，不跨账号重放。独立新请求不继承父响应。
+
+普通 OpenAI OAuth 与 SIWC 的 HTTP → WS 模式可在创建、编辑和批量编辑账号时选择。普通 OAuth 的 `first_turn` 要求账号允许 WSv2，流式 Responses 请求可以携带工具声明和完整历史，不接受依赖父响应的增量输入。SIWC 的首轮加速仍不接管工具请求。
+
+普通 OAuth 的首轮选路与写后重放分开：Lite、`store`、`background` 和 `conversation` 不单独排除 WS。选中 WS 不表示启用持久化或后台执行；OAuth 仍将 `store` 置为 false 并按既有规则转换请求。首轮帧按编码后的字节数（含换行）校验 `gateway.openai_ws.sse_acceleration_max_payload_bytes`，默认 15 MiB。业务帧写出前本地超限，或握手状态为 0、400、404、405、426、502、503、504 时可回 HTTP；500 不在此列。该上限不改变 Full、SIWC 或原生 WS 的预算。
+
+Full 的连接作用域和 WS 桥接使用同一份线程解析规则：显式线程头优先，其次为本轮元数据、平铺字段和继承的元数据。`thread-id` 与 `thread_id` 表示相同线程。线程切换后即使会话头相同，也不自动沿用上一线程的父响应。`prompt_cache_key` 和 `X-Session-Affinity` 作为选路信号，不单独授予增量续接。
+
+`full_session` 独立于客户端 WS 模式，让后续 HTTP 及工具轮次继续使用上游 WS，下行保留 SSE 或 JSON。网关取得独占 socket 后核对历史前缀和请求属性，匹配时只发送新增输入。普通 OAuth 允许同组同用户换 Key，原连接失效时保留显式父响应 ID 尝试新 WS。SIWC 显式续接只认同 Key、原连接的最新交付点。跨平台混合分组委派给 OpenAI 时同样按 HTTP 模式选路。混合分组入口要求完整历史，显式传入 `previous_response_id` 仍返回 400。见[网关实现索引](../backend/internal/application/gateway/README.md)。
+
+在 `full_session` 中，本地写入前发现实际帧过大时，符合回退条件的请求仅本轮使用 HTTP，不触发会话冷却。网关自动添加 `image_generation` 不改变已经选定的传输协议。已发送的请求含托管工具时，即使只收到控制帧就断开，也不据此重放。
 
 在 `full_session` 中，空连接或只收到 `codex.rate_limits`、`codex.response.metadata` 就正常关闭（1000）时，仅对可安全重放的完整请求在同账号新连接上重试一次。已收到 `response.created`、未知事件、工具执行、用量或业务输出时不走这条路径。前置通知中出现有效用量或业务输出，也会阻止后续工具错误触发重放，通知本身不产生账单。原有自动增量和预热的零事件断线恢复仍适用。
 
@@ -124,12 +146,21 @@ OpenAI OAuth 和 Setup Token 通过 `/backend-api/codex/responses` 或其 `compa
 原生 OpenAI Responses 的 HTTP 请求和 WS 首帧使用同一套选号规则。
 依次查找会话头、Codex 线程或会话、Claude 会话元数据、正文 `prompt_cache_key`。
 都没有时，用入站模型、工具、指令、开头的 system/developer 消息和首条有效用户输入计算摘要。
-单个纯文本块和同文字符串使用相同摘要。追加的历史不参与计算，没有首问也没有显式信号时不绑定。
+同一纯文本首问使用字符串、单条消息对象或消息数组时，摘要保持一致。`configuration_update` 不截断前导指令。
+追加的历史不参与计算，没有首问也没有显式信号时不绑定。
 绑定按调用方 Key 和调度分组隔离。上游的 `previous_response_id`、连接归属和历史续接仍独立校验。
 
+普通 OAuth 分别保留客户端声明的会话和线程。独立请求头优先，正文的轮次元数据缺少某个身份字段时，
+依次检查平铺的客户端元数据和请求头里的轮次元数据。缺少会话时优先沿用线程，再取缓存键。
+WS 选择候选连接时优先区分线程，同一会话下的不同线程不能共用续接检查点。
+原生 HTTP Responses 缺少这些信号时，普通转发与透传都复用入站时按 Key 隔离的首问摘要，
+再按所选账号生成上游标识。每轮变化的 `x-client-request-id` 和 `turn_id` 不参与会话推导。
+透传的本地状态索引不作为新的缓存键。网关不会把首问摘要填进正文或用它授权 WS 续接。
+启用指纹模拟时，仍以对应的身份策略为准。
+
 SIWC 出站会话头使用账号隔离的 UUID。HTTP 入站缺少明确会话时，首问摘要可结合客户端的
-`prompt_cache_key` 定位候选连接；全会话模式下有稳定指令前缀时，出站缓存身份按模板推导。
-共享模板或缓存键不代表同一对话。网关不合成 SIWC 指令，不补正文缓存键。
+`prompt_cache_key` 区分对话。切换 HTTP → WS 模式或临时回退不会改变该身份。
+相同的指令或缓存键不足以授权续接。网关不合成 SIWC 指令，不补正文缓存键。
 
 完成日志 `http.access` 的 `affinity_source` 和 `affinity_id` 记录选号来源和脱敏标识，
 `sticky_hit` 区分前序响应、会话粘性和无命中，`switch_count` 记录换号次数。
@@ -515,6 +546,8 @@ ID，指定自己的 Key 观察。`GET` / `PUT /api/v1/admin/settings/http-tool-
 不会因为透传在后续阶段才包装数组而跳过校验。普通单对象消息保持原样。
 混用 Chat 格式的 `assistant.tool_calls` 仅在调用原文完整且转换不丢字段时展开。
 `item_reference.id` 引用输出项的 `id`，不是调用的 `call_id`，不按字符串前缀或相等关系猜测。
+普通 OAuth 转发原生 HTTP Responses 的完整历史时，保留形如 `id=fc_…` 且有唯一后续结果的
+`function_call.call_id=call_…` 和回执中的同一标识。重复、乱序、跨工具族冲突或超长的标识沿用原有处理。
 原生、透传和 Chat 桥接在出站适配后再校验，结果丢失或调用 ID 合并即本地拒绝。
 
 客户端首选无状态方式：发送原始 `input`、上一轮完整 `response.output`（包括需要的推理项），

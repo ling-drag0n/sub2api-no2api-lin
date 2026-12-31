@@ -65,8 +65,16 @@ func (s *OpenAIGatewayService) forwardOpenAIWSV2(
 			return nil, err
 		}
 	}
+	// 握手可能刚下发更小的上限。Full 先裁剪，两个模式都在预热前检查实际帧。
+	if isOpenAIHTTPWSClientBridgeDecision(decision) {
+		if err := s.checkHTTPWSFrameSize(lease, account, decision, attemptState.resolvePayloadJSON()); err != nil {
+			relay.cleanExit = true
+			return nil, err
+		}
+	}
 	attemptState.observeHandshake(lease)
 	if err := attemptState.sendRequest(lease, reqBody); err != nil {
+		relay.cleanExit = errors.Is(err, errHTTPWSFrameTooLarge)
 		return nil, err
 	}
 	result, err := relay.run(reqBody)

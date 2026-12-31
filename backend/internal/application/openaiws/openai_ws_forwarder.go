@@ -245,6 +245,11 @@ func (e *OpenAIWSClientCloseError) Reason() string {
 
 // OpenAIWSIngressHooks 定义入站 WS 每个 turn 的生命周期回调。
 type OpenAIWSIngressHooks struct {
+	// ForceHTTPBridge 仅属于本次调度选中的账号，不跨候选传递。
+	ForceHTTPBridge bool
+	// 仅交还尚未发往上游、可独立调度的桥接帧；截止时间属于整条连接。
+	DispatchBridgeTurn func(frame []byte, completedTurns int)
+	BridgeDeadline     time.Time
 	// ClientLifecycleContext is the request context before the ingress lease
 	// adds its independent cancellation signal. Downstream writes bind to it so
 	// an already-read terminal event can still reach the client on lease loss.

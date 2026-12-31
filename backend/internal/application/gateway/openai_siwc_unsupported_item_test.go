@@ -66,8 +66,9 @@ func TestSIWCToolSearchClientPairReachesFinalWire(t *testing.T) {
 	require.NoError(t, err)
 	// Client-side search is intentionally lowered to a normal function pair
 	// before the SIWC upstream sees it.
-	require.Equal(t, "function_call", gjson.GetBytes(plan.body, "input.0.type").String())
-	require.Equal(t, "function_call_output", gjson.GetBytes(plan.body, "input.1.type").String())
+	require.Equal(t, "additional_tools", gjson.GetBytes(plan.body, "input.0.type").String())
+	require.Equal(t, "function_call", gjson.GetBytes(plan.body, "input.1.type").String())
+	require.Equal(t, "function_call_output", gjson.GetBytes(plan.body, "input.2.type").String())
 }
 
 func TestSIWCUnsupportedInputFamiliesAreRejectedBeforeDispatch(t *testing.T) {

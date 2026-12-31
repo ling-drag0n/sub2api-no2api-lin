@@ -26,15 +26,27 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthrough(
 }
 
 func openAIPassthroughTurnStateKey(c *gin.Context, account *domain.Account, body []byte) string {
-	key := strings.TrimSpace(gjson.GetBytes(body, "prompt_cache_key").String())
-	if key != "" || account == nil || !account.IsOpenAIOAuth() || account.IsOpenAISIWC() {
-		return key
+	key, _, _ := openAIPassthroughSession(c, account, body, false)
+	return key
+}
+
+// 会话 ID 可以作为本地状态索引，但不能再作为 prompt_cache_key 派生一遍。
+func openAIPassthroughSession(c *gin.Context, account *domain.Account, body []byte, project bool) (key string, ids *codexOutboundSessionIDs, rewrite bool) {
+	key = strings.TrimSpace(openAIRequestBodyFieldView(c, body, "prompt_cache_key").Str)
+	if (!project && key != "") || account == nil || !account.IsOpenAIOAuth() || account.IsOpenAISIWC() {
+		return key, nil, false
 	}
-	ids := resolveCodexOutboundSessionIDs(c, account, body, "")
+	// WS 入口已隔离当前帧。桥接和状态索引复用同一投影，不再把出站 ID 当成客户端 ID。
+	if GetOpenAIClientTransport(c) == OpenAIClientTransportWS {
+		if projection := resolvedCodexMetadataProjection(c, account, body); projection != nil {
+			ids = projection.sessionIDs
+		}
+	}
 	if ids == nil {
-		return ""
+		ids = resolveCodexOutboundSessionIDs(c, account, body, key)
+		rewrite = project
 	}
-	return strings.TrimSpace(ids.sessionID)
+	return gatewayprotocol.FirstNonEmptyString(key, ids.sessionID), ids, rewrite
 }
 
 func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthroughWithFingerprint(
@@ -91,11 +103,10 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthroughWithFingerpr
 		}
 	}
 
-	promptCacheKey := openAIPassthroughTurnStateKey(c, account, body)
+	projectSession := fingerprintIDs == nil || fingerprintIDs.mode == domain.CodexFingerprintOff
+	turnStateKey, codexSessionIDs, rewrite := openAIPassthroughSession(c, account, body, projectSession)
 	outboundBody := body
-	var codexSessionIDs *codexOutboundSessionIDs
-	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && (fingerprintIDs == nil || fingerprintIDs.mode == domain.CodexFingerprintOff) {
-		codexSessionIDs = resolveCodexOutboundSessionIDs(c, account, body, promptCacheKey)
+	if rewrite {
 		var rewriteErr error
 		outboundBody, rewriteErr = rewriteCodexOutboundSessionMetadata(body, account, codexSessionIDs, c)
 		if rewriteErr != nil {
@@ -139,7 +150,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthroughWithFingerpr
 	// server-side as a per-account/session binding and restore it on the next
 	// OAuth request instead of relying on a late HTTP header mutation.
 	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && strings.TrimSpace(req.Header.Get(gatewayprotocol.OpenAICodexTurnStateHeader)) == "" {
-		savedTurnState := s.getOpenAICompatSessionTurnState(ctx, c, account, promptCacheKey)
+		savedTurnState := s.getOpenAICompatSessionTurnState(ctx, c, account, turnStateKey)
 		if savedTurnState == "" {
 			savedTurnState = s.getOpenAIHTTPSharedTurnState(ctx, c, account, body)
 		}
@@ -201,10 +212,10 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthroughWithFingerpr
 		}
 		// 用隔离后的 session 标识符覆盖客户端透传值，防止跨用户会话碰撞。
 		if clientSessionID == "" {
-			clientSessionID = promptCacheKey
+			clientSessionID = turnStateKey
 		}
 		if clientConversationID == "" {
-			clientConversationID = promptCacheKey
+			clientConversationID = turnStateKey
 		}
 		if clientSessionID != "" {
 			req.Header.Set("session_id", isolateOpenAISessionID(apiKeyID, clientSessionID))

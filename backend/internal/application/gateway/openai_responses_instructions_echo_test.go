@@ -202,7 +202,7 @@ func TestOpenAIGatewayService_OAuthResponses_InjectedInstructionsEchoRestored(t 
 			`{"model":"gpt-6.1-sol","stream":true,"input":[{"type":"message","role":"user","content":"Hi"}]}`)
 		require.NoError(t, err)
 		require.NotNil(t, result)
-		require.NotEmpty(t, gjson.GetBytes(upstream.LastBody, "instructions").String())
+		require.Equal(t, `""`, gjson.GetBytes(upstream.LastBody, "instructions").Raw)
 		require.NotContains(t, rec.Body.String(), instructionsEchoMarker)
 		require.Equal(t, gjson.Null, sseResponseInstructions(t, rec.Body.String(), "response.created").Type)
 		require.Equal(t, gjson.Null, sseResponseInstructions(t, rec.Body.String(), "response.completed").Type)

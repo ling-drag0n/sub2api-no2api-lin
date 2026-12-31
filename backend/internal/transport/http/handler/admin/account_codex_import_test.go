@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 )
 
 func TestParseCodexSessionImportEntriesSupportsRawTokenJSONAndArray(t *testing.T) {
@@ -498,6 +499,60 @@ func TestImportCodexSessionsSameUserDifferentWorkspacesCreatesSeparateAccounts(t
 	}
 }
 
+func TestImportCodexSessionsPassesPrewarmOnlyForNewOAuth(t *testing.T) {
+	svc := newCodexImportMemoryAdminService(nil)
+	handler := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	result, err := handler.importCodexSessions(context.Background(), CodexSessionImportRequest{
+		SkipDefaultGroupBind: boolPtr(true),
+		PrewarmOnCreate:      true,
+	}, []codexImportEntry{{Index: 1, Value: buildCodexRefreshImportValue(t, "workspace-1", "user-1", "refresh-1")}})
+	if err != nil {
+		t.Fatalf("importCodexSessions error = %v", err)
+	}
+	if result.Created != 1 || len(svc.createdAccounts) != 1 {
+		t.Fatalf("result = %+v, created = %d, want one created account", result, len(svc.createdAccounts))
+	}
+	extra := svc.createdAccounts[0].Extra
+	if extra[domain.CodexPrewarmContinuationExtraKey] != true {
+		t.Fatal("missing prewarm setting on new OAuth account")
+	}
+	if extra["openai_oauth_responses_websockets_v2_mode"] != nil || extra[domain.OpenAIHTTPWSSessionModeExtraKey] != nil {
+		t.Fatal("WS defaults belong to account creation, not the import request")
+	}
+}
+
+func TestImportCodexSessionsPreservesExplicitWSSettings(t *testing.T) {
+	svc := newCodexImportMemoryAdminService(nil)
+	handler := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
+	req := CodexSessionImportRequest{
+		SkipDefaultGroupBind: boolPtr(true),
+		Extra: map[string]any{
+			"openai_oauth_responses_websockets_v2_mode":    "off",
+			"openai_oauth_responses_websockets_v2_enabled": false,
+			"openai_http_ws_session_mode":                  domain.OpenAIHTTPWSSessionModeFullSession,
+		},
+	}
+	result, err := handler.importCodexSessions(context.Background(), req, []codexImportEntry{{
+		Index: 1, Value: buildCodexRefreshImportValue(t, "workspace-1", "user-1", "refresh-1"),
+	}})
+	if err != nil {
+		t.Fatalf("importCodexSessions error = %v", err)
+	}
+	if result.Created != 1 || len(svc.createdAccounts) != 1 {
+		t.Fatalf("result = %+v, created = %d, want one created account", result, len(svc.createdAccounts))
+	}
+	extra := svc.createdAccounts[0].Extra
+	if got := extra["openai_oauth_responses_websockets_v2_mode"]; got != "off" {
+		t.Fatalf("explicit WS mode = %v, want off", got)
+	}
+	if got := extra["openai_oauth_responses_websockets_v2_enabled"]; got != false {
+		t.Fatalf("explicit WS enabled = %v, want false", got)
+	}
+	if got := extra["openai_http_ws_session_mode"]; got != domain.OpenAIHTTPWSSessionModeFullSession {
+		t.Fatalf("explicit HTTP WS mode = %v, want full_session", got)
+	}
+}
+
 func TestCodexImportIdentityKeySeparatesDelimiterValues(t *testing.T) {
 	left := buildCodexImportIdentityKeys("ab:c", "shared-user", "", "", "refresh")
 	right := buildCodexImportIdentityKeys("ab", "c:shared-user", "", "", "refresh")
@@ -769,10 +824,14 @@ func TestImportCodexSessionsAccessTokenOnlySameUserUpdatesExisting(t *testing.T)
 			"chatgpt_user_id":    "user-1",
 			"access_token":       existingToken,
 		},
-		Extra: map[string]any{"openai_long_context_billing_enabled": false},
+		Extra: map[string]any{
+			"openai_long_context_billing_enabled":       false,
+			"openai_oauth_responses_websockets_v2_mode": domain.OpenAIWSIngressModePassthrough,
+			domain.OpenAIHTTPWSSessionModeExtraKey:      domain.OpenAIHTTPWSSessionModeFullSession,
+		},
 	}})
 	handler := NewAccountHandler(svc, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
-	req := CodexSessionImportRequest{SkipDefaultGroupBind: boolPtr(true)}
+	req := CodexSessionImportRequest{SkipDefaultGroupBind: boolPtr(true), PrewarmOnCreate: true}
 	entries := []codexImportEntry{
 		{Index: 1, Value: map[string]any{"access_token": existingToken}},
 	}
@@ -792,6 +851,14 @@ func TestImportCodexSessionsAccessTokenOnlySameUserUpdatesExisting(t *testing.T)
 	}
 	if got := svc.updatedAccounts[0].input.Extra["openai_long_context_billing_enabled"]; got != false {
 		t.Fatalf("openai_long_context_billing_enabled = %v, want false", got)
+	}
+	extra := svc.updatedAccounts[0].input.Extra
+	if _, exists := extra[domain.CodexPrewarmContinuationExtraKey]; exists {
+		t.Fatal("prewarm_on_create must not change an existing account")
+	}
+	if extra["openai_oauth_responses_websockets_v2_mode"] != domain.OpenAIWSIngressModePassthrough ||
+		extra[domain.OpenAIHTTPWSSessionModeExtraKey] != domain.OpenAIHTTPWSSessionModeFullSession {
+		t.Fatal("session reimport changed the existing WS modes")
 	}
 }
 

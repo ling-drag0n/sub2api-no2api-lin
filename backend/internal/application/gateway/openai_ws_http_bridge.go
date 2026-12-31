@@ -22,6 +22,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 func (s *OpenAIGatewayService) openAIWSHTTPBridgeEnabled() bool {
@@ -159,6 +160,8 @@ type openAIWSToolCallReplayCollector struct {
 	allItems     []json.RawMessage
 	allSeen      map[string]int
 	allBytes     int
+	done         map[int]int
+	coverage     openAIWSOutputCoverage
 	allTruncated bool
 	allOnly      bool // A full-history retry does not need a second copy of tool calls.
 	budget       *openAIWSBridgeHistoryBudget
@@ -174,52 +177,77 @@ func (c *openAIWSToolCallReplayCollector) AddEvent(eventType string, message []b
 	switch strings.TrimSpace(eventType) {
 	case "response.output_item.done":
 		item := gjson.Get(view, "item")
-		c.addAllItem(item)
 		c.addItem(item)
-	case "response.completed", "response.done":
-		output := gjson.Get(view, "response.output")
-		if !output.IsArray() {
-			return
-		}
-		hadItems := len(c.allItems) != 0
-		output.ForEach(func(_, item gjson.Result) bool {
-			c.addAllItem(item)
-			c.addItem(item)
-			return !c.toolOverflow
-		})
-		// Restore the terminal snapshot order only when it covers every
-		// collected item. Keep item.done data missing from sparse terminals.
-		if hadItems && !c.allTruncated && len(c.allItems) > 1 && output.Get("#").Int() == int64(len(c.allItems)) {
-			ordered := make([]json.RawMessage, 0, len(c.allItems))
-			used := make([]bool, len(c.allItems))
-			output.ForEach(func(_, item gjson.Result) bool {
-				key := openAIWSReplayItemKey(item)
-				index, ok := c.allSeen[key]
-				if !ok || used[index] {
-					return false
-				}
-				used[index] = true
-				ordered = append(ordered, c.allItems[index])
-				return true
-			})
-			if len(ordered) == len(c.allItems) {
-				c.allItems = ordered
-				for i, item := range ordered {
-					c.allSeen[openAIWSReplayItemKey(gjson.ParseBytes(item))] = i
-				}
+		before := len(c.allItems)
+		pos := c.addAllItem(item, false)
+		if index, ok := openAIMessageEventIndex(message); ok && pos == before {
+			if c.done == nil {
+				c.done = make(map[int]int)
 			}
+			c.done[index] = pos
+		}
+	case "response.completed", "response.done":
+		c.finishOutput(gjson.Get(view, "response.output"))
+	default:
+		if !c.allTruncated && !c.coverage.track(eventType, message) {
+			c.allTruncated = true
 		}
 	}
 }
 
-func (c *openAIWSToolCallReplayCollector) Items() []json.RawMessage {
-	return slices.Clone(c.items)
+func (c *openAIWSToolCallReplayCollector) finishOutput(output gjson.Result) {
+	// 仅在收到过 done 时才需要恢复终态顺序。重复 ID 不得挤掉其他项目。
+	var ordered []json.RawMessage
+	if output.IsArray() {
+		seen := make([]bool, len(c.allItems))
+		output.ForEach(func(i, item gjson.Result) bool {
+			c.addItem(item)
+			pos := c.addAllItem(item, true)
+			if len(seen) != 0 && pos >= 0 {
+				if pos == len(seen) {
+					// 稀疏快照只补缺失的索引，不覆盖已有 done 的位置。
+					index := int(i.Int())
+					if _, exists := c.done[index]; c.done != nil && !exists {
+						c.done[index] = pos
+					}
+					seen = append(seen, false)
+				}
+				if !seen[pos] {
+					seen[pos] = true
+					ordered = append(ordered, c.allItems[pos])
+				}
+			}
+			return !c.toolOverflow
+		})
+	}
+	if len(ordered) == len(c.allItems) {
+		c.allItems, c.done = ordered, nil
+	}
+	c.allTruncated = c.allTruncated || !c.coverage.coveredBy(c.allItems, c.done)
+	c.allItems = orderedReplayItems(c.allItems, c.done)
+	c.allSeen, c.done = nil, nil
 }
 
-// ReplayComplete reports whether Items holds every output item of the turn,
-// i.e. nothing was filtered out, truncated, or skipped.
+func (c *openAIWSToolCallReplayCollector) Items() []json.RawMessage {
+	if c.allTruncated || len(c.items) == 0 {
+		return slices.Clone(c.items)
+	}
+	// 工具子序列也从终态取参数。独立的工具副本只在全量历史超限时兜底。
+	if len(c.items) == len(c.allItems) {
+		return c.AllItems()
+	}
+	items := make([]json.RawMessage, 0, len(c.items))
+	for _, raw := range c.allItems {
+		if gatewayprotocol.IsCodexToolCallContextItemType(gjson.GetBytes(raw, "type").Str) {
+			items = append(items, raw)
+		}
+	}
+	return items
+}
+
+// ReplayComplete reports whether the selected replay sequence covers all outputs.
 func (c *openAIWSToolCallReplayCollector) ReplayComplete() bool {
-	return c != nil && !c.disabled && !c.toolOverflow && !c.allTruncated && len(c.allItems) == len(c.items)
+	return c != nil && !c.disabled && !c.toolOverflow && !c.allTruncated && (c.allOnly || len(c.allItems) == len(c.items))
 }
 
 func (c *openAIWSToolCallReplayCollector) AllItems() []json.RawMessage {
@@ -239,33 +267,45 @@ func openAIWSReplayItemKey(item gjson.Result) string {
 	return strings.TrimSpace(item.Raw)
 }
 
-func (c *openAIWSToolCallReplayCollector) addAllItem(item gjson.Result) {
-	if !item.Exists() || item.Type != gjson.JSON {
-		return
-	}
-	raw := strings.TrimSpace(item.Raw)
-	if raw == "" || !strings.HasPrefix(raw, "{") || strings.TrimSpace(item.Get("type").String()) == "" {
-		return
-	}
-	if c.allTruncated {
-		return
+func (c *openAIWSToolCallReplayCollector) addAllItem(item gjson.Result, terminal bool) int {
+	if c.allTruncated || !item.IsObject() || strings.TrimSpace(item.Get("type").Str) == "" {
+		return -1
 	}
 	key := openAIWSReplayItemKey(item)
-	if _, ok := c.allSeen[key]; ok {
-		return
+	pos, exists := c.allSeen[key]
+	raw := item.Raw
+	delta := len(raw)
+	if exists {
+		if !terminal || !completedBridgeItem(item) || gatewayprotocol.RequestJSONReadOnlyString(c.allItems[pos]) == raw {
+			return pos
+		}
+		delta -= len(c.allItems[pos])
 	}
-	if len(c.allItems) >= openaiws.OpenAIWSAccountFailoverReplayMaxItems || c.allBytes+len(raw) > openaiws.OpenAIWSAccountFailoverReplayMaxBytes ||
-		(c.budget != nil && !c.budget.reserve(int64(len(raw)+len(key)+openAIWSBridgeHistoryItemOverhead))) {
+	cost := int64(delta)
+	if !exists {
+		cost += int64(len(key) + openAIWSBridgeHistoryItemOverhead)
+	}
+	if (!exists && len(c.allItems) >= openaiws.OpenAIWSAccountFailoverReplayMaxItems) ||
+		c.allBytes+delta > openaiws.OpenAIWSAccountFailoverReplayMaxBytes ||
+		(c.budget != nil && cost > 0 && !c.budget.reserve(cost)) {
 		c.allTruncated = true
 		c.allItems, c.allSeen = nil, nil
-		return
+		return -1
 	}
-	if c.allSeen == nil {
-		c.allSeen = make(map[string]int)
+	if c.budget != nil && cost < 0 {
+		c.budget.release(-cost)
 	}
-	c.allSeen[strings.Clone(key)] = len(c.allItems)
-	c.allItems = append(c.allItems, json.RawMessage(raw))
-	c.allBytes += len(raw)
+	if !exists {
+		if c.allSeen == nil {
+			c.allSeen = make(map[string]int)
+		}
+		pos = len(c.allItems)
+		c.allSeen[strings.Clone(key)] = pos
+		c.allItems = append(c.allItems, nil)
+	}
+	c.allItems[pos] = json.RawMessage(raw)
+	c.allBytes += delta
+	return pos
 }
 
 func (c *openAIWSToolCallReplayCollector) addItem(item gjson.Result) {
@@ -323,7 +363,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurn(
 	return s.proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 		ctx, c, account, token, payload, payloadBytes, originalModel,
 		imageBillingModel, imageSizeTier, imageInputSize, grokCacheIdentity, turn,
-		fingerprintIDs, nil, writeClientMessage,
+		fingerprintIDs, nil, "", writeClientMessage,
 	)
 }
 
@@ -342,6 +382,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 	turn int,
 	fingerprintIDs *codexFingerprintIDs,
 	replayCollector *openAIWSToolCallReplayCollector,
+	storedParent string,
 	writeClientMessage func([]byte) error,
 ) (*domain.OpenAIForwardResult, error) {
 	if s == nil {
@@ -366,8 +407,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 	responseModelObserver := &gatewayprotocol.UpstreamResponseModelObserver{}
 	timingCollector := &openaitiming.Collector{}
 
-	// 此时上轮历史已经合并。HTTP 不带 previous_response_id，合并后仍缺原始
-	// 调用的结果须在发出请求前终止，不能交给下一账号重放。
+	// SIWC 只能使用本地合并后的历史，不转发客户端的父响应指针。
 	if account.IsOpenAISIWC() {
 		prepared, planErr := prepareSIWCHTTPRequest(c, account, payload, siwcTransportHTTPBridge)
 		if planErr != nil {
@@ -376,11 +416,12 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 		}
 		payload = prepared
 	}
-	body, err := openaiws.PrepareOpenAIWSHTTPBridgeBody(payload)
+	body, err := openaiws.PrepareOpenAIWSHTTPBridgeSessionBody(payload, storedParent)
 	if err != nil {
 		return nil, fmt.Errorf("prepare http bridge body: %w", err)
 	}
-	if account.Platform != domain.PlatformGrok && isOpenAIResponsesLiteWebSocketPayload(payload) {
+	lite := account.Platform != domain.PlatformGrok && isOpenAIResponsesLiteWebSocketPayload(payload)
+	if lite {
 		liteBody, liteChanged, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(body, account)
 		if liteErr != nil {
 			return nil, fmt.Errorf("normalize responses Lite payload: %w", liteErr)
@@ -391,9 +432,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 	}
 
 	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() {
-		body, _, err = normalizeCodexAdditionalToolsIDsBody(body)
+		headerLite := c != nil && c.Request != nil && isOpenAIResponsesLiteHeader(c.GetHeader(gatewayprotocol.ResponsesLiteHeader))
+		body, _, err = normalizeOpenAIOAuthReplayHistoryForAccount(body, account, false, lite || headerLite)
 		if err != nil {
-			return nil, fmt.Errorf("normalize HTTP bridge additional_tools IDs: %w", err)
+			return nil, fmt.Errorf("normalize HTTP bridge replay: %w", err)
 		}
 	}
 	modelCtx := withOpenAIOAuthGatewayTurnKey(ctx, turn)
@@ -429,7 +471,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 	if err != nil {
 		return nil, err
 	}
-	if account.Platform != domain.PlatformGrok && isOpenAIResponsesLiteWebSocketPayload(payload) {
+	if lite {
 		upstreamReq.Header.Set(gatewayprotocol.ResponsesLiteHeader, "true")
 	}
 	// The passthrough builder already stripped the mapped Lite body marker.
@@ -536,6 +578,26 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 	upstreamTerminalEvent := ""
 	sawDone := false
 	wroteDownstream := false
+	var delivered *openAIWSBridgeDelivery
+	// 非存储型 API Key 和普通 OAuth 共享交付历史。persistent 仍按原始事件保留时钟与推理项。
+	if !replayCollector.disabled && !replayCollector.allOnly && usesOpenAIWSBridgeHistory(account) &&
+		!(account.IsOpenAIApiKey() && gjson.GetBytes(payload, "store").Type == gjson.True) {
+		budget := replayCollector.budget
+		if budget == nil {
+			budget = &openAIWSBridgeHistoryBudget{}
+			defer budget.reset()
+		}
+		delivered = &openAIWSBridgeDelivery{budget: budget}
+		// 记录投影后的实际帧，而不是上游原始事件或仍在等待刷出的消息。
+		write := writeClientMessage
+		writeClientMessage = func(message []byte) error {
+			if err := write(message); err != nil {
+				return err
+			}
+			delivered.record(message)
+			return nil
+		}
+	}
 	writeProjectedMessage, finishMessageProjection := projectOpenAIResponsesMessageWriter(writeClientMessage)
 	writeClientMessage = writeProjectedMessage
 	defer func() {
@@ -588,6 +650,8 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			ReasoningEffort:               gatewayprotocol.ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromRequestBody(nil, account.IsOpenAI(), body, mappedModel, originalModel), body, mappedModel),
 			Stream:                        reqStream,
 			OpenAIWSMode:                  true,
+			ClientProtocol:                "ws",
+			UpstreamProtocol:              "http",
 			UpstreamTerminalEvent:         upstreamTerminalEvent,
 			ResponseHeaders:               openaiws.CloneHeader(resp.Header),
 			Duration:                      time.Since(turnStart),
@@ -617,8 +681,56 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 	scanner.Buffer(scanBuf[:0], maxLineSize)
 	defer gatewayprotocol.PutSSEScannerBuf64K(scanBuf)
 
+	flushClientMessages := func(last []byte) error {
+		messages := append(pendingClientMessages, last)
+		pendingClientMessages = nil
+		pendingClientMessageBytes = 0
+		for _, message := range messages {
+			if err := writeClientMessage(message); err != nil {
+				if openaiws.IsOpenAIWSClientDisconnectError(err) {
+					clientDisconnected = true
+					closeStatus, closeReason := openaiws.SummarizeOpenAIWSReadCloseError(err)
+					openaiws.LogOpenAIWSModeInfo(
+						"ingress_ws_http_bridge_client_disconnected_drain account_id=%d turn=%d close_status=%s close_reason=%s",
+						account.ID, turn, closeStatus,
+						openaiws.TruncateOpenAIWSLogValue(closeReason, openaiws.OpenAIWSHeaderValueMaxLen),
+					)
+					return nil
+				}
+				return openaiws.WrapOpenAIWSIngressTurnError(
+					"write_client", fmt.Errorf("write client websocket event: %w", err), wroteDownstream,
+				)
+			}
+			wroteDownstream = true
+		}
+		return nil
+	}
+
+	var bareError []byte
+	var bareErrorMessage, sseEventType string
+	var bareErrorStatus int
+	upstreamProgress := false
+	canReplay := func() bool {
+		return !wroteDownstream && !clientDisconnected && !upstreamProgress &&
+			!usage.HasObservedTokens() && imageCounter.BillableCount() == 0
+	}
+	applyBareError := func() {
+		lineage.observe(bareError)
+		if bareErrorStatus != 0 {
+			canonicalModel := canonicalOpenAIAccountSchedulingModel(account, originalModel)
+			s.handleOpenAIAccountUpstreamError(ctx, account, bareErrorStatus, resp.Header, bareError, canonicalModel)
+		}
+	}
 	for scanner.Scan() {
 		line := scanner.Text()
+		if name, ok := extractOpenAISSEEventLine(line); ok {
+			sseEventType = name
+			continue
+		}
+		if strings.TrimSpace(line) == "" {
+			sseEventType = ""
+			continue
+		}
 		data, ok := gatewayprotocol.ExtractOpenAISSEDataLine(line)
 		if !ok {
 			continue
@@ -633,16 +745,46 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 		}
 
 		upstreamMessage := []byte(trimmedData)
+		if sseEventType != "" && strings.TrimSpace(gjson.GetBytes(upstreamMessage, "type").String()) == "" {
+			if patched, err := sjson.SetBytes(upstreamMessage, "type", sseEventType); err == nil {
+				upstreamMessage = patched
+			}
+		}
 		if normalized, changed := normalizeCompletedImageGenerationStatus(upstreamMessage); changed {
 			upstreamMessage = normalized
 		}
 		eventType, eventResponseID, response := openaiws.ParseOpenAIWSEventEnvelope(upstreamMessage)
+		// 与原生 WS 共用快照合并：先采集计量，再决定是否隐藏事件或重试。
+		if account.IsOpenAI() {
+			if !strings.HasSuffix(eventType, ".delta") && gjson.ValidBytes(upstreamMessage) &&
+				gatewayprotocol.ObserveOpenAIWSUsage(upstreamMessage, eventType, openaiws.IsOpenAIWSTerminalEvent(eventType), &usage, imageCounter) {
+				upstreamProgress = true
+			}
+		} else {
+			if openaiws.OpenAIWSEventShouldParseUsage(eventType) {
+				openaiws.ParseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)
+			}
+			imageCounter.AddSSEData(upstreamMessage)
+		}
+		if bareError != nil {
+			switch eventType {
+			case "response.completed", "response.done":
+				bareError = nil
+			case "response.failed":
+				lineage.observe(bareError)
+				bareError = nil
+			case "error":
+			default:
+				// 等真实终态，后续中间帧既不发给客户端，也不进入工具重放历史。
+				continue
+			}
+		}
 		rejection := s.siwcEventRejection(c, account, eventType, upstreamMessage)
 		if rejection != nil {
 			learnSIWCCapabilityEvidence(c, account, rejection.evidence)
 		}
 		if account.Platform == domain.PlatformOpenAI {
-			if rejection == nil && !wroteDownstream && !clientDisconnected && (eventType == "" || eventType == "error" || eventType == "response.failed") &&
+			if rejection == nil && (eventType == "" || eventType == "error" || eventType == "response.failed") && canReplay() &&
 				!isOpenAIWorkspaceIPEvent(account, upstreamMessage) && openAIToolResultRetryAllowed(c, account) && openAIToolResultTransientFailure(upstreamMessage) &&
 				openAICompleteToolResultRequest(body) {
 				return nil, s.toolResultFailover(ctx, c, account, resp.Header, upstreamMessage, originalModel)
@@ -659,7 +801,8 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 		createdAtStamper.Observe(upstreamMessage, eventType)
 		responseModelObserver.ObserveOpenAI(upstreamMessage, eventType)
 		timingCollector.Observe(upstreamMessage, eventType)
-		if responseID == "" && eventResponseID != "" {
+		// 交付历史只认 response.id，顶层 id 可能只是当前事件的 ID。
+		if responseID == "" && eventResponseID != "" && (delivered == nil || response.Get("id").Str != "") {
 			responseID = eventResponseID
 		}
 		if eventType != "" {
@@ -685,21 +828,20 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 				firstTokenMs = &ms
 			}
 		}
-		if openaiws.OpenAIWSEventShouldParseUsage(eventType) {
-			openaiws.ParseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)
-		}
 		if eventType == "response.incomplete" || gatewayprotocol.IsOpenAIRefusalStreamEvent(eventType, upstreamMessage) {
 			gatewayprotocol.MarkOpenAIUpstreamSafetyEvent(c, 200, upstreamMessage, "")
 		}
 		if eventType == "error" || eventType == "response.failed" {
-			lineage.observe(upstreamMessage)
+			if eventType == "response.failed" {
+				lineage.observe(upstreamMessage)
+			}
 			if isOpenAIWorkspaceIPEvent(account, upstreamMessage) {
-				if !wroteDownstream {
+				if canReplay() {
 					return nil, newOpenAIWorkspaceIPFailure(resp.Header)
 				}
 				upstreamMessage = openAIWorkspaceIPClientEvent(upstreamMessage)
 			} else if rejection != nil {
-				if !wroteDownstream && !clientDisconnected {
+				if canReplay() {
 					if failover := siwcFailover(c, rejection); failover != nil {
 						upstreamTerminalEvent = eventType
 						return resultWithUsage(), failover
@@ -713,7 +855,6 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			}
 			markOpenAICyberPolicyEvent(c, upstreamMessage, http.StatusOK, &usage)
 		}
-		imageCounter.AddSSEData(upstreamMessage)
 
 		if needModelReplace && len(mappedModelBytes) > 0 && openaiws.OpenAIWSEventMayContainModel(eventType) && strings.Contains(trimmedData, mappedModel) {
 			upstreamMessage = openaiws.ReplaceOpenAIWSMessageModel(upstreamMessage, mappedModel, originalModel)
@@ -726,7 +867,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 		if stamped, changed := createdAtStamper.Stamp(upstreamMessage, eventType); changed {
 			upstreamMessage = stamped
 		}
-		replayCollector.AddEvent(eventType, upstreamMessage)
+		if delivered == nil {
+			replayCollector.AddEvent(eventType, upstreamMessage)
+		}
 
 		var upstreamEventErr error
 		if eventType == "error" || eventType == "response.failed" {
@@ -735,11 +878,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 				errMessage = "upstream error event"
 			}
 			statusCode := OpenAIStreamFailureStatus(upstreamMessage, errMessage)
-			shouldFailover := openAIStreamFailedEventShouldFailover(upstreamMessage, errMessage)
+			shouldFailover := openAIResponseFailureShouldFailover(upstreamMessage, errMessage)
 			if eventType == "error" {
 				errCodeRaw, errTypeRaw, _ := openaiws.ParseOpenAIWSErrorEventFields(upstreamMessage)
 				statusCode = openaiws.OpenAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
-				shouldFailover = s.shouldFailoverOpenAIUpstreamResponse(statusCode, errMessage, upstreamMessage)
 			}
 			requestScopedCapacity := gatewayprotocol.IsOpenAIUpstreamCapacityShedEvent(upstreamMessage)
 			if account.Platform == domain.PlatformGrok && eventType == "error" {
@@ -753,27 +895,35 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 					shouldFailover = s.shouldFailoverGrokUpstreamError(statusCode, upstreamMessage)
 					s.handleGrokAccountUpstreamError(modelCtx, account, statusCode, resp.Header, upstreamMessage)
 				}
-			} else if eventType == "error" && shouldFailover && !requestScopedCapacity {
-				accountStatus := statusCode
-				if transientStatus := openaiws.OpenAIWSPayloadTransientStatus(upstreamMessage); transientStatus != 0 {
-					accountStatus = transientStatus
-				}
-				canonicalModel := canonicalOpenAIAccountSchedulingModel(account, originalModel)
-				s.handleOpenAIAccountUpstreamError(ctx, account, accountStatus, resp.Header, upstreamMessage, canonicalModel)
 			}
 			canRetryTurn := turn == 1 || statusCode == http.StatusTooManyRequests ||
 				(account.Platform == domain.PlatformOpenAI && requestScopedCapacity)
-			if !wroteDownstream && shouldFailover && canRetryTurn {
+			failover := canReplay() && shouldFailover && canRetryTurn
+			if wroteDownstream && requestScopedCapacity && !capacityFailoverSuppressedLogged {
+				logOpenAICapacityFailoverSuppressed(ctx, account, "ws_http_bridge", resp.Header.Get("x-request-id"), eventType)
+				capacityFailoverSuppressedLogged = true
+			}
+			if eventType == "error" && account.IsOpenAI() {
+				// 裸错不代表本轮已结束。未切号时，等上游终态再决定是否记账号异常。
+				bareError, bareErrorMessage, bareErrorStatus = upstreamMessage, errMessage, 0
+				if shouldFailover && !requestScopedCapacity {
+					bareErrorStatus = statusCode
+					if transient := openaiws.OpenAIWSPayloadTransientStatus(upstreamMessage); transient != 0 {
+						bareErrorStatus = transient
+					}
+				}
+				if !failover {
+					continue
+				}
+				applyBareError()
+			}
+			if failover {
 				if account.Platform == domain.PlatformGrok {
 					return nil, gatewayprotocol.NewOpenAIUpstreamFailoverError(statusCode, resp.Header, upstreamMessage, errMessage, false)
 				}
 				return nil, s.newOpenAIStreamFailoverError(
 					c, account, true, resp.Header.Get("x-request-id"), upstreamMessage, errMessage, resp.Header,
 				)
-			}
-			if wroteDownstream && requestScopedCapacity && !capacityFailoverSuppressedLogged {
-				logOpenAICapacityFailoverSuppressed(ctx, account, "ws_http_bridge", resp.Header.Get("x-request-id"), eventType)
-				capacityFailoverSuppressedLogged = true
 			}
 			if eventType == "error" {
 				upstreamEventErr = errors.New(errMessage)
@@ -792,7 +942,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			stageBeforeSemanticOutput := account.Platform == domain.PlatformOpenAI && !wroteDownstream
 			stageFull := int64(len(clientMessage)) > openAIFirstOutputStageMaxBytes-pendingClientMessageBytes
 			commitStagedMessages := !stageBeforeSemanticOutput ||
-				(turn > 1 && (stageFull || upstreamEventErr != nil)) ||
+				(stageFull && (turn > 1 || !canReplay())) ||
 				openAIStreamDataStartsClientOutput(string(clientMessage), eventType) ||
 				openaiws.IsOpenAIWSTerminalEvent(eventType)
 			if stageBeforeSemanticOutput && !commitStagedMessages {
@@ -809,37 +959,12 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 				}
 				pendingClientMessages = append(pendingClientMessages, append([]byte(nil), clientMessage...))
 				pendingClientMessageBytes += int64(len(clientMessage))
-			} else {
-				messages := append(pendingClientMessages, clientMessage)
-				pendingClientMessages = nil
-				pendingClientMessageBytes = 0
-				for _, message := range messages {
-					if err := writeClientMessage(message); err != nil {
-						if openaiws.IsOpenAIWSClientDisconnectError(err) {
-							clientDisconnected = true
-							closeStatus, closeReason := openaiws.SummarizeOpenAIWSReadCloseError(err)
-							openaiws.LogOpenAIWSModeInfo(
-								"ingress_ws_http_bridge_client_disconnected_drain account_id=%d turn=%d close_status=%s close_reason=%s",
-								account.ID,
-								turn,
-								closeStatus,
-								openaiws.TruncateOpenAIWSLogValue(closeReason, openaiws.OpenAIWSHeaderValueMaxLen),
-							)
-							break
-						}
-						return nil, openaiws.WrapOpenAIWSIngressTurnError(
-							"write_client",
-							fmt.Errorf("write client websocket event: %w", err),
-							wroteDownstream,
-						)
-					}
-					wroteDownstream = true
-				}
+			} else if err := flushClientMessages(clientMessage); err != nil {
+				return nil, err
 			}
 		}
 
 		if upstreamEventErr != nil {
-			observeInvalidEncryptedTerminal(scanner, resp.Body, lineage)
 			return resultWithUsage(), upstreamEventErr
 		}
 		if openaiws.IsOpenAIWSTerminalEvent(eventType) {
@@ -865,8 +990,24 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 				clientDisconnected,
 			)
 			result := resultWithUsage()
-			if account.IsOpenAIOAuth() && !clientDisconnected {
-				result.ResponseID = openAIWSCompletedParentID(upstreamTerminalEvent, response)
+			if account.IsOpenAI() {
+				if delivered != nil {
+					if !clientDisconnected && ctx.Err() == nil && delivered.parent != "" && delivered.parent == result.ResponseID {
+						result.WsReplayInputExists = true
+						result.WsReplayInput = delivered.output
+						if account.IsOpenAIApiKey() && !openaiws.ReplayWithinFailoverLimits(delivered.output) {
+							replayCollector.allTruncated = true
+						} else {
+							result.WsAccountFailoverReplayInput = delivered.output
+						}
+					} else {
+						result.ResponseID = ""
+					}
+				} else if clientDisconnected {
+					result.ResponseID = ""
+				} else {
+					result.ResponseID = openAIWSCompletedParentID(upstreamTerminalEvent, response)
+				}
 				if result.ResponseID != "" {
 					result.RequestID = result.ResponseID
 				}
@@ -874,19 +1015,29 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			return result, nil
 		}
 	}
-	if err := scanner.Err(); err != nil {
-		streamErr := fmt.Errorf("read upstream http bridge stream: %w", err)
-		if turn == 1 && !wroteDownstream {
-			return nil, s.handleOpenAIUpstreamTransportError(modelCtx, c, account, streamErr, true)
-		}
-		return resultWithUsage(), streamErr
-	}
 	terminalErr := errors.New("upstream http bridge stream ended before terminal event")
-	if sawDone {
+	if err := scanner.Err(); err != nil {
+		terminalErr = fmt.Errorf("read upstream http bridge stream: %w", err)
+	} else if bareError != nil {
+		terminalErr = errors.New(bareErrorMessage)
+	} else if sawDone {
 		terminalErr = errors.New("upstream http bridge stream sent [DONE] before terminal event")
 	}
-	if turn == 1 && !wroteDownstream {
+	if bareError != nil {
+		applyBareError()
+	} else if turn == 1 && canReplay() {
 		return nil, s.handleOpenAIUpstreamTransportError(modelCtx, c, account, terminalErr, true)
+	} else {
+		bareErrorMessage = "Upstream stream ended before completion"
+	}
+	if account.IsOpenAI() && (bareError != nil || !canReplay()) {
+		upstreamTerminalEvent = "response.failed"
+		if !clientDisconnected {
+			frame := buildOpenAIWSHTTPBridgeFailedEvent(responseID, originalModel, createdAtStamper.Value(), bareError, bareErrorMessage)
+			if err := flushClientMessages(frame); err != nil {
+				return resultWithUsage(), err
+			}
+		}
 	}
 	return resultWithUsage(), terminalErr
 }

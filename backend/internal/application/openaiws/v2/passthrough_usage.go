@@ -1,11 +1,34 @@
 package openai_ws_v2
 
 import (
+	"bytes"
 	"strings"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
 	"github.com/tidwall/gjson"
 )
+
+type relayUsageSnapshot struct {
+	usage      Usage
+	responseID string
+	bareError  bool
+}
+
+func (s *relayUsageSnapshot) bind(responseID, eventType string) {
+	// 无 ID 的 error 可紧接权威 response.failed，但不能带入下一轮。
+	differentResponse := responseID != "" && s.responseID != "" && responseID != s.responseID
+	unrelatedError := s.bareError && (eventType == "response.created" ||
+		isTerminalEvent(eventType) && eventType != "response.failed" && (responseID == "" || s.responseID == ""))
+	if differentResponse || unrelatedError {
+		*s = relayUsageSnapshot{}
+	}
+	if responseID != "" {
+		s.responseID = responseID
+	}
+	if eventType == "error" {
+		s.bareError = true
+	}
+}
 
 func parseUsageAndAccumulate(
 	state *relayState,
@@ -13,11 +36,46 @@ func parseUsageAndAccumulate(
 	eventType string,
 	onParseFailure func(eventType string, usageRaw string),
 ) Usage {
-	if state == nil || len(message) == 0 || !shouldParseUsage(eventType) {
+	if state == nil || len(message) == 0 {
+		return Usage{}
+	}
+	requireTotals := isTerminalEvent(eventType) || eventType == "error"
+	parsedUsage := parseRelayUsage(message, eventType, requireTotals, onParseFailure)
+	if !requireTotals {
+		// 进度帧是累计快照，按非零字段更新，不累加到连接账单。
+		mergeRelayUsageNonZero(&state.turnUsage.usage, parsedUsage)
+		return Usage{}
+	}
+	if !relayUsageHasTokens(parsedUsage) && relayUsageHasTokens(state.turnUsage.usage) {
+		parsedUsage = state.turnUsage.usage
+	}
+	if eventType == "error" {
+		state.turnUsage.usage = parsedUsage
+		return Usage{}
+	}
+	// 终态非零时整份替换，包括明确为零的缓存和输出。
+	state.turnUsage = relayUsageSnapshot{}
+	state.usage.InputTokens += parsedUsage.InputTokens
+	state.usage.ImageInputTokens += parsedUsage.ImageInputTokens
+	state.usage.OutputTokens += parsedUsage.OutputTokens
+	state.usage.ReasoningTokens = apicompat.SumReasoningTokens(state.usage.ReasoningTokens, parsedUsage.ReasoningTokens)
+	state.usage.CacheCreationInputTokens += parsedUsage.CacheCreationInputTokens
+	state.usage.CacheCreation30mTokens += parsedUsage.CacheCreation30mTokens
+	state.usage.CacheCreation12hTokens += parsedUsage.CacheCreation12hTokens
+	state.usage.CacheReadInputTokens += parsedUsage.CacheReadInputTokens
+	state.usage.ImageOutputTokens += parsedUsage.ImageOutputTokens
+	return parsedUsage
+}
+
+func parseRelayUsage(message []byte, eventType string, requireTotals bool, onParseFailure func(string, string)) Usage {
+	if !bytes.Contains(message, []byte(`"usage"`)) {
 		return Usage{}
 	}
 	usageResult := gjson.GetBytes(message, "response.usage")
 	if !usageResult.Exists() {
+		usageResult = gjson.GetBytes(message, "usage")
+	}
+	if !usageResult.Exists() || usageResult.Type == gjson.Null {
 		return Usage{}
 	}
 	usageRaw := strings.TrimSpace(usageResult.Raw)
@@ -29,17 +87,20 @@ func parseUsageAndAccumulate(
 		return Usage{}
 	}
 
-	inputResult := gjson.GetBytes(message, "response.usage.input_tokens")
+	inputResult := usageResult.Get("input_tokens")
 	if !inputResult.Exists() {
-		inputResult = gjson.GetBytes(message, "response.usage.prompt_tokens")
+		inputResult = usageResult.Get("prompt_tokens")
 	}
-	outputResult := gjson.GetBytes(message, "response.usage.output_tokens")
+	outputResult := usageResult.Get("output_tokens")
 	if !outputResult.Exists() {
-		outputResult = gjson.GetBytes(message, "response.usage.completion_tokens")
+		outputResult = usageResult.Get("completion_tokens")
 	}
-	cachedResult := gjson.GetBytes(message, "response.usage.input_tokens_details.cached_tokens")
+	cachedResult := usageResult.Get("input_tokens_details.cached_tokens")
 	if !cachedResult.Exists() {
-		cachedResult = gjson.GetBytes(message, "response.usage.prompt_tokens_details.cached_tokens")
+		cachedResult = usageResult.Get("prompt_tokens_details.cached_tokens")
+	}
+	if !cachedResult.Exists() {
+		cachedResult = usageResult.Get("input_token_details.cached_tokens")
 	}
 	imageTokens := usageResult.Get("output_tokens_details.image_tokens").Int()
 	if imageTokens == 0 {
@@ -48,6 +109,12 @@ func parseUsageAndAccumulate(
 	imageInputTokens := usageResult.Get("input_tokens_details.image_tokens").Int()
 	if imageInputTokens <= 0 {
 		imageInputTokens = usageResult.Get("prompt_tokens_details.image_tokens").Int()
+	}
+	cacheCreation := openAICacheCreationTokensFromUsage(usageResult)
+	reasoning := apicompat.ReasoningTokensFromUsage(usageResult)
+	if !inputResult.Exists() && !outputResult.Exists() && !cachedResult.Exists() &&
+		imageTokens == 0 && imageInputTokens == 0 && cacheCreation == 0 && reasoning == nil {
+		return Usage{}
 	}
 	imageGen := gjson.GetBytes(message, "response.tool_usage.image_gen")
 	if !imageGen.Exists() {
@@ -60,8 +127,8 @@ func parseUsageAndAccumulate(
 		imageInputTokens = max(imageGen.Get("input_tokens_details.image_tokens").Int(), 0)
 	}
 
-	inputTokens, inputOK := parseUsageIntField(inputResult, true)
-	outputTokens, outputOK := parseUsageIntField(outputResult, true)
+	inputTokens, inputOK := parseUsageIntField(inputResult, requireTotals)
+	outputTokens, outputOK := parseUsageIntField(outputResult, requireTotals)
 	cachedTokens, cachedOK := parseUsageIntField(cachedResult, false)
 	if !inputOK || !outputOK || !cachedOK {
 		recordUsageParseFailure()
@@ -72,26 +139,47 @@ func parseUsageAndAccumulate(
 		return Usage{}
 	}
 	parsedUsage := Usage{
-		ReasoningTokens:          apicompat.ReasoningTokensFromUsage(usageResult),
+		ReasoningTokens:          reasoning,
 		InputTokens:              inputTokens,
 		ImageInputTokens:         int(imageInputTokens),
 		OutputTokens:             outputTokens,
-		CacheCreationInputTokens: openAICacheCreationTokensFromUsage(usageResult),
+		CacheCreationInputTokens: cacheCreation,
 		CacheReadInputTokens:     cachedTokens,
 		ImageOutputTokens:        int(imageTokens),
 	}
 	parsedUsage.CacheCreation30mTokens, parsedUsage.CacheCreation12hTokens = apicompat.CacheCreationTTLTokensFromUsage(usageResult, parsedUsage.CacheCreationInputTokens)
-
-	state.usage.InputTokens += parsedUsage.InputTokens
-	state.usage.ImageInputTokens += parsedUsage.ImageInputTokens
-	state.usage.OutputTokens += parsedUsage.OutputTokens
-	state.usage.ReasoningTokens = apicompat.SumReasoningTokens(state.usage.ReasoningTokens, parsedUsage.ReasoningTokens)
-	state.usage.CacheCreationInputTokens += parsedUsage.CacheCreationInputTokens
-	state.usage.CacheCreation30mTokens += parsedUsage.CacheCreation30mTokens
-	state.usage.CacheCreation12hTokens += parsedUsage.CacheCreation12hTokens
-	state.usage.CacheReadInputTokens += parsedUsage.CacheReadInputTokens
-	state.usage.ImageOutputTokens += parsedUsage.ImageOutputTokens
 	return parsedUsage
+}
+
+func relayUsageHasTokens(u Usage) bool {
+	return u.InputTokens > 0 || u.OutputTokens > 0 || u.CacheCreationInputTokens > 0 || u.CacheReadInputTokens > 0 ||
+		u.ImageInputTokens > 0 || u.ImageOutputTokens > 0 || u.ReasoningTokens != nil && *u.ReasoningTokens > 0
+}
+
+func mergeRelayUsageNonZero(dst *Usage, src Usage) {
+	if src.InputTokens > 0 {
+		dst.InputTokens = src.InputTokens
+	}
+	if src.OutputTokens > 0 {
+		dst.OutputTokens = src.OutputTokens
+	}
+	if src.ReasoningTokens != nil {
+		dst.ReasoningTokens = src.ReasoningTokens
+	}
+	if src.CacheCreationInputTokens > 0 {
+		dst.CacheCreationInputTokens = src.CacheCreationInputTokens
+		dst.CacheCreation30mTokens = src.CacheCreation30mTokens
+		dst.CacheCreation12hTokens = src.CacheCreation12hTokens
+	}
+	if src.CacheReadInputTokens > 0 {
+		dst.CacheReadInputTokens = src.CacheReadInputTokens
+	}
+	if src.ImageInputTokens > 0 {
+		dst.ImageInputTokens = src.ImageInputTokens
+	}
+	if src.ImageOutputTokens > 0 {
+		dst.ImageOutputTokens = src.ImageOutputTokens
+	}
 }
 
 func parseUsageIntField(value gjson.Result, required bool) (int, bool) {

@@ -3,6 +3,7 @@ package gateway
 import (
 	"bytes"
 	"errors"
+	"net/http"
 	"strings"
 
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
@@ -37,42 +38,44 @@ func resolveOpenAIWSDecisionForHTTPAcceleration(
 	if clientTransport != OpenAIClientTransportHTTP {
 		return decision
 	}
-	mode := account.ResolveOpenAIHTTPWSSessionMode()
-	if mode == domain.OpenAIHTTPWSSessionModeFullSession {
-		if !httpWSSessionEligible(c, account, body, compact, wsCfg) {
-			return resolveOpenAIWSDecisionByClientTransport(decision, clientTransport)
+	switch account.ResolveOpenAIHTTPWSSessionMode() {
+	case domain.OpenAIHTTPWSSessionModeFullSession:
+		if httpWSSessionEligible(c, account, body, compact, wsCfg) {
+			return domain.OpenAIWSProtocolDecision{
+				Transport: domain.OpenAIUpstreamTransportResponsesWebsocketV2,
+				Reason:    openAIHTTPWSSessionReason,
+			}
 		}
-		return domain.OpenAIWSProtocolDecision{
-			Transport: domain.OpenAIUpstreamTransportResponsesWebsocketV2,
-			Reason:    openAIHTTPWSSessionReason,
+	case domain.OpenAIHTTPWSSessionModeFirstTurn:
+		// 普通 OAuth 复用账号 WSv2 决策；SIWC 有独立的传输约定。
+		if !account.IsOpenAISIWC() && (decision.Transport != domain.OpenAIUpstreamTransportResponsesWebsocketV2 ||
+			!isNativeResponsesHTTP(c) || c.Request.Method != http.MethodPost) {
+			break
+		}
+		if httpStreamWSAccelerationEligible(c, account, body, compact, wsCfg) {
+			return domain.OpenAIWSProtocolDecision{
+				Transport: domain.OpenAIUpstreamTransportResponsesWebsocketV2,
+				Reason:    openAIHTTPWSSSEAccelerationReason,
+			}
 		}
 	}
-	if mode != domain.OpenAIHTTPWSSessionModeFirstTurn || !httpStreamWSAccelerationEligible(c, account, body, compact, wsCfg) {
-		return resolveOpenAIWSDecisionByClientTransport(decision, clientTransport)
-	}
-	return domain.OpenAIWSProtocolDecision{
-		Transport: domain.OpenAIUpstreamTransportResponsesWebsocketV2,
-		Reason:    openAIHTTPWSSSEAccelerationReason,
-	}
+	return resolveOpenAIWSDecisionByClientTransport(decision, clientTransport)
 }
 
-func httpWSAccelerationEligible(c *gin.Context, account *domain.Account, body []byte, compact bool, wsCfg *config.GatewayOpenAIWSConfig) bool {
+func httpWSRequestEligible(c *gin.Context, account *domain.Account, body []byte, compact bool, wsCfg config.GatewayOpenAIWSConfig) bool {
 	if account == nil || account.Concurrency <= 0 || account.IsOpenAIWSForceHTTPEnabled() || account.IsOpenAIPassthroughEnabled() {
 		return false
 	}
 	if wsCfg.ForceHTTP || !wsCfg.Enabled || !wsCfg.OAuthEnabled || !wsCfg.ResponsesWebsocketsV2 || compact {
 		return false
 	}
-	if isOpenAICompatMessagesBridgeBodyForRequest(c, body) ||
-		domain.ShouldForwardOpenAIResponsesViaRawChatCompletions(account) ||
-		shouldForwardDeepSeekCompatViaChatCompletions(c, account, body) {
-		return false
-	}
-	return bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) && gjson.ValidBytes(body)
+	return !isOpenAICompatMessagesBridgeBodyForRequest(c, body) &&
+		!domain.ShouldForwardOpenAIResponsesViaRawChatCompletions(account) &&
+		!shouldForwardDeepSeekCompatViaChatCompletions(c, account, body)
 }
 
 func httpWSSessionEligible(c *gin.Context, account *domain.Account, body []byte, compact bool, wsCfg config.GatewayOpenAIWSConfig) bool {
-	if !httpWSAccelerationEligible(c, account, body, compact, &wsCfg) {
+	if !httpWSRequestEligible(c, account, body, compact, wsCfg) || !bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) || !gjson.ValidBytes(body) {
 		return false
 	}
 	if stream := gjson.GetBytes(body, "stream"); stream.Exists() && stream.Type != gjson.True && stream.Type != gjson.False {
@@ -91,18 +94,18 @@ func httpStreamWSAccelerationEligible(
 	compact bool,
 	wsCfg config.GatewayOpenAIWSConfig,
 ) bool {
-	if c != nil && isOpenAIResponsesLiteHeader(c.GetHeader(gatewayprotocol.ResponsesLiteHeader)) {
+	if !httpWSRequestEligible(c, account, body, compact, wsCfg) || gjson.GetBytes(body, "stream").Type != gjson.True {
 		return false
 	}
-	if !httpWSAccelerationEligible(c, account, body, compact, &wsCfg) || gjson.GetBytes(body, "stream").Type != gjson.True {
+	// 普通 OAuth 首次提交不套用 Full 会话和写后重放的限制。
+	if !account.IsOpenAISIWC() {
+		return strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) == ""
+	}
+	// SIWC 首轮模式不维护跨轮工具历史，工具请求仍走 HTTP。
+	if (c != nil && isOpenAIResponsesLiteHeader(c.GetHeader(gatewayprotocol.ResponsesLiteHeader))) ||
+		gjson.GetBytes(body, "previous_response_id").Exists() {
 		return false
 	}
-	// The first turn must not carry a server-side continuation anchor. The
-	// subsequent request can use HTTP/SSE and replay its complete input instead.
-	if gjson.GetBytes(body, "previous_response_id").Exists() {
-		return false
-	}
-	// 首轮模式不维护跨轮工具历史，工具请求留在原 HTTP 路径。
 	if tools := gjson.GetBytes(body, "tools"); tools.Exists() && (!tools.IsArray() || len(tools.Array()) > 0) {
 		return false
 	}
@@ -119,6 +122,11 @@ func httpStreamWSAccelerationEligible(
 
 func isOpenAIHTTPWSSSEAccelerationDecision(decision domain.OpenAIWSProtocolDecision) bool {
 	return decision.Reason == openAIHTTPWSSSEAccelerationReason
+}
+
+// 普通 OAuth 首轮加速按 dialKey 独立退避，不读写原生 WS 的账号级冷却。
+func usesOpenAIWSAccountCooldown(account *domain.Account, decision domain.OpenAIWSProtocolDecision) bool {
+	return !isOpenAIHTTPWSSSEAccelerationDecision(decision) || account.IsOpenAISIWC()
 }
 
 func isOpenAIHTTPWSSessionDecision(decision domain.OpenAIWSProtocolDecision) bool {
@@ -144,7 +152,7 @@ func canFallbackOpenAIHTTPWSSSEAcceleration(err error) bool {
 		return false
 	}
 	switch dialErr.StatusCode {
-	case 0, 400, 404, 405, 426, 500, 502, 503, 504:
+	case 0, 400, 404, 405, 426, 502, 503, 504:
 		return true
 	default:
 		return false

@@ -556,7 +556,10 @@ func startCodex429IngressHarness(t *testing.T, events ...[]byte) *codex429Ingres
 		Schedulable: true,
 		Concurrency: 1,
 		Credentials: map[string]any{"access_token": "oauth-token"},
-		Extra:       map[string]any{domain.CodexPrewarmContinuationExtraKey: true},
+		Extra: map[string]any{
+			domain.CodexPrewarmContinuationExtraKey:        true,
+			"openai_oauth_responses_websockets_v2_enabled": true,
+		},
 	}
 	repo := &openAIWSRateLimitSignalRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []domain.Account{*account}}}
 	svc := &OpenAIGatewayService{

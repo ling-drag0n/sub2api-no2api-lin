@@ -351,7 +351,9 @@ wsRetryLoop:
 		return wsResult, rejection.writeHTTP(c, http.StatusOK), false
 	}
 	if wsErr == nil {
-		s.clearOpenAIWSFallbackCooling(account.ID)
+		if usesOpenAIWSAccountCooldown(account, wsDecision) {
+			s.clearOpenAIWSFallbackCooling(account.ID)
+		}
 		firstTokenMs := int64(0)
 		hasFirstTokenMs := wsResult != nil && wsResult.FirstTokenMs != nil
 		if hasFirstTokenMs {
@@ -390,8 +392,12 @@ wsRetryLoop:
 		var fallback bool
 		if fullSession {
 			fallback = ctx.Err() == nil && s.allowHTTPWSSessionFallback(c, wsErr, reason, retryStartedAt, canReplayThroughHTTP)
-		} else {
-			fallback = canReplayThroughHTTP && canFallbackOpenAIHTTPWSSSEAcceleration(wsErr)
+		} else if canReplayThroughHTTP && (errors.Is(wsErr, errHTTPWSFrameTooLarge) || canFallbackOpenAIHTTPWSSSEAcceleration(wsErr)) {
+			// 首轮已验证完整输入。只在本地超限或握手失败、尚未提交业务帧时改走 HTTP。
+			if stopped := checkOpenAIDispatch(ctx); stopped != nil {
+				return nil, stopped, false
+			}
+			fallback = true
 		}
 		if fallback {
 			session := currentHTTPWSSession(c)

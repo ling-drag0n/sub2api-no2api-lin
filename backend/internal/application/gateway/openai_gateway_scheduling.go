@@ -124,9 +124,8 @@ func (s *OpenAIGatewayService) GenerateResponsesSessionHashForRequest(c *gin.Con
 
 func stageResponsesSession(c *gin.Context, body []byte) responsesSession {
 	seed, source := responsesConversationSignal(c, body)
-	var template string
 	if seed == "" {
-		seed, template = gatewayprotocol.DeriveResponsesAffinitySeeds(c, body)
+		seed = gatewayprotocol.DeriveResponsesAffinitySeed(c, body)
 		source = "content"
 		if seed == "" {
 			source = "none"
@@ -134,9 +133,8 @@ func stageResponsesSession(c *gin.Context, body []byte) responsesSession {
 	}
 	// 只保留固定长度的摘要。换号和协议转换都从同一个入站快照出发。
 	session := responsesSession{
-		source:   source,
-		scoped:   isolateOpenAISessionID(gatewayprotocol.GetAPIKeyIDFromContext(c), seed),
-		template: template,
+		source: source,
+		scoped: isolateOpenAISessionID(gatewayprotocol.GetAPIKeyIDFromContext(c), seed),
 	}
 	c.Set(responsesSessionContextKey, session)
 	return session
@@ -145,9 +143,8 @@ func stageResponsesSession(c *gin.Context, body []byte) responsesSession {
 const responsesSessionContextKey = "openai_responses_session"
 
 type responsesSession struct {
-	source   string
-	scoped   string
-	template string
+	source string
+	scoped string
 }
 
 func responsesSessionFromContext(c *gin.Context) responsesSession {

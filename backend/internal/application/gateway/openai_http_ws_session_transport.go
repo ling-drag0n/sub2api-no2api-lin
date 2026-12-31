@@ -143,6 +143,10 @@ func (s *OpenAIGatewayService) planHTTPWSSessionRoute(ctx context.Context, c *gi
 }
 
 func (s *OpenAIGatewayService) routeHTTPWSSession(ctx context.Context, c *gin.Context, account *domain.Account, body []byte, fullInput bool, now time.Time, decision domain.OpenAIWSProtocolDecision, siwcAffinity string) domain.OpenAIWSProtocolDecision {
+	// 复用入口已解析的历史分类，不把缺少调用或引用的增量请求送到新连接。
+	if isOpenAIHTTPWSSSEAccelerationDecision(decision) && !fullInput {
+		return openaiws.OpenAIWSHTTPDecision("http_sse_acceleration_incomplete_input")
+	}
 	route, key := s.planHTTPWSSessionRoute(ctx, c, account, body, decision, siwcAffinity)
 	if key != "" {
 		reason, resume := s.httpWSSessions.lookup(key, now)
@@ -266,12 +270,12 @@ func (s *OpenAIGatewayService) allowHTTPWSSessionFallback(c *gin.Context, err er
 			return false
 		}
 		fallthrough
-	case "upgrade_required", "ws_unsupported", "upstream_5xx", "ws_connection_limit_reached", openAIHTTPWSSessionSizeReason:
+	case "upgrade_required", "ws_unsupported", "upstream_5xx", "ws_connection_limit_reached":
 		if canFallback {
 			s.httpWSSessions.disable(currentHTTPWSSession(c).scope, reason, started, time.Now(), advice)
 		}
-	case "upstream_forbidden", "edge_backoff", "acquire_timeout", "conn_queue_full":
-		// 本地争用和单次握手拒绝不改变后续会话路由。
+	case "upstream_forbidden", "edge_backoff", "acquire_timeout", "conn_queue_full", openAIHTTPWSSessionSizeReason:
+		// 单帧超限、本地争用和单次握手拒绝不改变后续会话路由。
 	default:
 		return false
 	}

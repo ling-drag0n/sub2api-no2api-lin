@@ -579,13 +579,82 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra).not.toHaveProperty('enable_tls_fingerprint')
   })
 
-  async function openAcceleratedOAuthStep() {
+  async function openOAuthSettings() {
     const wrapper = mountModal()
     await wrapper.get('[data-testid="account-platform-openai"]').trigger('click')
     await selectButtonByText(wrapper, 'OAuth')
     await wrapper.get('[data-tour="account-tab-openai"]').trigger('click')
+    await wrapper.get('#create-account-name').setValue('OpenAI OAuth')
+    return wrapper
+  }
+
+  it('defaults OAuth and API Key accounts to the context pool without enabling HTTP acceleration', async () => {
+    const wrapper = await openOAuthSettings()
+    const mode = () => wrapper.get<HTMLSelectElement>('[data-testid="create-openai-ws-mode-select"]').element.value
+    expect(mode()).toBe('ctx_pool')
+    await selectButtonByText(wrapper, 'API Key')
+    expect(mode()).toBe('ctx_pool')
+    await selectButtonByText(wrapper, 'OAuth')
+    expect(mode()).toBe('ctx_pool')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    const flow = wrapper.getComponent(OAuthAuthorizationFlowStub)
+    exchangeOpenAICodeMock.mockResolvedValueOnce({ access_token: 'oauth-token', auth_mode: 'oauth' })
+    flow.vm.$emit('generate-url')
+    await flushPromises()
+    flow.vm.authCode = 'oauth-code'
+    flow.vm.oauthState = 'test-state'
+    await flushPromises()
+    await selectButtonByText(wrapper, 'admin.accounts.oauth.completeAuth')
+    await flushPromises()
+    expect(createAccountMock.mock.calls[0][0].extra).toMatchObject({
+      openai_oauth_responses_websockets_v2_mode: 'ctx_pool',
+      openai_oauth_responses_websockets_v2_enabled: true,
+      openai_http_ws_session_mode: 'off',
+    })
+    wrapper.unmount()
+  })
+
+  it('submits the context pool default for a new OpenAI API Key account', async () => {
+    await submitApiKeyAccount('openai')
+
+    const extra = createAccountMock.mock.calls[0]?.[0]?.extra
+    expect(extra).toMatchObject({
+      openai_apikey_responses_websockets_v2_mode: 'ctx_pool',
+      openai_apikey_responses_websockets_v2_enabled: true,
+    })
+    expect(extra).not.toHaveProperty('openai_http_ws_session_mode')
+  })
+
+  it('omits untouched WS settings when a session import can update existing accounts', async () => {
+    const wrapper = await openCodexImportStep()
+    await wrapper.get('[data-testid="import-codex-session"]').trigger('click')
+    await flushPromises()
+    const { extra, update_existing } = importCodexSessionMock.mock.calls[0][0]
+    expect(update_existing).toBe(true)
+    expect(extra).not.toHaveProperty('openai_oauth_responses_websockets_v2_mode')
+    expect(extra).not.toHaveProperty('openai_oauth_responses_websockets_v2_enabled')
+    expect(extra).not.toHaveProperty('openai_http_ws_session_mode')
+    wrapper.unmount()
+  })
+
+  it('keeps an explicit WS opt-out on session import', async () => {
+    const wrapper = await openOAuthSettings()
+    await wrapper.get('[data-testid="create-openai-ws-mode-select"]').setValue('off')
+    await wrapper.get('form#create-account-form').trigger('submit.prevent')
+    await wrapper.get('[data-testid="import-codex-session"]').trigger('click')
+    await flushPromises()
+    const { extra } = importCodexSessionMock.mock.calls[0][0]
+    expect(extra).toMatchObject({
+      openai_oauth_responses_websockets_v2_mode: 'off',
+      openai_oauth_responses_websockets_v2_enabled: false,
+    })
+    expect(extra).not.toHaveProperty('openai_http_ws_session_mode')
+    wrapper.unmount()
+  })
+
+  async function openAcceleratedOAuthStep() {
+    const wrapper = await openOAuthSettings()
     await wrapper.get('[data-testid="create-openai-http-ws-sse-acceleration"]').setValue('full_session')
-    await wrapper.get('#create-account-name').setValue('Accelerated OAuth')
     await wrapper.get('form#create-account-form').trigger('submit.prevent')
     return wrapper
   }
@@ -630,6 +699,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
 
     expect(createOpenAICodexPATMock).toHaveBeenCalledTimes(1)
     expect(createOpenAICodexPATMock.mock.calls[0][0].access_token).toBe('pat-token')
+    expect(createOpenAICodexPATMock.mock.calls[0][0].extra.openai_oauth_responses_websockets_v2_mode).toBe('off')
     expect(createOpenAICodexPATMock.mock.calls[0][0].extra ?? {}).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
     expect(createOpenAICodexPATMock.mock.calls[0][0].extra ?? {}).not.toHaveProperty('openai_http_ws_session_mode')
     wrapper.unmount()
@@ -659,6 +729,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     expect(createAccountMock.mock.calls[0][0].credentials.auth_mode).toBe('siwc')
     const extra = createAccountMock.mock.calls[0][0].extra
     expect(extra.openai_http_ws_session_mode).toBe('full_session')
+    expect(extra.openai_oauth_responses_websockets_v2_mode).toBe('off')
     expect(extra).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
     expect(extra).not.toHaveProperty('codex_prewarm_continuation_enabled')
     wrapper.unmount()
@@ -776,9 +847,8 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
       await flushPromises()
 
       expect(importCodexSessionMock).toHaveBeenCalledTimes(1)
-      expect(
-        importCodexSessionMock.mock.calls[0]?.[0]?.extra?.codex_prewarm_continuation_enabled
-      ).toBe(true)
+      expect(importCodexSessionMock.mock.calls[0][0].prewarm_on_create).toBe(true)
+      expect(importCodexSessionMock.mock.calls[0][0].extra).not.toHaveProperty('codex_prewarm_continuation_enabled')
 
       importCodexSessionMock.mockClear()
       const offWrapper = mountModal()
@@ -790,6 +860,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
       await offWrapper.get('form#create-account-form').trigger('submit.prevent')
       await offWrapper.get('[data-testid="import-codex-session"]').trigger('click')
       await flushPromises()
+      expect(importCodexSessionMock.mock.calls[0][0].prewarm_on_create).toBe(false)
       expect(importCodexSessionMock.mock.calls[0]?.[0]?.extra).not.toHaveProperty('codex_prewarm_continuation_enabled')
 
       const apiKeyWrapper = mountModal()

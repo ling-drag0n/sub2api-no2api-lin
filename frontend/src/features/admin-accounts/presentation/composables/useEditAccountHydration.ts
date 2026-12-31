@@ -4,7 +4,7 @@ import { isCustomOpenAIBaseUrl } from '../openAIServiceTierBilling'
 import { readAutoResetCredit } from '../accountAutoResetCredit'
 import type { Account, OpenAICompactMode, OpenAIResponsesMode } from '@/types'
 import { defaultAPIKeyBaseURL, defaultOpenCodeProtocolRules } from '@/core/constants/account'
-import { OPENAI_WS_MODE_OFF, resolveOpenAIWSModeFromExtra } from '@/core/utils/openaiWsMode'
+import { resolveOpenAIWSModeFromExtra } from '@/core/utils/openaiWsMode'
 import {
   geminiExplicitCacheUpstreamFor,
   geminiExplicitCacheUpstreamMaxTTLFor,
@@ -86,8 +86,7 @@ function syncOpenAIFields(
   state.openAIForceImageAPIEnabled.value = false
   state.codexWebSearchEnabled.value = true
   state.openAICompactModelMappings.value = []
-  state.openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
-  state.openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
+  state.openaiResponsesWebSocketV2Mode.value = 'inherit'
   state.openaiHTTPWSMode.value = 'off'
   state.codexFingerprintMode.value = 'off'
   state.codexPrewarmContinuationEnabled.value = false
@@ -136,21 +135,10 @@ function syncOpenAIFields(
     state.codexImageToolMode.value = 'disabled'
   }
 
-  state.openaiOAuthResponsesWebSocketV2Mode.value = resolveOpenAIWSModeFromExtra(extra, {
-    modeKey: 'openai_oauth_responses_websockets_v2_mode',
-    enabledKey: 'openai_oauth_responses_websockets_v2_enabled',
-    fallbackEnabledKeys: ['responses_websockets_v2_enabled', 'openai_ws_enabled'],
-    defaultMode: OPENAI_WS_MODE_OFF,
-  })
+  state.openaiResponsesWebSocketV2Mode.value = resolveOpenAIWSModeFromExtra(extra, newAccount.type)
   const siwc = openAIAuthMode(credentials) === 'siwc'
   state.openaiHTTPWSMode.value =
     isOpenAIWSSSEAccelerationEligible(newAccount) ? readOpenAIHTTPWSMode(extra, !siwc) : 'off'
-  state.openaiAPIKeyResponsesWebSocketV2Mode.value = resolveOpenAIWSModeFromExtra(extra, {
-    modeKey: 'openai_apikey_responses_websockets_v2_mode',
-    enabledKey: 'openai_apikey_responses_websockets_v2_enabled',
-    fallbackEnabledKeys: ['responses_websockets_v2_enabled', 'openai_ws_enabled'],
-    defaultMode: OPENAI_WS_MODE_OFF,
-  })
   state.codexFingerprintMode.value = newAccount.type === 'oauth'
     ? normalizeCodexFingerprintMode(extra?.codex_fingerprint_mode)
     : 'off'

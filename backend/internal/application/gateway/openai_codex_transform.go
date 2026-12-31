@@ -27,6 +27,7 @@ type codexOAuthTransformOptions struct {
 	// normalizing the caller's top-level instructions field.
 	PreserveCallerInstructions          bool
 	PreserveToolCallIDs                 bool
+	PreserveNativeFunctionPairs         bool
 	PreserveInputReferences             bool
 	OmitPromotedSystemMessagesFromInput bool
 	// ResponsesLite carries hosted tools through input.additional_tools.
@@ -224,7 +225,7 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 					result.Modified = true
 				}
 			}
-		} else if applyInstructions(reqBody, opts.IsCodexCLI) {
+		} else if applyInstructions(reqBody, normalizedModel) {
 			result.Modified = true
 		}
 	}
@@ -238,6 +239,13 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 	}
 
 	// 续链场景保留 item_reference 与 id，避免 call_id 上下文丢失。
+	filterOpts := codexInputFilterOptions{
+		PreserveReferences:          needsToolContinuation,
+		PreserveItemIDs:             opts.PreserveInputReferences,
+		PreserveCallIDs:             opts.PreserveToolCallIDs,
+		KeepAdditionalToolsIDs:      opts.KeepAdditionalToolsIDs,
+		PreserveNativeFunctionPairs: opts.PreserveNativeFunctionPairs,
+	}
 	if input, ok := reqBody["input"].([]any); ok {
 		if normalizedInput, modified := normalizeCodexToolRoleMessages(input); modified {
 			input = normalizedInput
@@ -247,22 +255,13 @@ func applyCodexOAuthTransformWithOptions(reqBody map[string]any, opts codexOAuth
 			input = normalizedInput
 			result.Modified = true
 		}
-		input = filterCodexInputWithOptions(input, codexInputFilterOptions{
-			PreserveReferences: needsToolContinuation,
-			PreserveItemIDs:    opts.PreserveInputReferences,
-			PreserveCallIDs:    opts.PreserveToolCallIDs, KeepAdditionalToolsIDs: opts.KeepAdditionalToolsIDs,
-		})
-		reqBody["input"] = input
+		reqBody["input"] = filterCodexInputWithOptions(input, filterOpts)
 		result.Modified = true
 	} else if inputItem, ok := reqBody["input"].(map[string]any); ok {
 		// The public Responses API accepts a single input item, while the
 		// ChatGPT internal endpoint requires a list. Normalize the shape and
 		// reuse the same ID/context policy as array input.
-		reqBody["input"] = filterCodexInputWithOptions([]any{inputItem}, codexInputFilterOptions{
-			PreserveReferences: needsToolContinuation,
-			PreserveItemIDs:    opts.PreserveInputReferences,
-			PreserveCallIDs:    opts.PreserveToolCallIDs, KeepAdditionalToolsIDs: opts.KeepAdditionalToolsIDs,
-		})
+		reqBody["input"] = filterCodexInputWithOptions([]any{inputItem}, filterOpts)
 		result.Modified = true
 	} else if inputStr, ok := reqBody["input"].(string); ok {
 		// ChatGPT codex endpoint requires input to be a list, not a string.
@@ -830,7 +829,7 @@ func normalizeOpenAIResponsesImageGenerationTools(reqBody map[string]any) bool {
 }
 
 func ensureOpenAIResponsesImageGenerationTool(reqBody map[string]any) bool {
-	if len(reqBody) == 0 {
+	if len(reqBody) == 0 || reqBody["tool_choice"] == "none" {
 		return false
 	}
 	if isCodexSparkModel(gatewayprotocol.FirstNonEmptyString(reqBody["model"])) {
@@ -878,7 +877,7 @@ func ensureOpenAIResponsesImageGenerationToolChoiceAuto(reqBody map[string]any) 
 }
 
 func applyCodexImageGenerationBridgeInstructions(reqBody map[string]any) bool {
-	if len(reqBody) == 0 || hasCodexImageGenerationFunctionTool(reqBody) || !hasOpenAIImageGenerationTool(reqBody) {
+	if reqBody["tool_choice"] == "none" || hasCodexImageGenerationFunctionTool(reqBody) || !hasOpenAIImageGenerationTool(reqBody) {
 		return false
 	}
 	if isCodexSparkModel(gatewayprotocol.FirstNonEmptyString(reqBody["model"])) {
@@ -1052,6 +1051,36 @@ func extractTextFromContent(content any) string {
 	default:
 		return ""
 	}
+}
+
+// JSON 模式在 input 中检查指令。带引用或混合图片的前缀沿用原有拆分，
+// 只让无损的前导文本走现有提升逻辑，不移动对话中途的指令。
+func canOmitResponsesSystemPrefix(body map[string]any) bool {
+	text, _ := body["text"].(map[string]any)
+	format, _ := text["format"].(map[string]any)
+	kind, _ := format["type"].(string)
+	if strings.EqualFold(strings.TrimSpace(kind), "json_object") {
+		return false
+	}
+	input, _ := body["input"].([]any)
+	for _, raw := range input {
+		item, _ := raw.(map[string]any)
+		role, _ := item["role"].(string)
+		if strings.TrimSpace(role) != "system" {
+			break
+		}
+		if item["id"] != nil {
+			return false
+		}
+		parts, _ := item["content"].([]any)
+		for _, part := range parts {
+			block, _ := part.(map[string]any)
+			if isCodexInputImagePart(block) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // extractSystemMessagesFromInput scans system/developer input messages and
@@ -1297,12 +1326,12 @@ func extractPromptLikeInstructionsFromInput(reqBody map[string]any) string {
 	return strings.Join(texts, "\n\n")
 }
 
-// defaultCodexSynthInstructions 返回合成路径在 instructions 为空时应填入的默认提示词。
-//
-// 按 model 选择真实 Codex CLI 的 base instructions（codex 系→GPT-5-Codex，
-// gpt-5.2→GPT-5.2，gpt-5.1/gpt-5→GPT-5.1），使合成请求在提示词层面贴近真实 Codex 行为；
-// 若内嵌 prompt 意外为空，回退到最小占位符以保证字段非空。
+// DefaultCodexSynthInstructions 为缺失指令选择模型默认值。6.1 Sol 接受空字段，
+// 无需为普通请求额外添加 Codex 编程指令。
 func DefaultCodexSynthInstructions(model string) string {
+	if domain.IsOpenAIGPT61SolModel(model) {
+		return ""
+	}
 	if instructions := strings.TrimSpace(openai.CodexBaseInstructionsForModel(model)); instructions != "" {
 		return instructions
 	}
@@ -1369,16 +1398,18 @@ func applyCodexClientMetadata(reqBody map[string]any, account *domain.Account) b
 	return changed
 }
 
-// applyInstructions fills the model-specific Codex base prompt when the
-// caller omitted instructions or sent the generic fallback. A caller's
-// non-default instructions remain intact because they may contain task policy.
-func applyInstructions(reqBody map[string]any, isCodexCLI bool) bool {
-	existing, _ := reqBody["instructions"].(string)
-	if !isInstructionsEmpty(reqBody) && strings.TrimSpace(existing) != strings.TrimSpace(openai.DefaultInstructions) {
+// 有模型专属模板时才替换通用模板，不能用空默认值覆盖调用方的显式指令。
+func applyInstructions(reqBody map[string]any, model string) bool {
+	existing, present := reqBody["instructions"].(string)
+	trimmed := strings.TrimSpace(existing)
+	if trimmed != "" && trimmed != strings.TrimSpace(openai.DefaultInstructions) {
 		return false
 	}
-	model, _ := reqBody["model"].(string)
-	reqBody["instructions"] = DefaultCodexSynthInstructions(model)
+	instructions := DefaultCodexSynthInstructions(model)
+	if present && (existing == instructions || trimmed != "" && instructions == "") {
+		return false
+	}
+	reqBody["instructions"] = instructions
 	return true
 }
 
@@ -1400,10 +1431,63 @@ func isInstructionsEmpty(reqBody map[string]any) bool {
 }
 
 type codexInputFilterOptions struct {
-	PreserveItemIDs        bool
-	KeepAdditionalToolsIDs bool
-	PreserveReferences     bool
-	PreserveCallIDs        bool
+	PreserveItemIDs             bool
+	KeepAdditionalToolsIDs      bool
+	PreserveReferences          bool
+	PreserveCallIDs             bool
+	PreserveNativeFunctionPairs bool
+}
+
+type codexFunctionPair uint8
+
+const (
+	codexCallPending codexFunctionPair = iota + 1
+	codexCallPaired
+	codexCallAmbiguous
+)
+
+// 利用原有的声明 ID 扫描识别原生函数回放。fc_* 是原件 ID，call_* 是配对 ID。
+// 只保留唯一且有序的内联配对，不据此恢复上游状态或改写其他工具的 ID。
+func codexInputIDMappings(input []any, opts codexInputFilterOptions) (map[string]string, map[string]codexFunctionPair) {
+	var groups map[string]string
+	var calls map[string]codexFunctionPair
+	if opts.KeepAdditionalToolsIDs && !opts.PreserveNativeFunctionPairs {
+		return nil, nil
+	}
+	for _, raw := range input {
+		item, _ := raw.(map[string]any)
+		kind, _ := item["type"].(string)
+		if kind == "additional_tools" && !opts.KeepAdditionalToolsIDs {
+			id, _ := item["id"].(string)
+			if normalized := normalizeCodexAdditionalToolsID(id); normalized != id {
+				if groups == nil {
+					groups = make(map[string]string)
+				}
+				groups[id] = normalized
+			}
+		}
+		if !opts.PreserveNativeFunctionPairs || !isCodexToolCallItemType(kind) {
+			continue
+		}
+		call, _ := item["call_id"].(string)
+		if !strings.HasPrefix(call, "call_") || len(call) <= len("call_") || len(call) > codexCallIDMaxLength {
+			continue
+		}
+		if calls == nil {
+			calls = make(map[string]codexFunctionPair)
+		}
+		id, _ := item["id"].(string)
+		switch {
+		case kind == "function_call" && calls[call] == 0 &&
+			strings.HasPrefix(id, "fc_") && len(id) > len("fc_") && len(id) <= codexCallIDMaxLength:
+			calls[call] = codexCallPending
+		case kind == "function_call_output" && calls[call] == codexCallPending && item["output"] != nil:
+			calls[call] = codexCallPaired
+		default:
+			calls[call] = codexCallAmbiguous
+		}
+	}
+	return groups, calls
 }
 
 // filterCodexInput 按需过滤 item_reference 与 id。
@@ -1416,10 +1500,7 @@ func filterCodexInput(input []any, preserveReferences bool) []any {
 
 func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []any {
 	filtered := make([]any, 0, len(input))
-	var additionalToolsIDMappings map[string]string
-	if !opts.KeepAdditionalToolsIDs {
-		additionalToolsIDMappings = codexAdditionalToolsIDMappings(input)
-	}
+	additionalToolsIDMappings, nativeCalls := codexInputIDMappings(input, opts)
 	for _, item := range input {
 		m, ok := item.(map[string]any)
 		if !ok {
@@ -1534,7 +1615,7 @@ func filterCodexInputWithOptions(input []any, opts codexInputFilterOptions) []an
 					}
 				}
 
-				if callID != "" {
+				if callID != "" && nativeCalls[callID] != codexCallPaired {
 					fixedCallID := fixCallIDPrefix(callID)
 					if fixedCallID != callID {
 						ensureCopy()

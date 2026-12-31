@@ -837,18 +837,14 @@ func TestSetOpenAIWSPayloadInputSequence(t *testing.T) {
 	})
 }
 
-func TestCloneOpenAIWSRawMessages(t *testing.T) {
-	t.Parallel()
-
-	t.Run("nil_slice", func(t *testing.T) {
-		cloned := CloneOpenAIWSRawMessages(nil)
-		require.Nil(t, cloned)
-	})
-
-	t.Run("empty_slice", func(t *testing.T) {
-		items := make([]json.RawMessage, 0)
-		cloned := CloneOpenAIWSRawMessages(items)
-		require.NotNil(t, cloned)
-		require.Len(t, cloned, 0)
-	})
+func TestMergeOpenAIWSReplayInputOwnsSlice(t *testing.T) {
+	for _, input := range [][]json.RawMessage{nil, {}, {json.RawMessage(`{"type":"message"}`)}} {
+		got, exists := MergeOpenAIWSReplayInput(nil, false, input, input != nil, false)
+		require.Equal(t, input != nil, exists)
+		require.Equal(t, input, got)
+		if len(got) != 0 {
+			got[0] = nil
+			require.NotNil(t, input[0])
+		}
+	}
 }

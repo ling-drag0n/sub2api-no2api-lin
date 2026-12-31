@@ -576,6 +576,32 @@ func normalizeAccountConcurrency(platform, accountType string, concurrency int) 
 	return concurrency
 }
 
+// ApplyOpenAIWSCreateDefaults 只用于新增账号。更新和复制保留原模式，包括未设置时的继承语义。
+func ApplyOpenAIWSCreateDefaults(account *domain.Account) {
+	if (!account.IsOpenAIOAuth() && !account.IsOpenAIApiKey()) || account.IsOpenAISIWC() || account.IsOpenAIPersonalAccessToken() {
+		return
+	}
+	if account.Extra == nil {
+		account.Extra = make(map[string]any)
+	}
+	extra := account.Extra
+	agent := account.IsOpenAIAgentIdentity()
+	prefix := "openai_" + account.Type + "_responses_websockets_v2"
+	if extra[prefix+"_mode"] == nil && extra[prefix+"_enabled"] == nil &&
+		extra["responses_websockets_v2_enabled"] == nil && extra["openai_ws_enabled"] == nil {
+		mode := domain.OpenAIWSIngressModeCtxPool
+		if agent {
+			mode = domain.OpenAIWSIngressModeOff
+		}
+		extra[prefix+"_mode"] = mode
+		extra[prefix+"_enabled"] = mode != domain.OpenAIWSIngressModeOff
+	}
+	// 缺少显式 off 的旧账号可能由预热接管 HTTP；新增账号必须独立选择 HTTP → WS。
+	if account.IsOpenAIOAuth() && !agent && extra[domain.OpenAIHTTPWSSessionModeExtraKey] == nil && !account.IsOpenAIWSSSEAccelerationEnabled() {
+		extra[domain.OpenAIHTTPWSSessionModeExtraKey] = domain.OpenAIHTTPWSSessionModeOff
+	}
+}
+
 func NormalizeOpenAILongContextBillingExtra(platform string, extra map[string]any) (map[string]any, error) {
 	if platform != domain.PlatformOpenAI {
 		return extra, nil
@@ -850,6 +876,7 @@ func (s *adminServiceImpl) prepareAccountForCreate(ctx context.Context, input *C
 	if err != nil {
 		return nil, nil, err
 	}
+	ApplyOpenAIWSCreateDefaults(account)
 	if err := s.validateOllamaPricing(account); err != nil {
 		return nil, nil, err
 	}

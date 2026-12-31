@@ -421,6 +421,23 @@ func TestOpenAIGatewayServiceForward_CodexBridgePreservesExistingToolChoice(t *t
 	require.Equal(t, "image_generation", gjson.GetBytes(upstream.LastBody, "tool_choice.type").String())
 }
 
+func TestOpenAIGatewayServiceForward_CodexBridgeSkipsDisabledTools(t *testing.T) {
+	upstream := &testutil.HttpUpstreamRecorder{Resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(`{"id":"resp_none","usage":{"input_tokens":1,"output_tokens":1}}`)),
+	}}
+	svc := newOpenAIImageGenerationControlTestService(upstream)
+	svc.cfg.Gateway.CodexImageGenerationBridgeEnabled = true
+	c, _ := newOpenAIImageGenerationControlTestContext(true, "codex_cli_rs/0.98.0")
+	body := []byte(`{"model":"gpt-5.4","instructions":"keep","input":"hi","stream":false,"tool_choice":"none","tools":[{"type":"function","name":"lookup"}]}`)
+	_, err := svc.Forward(t.Context(), c, newOpenAIImageGenerationControlTestAccount(), body)
+	require.NoError(t, err)
+	require.JSONEq(t, gjson.GetBytes(body, "tools").Raw, gjson.GetBytes(upstream.LastBody, "tools").Raw)
+	require.Equal(t, "none", gjson.GetBytes(upstream.LastBody, "tool_choice").Str)
+	require.Equal(t, "keep", gjson.GetBytes(upstream.LastBody, "instructions").Str)
+}
+
 func TestOpenAIGatewayServiceForward_CodexBridgeSkipsCompactRequests(t *testing.T) {
 
 	upstream := &testutil.HttpUpstreamRecorder{

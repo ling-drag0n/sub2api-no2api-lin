@@ -11,6 +11,7 @@ import (
 	"time"
 
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
+	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/testutil"
@@ -117,7 +118,33 @@ func TestForwardWSDial401SilentlyFallsBackToHTTP(t *testing.T) {
 	require.NotContains(t, recorder.Body.String(), "upstream_error")
 }
 
-func TestIngressWSDial401SilentlyFallsBackToHTTPBridge(t *testing.T) {
+func TestIngressWSHandshakeFallbackScope(t *testing.T) {
+	svc := &OpenAIGatewayService{cfg: newSchedulerTestOpenAIWSV2Config()}
+	account := &domain.Account{ID: 805, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Concurrency: 1}
+	u := &openAIWSIngressSession{ctx: t.Context(), service: svc, account: account}
+	dial := &openaiws.OpenAIWSDialError{StatusCode: http.StatusUpgradeRequired}
+	require.False(t, u.fallbackOnHandshake(dial, "", "ctx_pool"))
+	svc.settingService = appsettings.NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{
+		appsettings.SettingKeyOpenAIWebSocketIngressMode: appsettings.OpenAIWebSocketIngressModeEnabled,
+	}}, svc.cfg)
+	require.False(t, u.fallbackOnHandshake(dial, "", "ctx_pool"))
+	// 入口已经以 auto 模式升级时，该连接不受后续全局模式变更影响。
+	u.ctx = appsettings.WithOpenAIWSAdaptiveIngress(u.ctx)
+	for _, status := range []int{401, 402, 429, 500} {
+		require.False(t, u.fallbackOnHandshake(&openaiws.OpenAIWSDialError{StatusCode: status}, "", "ctx_pool"))
+	}
+	require.False(t, u.fallbackOnHandshake(errors.New("read event"), "", "ctx_pool"))
+	require.False(t, u.fallbackOnHandshake(&openaiws.OpenAIWSDialError{StatusCode: 426}, "resp_prev", "ctx_pool"))
+	require.False(t, openAIWSCooling(&svc.openaiWSIngressHandshakeUntil, account.ID))
+	for _, status := range []int{0, 400, 403, 404, 405, 426, 501, 502, 503, 504} {
+		require.True(t, u.fallbackOnHandshake(&openaiws.OpenAIWSDialError{StatusCode: status}, "", "ctx_pool"))
+	}
+	require.False(t, svc.IsOpenAIAccountTransportCompatible(account, domain.OpenAIUpstreamTransportResponsesWebsocketV2Ingress))
+	require.True(t, svc.IsOpenAIAccountTransportCompatible(account, domain.OpenAIUpstreamTransportResponsesWebsocketV2HTTPBridgeFallback))
+	require.False(t, svc.isOpenAIWSFallbackCooling(account.ID))
+}
+
+func TestIngressWSDial404FallsBackToHTTPBridge(t *testing.T) {
 	for _, mode := range []string{domain.OpenAIWSIngressModeCtxPool, domain.OpenAIWSIngressModePassthrough} {
 		t.Run(mode, func(t *testing.T) {
 
@@ -134,14 +161,14 @@ func TestIngressWSDial401SilentlyFallsBackToHTTPBridge(t *testing.T) {
 			cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
 
 			rejectDialer := &openAIWSRejectDialer{
-				statusCode: http.StatusUnauthorized,
-				err:        errors.New("failed to WebSocket dial: expected handshake response status code 101 but got 401"),
+				statusCode: http.StatusNotFound,
+				err:        errors.New("failed to WebSocket dial: expected handshake response status code 101 but got 404"),
 			}
 			upstream := &testutil.HttpUpstreamRecorder{Resp: &http.Response{
 				StatusCode: http.StatusOK,
 				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
 				Body: io.NopCloser(strings.NewReader(
-					"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ingress_http_401\",\"model\":\"gpt-5.6-luna\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
+					"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ingress_http_404\",\"model\":\"gpt-5.6-luna\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
 				)),
 			}}
 			svc := &OpenAIGatewayService{
@@ -157,7 +184,7 @@ func TestIngressWSDial401SilentlyFallsBackToHTTPBridge(t *testing.T) {
 				svc.openaiWSPool = pool
 			}
 			account := &domain.Account{
-				ID: 803, Name: "ingress-ws-401", Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
+				ID: 803, Name: "ingress-ws-404", Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth,
 				Status: domain.StatusActive, Schedulable: true, Concurrency: 1,
 				Credentials: map[string]any{"access_token": "oauth", "chatgpt_account_id": "chatgpt-ingress-401"},
 				Extra: map[string]any{
@@ -182,7 +209,7 @@ func TestIngressWSDial401SilentlyFallsBackToHTTPBridge(t *testing.T) {
 				ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
 				ginCtx.Request = r.Clone(r.Context())
 				serverErr <- svc.ProxyResponsesWebSocketFromClient(
-					r.Context(), ginCtx, conn, account, "oauth", firstMessage, nil,
+					appsettings.WithOpenAIWSAdaptiveIngress(r.Context()), ginCtx, conn, account, "oauth", firstMessage, nil,
 				)
 			}))
 			defer server.Close()
@@ -206,7 +233,7 @@ func TestIngressWSDial401SilentlyFallsBackToHTTPBridge(t *testing.T) {
 			case err := <-serverErr:
 				require.NoError(t, err)
 			case <-time.After(5 * time.Second):
-				t.Fatal("silent 401 HTTP bridge fallback did not finish")
+				t.Fatal("404 HTTP bridge fallback did not finish")
 			}
 			require.Equal(t, int32(1), rejectDialer.dialCount.Load())
 			require.NotNil(t, upstream.LastReq)

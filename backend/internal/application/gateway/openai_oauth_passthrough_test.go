@@ -1888,7 +1888,11 @@ func TestOpenAIGatewayService_OpenAIPassthrough_CompactNetworkErrorsRetrySameAcc
 }
 
 func TestOpenAIGatewayService_OpenAIPassthrough_CompactKeepaliveContinuesAcrossTransportRetry(t *testing.T) {
+	// 用虚拟时钟推进两次上游等待，避免高负载下心跳协程尚未启动就采样。
+	synctest.Test(t, checkCompactKeepaliveAcrossTransportRetry)
+}
 
+func checkCompactKeepaliveAcrossTransportRetry(t *testing.T) {
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses/compact", bytes.NewReader(nil))

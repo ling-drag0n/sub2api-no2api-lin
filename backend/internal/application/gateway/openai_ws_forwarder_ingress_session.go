@@ -33,6 +33,7 @@ type openAIWSIngressPooledSession struct {
 	replayInput                   []json.RawMessage
 	replayInputExists             bool
 	replayInputComplete           bool
+	replayBudget                  openAIWSBridgeHistoryBudget
 	toolHistory                   openAIWSToolHistory
 }
 
@@ -53,10 +54,12 @@ type openAIWSIngressTurnContinuation struct {
 	expectedResponseID       string
 	hasFunctionCallOutput    bool
 	forcePreferredConnection bool
+	webSearchDeclared        bool
 }
 
 func (p *openAIWSIngressPooledSession) run(firstClientMessage []byte) (returnErr error) {
 	defer p.releaseLease()
+	defer p.replayBudget.reset()
 	defer p.toolHistory.stop()
 	if p.account.IsOpenAI() {
 		p.toolHistory.begin(firstClientMessage, p.current.originalModel)
@@ -79,19 +82,11 @@ func (p *openAIWSIngressPooledSession) run(firstClientMessage []byte) (returnErr
 			return err
 		}
 		if p.lease == nil {
-			lease, err := p.acquireTurnLease(p.turn, p.preferredConnID, continuation.forcePreferredConnection)
-			if err != nil {
+			if err := p.acquireTurnLease(continuation.forcePreferredConnection, false); err != nil {
 				return p.handleAcquireFailure(firstClientMessage, continuation.forcePreferredConnection, err)
 			}
-			p.lease = lease
-			p.connID = strings.TrimSpace(lease.ConnID())
-			if p.storeDisabled {
-				p.pinConn(p.connID)
-			} else {
-				p.unpinConn(p.connID)
-			}
 		}
-		if retry, err := p.checkLeaseBeforeTurn(continuation); err != nil {
+		if retry, err := p.checkLeaseBeforeTurn(&continuation); err != nil {
 			return err
 		} else if retry {
 			continue
@@ -152,12 +147,14 @@ func (p *openAIWSIngressPooledSession) completeTurn(result *domain.OpenAIForward
 		return errors.New("websocket turn result is nil")
 	}
 	responseID := strings.TrimSpace(result.RequestID)
+	p.replayBudget.reset()
 	if p.account.IsOpenAIOAuth() {
 		responseID = result.ResponseID
 		if responseID == "" || !result.SucceededForScheduling() {
 			// The turn was delivered and accounted for, but cannot serve as
 			// the parent or replay history of a later tool result.
 			p.previous = openAIWSIngressCompletedTurn{finishedAt: p.previous.finishedAt, windowID: windowID}
+			p.replayInput = nil
 			return nil
 		}
 	}
@@ -168,17 +165,23 @@ func (p *openAIWSIngressPooledSession) completeTurn(result *domain.OpenAIForward
 	if windowID != "" {
 		p.previous.windowID = windowID
 	}
-	p.previous.payload = openaiws.CloneOpenAIWSPayloadBytes(p.current.payloadRaw)
-	p.previous.replayInput = openaiws.CloneOpenAIWSRawMessages(p.replayInput)
-	p.previous.replayInputExists = p.replayInputExists
+	// 输入和输出的 RawMessage 均已独立持有，后续轮次只读。不要逐轮深拷贝整段历史。
+	p.previous.replayInput = append(p.replayInput, result.WsReplayInput...)
+	p.previous.replayInputExists = p.replayInputExists || result.WsReplayInputExists
 	p.previous.replayInputComplete = p.replayInputComplete && result.WsReplayOutputsComplete
-	if result.WsReplayInputExists {
-		p.previous.replayInput = append(p.previous.replayInput, openaiws.CloneOpenAIWSRawMessages(result.WsReplayInput)...)
-		p.previous.replayInputExists = true
+	p.replayInput = nil
+	if p.usesOAuthReplay() && !p.replayBudget.reserve(int64(bridgeReplayItemsBytes(p.previous.replayInput))) {
+		// 超出已有历史预算时仍允许原连接续接，不拿残缺的历史重放。
+		p.previous.replayInput = nil
+		p.previous.replayInputExists = false
+		p.previous.replayInputComplete = false
 	}
 	nextStrictState, strictStateErr := openaiws.BuildOpenAIWSIngressPreviousTurnStrictState(p.current.payloadRaw)
+	p.previous.strictState = nextStrictState
+	p.previous.payload = nil
 	if strictStateErr != nil {
-		p.previous.strictState = nil
+		// 仅慢路径需要原帧。完成后的帧只读，下一轮会替换整个 current。
+		p.previous.payload = p.current.payloadRaw
 		openaiws.LogOpenAIWSModeInfo(
 			"ingress_ws_prev_response_strict_state_skip account_id=%d turn=%d conn_id=%s reason=build_error cause=%s",
 			p.account.ID,
@@ -186,8 +189,6 @@ func (p *openAIWSIngressPooledSession) completeTurn(result *domain.OpenAIForward
 			openaiws.TruncateOpenAIWSLogValue(p.connID, openaiws.OpenAIWSIDValueMaxLen),
 			openaiws.TruncateOpenAIWSLogValue(strictStateErr.Error(), openaiws.OpenAIWSLogValueMaxLen),
 		)
-	} else {
-		p.previous.strictState = nextStrictState
 	}
 
 	if responseID != "" && p.stateStore != nil {

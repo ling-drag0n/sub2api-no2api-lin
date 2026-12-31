@@ -16,12 +16,8 @@ const OPENAI_WS_MODES = new Set<OpenAIWSMode>([
   OPENAI_WS_MODE_HTTP_BRIDGE
 ])
 
-export interface ResolveOpenAIWSModeOptions {
-  modeKey: string
-  enabledKey: string
-  fallbackEnabledKeys?: string[]
-  defaultMode?: OpenAIWSMode
-}
+// 仅用于编辑已有账号；继承表示未覆盖网关设置，不是协议枚举值。
+export type OpenAIWSModeSelection = OpenAIWSMode | 'inherit'
 
 export const normalizeOpenAIWSMode = (mode: unknown): OpenAIWSMode | null => {
   if (typeof mode !== 'string') return null
@@ -45,32 +41,42 @@ export const isOpenAIWSModeEnabled = (mode: OpenAIWSMode): boolean => {
 }
 
 export const resolveOpenAIWSModeConcurrencyHintKey = (
-  mode: OpenAIWSMode
-): 'admin.accounts.openai.wsModeConcurrencyHint' | 'admin.accounts.openai.wsModePassthroughHint' => {
-  if (mode === OPENAI_WS_MODE_PASSTHROUGH || mode === OPENAI_WS_MODE_HTTP_BRIDGE) {
+  mode: OpenAIWSModeSelection
+) => {
+  if (mode === OPENAI_WS_MODE_HTTP_BRIDGE) return 'admin.accounts.openai.wsModeHttpBridgeHint'
+  if (mode === OPENAI_WS_MODE_PASSTHROUGH) {
     return 'admin.accounts.openai.wsModePassthroughHint'
   }
   return 'admin.accounts.openai.wsModeConcurrencyHint'
 }
 
+const wsModePrefix = (type: string) =>
+  type === 'apikey' ? 'openai_apikey_responses_websockets_v2' : 'openai_oauth_responses_websockets_v2'
+
 export const resolveOpenAIWSModeFromExtra = (
   extra: Record<string, unknown> | null | undefined,
-  options: ResolveOpenAIWSModeOptions
-): OpenAIWSMode => {
-  const fallback = options.defaultMode ?? OPENAI_WS_MODE_OFF
-  if (!extra) return fallback
+  type: string
+): OpenAIWSModeSelection => {
+  const prefix = wsModePrefix(type)
+  return normalizeOpenAIWSMode(extra?.[`${prefix}_mode`])
+    ?? openAIWSModeFromEnabled(extra?.[`${prefix}_enabled`])
+    ?? openAIWSModeFromEnabled(extra?.responses_websockets_v2_enabled)
+    ?? openAIWSModeFromEnabled(extra?.openai_ws_enabled)
+    ?? 'inherit'
+}
 
-  const mode = normalizeOpenAIWSMode(extra[options.modeKey])
-  if (mode) return mode
-
-  const enabledMode = openAIWSModeFromEnabled(extra[options.enabledKey])
-  if (enabledMode) return enabledMode
-
-  const fallbackKeys = options.fallbackEnabledKeys ?? []
-  for (const key of fallbackKeys) {
-    const modeFromFallbackKey = openAIWSModeFromEnabled(extra[key])
-    if (modeFromFallbackKey) return modeFromFallbackKey
+export function updateOpenAIWSMode(
+  extra: Record<string, unknown>, type: string, mode: OpenAIWSModeSelection
+) {
+  if (mode === resolveOpenAIWSModeFromExtra(extra, type)) return
+  const prefix = wsModePrefix(type)
+  if (mode === 'inherit') {
+    delete extra[`${prefix}_mode`]
+    delete extra[`${prefix}_enabled`]
+  } else {
+    extra[`${prefix}_mode`] = mode
+    extra[`${prefix}_enabled`] = isOpenAIWSModeEnabled(mode)
   }
-
-  return fallback
+  delete extra.responses_websockets_v2_enabled
+  delete extra.openai_ws_enabled
 }

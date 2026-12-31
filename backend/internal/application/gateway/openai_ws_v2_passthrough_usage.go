@@ -131,34 +131,36 @@ func openAIWSPassthroughRequestModelFromSessionFrame(payload []byte) string {
 	return strings.TrimSpace(gjson.GetBytes(payload, "session.model").String())
 }
 
-func (m *openAIWSPassthroughUsageMeta) finalResult(relayResult *openaiwsv2.RelayResult, handshakeHeaders http.Header) *domain.OpenAIForwardResult {
-	resultRequestModel, resultUpstreamModel := m.turnModels(relayResult.RequestModel)
+func (m *openAIWSPassthroughUsageMeta) turnResult(turn *openaiwsv2.RelayTurnResult, handshakeHeaders http.Header) *domain.OpenAIForwardResult {
+	resultRequestModel, resultUpstreamModel := m.turnModels(turn.RequestModel)
 	return &domain.OpenAIForwardResult{
-		RequestID: relayResult.RequestID,
+		RequestID: turn.RequestID,
 		Usage: domain.OpenAIUsage{
-			InputTokens:                 relayResult.Usage.InputTokens,
-			ImageInputTokens:            relayResult.Usage.ImageInputTokens,
-			OutputTokens:                relayResult.Usage.OutputTokens,
-			ReasoningTokens:             relayResult.Usage.ReasoningTokens,
-			CacheCreationInputTokens:    relayResult.Usage.CacheCreationInputTokens,
-			CacheCreation30mInputTokens: relayResult.Usage.CacheCreation30mTokens,
-			CacheCreation12hInputTokens: relayResult.Usage.CacheCreation12hTokens,
-			CacheReadInputTokens:        relayResult.Usage.CacheReadInputTokens,
-			ImageOutputTokens:           relayResult.Usage.ImageOutputTokens,
+			InputTokens:                 turn.Usage.InputTokens,
+			ImageInputTokens:            turn.Usage.ImageInputTokens,
+			OutputTokens:                turn.Usage.OutputTokens,
+			ReasoningTokens:             turn.Usage.ReasoningTokens,
+			CacheCreationInputTokens:    turn.Usage.CacheCreationInputTokens,
+			CacheCreation30mInputTokens: turn.Usage.CacheCreation30mTokens,
+			CacheCreation12hInputTokens: turn.Usage.CacheCreation12hTokens,
+			CacheReadInputTokens:        turn.Usage.CacheReadInputTokens,
+			ImageOutputTokens:           turn.Usage.ImageOutputTokens,
 		},
 		Model:                         resultRequestModel,
 		UpstreamModel:                 openAIWSDifferentModel(resultRequestModel, resultUpstreamModel),
-		UpstreamResponseModel:         relayResult.ResponseModel,
-		UpstreamResponseModelConflict: relayResult.ResponseModelConflict,
+		UpstreamResponseModel:         turn.ResponseModel,
+		UpstreamResponseModelConflict: turn.ResponseModelConflict,
 		ServiceTier:                   m.serviceTier.Load(),
 		ReasoningEffort:               m.reasoningEffort.Load(),
 		RequestedReasoningEffort:      m.requestedReasoningEffort.Load(),
 		Stream:                        true,
 		OpenAIWSMode:                  true,
-		UpstreamTerminalEvent:         openaiws.NormalizeOpenAIWSTerminalEvent(relayResult.TerminalEventType),
+		ClientProtocol:                "ws",
+		UpstreamProtocol:              "ws",
+		UpstreamTerminalEvent:         openaiws.NormalizeOpenAIWSTerminalEvent(turn.TerminalEventType),
 		ResponseHeaders:               openaiws.CloneHeader(handshakeHeaders),
-		Duration:                      relayResult.Duration,
-		FirstTokenMs:                  relayResult.FirstTokenMs,
-		OpenAITiming:                  relayResult.OpenAITiming,
+		Duration:                      turn.Duration,
+		FirstTokenMs:                  turn.FirstTokenMs,
+		OpenAITiming:                  turn.OpenAITiming,
 	}
 }

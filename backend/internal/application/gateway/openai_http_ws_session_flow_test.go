@@ -474,13 +474,18 @@ func TestHTTPWSSessionFlowExplicitModeControlsLegacySwitch(t *testing.T) {
 		mode    string
 		legacy  bool
 		prewarm bool
+		wsOff   bool
 		wantWS  bool
 	}{
 		{name: "first_turn_without_legacy", mode: domain.OpenAIHTTPWSSessionModeFirstTurn, wantWS: true},
 		{name: "first_turn_with_prewarm", mode: domain.OpenAIHTTPWSSessionModeFirstTurn, prewarm: true, wantWS: true},
+		{name: "first_turn_respects_off_despite_prewarm", mode: domain.OpenAIHTTPWSSessionModeFirstTurn, prewarm: true, wsOff: true},
+		{name: "legacy_acceleration_also_respects_off", legacy: true, prewarm: true, wsOff: true},
+		{name: "full_session_independent_of_off", mode: domain.OpenAIHTTPWSSessionModeFullSession, wsOff: true, wantWS: true},
+		{name: "new_context_pool_with_prewarm_keeps_http", mode: domain.OpenAIHTTPWSSessionModeOff, prewarm: true},
 		{name: "explicit_off_overrides_legacy", mode: domain.OpenAIHTTPWSSessionModeOff, legacy: true},
 		{name: "explicit_off_overrides_legacy_and_prewarm", mode: domain.OpenAIHTTPWSSessionModeOff, legacy: true, prewarm: true},
-		{name: "legacy_prewarm_without_new_mode", prewarm: true, wantWS: true},
+		{name: "legacy_prewarm_without_new_mode", prewarm: true, wsOff: true, wantWS: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			responses := []string{httpWSSessionFlowCompleted("resp_mode_ws", "[]")}
@@ -489,6 +494,10 @@ func TestHTTPWSSessionFlowExplicitModeControlsLegacySwitch(t *testing.T) {
 			}
 			conn := newHTTPWSSessionFlowConn(responses...)
 			svc, account, dialer, httpUpstream := newHTTPWSSessionFlowFixture(t, conn)
+			if test.wsOff {
+				account.Extra["openai_oauth_responses_websockets_v2_mode"] = domain.OpenAIWSIngressModeOff
+				account.Extra["openai_oauth_responses_websockets_v2_enabled"] = false
+			}
 			if test.mode == "" {
 				delete(account.Extra, domain.OpenAIHTTPWSSessionModeExtraKey)
 			} else {

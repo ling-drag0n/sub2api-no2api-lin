@@ -300,6 +300,7 @@ type OpenAIGatewayService struct {
 	distillationCounterSource      distillationCounter
 
 	openaiWSFallbackUntil                 sync.Map // key: int64(accountID), value: time.Time
+	openaiWSIngressHandshakeUntil         sync.Map // 原生 WS 握手退避，不影响 HTTP → WS
 	httpWSSessions                        httpWSSessionRoutes
 	openaiAccountRuntimeBlockUntil        sync.Map // key: int64(accountID), value: time.Time
 	openaiAccountRuntimeBlockReason       sync.Map // key: int64(accountID), value: string
@@ -791,16 +792,6 @@ func shouldFallbackOpenAIWSToHTTP(err error) bool {
 	return true
 }
 
-func classifyOpenAIWSDialHTTPFallback(err error) (string, bool) {
-	if isOpenAIWSUpgradeRequiredDialError(err) {
-		return "upgrade_required", true
-	}
-	if status := openaiws.OpenAIWSDialAuthStatus(err); status != 0 {
-		return "auth_failed", true
-	}
-	return "", false
-}
-
 // A Codex prewarm account explicitly bridges HTTP ingress to upstream WSv2.
 // Some otherwise valid OAuth accounts or their proxies reject that upgrade
 // with 403 while the HTTP Responses endpoint remains available. Keep this
@@ -819,14 +810,6 @@ func shouldFallbackCodexPrewarmWSForbiddenToHTTP(account *domain.Account, err er
 	}
 	var dialErr *openaiws.OpenAIWSDialError
 	return errors.As(fallbackErr.Err, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusForbidden
-}
-
-func isOpenAIWSUpgradeRequiredDialError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var dialErr *openaiws.OpenAIWSDialError
-	return errors.As(err, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusUpgradeRequired
 }
 
 func (s *OpenAIGatewayService) openAIWSRetryBackoff(attempt int) time.Duration {

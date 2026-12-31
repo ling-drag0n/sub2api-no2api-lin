@@ -13,7 +13,6 @@ import (
 	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/logger"
-	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openai"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -117,10 +116,6 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesPayload(ctx context.Context
 		if decodeErr != nil {
 			return openAIResponsesForwardPayload{}, decodeErr
 		}
-		// Full 会话明确禁用工具时，不额外注入生图工具或提示；保留客户端声明。
-		if isOpenAIHTTPWSSessionDecision(wsDecision) && decoded["tool_choice"] == "none" {
-			codexImageGenerationBridgeEnabled = false
-		}
 		if _, provided := decoded["prompt_cache_key"]; !provided {
 			if key := responsesHeaderPromptCacheKey(c, account, gatewayprotocol.GetAPIKeyIDFromContext(c)); key != "" {
 				decoded["prompt_cache_key"] = key
@@ -136,8 +131,7 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesPayload(ctx context.Context
 			GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP &&
 			codexInstructionsFieldAbsentOrString(decoded) && hasCodexDeveloperPrefix(decoded["input"])
 		cacheableDeveloperPrefix := !isCompactRequest && codexInstructionsFieldAbsentOrString(decoded) && usesCacheableCodexDeveloperPrefix(upstreamModel)
-		if !preserveCodexPrefix && !cacheableDeveloperPrefix && (trimmed == "" || trimmed == strings.TrimSpace(openai.DefaultInstructions)) {
-			decoded["instructions"] = DefaultCodexSynthInstructions(upstreamModel)
+		if !preserveCodexPrefix && !cacheableDeveloperPrefix && applyInstructions(decoded, upstreamModel) {
 			p.markDecodedModified()
 		}
 	}
@@ -155,7 +149,15 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesPayload(ctx context.Context
 		opts := codexForwardOAuthOptions(isCodexCLI, isCompactRequest, responsesLite, compatMessagesBridge)
 		opts.PreserveCallerInstructions = preserveCodexPrefix
 		opts.KeepAdditionalToolsIDs = wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2
-		if isOpenAIHTTPWSSessionDecision(wsDecision) {
+		httpWSSession := isOpenAIHTTPWSSessionDecision(wsDecision)
+		if account.IsOpenAIOAuth() && !compatMessagesBridge && isNativeResponsesHTTP(c) {
+			parent, isString := decoded["previous_response_id"].(string)
+			standalone := decoded["conversation"] == nil &&
+				(decoded["previous_response_id"] == nil || isString && strings.TrimSpace(parent) == "")
+			opts.OmitPromotedSystemMessagesFromInput = standalone && canOmitResponsesSystemPrefix(decoded)
+			opts.PreserveNativeFunctionPairs = standalone && !httpWSSession
+		}
+		if httpWSSession {
 			// Preserve upstream item/call identity across HTTP turns. Rewriting
 			// call_ IDs would disconnect tool outputs from the socket's response.
 			opts.PreserveToolCallIDs = true
@@ -530,11 +532,15 @@ func (p *openAIResponsesPayload) markDecodedModified() {
 	p.view.DisablePatches()
 }
 
+func isNativeResponsesHTTP(c *gin.Context) bool {
+	return GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP && c.Request != nil && c.Request.URL != nil &&
+		strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/responses")
+}
+
 // Only explicit conversation headers can seed an absent key. Use the
 // credential owner's namespace as well as the inbound API key.
 func responsesHeaderPromptCacheKey(c *gin.Context, account *domain.Account, apiKeyID int64) string {
-	if apiKeyID <= 0 || c == nil || GetOpenAIClientTransport(c) != OpenAIClientTransportHTTP || c.Request == nil || c.Request.URL == nil ||
-		!strings.HasSuffix(strings.TrimRight(c.Request.URL.Path, "/"), "/responses") {
+	if apiKeyID <= 0 || !isNativeResponsesHTTP(c) {
 		return ""
 	}
 	session := SanitizeSessionID(gatewayprotocol.ExplicitOpenAIHeaderSessionID(c))

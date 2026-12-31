@@ -234,6 +234,166 @@ func TestProxyOpenAIWSHTTPBridgeTurnSSEErrorFailoverSafety(t *testing.T) {
 	}
 }
 
+func runOpenAIWSHTTPBridgeSSE(t *testing.T, turn int, payload, stream string) (*OpenAIGatewayService, *domain.OpenAIForwardResult, [][]byte, error) {
+	t.Helper()
+	var writes [][]byte
+	svc, result, err := runBridgeWithWriter(t, domain.AccountTypeOAuth, turn, payload, stream, func(message []byte) error {
+		writes = append(writes, append([]byte(nil), message...))
+		return nil
+	})
+	return svc, result, writes, err
+}
+
+func runBridgeWithWriter(t *testing.T, accountType string, turn int, payload, stream string, write func([]byte) error) (*OpenAIGatewayService, *domain.OpenAIForwardResult, error) {
+	t.Helper()
+	upstream := &testutil.HttpUpstreamRecorder{Resp: &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(stream)),
+	}}
+	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream}
+	account := &domain.Account{ID: 2, Platform: domain.PlatformOpenAI, Type: accountType, Concurrency: 1}
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/responses", nil)
+	c.Set("api_key", &domain.APIKey{ID: 1})
+	result, err := svc.proxyOpenAIWSHTTPBridgeTurn(t.Context(), c, account, "sk-test", []byte(payload), len(payload),
+		"gpt-5", "", "", "", "", turn, write)
+	return svc, result, err
+}
+
+func TestOpenAIWSHTTPBridgeDeliveredOAuthHistory(t *testing.T) {
+	const payload = `{"type":"response.create","model":"gpt-5","input":"hi"}`
+	const prefix = `data: {"type":"response.in_progress","id":"evt_1"}` + "\n\n" +
+		`data: {"type":"response.created","response":{"id":"resp_1"}}` + "\n\n" +
+		`data: {"type":"response.output_item.done","output_index":2,"item":{"type":"message","id":"m2","text":"draft"}}` + "\n\n" +
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"r1"}}` + "\n\n"
+	for _, tc := range []struct {
+		name, response string
+		want           []string
+	}{
+		{"snapshot replaces drafts", `{"id":"resp_1","output":[{"type":"message","id":"m2","text":"final"},{"type":"message","id":"m2"},{"type":"message","status":"incomplete"}]}`, []string{"m2"}},
+		{"empty snapshot uses indexed items", `{"id":"resp_1","output":[]}`, []string{"r1", "m2"}},
+		{"different response", `{"id":"resp_other"}`, nil},
+		{"incomplete", `{"id":"resp_1","incomplete_details":{"reason":"max_output_tokens"}}`, nil},
+		{"failed", `{"id":"resp_1","status":"failed"}`, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := prefix + `data: {"type":"response.completed","response":` + tc.response + "}\n\n"
+			_, result, _, err := runOpenAIWSHTTPBridgeSSE(t, 1, payload, stream)
+			require.NoError(t, err)
+			require.Equal(t, tc.want != nil, result.WsReplayInputExists)
+			require.Equal(t, tc.want != nil, result.ResponseID != "")
+			require.Len(t, result.WsReplayInput, len(tc.want))
+			require.Equal(t, result.WsReplayInput, result.WsAccountFailoverReplayInput)
+			for i, id := range tc.want {
+				require.Equal(t, id, gjson.GetBytes(result.WsReplayInput[i], "id").Str)
+			}
+			if len(tc.want) == 1 {
+				require.Equal(t, "final", gjson.GetBytes(result.WsReplayInput[0], "text").Str)
+			}
+		})
+	}
+}
+
+func TestOpenAIWSHTTPBridgeLargeOutputStaysOnProducer(t *testing.T) {
+	const payload = `{"type":"response.create","model":"gpt-5","store":false,"input":"hi"}`
+	text := strings.Repeat("x", openaiws.OpenAIWSAccountFailoverReplayMaxBytes)
+	stream := `data: {"type":"response.completed","response":{"id":"resp_1","output":[{"id":"m","type":"message","text":"` + text + `"}]}}` + "\n\n"
+	_, result, err := runBridgeWithWriter(t, domain.AccountTypeAPIKey, 1, payload, stream, func([]byte) error { return nil })
+	require.NoError(t, err)
+	require.Equal(t, "resp_1", result.ResponseID)
+	require.Len(t, result.WsReplayInput, 1)
+	require.Equal(t, text, gjson.GetBytes(result.WsReplayInput[0], "text").Str)
+	require.Empty(t, result.WsAccountFailoverReplayInput)
+}
+
+func TestOpenAIWSHTTPBridgeUndeliveredTurnKeepsUsageOnly(t *testing.T) {
+	const payload = `{"type":"response.create","model":"gpt-5","input":"hi"}`
+	const completed = `data: {"type":"response.completed","response":{"id":"resp_1","usage":{"output_tokens":5},"output":[{"type":"message","id":"m"}]}}` + "\n\n"
+	for _, tc := range []struct {
+		name, stream string
+		writeErr     error
+	}{
+		{"disconnect", completed, io.EOF},
+		{"top-level failure", strings.Replace(completed, `"response":`, `"error":{"message":"failed"},"response":`, 1), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, result, err := runBridgeWithWriter(t, domain.AccountTypeOAuth, 1, payload, tc.stream, func([]byte) error { return tc.writeErr })
+			require.NoError(t, err)
+			require.Equal(t, 5, result.Usage.OutputTokens)
+			require.Empty(t, result.ResponseID)
+			require.Empty(t, result.WsReplayInput)
+			require.Empty(t, result.WsAccountFailoverReplayInput)
+		})
+	}
+}
+
+func TestProxyOpenAIWSHTTPBridgeTurnAuthoritativeTerminal(t *testing.T) {
+	const payload = `{"type":"response.create","model":"gpt-5","input":"hi"}`
+	const created = `data: {"type":"response.created","response":{"id":"resp_1","created_at":123}}` + "\n\n"
+	const delta = `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n"
+	const bare = `data: {"type":"error","sequence_number":7,"error":{"code":"transient","message":"retrying"}}` + "\n\n"
+	const completed = `data: {"type":"response.completed","response":{"id":"resp_1","status":"completed","output":[],"usage":{"input_tokens":8,"output_tokens":4}}}` + "\n\n"
+	const failed = `data: {"type":"response.failed","response":{"id":"resp_1","status":"failed","usage":{"input_tokens":9,"output_tokens":2},"error":{"code":"server_error","message":"failed"}}}` + "\n\n"
+	const incomplete = `data: {"type":"response.incomplete","response":{"id":"resp_1","usage":{"input_tokens":6,"output_tokens":3}}}` + "\n\n"
+	const metered = `data: {"type":"response.in_progress","response":{"id":"resp_1","created_at":123,"usage":{"input_tokens":5,"output_tokens":1}}}` + "\n\n"
+	const capacity = `data: {"error":{"message":"Our servers are currently overloaded. Please try again later."},"usage":{"input_tokens":4,"output_tokens":2}}` + "\n\n"
+	for _, tc := range []struct {
+		name, stream, first, terminal string
+		turn, input, output           int
+		failureCode                   string
+	}{
+		{"event_name", created + "event: response.completed\n" + strings.Replace(completed, `"type":"response.completed",`, "", 1), "response.created", "response.completed", 2, 8, 4, ""},
+		{"json_type_wins", created + "event: error\n" + completed, "response.created", "response.completed", 2, 8, 4, ""},
+		{"event_name_resets", "event: error\n\ndata: {}\n\n" + completed, "", "response.completed", 2, 8, 4, ""},
+		{"recovered", created + bare + delta + completed, "response.created", "response.completed", 2, 8, 4, ""},
+		{"recovered_done", created + bare + strings.Replace(completed, "response.completed", "response.done", 1), "response.created", "response.done", 1, 8, 4, ""},
+		{"failed_after_output", delta + bare + failed, "response.output_text.delta", "response.failed", 2, 9, 2, ""},
+		{"metered_failure_no_replay", created + failed, "response.created", "response.failed", 1, 9, 2, ""},
+		{"metered_capacity_no_replay", created + capacity, "response.created", "response.failed", 1, 4, 2, ""},
+		{"metered_progress_no_replay", metered + strings.Replace(failed, `"input_tokens":9,"output_tokens":2`, `"input_tokens":0,"output_tokens":0`, 1), "response.in_progress", "response.failed", 1, 5, 1, ""},
+		{"metered_progress_eof", metered, "response.in_progress", "response.failed", 1, 5, 1, "upstream_stream_incomplete"},
+		{"terminal_replaces_progress", metered + completed, "response.in_progress", "response.completed", 2, 8, 4, ""},
+		{"bare_error_incomplete", created + bare + incomplete, "response.created", "response.failed", 2, 6, 3, "transient"},
+		{"bare_error_cancelled", created + bare + strings.Replace(incomplete, "response.incomplete", "response.cancelled", 1), "response.created", "response.failed", 2, 6, 3, "transient"},
+		{"bare_error_eof", created + bare, "response.created", "response.failed", 2, 0, 0, "transient"},
+		{"truncated_after_output", delta + "data: [DONE]\n\n", "response.output_text.delta", "response.failed", 1, 0, 0, "upstream_stream_incomplete"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, result, writes, err := runOpenAIWSHTTPBridgeSSE(t, tc.turn, payload, tc.stream)
+			if tc.failureCode == "" {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			require.NotNil(t, result)
+			require.Equal(t, tc.terminal, result.UpstreamTerminalEvent)
+			require.Equal(t, tc.input, result.Usage.InputTokens)
+			require.Equal(t, tc.output, result.Usage.OutputTokens)
+			require.Len(t, writes, 2)
+			require.Equal(t, tc.first, gjson.GetBytes(writes[0], "type").String())
+			terminal := gjson.ParseBytes(writes[1])
+			require.Equal(t, tc.terminal, terminal.Get("type").String())
+			if tc.terminal == "response.failed" {
+				require.Empty(t, result.ResponseID)
+			}
+			if tc.failureCode != "" {
+				require.Equal(t, tc.failureCode, terminal.Get("response.error.code").String())
+				require.Equal(t, "failed", terminal.Get("response.status").String())
+				require.Equal(t, "gpt-5", terminal.Get("response.model").String())
+				require.True(t, terminal.Get("sequence_number").Exists())
+				require.Positive(t, terminal.Get("response.created_at").Int())
+			}
+			if tc.failureCode == "transient" {
+				require.EqualError(t, err, "retrying")
+				require.Equal(t, int64(7), terminal.Get("sequence_number").Int())
+				require.Equal(t, int64(123), terminal.Get("response.created_at").Int())
+				require.Equal(t, "resp_1", terminal.Get("response.id").String())
+			}
+		})
+	}
+}
+
 func TestProxyOpenAIWSHTTPBridgeTurnRequiresTerminalEvent(t *testing.T) {
 
 	tests := []struct {
@@ -430,7 +590,8 @@ func TestProxyOpenAIWSHTTPBridgeTurnForGrokDefaultsEmptyModelTo45(t *testing.T) 
 		Body: io.NopCloser(strings.NewReader(strings.Join([]string{
 			`data: {"type":"response.created","response":{"id":"resp_grok_default","model":"grok-4.5"}}`,
 			"",
-			`data: {"type":"response.completed","response":{"id":"resp_grok_default","model":"grok-4.5","usage":{"input_tokens":1,"output_tokens":1}}}`,
+			"event: response.completed",
+			`data: {"response":{"id":"resp_grok_default","model":"grok-4.5","usage":{"input_tokens":1,"output_tokens":1}}}`,
 			"",
 		}, "\n"))),
 	}}
@@ -464,6 +625,8 @@ func TestProxyOpenAIWSHTTPBridgeTurnForGrokDefaultsEmptyModelTo45(t *testing.T) 
 	require.NotNil(t, result)
 	require.Equal(t, domain.GrokDefaultResponsesModel, gjson.GetBytes(upstream.LastBody, "model").String())
 	require.Len(t, events, 2)
+	require.Equal(t, "response.completed", gjson.GetBytes(events[1], "type").String())
+	require.Equal(t, 1, result.Usage.InputTokens)
 }
 
 func TestProxyOpenAIWSHTTPBridgeTurnPromotesCodexAdditionalToolsForMixedCache(t *testing.T) {
@@ -847,7 +1010,7 @@ func TestOpenAIWSHTTPBridgeAcceptsFirstFrameAboveLegacy16MiB(t *testing.T) {
 func TestOpenAIWSHTTPBridgeKeepsContinuationFramesOnHTTPWithoutPreviousResponseID(t *testing.T) {
 
 	firstSSEBody := strings.Join([]string{
-		`data: {"type":"response.completed","response":{"id":"resp_bridge_first","model":"gpt-5.1","output":[{"type":"function_call","id":"fc_bridge_1","call_id":"call_bridge_1","name":"shell","arguments":"{}"}],"usage":{"input_tokens":9,"output_tokens":1}}}`,
+		`data: {"type":"response.completed","response":{"id":"resp_bridge_first","model":"gpt-5.1","output":[{"type":"reasoning","id":"rs_1","summary":[],"content":[{"type":"reasoning_text","text":"response only"}]},{"type":"function_call","id":"fc_bridge_1","call_id":"call_bridge_1","name":"shell","arguments":"{}"}],"usage":{"input_tokens":9,"output_tokens":1}}}`,
 		"",
 	}, "\n")
 	secondSSEBody := strings.Join([]string{
@@ -975,6 +1138,7 @@ func TestOpenAIWSHTTPBridgeKeepsContinuationFramesOnHTTPWithoutPreviousResponseI
 	firstTurnEvent := readMessage()
 	require.Equal(t, "response.completed", gjson.GetBytes(firstTurnEvent, "type").String())
 	require.Equal(t, "resp_bridge_first", gjson.GetBytes(firstTurnEvent, "response.id").String())
+	require.Equal(t, "response only", gjson.GetBytes(firstTurnEvent, "response.output.0.content.0.text").Str)
 
 	writeMessage(`{"type":"response.create","model":"gpt-5.1","stream":false,"previous_response_id":"resp_bridge_first","input":[{"type":"function_call_output","call_id":"call_bridge_1","output":"ok"}]}`)
 	secondTurnEvent := readMessage()
@@ -1011,12 +1175,12 @@ func TestOpenAIWSHTTPBridgeKeepsContinuationFramesOnHTTPWithoutPreviousResponseI
 	require.Equal(t, upstream.Requests[0].Header.Get("Session-Id"), upstream.Requests[1].Header.Get("Session-Id"))
 	require.Equal(t, upstream.Requests[0].Header.Get("Thread-Id"), upstream.Requests[1].Header.Get("Thread-Id"))
 	secondInput := gjson.GetBytes(upstream.Bodies[1], "input").Array()
-	require.Len(t, secondInput, 3)
-	require.Equal(t, "first", secondInput[0].String())
-	require.Equal(t, "function_call", secondInput[1].Get("type").String())
-	require.Equal(t, "call_bridge_1", secondInput[1].Get("call_id").String())
-	require.Equal(t, "function_call_output", secondInput[2].Get("type").String())
-	require.Equal(t, "call_bridge_1", secondInput[2].Get("call_id").String())
+	require.Len(t, secondInput, 4)
+	require.JSONEq(t, `{"type":"message","role":"user","content":"first"}`, secondInput[0].Raw)
+	require.JSONEq(t, gjson.GetBytes(upstream.Bodies[0], "input.0").Raw, secondInput[0].Raw)
+	require.JSONEq(t, `{"type":"reasoning","id":"rs_1","summary":[]}`, secondInput[1].Raw)
+	require.JSONEq(t, `{"type":"function_call","id":"fc_bridge_1","call_id":"call_bridge_1","name":"shell","arguments":"{}"}`, secondInput[2].Raw)
+	require.JSONEq(t, `{"type":"function_call_output","call_id":"call_bridge_1","output":"ok"}`, secondInput[3].Raw)
 	require.Equal(t, 0, captureDialer.DialCount())
 	require.Empty(t, captureConn.writes)
 }

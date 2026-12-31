@@ -2,10 +2,12 @@ package gateway
 
 import (
 	"encoding/json"
+	"maps"
 
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/jsonview"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -21,6 +23,37 @@ type codexMetadataProjection struct {
 	turnMetadata   string
 	sessionIDs     *codexOutboundSessionIDs
 	fingerprintIDs *codexFingerprintIDs
+}
+
+// 普通 OAuth 与 HTTP 共用会话解析和清洗。只编码元数据，不为派生 ID 再序列化整段历史。
+func projectOpenAIWSClientMetadata(c *gin.Context, account *domain.Account, payload map[string]any, header, promptCacheKey string) string {
+	raw := payload["client_metadata"]
+	if raw == nil && header == "" {
+		return ""
+	}
+	metadata, valid := mutableCodexClientMetadata(raw)
+	if !valid || metadata == nil {
+		delete(payload, "client_metadata")
+		if header == "" {
+			return ""
+		}
+		metadata = make(map[string]any)
+	} else if _, shared := raw.(map[string]any); shared {
+		// 连接重试仍从调用方的原值开始，避免再次投影同一个会话。
+		metadata = maps.Clone(metadata)
+	}
+	ids := codexSessionIDsFromMetadata(c, account, jsonview.ParseRaw(openaiws.PayloadAsJSONBytes(metadata)), promptCacheKey, "")
+	sanitizeOpenAICodexClientMetadataMap(metadata, account, ids)
+	turn, _ := metadata[openaiws.OpenAIWSTurnMetadataHeader].(string)
+	if turn == "" && header != "" {
+		if normalized, ok := normalizeUntrustedCodexTurnMetadataValue(header, ids); ok {
+			turn = normalized
+			metadata[openaiws.OpenAIWSTurnMetadataHeader] = turn
+		}
+	}
+	payload["client_metadata"] = metadata
+	stageCodexMetadataProjection(metadata, account, ids, nil, c)
+	return turn
 }
 
 func stageCodexMetadataProjection(metadata map[string]any, account *domain.Account, sessionIDs *codexOutboundSessionIDs, fingerprintIDs *codexFingerprintIDs, contexts ...*gin.Context) {

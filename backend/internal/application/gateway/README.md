@@ -17,7 +17,7 @@
 | HTTP/SSE 单次尝试 | `openai_gateway_forward_http.go`、`openai_gateway_stream*.go` |
 | 可选 HTTP 工具调用兼容 | `openai_http_tool_turn.go` 串联按 Key 选取的策略；`_input.go` 配对，`_wire.go` 复核出站，`_history.go` 和 `_sse.go` 仅在显式允许时留存一轮完整原件。默认关闭，见[请求生命周期](../../../../docs/REQUEST_LIFECYCLES.md)。 |
 | Chat Completions 回程 | `openai_gateway_chat_completions.go` 处理流式事件，`openai_gateway_chat_completions_buffered.go` 聚合非流式 JSON，`openai_stream_rule.go` 按本次尝试的原始错误帧执行停调策略 |
-| WS 入口与逐轮编排 | `openai_ws_forwarder_ingress*.go`、`openai_ws_forwarder_v2*.go` |
+| WS 入口与逐轮编排 | `openai_ws_forwarder_ingress*.go`、`openai_ws_forwarder_v2*.go`；`openai_ws_bridge_dispatch.go` 判断 API Key 桥接的未发送帧是否可移交重调度 |
 | App / 原生 Images | `openai_images*.go` |
 | OpenAI 推理能力 | `openai_reasoning_capability.go` 根据实际出站模型适配档位。`openai_codex_group_capabilities.go` 汇总分组内可用账号的推理档位和上下文窗口，保留来源清单的输入模态 |
 | Seedance 视频任务、计价与归属 | `multimodal_media*.go`、`multimodal_seedance.go`、`multimodal_ark*.go`、`multimodal_video_token_billing.go`、`video_balance_hold*.go` |
@@ -31,7 +31,15 @@
 
 [openaiws](../openaiws/README.md) 管理连接池、租约和连接读写生命周期；网关拥有请求重放、身份、准入和逐轮结算。单次 SSE 提交状态、WS 会话状态和逐轮用量保持各自生命周期，状态字段不对其他应用包开放。
 
-HTTP → WS 与账号 WS ingress mode 独立，复用全局 `enabled`、`oauth_enabled`、`responses_websockets_v2` 门槛及 `force_http`。仅普通 OAuth 可在新字段缺省时将旧 `openai_oauth_ws_sse_acceleration=true` 解析为 `first_turn`；SIWC 缺省为 `off`。`first_turn` 保持原有资格边界，工具、显式续接、非流式、Compact、Messages、Lite 与自动透传保留原路径。
+客户端 WS 首轮先选原生 WS 或显式 `http_bridge`。没有候选时按 Responses 能力补选 HTTP 账号，允许 `off`，不选 SIWC、Excel/BPS 或仅支持 Chat 的账号。原生 WS 握手冷却与 HTTP → WS 的退避分开；首轮连接池取连接成功或透传握手成功会清除该账号的入口冷却。强制桥接标记不传给下一个候选。
+
+普通 OAuth 原生 WS 在物理连接首帧未启用内置搜索时，按现有历史预算保留完整输出。后续首次声明 `web_search`（含 Lite）时，用可完整还原的输入在同账号新连接发起请求。缺少父链或工具配对时不拼接。上游明确返回 `previous_response_not_found` 时，仅在允许恢复、历史完整、未下发内容且不含工具结果时重建一次。这里不使用 HTTP → WS 的 Full 检查点。
+
+普通 OAuth 的顶层字符串在提取历史前转换为用户消息。重放用的推理项移除响应专用的非空 `content`，不改客户端收到的响应。原生 WS 收集器优先使用完整终态，稀疏终态保留已经完成的项；文本、拒答及工具参数片段只记录项目标识，不累积正文。若已交付的片段缺少对应完整项，或输入依赖服务端引用，原生 WS 仍可用原父 ID 正常续接，但不再删除父 ID 自动重放。无存储 HTTP 桥接只从实际交付的完整输出建立本地父链。
+
+上下文池本身不将 HTTP 请求升级为 WS。普通 OAuth 的 `first_turn`（含旧 `openai_oauth_ws_sse_acceleration=true`）要求账号协议决策允许 WSv2，预热不能替代该许可。原生流式 POST `/responses` 可带工具声明和完整调用历史；显式续接、非流式、Compact、Messages 和自动透传保留原路径。Lite、store、background、conversation 不单独阻止首轮加速，仍按 OAuth 规则转换。编码后的首轮帧超过 `sse_acceleration_max_payload_bytes`（默认 15 MiB）时在业务写入前转 HTTP。握手 500 不回退，客户端取消不触发冷却；业务帧写入后不以断线为由重放。
+
+`full_session` 和 SIWC 的显式 HTTP → WS 选择仍独立于客户端 WS 模式；SIWC 缺省为 `off`，其首轮加速不接管工具请求。所有加速模式都受全局 `enabled`、`oauth_enabled`、`responses_websockets_v2` 和 `force_http` 约束。Full、WS 桥接和出站投影共用 `openai_codex_session_headers.go` 的线程解析；缓存亲和信号不作为自动增量的会话归属。
 
 `full_session` 让普通 OAuth 的每轮 Responses（包括工具和显式续接）使用现有 WSv2 relay，流式客户端仍收 SSE，非流式客户端仍收 JSON。借到独占 socket 后才读取该连接的 checkpoint；分组、API Key、账号、会话、窗口、请求字段及 input/output 历史摘要匹配时，只发送新增 input 和 `previous_response_id`，历史相等时发送 `input=[]`。不匹配的完整请求继续全量走 WS。function/custom、local shell、客户端 tool search 分别按真实结果类型配对，exec 进度通知保留完整输入。完整的 hosted tool 和加密压缩项可建立新基线，未知或不完整项只放弃增量优化。工具 ID 保留上游原值；reasoning 比较采用既有 OAuth 输入投影，推理密文不变。成功终态含完整输出时才发布下一 checkpoint，稀疏终态用 `output_item.done` 补齐，超限或不完整时只跳过增量优化。
 
@@ -39,7 +47,11 @@ HTTP → WS 与账号 WS ingress mode 独立，复用全局 `enabled`、`oauth_e
 
 SIWC 共用同一套中继、计量和检查点，不预热。HTTP 桥接的连接按模式、出站会话 UUID 和本地对话隔离。全会话缺少显式线程时，首问摘要只定位候选连接；输入须严格追加到该连接上一次已交付的输入和实际输出之后，历史相等也不发空增量。显式 parent 还要求同 Key、同一物理连接和最新交付点，丢失时要求客户端重发完整历史。详见 [SIWC 请求适配](../../../../docs/OPENAI_SIWC.md#请求适配)。
 
-普通 OAuth 有绑定的完整输入优先原连接。并发时只用同一会话握手兼容且未写过的备用连接，或在余量内独立建连；满池时只等原连接，受现有获取超时和队列上限约束。原连接已消失且没有空位时按池满处理，不淘汰无关会话。等待后重新校验检查点，兄弟分支仍可能需要完整历史。Full 的 `tool_choice: "none"` 不额外注入生图能力或提示，不删除客户端声明的工具。
+普通 OAuth 有绑定的完整输入优先原连接。并发时只用同一会话握手兼容且未写过的备用连接，或在余量内独立建连；满池时只等原连接，受现有获取超时和队列上限约束。原连接已消失且没有空位时按池满处理，不淘汰无关会话。等待后重新校验检查点，兄弟分支仍可能需要完整历史。
+
+普通 OAuth 的入站摘要由 `openai_gateway_scheduling.go` 生成，出站会话由 `openai_codex_session_headers.go` 统一推导。透传只将出站 ID 用作缺省状态索引。HTTP 和 WS 的 Codex 生图桥接都尊重 `tool_choice: "none"`，保留已有声明，跳过额外工具和提示。详见 [Responses 选号与缓存](../../../../docs/REQUEST_LIFECYCLES.md#responses-选号与缓存)。
+
+原生 Responses HTTP 的 OAuth 转换仅在独立请求中去除已无损提升到 `instructions` 的前导纯文本 `system`；JSON object、带 ID 和混合图片的前缀沿用原处理。6.1 Sol 缺省指令为空，显式非空指令即使与通用模板相同也原样保留；6.2/6.3 继续保留可缓存的 developer 前缀。
 
 客户端显式提供有效的 `previous_response_id` 时，调度前校验分组、用户、账号和上游身份。`null` 和空字符串不是续接锚点。普通 OAuth 允许同一用户在组内换 API Key，优先原连接，丢失后可在新连接原样提交该 ID，由上游决定是否接受。显式续接不参与自动历史拼接，下一轮完整输入重新建立基线。失效或归属未知时返回错误，不移除客户端锚点。账号粘性和归属摘要使用既有状态存储，Redis 不保存会话正文。
 
@@ -47,7 +59,11 @@ SIWC 共用同一套中继、计量和检查点，不预热。HTTP 桥接的连�
 
 当 `text.format.type=json_object` 时，全会话和 Codex 续接都跳过空输入预热，直接发送业务帧，避免清空包含 JSON 指令的消息。网关不补写提示词，也不改动输出格式。`json_schema` 和保留输入的通用预热仍按原规则处理。
 
-完成事件交付前先发布响应归属和连接定位；下一轮据此取得同一 socket 的独占 lease，再读取上一轮释放前提交的 checkpoint。全会话的尺寸判断使用裁剪后的实际 WS 帧及当前握手限额；帧超限且尚未写入时，完整历史可走既有 HTTP 分流，健康连接保留。
+完成事件交付前先发布响应归属和连接定位；下一轮据此取得同一 socket 的独占 lease，再读取上一轮释放前提交的 checkpoint。普通 OAuth 默认路径在每次尝试时从原始元数据推导会话，正文轮次元数据优先，握手和帧共用处理结果。
+
+开启 HTTP 桥接时，首轮和全会话都在预热前按当前握手限额核对实际帧大小；全会话先裁剪。预热帧和添加预热父 ID 后的业务帧分别复核。只有本地确定业务帧尚未发送且历史完整时，才因尺寸在当轮走 HTTP，保留健康连接且不触发会话冷却。写出后收到断线或关闭码不等于未发送。
+
+反向的 WS → HTTP 桥接中，API Key 客户端的首帧空预热（`generate=false`、无引用）仅在本地应答，不生成上游归属、不计费；默认字段只补到同一连接的下一帧。桥接优先读 JSON 的 `type`，缺失时读 SSE 的 `event:`。OpenAI 未触发切号的普通裸错误等待成功或失败终态，流结束仍无终态时合成一条 `response.failed`。这不改变 HTTP → WS 的重试策略。
 
 全会话遇到握手 401 先重读同一身份的轮换凭据，仍失败才刷新一次。明确的账号拒绝、模型拒绝和额度耗尽按各自错误处理。未知握手 403 允许完整请求按既有策略回退 HTTP，连续的边缘拦截只短暂影响相同出口上的新握手。426 和暂时性握手故障按会话降级，遵循上游 Retry-After 和现有重试预算，恢复后重新建连。
 
@@ -83,7 +99,7 @@ SIWC 共用同一套中继、计量和检查点，不预热。HTTP 桥接的连�
 
 `openai_response_hints.go` 仅处理 Responses 协议允许清理的字段，同一请求的删除操作合并执行。`openai_responses_rejected_field_retry.go` 在 HTTP、Chat 与 Messages 转换路径共用响应判定及重试上限。空 SSE 心跳的有界前瞻位于 `openai_sse_json_documents.go`。
 
-`openai_responses_empty_messages.go` 在 Responses 客户端下行移除已完整结束、仅含空白 `output_text` 的 assistant message，SSE 交付适配位于 `openai_responses_empty_messages_sse.go`。HTTP 原生与透传、非流式 JSON、WS 中继与 WS/HTTP 桥接共用该规则。候选消息按 64 KiB、256 个事件和每轮 1024 个跟踪项限制缓冲。首个非空白正文到达即释放原始前导空白，未完成、超限、重复字段或未知语义均保留。已交付的消息不再删除，正常段落、工具调用、reasoning 密文与原始用量保持完整。过滤后的事件序号和输出索引同步调整，计费及续传收集器仍使用原始事件。该过程不会清理客户端已经保存的历史消息。
+`openai_responses_empty_messages.go` 在 Responses 客户端下行移除已完整结束、仅含空白 `output_text` 的 assistant message，SSE 交付适配位于 `openai_responses_empty_messages_sse.go`。HTTP 原生与透传、非流式 JSON、WS 中继与 WS/HTTP 桥接共用该规则。候选消息按 64 KiB、256 个事件和每轮 1024 个跟踪项限制缓冲。首个非空白正文到达即释放原始前导空白，未完成、超限、重复字段或未知语义均保留。已交付的消息不再删除，正常段落、工具调用、reasoning 密文与原始用量保持完整。过滤后的事件序号和输出索引同步调整，计费使用原始事件；普通 OAuth 和非存储型 API Key 的 WS → HTTP 桥接用实际交付的输出续接，persistent 保留原始时钟和推理项。该过程不会清理客户端已经保存的历史消息。
 
 没有候选消息且尚未发生索引重排时，常见的 SSE 事件直接沿用原始帧；`output_index` 或 `item_id` 仍用于保护已交付的输出项。
 

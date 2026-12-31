@@ -1,8 +1,6 @@
 import { watch, type Ref } from 'vue'
 import type { useI18n } from 'vue-i18n'
 import type { AccountType } from '@/types'
-import type { OpenAIWSMode } from '@/core/utils/openaiWsMode'
-import { OPENAI_WS_MODE_OFF } from '@/core/utils/openaiWsMode'
 import { defaultAPIKeyBaseURL, isCNAccountPlatform } from '@/core/constants/account'
 import { SEEDANCE_VOLCENGINE_URL, seedanceModels } from '../seedance'
 import {
@@ -105,9 +103,8 @@ interface CreateAccountEditorPolicyContext extends EditorFields {
     showInfo: (message: string) => void
   }
   oauth: ReturnType<typeof useAccountOAuth>
-  openaiAPIKeyResponsesWebSocketV2Mode: Ref<OpenAIWSMode>
   openaiOAuth: ReturnType<typeof useOpenAIOAuth>
-  openaiOAuthResponsesWebSocketV2Mode: Ref<OpenAIWSMode>
+  resetOpenAIWSModes: () => void
   show: () => boolean
   t: ReturnType<typeof useI18n>['t']
   vertexServiceAccountJson: Ref<string>
@@ -128,8 +125,7 @@ export function useCreateAccountEditorPolicy(context: CreateAccountEditorPolicyC
     headerOverrideRows, interceptWarmupRequests, loadTLSFingerprintProfiles, modelMappings,
     modelRestrictionMode, notifications, oauth, openAICompactModelMappings,
     openAIEndpointCapabilities, openAIForceImageAPIEnabled,
-    openaiAPIKeyResponsesWebSocketV2Mode, openaiOAuth,
-    openaiOAuthResponsesWebSocketV2Mode, openaiFlattenNamespacesEnabled,
+    openaiOAuth, resetOpenAIWSModes, openaiFlattenNamespacesEnabled,
     openaiPassthroughEnabled, openaiPassthroughModelFilterEnabled,
     selectedErrorCodes, show, t, tempUnschedEnabled, tempUnschedRules,
     tlsFingerprintEnabled, tlsFingerprintProfiles, vertexClientEmail, vertexLocation,
@@ -249,8 +245,7 @@ export function useCreateAccountEditorPolicy(context: CreateAccountEditorPolicyC
         openaiPassthroughModelFilterEnabled.value = false
         openAIEndpointCapabilities.value = ['chat_completions', 'embeddings', 'decisions']
         openAIForceImageAPIEnabled.value = false
-        openaiOAuthResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
-        openaiAPIKeyResponsesWebSocketV2Mode.value = OPENAI_WS_MODE_OFF
+        resetOpenAIWSModes()
         tlsFingerprintEnabled.value = false
         codexPrewarmContinuationEnabled.value = false
         codexFingerprintMode.value = 'off'

@@ -73,13 +73,34 @@ func TestSIWCToolsPreservesUserFunctionNamedToolSearch(t *testing.T) {
 
 func TestSIWCToolsPrefixGeneratedGroupForTextInput(t *testing.T) {
 	const body = `{"tools":[{"type":"function","name":"lookup"}],"input":"hello"}`
-	opts := siwcRequestOptions{prefixGeneratedTools: true}
-	plan, err := prepareSIWCRequestPlanWithOptions([]byte(body), siwcTransportWebSocket, false, nil, opts)
+	plan, err := prepareSIWCRequestPlan([]byte(body), siwcTransportWebSocket, false, nil)
 	require.NoError(t, err)
 	require.JSONEq(t, `[
 		{"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"lookup"}]},
 		{"type":"message","role":"user","content":"hello"}
 	]`, gjson.GetBytes(plan.body, "input").Raw)
+	delta, err := prepareSIWCRequestPlan([]byte(body), siwcTransportWebSocket, true, nil)
+	require.NoError(t, err)
+	require.Equal(t, "additional_tools", gjson.GetBytes(delta.body, "input.1.type").Str)
+}
+
+func TestSIWCStaticToolsPreserveInstructionPrefixAcrossTurns(t *testing.T) {
+	const request = `{"tools":[{"type":"function","name":"lookup"}],"input":[{"role":"system","content":"sys"},{"type":"message","role":"developer","content":"dev"},{"role":"user","content":"hello"}`
+	first, err := prepareSIWCRequestPlan([]byte(request+`]}`), siwcTransportHTTP, false, nil)
+	require.NoError(t, err)
+	next, err := prepareSIWCRequestPlan([]byte(request+`,{"role":"assistant","content":"ok"},{"role":"user","content":"again"}]}`), siwcTransportWebSocket, false, nil)
+	require.NoError(t, err)
+	prefix := gjson.GetBytes(first.body, "input").Raw
+	require.Equal(t, "additional_tools", gjson.Get(prefix, "2.type").Str)
+	require.Equal(t, "hello", gjson.Get(prefix, "3.content").Str)
+	require.True(t, strings.HasPrefix(gjson.GetBytes(next.body, "input").Raw, strings.TrimSuffix(prefix, "]")+","))
+
+	// configuration_update 最终提升到顶层，不能切断两条指令之间的前缀。
+	withConfig := strings.Replace(request, `{"type":"message"`, `{"type":"configuration_update","reasoning":{"effort":"high"}},{"type":"message"`, 1) + `]}`
+	configured, err := prepareSIWCRequestPlan([]byte(withConfig), siwcTransportHTTP, false, nil)
+	require.NoError(t, err)
+	require.Equal(t, "high", gjson.GetBytes(configured.body, "reasoning.effort").Str)
+	require.Equal(t, prefix, gjson.GetBytes(configured.body, "input").Raw)
 }
 
 func TestSIWCToolsMergesBeforeRemovingUnreferencedSearchGroups(t *testing.T) {

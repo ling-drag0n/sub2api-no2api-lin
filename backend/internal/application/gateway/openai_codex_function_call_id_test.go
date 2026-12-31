@@ -3,10 +3,37 @@
 package gateway
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
+
+func TestCodexNativeFunctionPairIdentity(t *testing.T) {
+	call := map[string]any{"type": "function_call", "id": "fc_item", "call_id": "call_a", "name": "read", "arguments": "{}"}
+	result := map[string]any{"type": "function_call_output", "call_id": "call_a", "output": "ok"}
+	ref := map[string]any{"type": "item_reference", "id": "call_a"}
+	opts := codexInputFilterOptions{PreserveReferences: true, PreserveNativeFunctionPairs: true}
+	paired := filterCodexInputWithOptions([]any{ref, call, result}, opts)
+	require.Equal(t, "fc_a", paired[0].(map[string]any)["id"], "旧式引用不参与 call_id 配对")
+	require.Equal(t, "call_a", paired[1].(map[string]any)["call_id"])
+	require.Equal(t, "call_a", paired[2].(map[string]any)["call_id"])
+
+	for name, input := range map[string][]any{
+		"orphan":           {result},
+		"reversed":         {result, call},
+		"duplicate_call":   {call, call, result},
+		"duplicate_result": {call, result, result},
+		"mixed_family":     {call, result, map[string]any{"type": "custom_tool_call", "call_id": "call_a", "name": "other"}},
+		"invalid_item":     {map[string]any{"type": "function_call", "id": "fc_" + strings.Repeat("a", 62), "call_id": "call_a"}, result},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, item := range filterCodexInputWithOptions(input, opts) {
+				require.Equal(t, "fc_a", item.(map[string]any)["call_id"])
+			}
+		})
+	}
+}
 
 // TestFilterCodexInput_StripsFunctionCallItemID_WhenPreservingReferences
 // verifies that function_call items with non-fc id (e.g. item_*) have their

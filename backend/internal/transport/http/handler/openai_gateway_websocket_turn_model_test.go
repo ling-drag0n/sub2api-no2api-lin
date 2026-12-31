@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	gatewaycore "github.com/DR-lin-eng/sub2api-no2api/internal/application/gateway"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
 	coderws "github.com/coder/websocket"
 	"github.com/stretchr/testify/require"
@@ -58,6 +59,8 @@ func TestShouldReportOpenAIWSProxyAccountFailureIgnoresClientClose(t *testing.T)
 		{name: "bare normal close", err: coderws.CloseError{Code: coderws.StatusNormalClosure, Reason: "done"}, want: false},
 		{name: "wrapped normal close", err: fmt.Errorf("read: %w", coderws.CloseError{Code: coderws.StatusNormalClosure}), want: false},
 		{name: "client cancellation", err: service.NewOpenAIWSClientCloseError(coderws.StatusGoingAway, "request canceled", context.Canceled), want: false},
+		{name: "local warmup refusal", err: service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid warmup", gatewaycore.ErrOpenAIWSUnsupportedWarmup), want: false},
+		{name: "unrelated policy violation", err: service.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "upstream error", nil), want: true},
 		{name: "abnormal close", err: coderws.CloseError{Code: coderws.StatusAbnormalClosure, Reason: "reset"}, want: true},
 		{name: "upstream failure", err: errors.New("upstream websocket read failed"), want: true},
 	}

@@ -258,7 +258,9 @@ func sanitizeOpenAICodexClientMetadataMap(metadata map[string]any, account *doma
 	for _, key := range []string{
 		"installation_id",
 		"session_id",
+		"session-id",
 		"thread_id",
+		"thread-id",
 		"turn_id",
 		"x-codex-window-id",
 		"window_number",
@@ -305,26 +307,6 @@ func sanitizeOpenAICodexClientMetadataMap(metadata map[string]any, account *doma
 			metadata["x-openai-subagent"] = ids.subagent
 			changed = true
 		}
-	}
-	return changed
-}
-
-func sanitizeOpenAICodexClientMetadataPayload(payload map[string]any, account *domain.Account, ids *codexOutboundSessionIDs) bool {
-	if payload == nil {
-		return false
-	}
-	raw, exists := payload["client_metadata"]
-	if !exists || raw == nil {
-		return false
-	}
-	metadata, ok := mutableCodexClientMetadata(raw)
-	if !ok {
-		delete(payload, "client_metadata")
-		return true
-	}
-	changed := sanitizeOpenAICodexClientMetadataMap(metadata, account, ids)
-	if changed {
-		payload["client_metadata"] = metadata
 	}
 	return changed
 }

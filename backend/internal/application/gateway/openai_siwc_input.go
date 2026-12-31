@@ -156,6 +156,7 @@ func prepareNormalizedSIWCInput(body []byte, continuation bool, options siwcRequ
 	targets := make(map[string]bool)
 	referenced := make(map[string]int)
 	normalizedItems := make([]string, 0)
+	prefixEnd := 0
 	var problem *siwcInputError
 	needsRewrite := false
 	input.ForEach(func(index, item gjson.Result) bool {
@@ -186,6 +187,13 @@ func prepareNormalizedSIWCInput(body []byte, continuation bool, options siwcRequ
 		// 先识别工具回放，再检查引用目标，避免同一原件的副本被判成第二个目标。
 		if problem = checkSIWCToolItem(owners, consumed, item, kind, i, continuation); problem != nil {
 			return false
+		}
+		if options.prefixGeneratedTools && len(normalizedItems) == prefixEnd {
+			// configuration_update 会提升到顶层，不打断连续指令。
+			role := item.Get("role").Str
+			if kind == "configuration_update" || ((kind == "" || kind == "message") && (role == "system" || role == "developer")) {
+				prefixEnd++
+			}
 		}
 		normalizedItems = append(normalizedItems, raw)
 		needsRewrite = needsRewrite || raw != item.Raw || itemID.Exists() || (kind == "function_call" && item.Get("arguments").IsObject())
@@ -255,11 +263,11 @@ func prepareNormalizedSIWCInput(body []byte, continuation bool, options siwcRequ
 	if needsRewrite {
 		input.ForEach(rewriteItem)
 	}
-	// 先按原下标校验，再把合成声明放在历史之前，避免每轮追加破坏前缀。
-	if options.prefixGeneratedTools && problem == nil && len(normalizedItems) > 1 {
+	// 先按原下标校验，再把合成声明放在开头的指令与对话历史之间。
+	if options.prefixGeneratedTools && problem == nil && prefixEnd < len(normalizedItems)-1 {
 		last := normalizedItems[len(normalizedItems)-1]
-		copy(normalizedItems[1:], normalizedItems)
-		normalizedItems[0] = last
+		copy(normalizedItems[prefixEnd+1:], normalizedItems[prefixEnd:])
+		normalizedItems[prefixEnd] = last
 		changed = true
 	}
 	if problem != nil || !changed {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
@@ -156,6 +157,11 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 	delete(prewarmPayload, "max_output_tokens")
 	prewarmPayload["generate"] = false
 	prewarmPayloadJSON := openaiws.PayloadAsJSONBytes(prewarmPayload)
+	if isOpenAIHTTPWSClientBridgeDecision(decision) {
+		if err := s.checkHTTPWSFrameSize(lease, account, decision, prewarmPayloadJSON); err != nil {
+			return err
+		}
+	}
 
 	if err := lease.WriteJSONWithContextTimeout(ctx, prewarmPayload, s.openAIWSWriteTimeout()); err != nil {
 		lease.MarkBroken()
@@ -502,14 +508,11 @@ func (s *OpenAIGatewayService) ResolveAccountIDByPreviousResponseIDForScheduler(
 	return accountID
 }
 
-// OpenAIWSPreviousResponseAffinityTracked reports whether previous_response_id
-// continuations are pinned to this account. Only WSv2 transports keep that
-// binding; HTTP bridge and HTTP fallbacks rebuild context locally instead.
-func (s *OpenAIGatewayService) OpenAIWSPreviousResponseAffinityTracked(account *domain.Account) bool {
-	if s == nil || account == nil {
-		return false
-	}
-	return s.getOpenAIWSProtocolResolver().Resolve(account).Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2
+type openAIWSStoredParentKey struct{}
+
+// WithOpenAIWSStoredParent 仅用于客户端明确要求存储型续接的 WS 选号。
+func WithOpenAIWSStoredParent(ctx context.Context) context.Context {
+	return context.WithValue(ctx, openAIWSStoredParentKey{}, true)
 }
 
 func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
@@ -552,9 +555,9 @@ func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 	if !codexContinuationSchedulingMatches(ctx, account) {
 		return 0, nil, "", nil
 	}
-	// 非 WSv2 场景（如 force_http/全局关闭）不应使用 previous_response_id 粘连，
-	// 以保持“回滚到 HTTP”后的历史行为一致性。
-	if s.getOpenAIWSProtocolResolver().Resolve(account).Transport != domain.OpenAIUpstreamTransportResponsesWebsocketV2 {
+	// HTTP Responses 的父响应可归属原 API Key；OAuth 的连接状态不能迁移到 HTTP。
+	stored, _ := ctx.Value(openAIWSStoredParentKey{}).(bool)
+	if !(stored && account.IsOpenAIApiKey()) && s.getOpenAIWSProtocolResolver().Resolve(account).Transport != domain.OpenAIUpstreamTransportResponsesWebsocketV2 {
 		return 0, nil, "", nil
 	}
 	if gatewayprotocol.ShouldClearStickySessionWithContext(ctx, account, requestedModel) || !account.IsOpenAI() || !account.IsSchedulableWithContext(ctx) {
@@ -651,26 +654,19 @@ func (s *OpenAIGatewayService) openAIWSFallbackCooldown() time.Duration {
 }
 
 func (s *OpenAIGatewayService) isOpenAIWSFallbackCooling(accountID int64) bool {
-	if s == nil || accountID <= 0 {
+	return s != nil && s.openAIWSFallbackCooldown() > 0 && openAIWSCooling(&s.openaiWSFallbackUntil, accountID)
+}
+
+func openAIWSCooling(deadlines *sync.Map, accountID int64) bool {
+	raw, ok := deadlines.Load(accountID)
+	if !ok {
 		return false
 	}
-	cooldown := s.openAIWSFallbackCooldown()
-	if cooldown <= 0 {
-		return false
-	}
-	rawUntil, ok := s.openaiWSFallbackUntil.Load(accountID)
-	if !ok || rawUntil == nil {
-		return false
-	}
-	until, ok := rawUntil.(time.Time)
-	if !ok || until.IsZero() {
-		s.openaiWSFallbackUntil.Delete(accountID)
-		return false
-	}
+	until, _ := raw.(time.Time)
 	if time.Now().Before(until) {
 		return true
 	}
-	s.openaiWSFallbackUntil.Delete(accountID)
+	deadlines.CompareAndDelete(accountID, raw)
 	return false
 }
 

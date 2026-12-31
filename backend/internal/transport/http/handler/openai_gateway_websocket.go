@@ -211,6 +211,39 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "unsupported websocket message type")
 		return
 	}
+	session := openAIWSDispatch{deadline: time.Now().Add(time.Hour)}
+	dispatchCtx := ctx
+	for {
+		c.Request = c.Request.WithContext(dispatchCtx)
+		h.dispatchResponsesWS(c, wsConn, apiKey, subject, reqLog, clientLifecycleCtx, clientIP, userAgent, firstMessage, &session)
+		if session.next == nil {
+			return
+		}
+		firstMessage, session.next = session.next, nil
+		if h.apiKeyService != nil {
+			apiKey = refreshOpenAIWSTurnBillingAPIKey(ctx, h.apiKeyService, apiKey)
+			if apiKey == nil {
+				closeOpenAIClientWS(wsConn, coderws.StatusTryAgainLater, "API key or routing group changed; please reconnect")
+				return
+			}
+		}
+		dispatchCtx, apiKey = openAIWSBridgeTurn(ctx, apiKey)
+		c.Set(string(middleware2.ContextKeyAPIKey), apiKey)
+	}
+}
+
+type openAIWSDispatch struct {
+	next     []byte
+	deadline time.Time
+	offset   int
+	blocked  bool
+}
+
+// 原生 WS 由一次调用管理整条连接。桥接下一帧先退出本次调用，释放槽位、
+// 余额预留与会话引用，再按新帧的模型和计费分组重新调度。
+func (h *OpenAIGatewayHandler) dispatchResponsesWS(c *gin.Context, wsConn *coderws.Conn, apiKey *domain.APIKey, subject middleware2.AuthSubject, reqLog *zap.Logger, clientLifecycleCtx context.Context, clientIP, userAgent string, firstMessage []byte, session *openAIWSDispatch) {
+	ctx := c.Request.Context()
+	var err error
 	if !gjson.ValidBytes(firstMessage) {
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, "invalid JSON payload")
 		return
@@ -297,7 +330,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	setOpsRequestContext(c, reqModel, true)
 	setOpsEndpointContext(c, "", int16(domain.RequestTypeWSV2))
 
-	if decision := h.checkSecurityAuditStage(c, reqLog, apiKey, subject, domain.ContentModerationProtocolOpenAIResponses, reqModel, firstMessage, "first_turn"); decision != nil && !decision.AllowNextStage {
+	stage := "first_turn"
+	if session.offset > 0 {
+		stage = "subsequent_turn"
+		c.Set(securityAuditWSTurnContextKey, session.offset+1)
+		h.concurrencyHelper.RefreshPriorityAdmissionRequestSnapshot(c)
+	}
+	if decision := h.checkSecurityAuditStage(c, reqLog, apiKey, subject, domain.ContentModerationProtocolOpenAIResponses, reqModel, firstMessage, stage); decision != nil && !decision.AllowNextStage {
 		writeSecurityAuditWSError(ctx, wsConn, decision)
 		closeOpenAIClientWS(wsConn, securityAuditWSCloseStatus(decision), securityAuditWSCloseReason(decision))
 		return
@@ -317,7 +356,6 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		h.enqueueCyberSessionBlockedOpsEntry(c, apiKey, reqModel, cyberBlockKey)
 		return
 	}
-	cyberBlockedThisConn := false
 	cyberBlockPendingAfterFailover := false
 
 	// 解析渠道级模型映射
@@ -422,6 +460,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 
 	subscription, _ := middleware2.GetSubscriptionFromContext(c)
 	requiredTransport := openaiws.OpenAIUpstreamTransportResponsesWebsocketV2Ingress
+	if session.offset > 0 {
+		requiredTransport = domain.OpenAIUpstreamTransportResponsesWebsocketV2HTTPBridgeFallback
+	}
 	if requestPlatform == domain.PlatformGrok {
 		requiredTransport = openaiws.OpenAIUpstreamTransportHTTPSSE
 	}
@@ -541,7 +582,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 	// WSv2 传输本身已隐含 Responses 支持，此处为防御性对齐。
 	// 使用 IsExplicitImageGenerationIntent 排除被动 namespace 声明（#4476）。
 	requiredCapability := domain.OpenAIEndpointCapabilityChatCompletions
-	if imageIntent && requestPlatform == domain.PlatformOpenAI {
+	if session.offset > 0 || (imageIntent && requestPlatform == domain.PlatformOpenAI) {
 		requiredCapability = domain.OpenAIEndpointCapabilityResponses
 	}
 	if !routing.CompositePoolActive(ctx) {
@@ -559,20 +600,24 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		strictPreviousResponseAffinity := previousResponseID != "" && requestPlatform == domain.PlatformOpenAI
 		schedulePreviousResponseCanMove := previousResponseCanMove && !strictPreviousResponseAffinity
 		reqLog.Debug("openai.websocket_account_selecting", zap.Int("excluded_account_count", len(failedAccountIDs)))
-		selection, scheduleDecision, err := h.gatewayService.SelectAccountWithSchedulerForCapability(
-			poolDenials.context(ctx),
-			apiKey.GroupID,
-			previousResponseID,
-			sessionHash,
-			attemptModel,
-			failedAccountIDs,
-			requiredTransport,
-			requiredCapability,
-			false,
-			schedulePreviousResponseCanMove,
-			!imageIntent,
-			requestPlatform,
-		)
+		selectionCtx := poolDenials.context(ctx)
+		storedParent := strictPreviousResponseAffinity && gjson.GetBytes(wsAttemptMessage, "store").Type == gjson.True
+		if storedParent {
+			selectionCtx = gatewaycore.WithOpenAIWSStoredParent(selectionCtx)
+		}
+		selectAccount := func(transport domain.OpenAIUpstreamTransport, capability domain.OpenAIEndpointCapability) (*appscheduler.AccountSelectionResult, domain.OpenAIAccountScheduleDecision, error) {
+			return h.gatewayService.SelectAccountWithSchedulerForCapability(
+				selectionCtx, apiKey.GroupID, previousResponseID, sessionHash, attemptModel, failedAccountIDs,
+				transport, capability, false, schedulePreviousResponseCanMove, !imageIntent, requestPlatform,
+			)
+		}
+		selection, scheduleDecision, err := selectAccount(requiredTransport, requiredCapability)
+		// 切号不是新一轮。首轮原生候选耗尽后可补选 HTTP；后续桥接帧只选 HTTP。
+		bridgeSelected := session.offset > 0
+		if !bridgeSelected && requestPlatform == domain.PlatformOpenAI && errors.Is(err, domain.ErrNoAvailableAccounts) {
+			bridgeSelected = true
+			selection, scheduleDecision, err = selectAccount(domain.OpenAIUpstreamTransportResponsesWebsocketV2HTTPBridgeFallback, domain.OpenAIEndpointCapabilityResponses)
+		}
 		if err != nil {
 			reqLog.Warn("openai.websocket_account_select_failed",
 				zap.Error(openAICompatibleSelectionErrorForLog(err, requestPlatform)),
@@ -599,8 +644,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 
 		account := selection.Account
-		if strictPreviousResponseAffinity && !scheduleDecision.StickyPreviousHit &&
-			h.gatewayService.OpenAIWSPreviousResponseAffinityTracked(account) {
+		// 所有 OpenAI 入口都必须命中父响应归属，工具配对完整并不代表对话历史完整。
+		if strictPreviousResponseAffinity && !scheduleDecision.StickyPreviousHit {
 			if selection.ReleaseFunc != nil {
 				selection.ReleaseFunc()
 				selection.ReleaseFunc = nil
@@ -777,6 +822,12 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		attemptUsageCtx := openAIWSAttemptUsageContext(wsAttemptCtx)
 		attemptSwitches := switchCount
 		hooks := &openaiws.OpenAIWSIngressHooks{
+			ForceHTTPBridge: bridgeSelected,
+			BridgeDeadline:  session.deadline,
+			DispatchBridgeTurn: func(frame []byte, completedTurns int) {
+				session.next = frame
+				session.offset += completedTurns
+			},
 			ClientLifecycleContext:      clientLifecycleCtx,
 			InitialRequestModel:         attemptModel,
 			MaxReasoningEffort:          maxReasoningEffort,
@@ -785,7 +836,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			BeforeRequest: func(turn int, payload []byte, originalModel string) error {
 				auditPayload.Store(&payload)
 				nativeCompactionV2.Store(gatewaycore.HasCompactionTriggerInInput(payload))
-				c.Set(securityAuditWSTurnContextKey, turn)
+				c.Set(securityAuditWSTurnContextKey, session.offset+turn)
 				if turn > 1 {
 					h.concurrencyHelper.RefreshPriorityAdmissionRequestSnapshot(c)
 				}
@@ -832,7 +883,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			},
 			BeforeTurn: func(turn int) error {
 				// turn==1 的会话屏蔽已由握手层检查覆盖；连接内 flag 只拦截后续 turn。
-				if cyberBlockedThisConn {
+				if session.blocked {
 					return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, cyberSessionBlockedClientMsg, nil)
 				}
 				turnBillingCtx, turnKey := turnBillingAPIKeys.begin(wsAttemptCtx, h.apiKeyService, turn, apiKey)
@@ -996,8 +1047,8 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 					}
 					h.recordCyberPolicyIfMarkedWithUsageContext(usageCtx, c, apiKey, account, subscription, turnRequestedModel, turnErr != nil && result == nil, blockKey, turnUsageFields, appbilling.HashUsageRequestPayload(turnBody), turnBody)
 				}
-				cyberBlockedThisConn, cyberBlockPendingAfterFailover = advanceOpenAIWSCyberBlockState(
-					cyberBlockedThisConn, cyberBlockPendingAfterFailover, cyberMarked, turnErr,
+				session.blocked, cyberBlockPendingAfterFailover = advanceOpenAIWSCyberBlockState(
+					session.blocked, cyberBlockPendingAfterFailover, cyberMarked, turnErr,
 				)
 				if turnErr != nil && !settleMarkedOpenAIResult(c, result) {
 					if result == nil || result.ImageCount <= 0 {
@@ -1015,7 +1066,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				result.BillingModel = openAIWSTurnBillingModel(result, turnMapping, turnRequestedModel, turnUpstreamModel)
 				middleware2.RecordResponsesAffinity(c, affinitySource, sessionHash, scheduleDecision, attemptSwitches, result)
 				reqLog.Debug("openai.websocket_turn_billing",
-					zap.Int("turn", turn),
+					zap.Int("turn", session.offset+turn),
 					zap.String("turn_requested_model", turnRequestedModel),
 					zap.String("turn_upstream_model", turnUpstreamModel),
 					zap.String("billing_model", result.BillingModel),
@@ -1033,6 +1084,13 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 				turnBillingAPIKey := turnBillingAPIKeys.forTurn(turn, apiKey)
 				cyberBlocked := gatewaycore.GetOpsCyberPolicy(c) != nil
 				nativeV2 := nativeCompactionV2.Load()
+				// 回放正文只属于连接，异步计费不能让它在历史预算释放后仍然存活。
+				if result.WsReplayInput != nil || result.WsAccountFailoverReplayInput != nil {
+					usage := *result
+					usage.WsReplayInput, usage.WsAccountFailoverReplayInput = nil, nil
+					usage.WsReplayInputExists, usage.WsReplayOutputsComplete = false, false
+					result = &usage
+				}
 				h.submitOpenAIUsageRecordTask(usageCtx, result, func(taskCtx context.Context) {
 					if err := h.gatewayService.RecordUsage(taskCtx, &gatewaycore.OpenAIRecordUsageInput{
 						Result:             result,
@@ -1064,10 +1122,7 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 		}
 
 		wsFirstMessage := wsAttemptMessage
-		// 切组/会话失配防护：previous_response_id 未在当前分组命中粘连账号（StickyPreviousHit=false），
-		// 说明该会话链不属于本次调度到的账号，原样转发会触发上游会话链鉴权失败（“鉴权失败，请检查 API Key”）。
-		// 故剥离首包里的 previous_response_id，改用首包内 input 重建上下文；带 function_call_output 或
-		// enforce owner affinity 的续链必须保留原锚点。仅作用于首轮首包，后续 turn 由 WS 转发层处理。
+		// OpenAI 未命中归属已在选号后拒绝。其他兼容平台仍保留原来的首帧重建行为。
 		if shouldStripOpenAIWSPreviousResponseID(
 			previousResponseID,
 			scheduleDecision.StickyPreviousHit,
@@ -1168,7 +1223,9 @@ func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
 			closeOpenAIClientWS(wsConn, coderws.StatusInternalError, "upstream websocket proxy failed")
 			return
 		}
-		reqLog.Info("openai.websocket_ingress_closed", zap.Int64("account_id", account.ID))
+		if session.next == nil {
+			reqLog.Info("openai.websocket_ingress_closed", zap.Int64("account_id", account.ID))
+		}
 		return
 	}
 }

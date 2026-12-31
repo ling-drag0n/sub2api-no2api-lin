@@ -118,6 +118,7 @@ vi.mock(
     listAdminApiKeys,
     getOverloadCooldownSettings,
     getRateLimit429CooldownSettings,
+    getOpenAIWebSocketIngressSettings: vi.fn().mockResolvedValue({ mode: "auto", enabled: true }),
     getOpenAIImagesOAuthUnavailableCooldownSettings: vi
       .fn()
       .mockResolvedValue({ cooldown_minutes: 30 }),
