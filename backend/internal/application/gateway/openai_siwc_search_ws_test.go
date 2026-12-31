@@ -365,6 +365,7 @@ func TestSIWCBridgeRestoresAtDeliveryAndKeepsReplayRaw(t *testing.T) {
 			1,
 			nil,
 			collector,
+			"",
 			session.writeClientMessage,
 		)
 		outcomes <- bridgeOutcome{result: result, err: bridgeErr, collector: collector}

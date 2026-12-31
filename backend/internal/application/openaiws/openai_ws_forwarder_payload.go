@@ -228,17 +228,6 @@ func CloneOpenAIWSPayloadBytes(payload []byte) []byte {
 	return cloned
 }
 
-func CloneOpenAIWSRawMessages(items []json.RawMessage) []json.RawMessage {
-	if items == nil {
-		return nil
-	}
-	cloned := make([]json.RawMessage, 0, len(items))
-	for idx := range items {
-		cloned = append(cloned, json.RawMessage(CloneOpenAIWSPayloadBytes(items[idx])))
-	}
-	return cloned
-}
-
 func normalizeOpenAIWSJSONForCompare(raw []byte) ([]byte, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
@@ -370,6 +359,21 @@ func OpenAIWSRawItemsHasFunctionCallOutput(items []json.RawMessage) bool {
 	return false
 }
 
+// ReplayWithinFailoverLimits 只约束换号及工具配对扫描，不裁剪原账号的对话。
+func ReplayWithinFailoverLimits(items []json.RawMessage) bool {
+	if len(items) > OpenAIWSAccountFailoverReplayMaxItems {
+		return false
+	}
+	total := 0
+	for _, item := range items {
+		total += len(item)
+		if total > OpenAIWSAccountFailoverReplayMaxBytes {
+			return false
+		}
+	}
+	return true
+}
+
 // sanitizeOpenAIWSHistoricalReplayToolCalls removes historical tool-call
 // context items that have no matching output in either the historical or
 // current turn. Replaying such orphan calls through the HTTP bridge can make
@@ -381,18 +385,8 @@ func sanitizeOpenAIWSHistoricalReplayToolCalls(
 	previousItems []json.RawMessage,
 	currentItems []json.RawMessage,
 ) []json.RawMessage {
-	if len(previousItems) == 0 {
+	if len(previousItems) == 0 || !ReplayWithinFailoverLimits(previousItems) {
 		return previousItems
-	}
-	if len(previousItems) > OpenAIWSAccountFailoverReplayMaxItems {
-		return previousItems
-	}
-	totalBytes := 0
-	for _, item := range previousItems {
-		totalBytes += len(item)
-		if totalBytes > OpenAIWSAccountFailoverReplayMaxBytes {
-			return previousItems
-		}
 	}
 
 	outputCallIDs := make(map[string]struct{})
@@ -544,13 +538,43 @@ func SetOpenAIWSPayloadInputSequence(
 	return sjson.SetRawBytes(payload, "input", inputRaw)
 }
 
+// 当前帧引用的服务端历史不在本地序列中。只影响去掉父 ID 的重放，不改正常续接。
+func WSInputRequiresServerState(payload []byte) bool {
+	raw := gatewayprotocol.RequestJSONReadOnlyString(payload)
+	escaped := strings.Contains(raw, `\u00`)
+	if (escaped || strings.Contains(raw, "conversation")) && hasWSConversation(gjson.Parse(raw)) {
+		return true
+	}
+	if !escaped && !strings.Contains(raw, "item_reference") {
+		return false
+	}
+	input := gjson.Get(raw, "input")
+	if input.IsArray() {
+		return input.Get(`#(type=="item_reference")`).Exists()
+	}
+	return input.Get("type").Str == "item_reference"
+}
+
+func hasWSConversation(frame gjson.Result) bool {
+	for _, key := range []string{"conversation", "conversation_id"} {
+		if value := frame.Get(key); value.Exists() && value.Type != gjson.Null && value.String() != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func BuildOpenAIWSCurrentTurnRetryPayload(
 	payload []byte,
 	fullInput []json.RawMessage,
 	fullInputExists bool,
 	originalModel string,
 ) ([]byte, bool, error) {
-	if !fullInputExists {
+	if !fullInputExists || !gjson.ValidBytes(payload) {
+		return nil, false, nil
+	}
+	frame := gjson.Parse(gatewayprotocol.RequestJSONReadOnlyString(payload))
+	if !WSJSONUnambiguous(frame) || hasWSConversation(frame) || !ReplayItemsPortable(fullInput) {
 		return nil, false, nil
 	}
 	retryPayload, err := SetOpenAIWSPayloadInputSequence(payload, fullInput, true)
@@ -563,10 +587,6 @@ func BuildOpenAIWSCurrentTurnRetryPayload(
 		if err != nil {
 			return nil, false, err
 		}
-	}
-	coverage := gatewayprotocol.AnalyzeToolCallOutputContextCoverageBytes(retryPayload)
-	if coverage.HasFunctionCallOutput && !coverage.ContextCoversAllCallIDs {
-		return nil, false, nil
 	}
 	return retryPayload, true, nil
 }

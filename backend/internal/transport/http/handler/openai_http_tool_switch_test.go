@@ -51,7 +51,7 @@ func TestHTTPToolCompatSwitch(t *testing.T) {
 }
 
 func TestHTTPToolCompatSingleResultRestoresOnlyWhenEnabled(t *testing.T) {
-	// 让 item.id 与 Codex 规范化后的 call_id 不同，避免用错 ID 也能通过。
+	// item.id 与原生 call_id 是两个不同的标识，恢复后都应原样保留。
 	parent := strings.Replace(toolRetryParent, `"id":"fc_fixture"`, `"id":"fc_other_item"`, 1)
 	for _, mode := range []string{"off", "shadow", "on"} {
 		t.Run(mode, func(t *testing.T) {
@@ -77,7 +77,8 @@ func TestHTTPToolCompatSingleResultRestoresOnlyWhenEnabled(t *testing.T) {
 				require.Equal(t, "read fixture", items.Get("0.content").Str)
 				require.Equal(t, "function_call", items.Get("2.type").Str)
 				require.Equal(t, "function_call_output", items.Get("3.type").Str)
-				require.Equal(t, "fc_fixture", items.Get("2.call_id").Str)
+				require.Equal(t, "fc_other_item", items.Get("2.id").Str)
+				require.Equal(t, "call_fixture", items.Get("2.call_id").Str)
 				require.Equal(t, items.Get("2.call_id").Str, items.Get("3.call_id").Str)
 				require.Equal(t, 1, strings.Count(items.Raw, "already read once"))
 				return

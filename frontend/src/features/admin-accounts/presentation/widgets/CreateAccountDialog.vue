@@ -142,7 +142,7 @@
 
 <script setup lang="ts">
 import { ref, reactive, computed, watch } from 'vue'
-import type { OpenAIHTTPWSMode } from '../openAIHTTPWSMode'
+import { useCreateOpenAIWSModes } from '../composables/useCreateOpenAIWSModes'
 import { useI18n } from 'vue-i18n'
 import AccountFormTabs from './AccountFormTabs.vue'
 import { computeAccountFormBadges } from '../accountFormBadges'
@@ -217,11 +217,6 @@ import {
   accountAPIKeyFieldHint,
   defaultAPIKeyBaseURL,
 } from '@/core/constants/account'
-import {
-  OPENAI_WS_MODE_OFF,
-  resolveOpenAIWSModeConcurrencyHintKey,
-  type OpenAIWSMode
-} from '@/core/utils/openaiWsMode'
 import OAuthAuthorizationFlow from './OAuthAuthorizationFlow.vue'
 import AccountSectionCard from './AccountSectionCard.vue'
 import Icon from '@/common/widgets/icons/Icon.vue'
@@ -452,9 +447,6 @@ const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>(['chat_completions', 'embeddings', 'decisions'])
 const openAIForceImageAPIEnabled = ref(false)
-const openaiOAuthResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
-const openaiAPIKeyResponsesWebSocketV2Mode = ref<OpenAIWSMode>(OPENAI_WS_MODE_OFF)
-const openaiHTTPWSMode = ref<OpenAIHTTPWSMode>('off')
 const codexFingerprintMode = ref<CodexFingerprintMode>(props.platform === 'openai' ? 'full' : 'off')
 const codexPrewarmContinuationEnabled = ref(props.platform === 'openai')
 const codexThinkingTagNormalizationEnabled = ref(false)
@@ -651,25 +643,8 @@ const geminiSelectedTier = computed(() => {
 const openAIWSModeOptions = computed(() => getOpenAIWSModeOptions(t))
 const codexFingerprintModeOptions = computed(() => getCodexFingerprintModeOptions(t))
 
-const openaiResponsesWebSocketV2Mode = computed({
-  get: () => {
-    if (form.platform === 'openai' && accountCategory.value === 'apikey') {
-      return openaiAPIKeyResponsesWebSocketV2Mode.value
-    }
-    return openaiOAuthResponsesWebSocketV2Mode.value
-  },
-  set: (mode: OpenAIWSMode) => {
-    if (form.platform === 'openai' && accountCategory.value === 'apikey') {
-      openaiAPIKeyResponsesWebSocketV2Mode.value = mode
-      return
-    }
-    openaiOAuthResponsesWebSocketV2Mode.value = mode
-  }
-})
-
-const openAIWSModeConcurrencyHintKey = computed(() =>
-  resolveOpenAIWSModeConcurrencyHintKey(openaiResponsesWebSocketV2Mode.value)
-)
+const wsModes = useCreateOpenAIWSModes(accountCategory, () => oauthFlowRef.value?.inputMethod)
+const { openaiResponsesWebSocketV2Mode, openaiHTTPWSMode, openAIWSModeConcurrencyHintKey } = wsModes
 
 const isOpenAIModelRestrictionDisabled = computed(() =>
   form.platform === 'openai' && openaiPassthroughEnabled.value && !openaiPassthroughModelFilterEnabled.value
@@ -839,7 +814,7 @@ const {
   loadTLSFingerprintProfiles: listTLSFingerprintProfiles,
   modelMappings, modelRestrictionMode, notifications, oauth,
   openAICompactModelMappings, openAIEndpointCapabilities, openAIForceImageAPIEnabled,
-  openaiAPIKeyResponsesWebSocketV2Mode, openaiOAuth, openaiOAuthResponsesWebSocketV2Mode,
+  openaiOAuth, resetOpenAIWSModes: wsModes.reset,
   openaiFlattenNamespacesEnabled, openaiPassthroughEnabled, openaiPassthroughModelFilterEnabled,
   selectedErrorCodes,
   show: () => props.show, t, tempUnschedEnabled, tempUnschedRules, tlsFingerprintEnabled,
@@ -983,8 +958,8 @@ const planTypeOptions = computed(() => buildPlanTypeOptions(planType.value, t('a
 const buildOpenAIExtra = (base?: Record<string, unknown>): Record<string, unknown> | undefined =>
   buildCreateOpenAIExtra({
     form, videoReadMode, codexImageToolMode, tlsFingerprintEnabled, tlsFingerprintProfileId, autoPause5hDisabled, autoPause7dDisabled, autoPause5hThreshold, autoPause7dThreshold, excelBpsEnabled,
-    openAIImageSizeTiers, accountCategory, openaiOAuthResponsesWebSocketV2Mode,
-    openaiHTTPWSMode, openaiOAuthInputMethod: oauthFlowRef.value?.inputMethod, openaiAPIKeyResponsesWebSocketV2Mode, openaiPassthroughEnabled, openaiPassthroughModelFilterEnabled, openaiFlattenNamespacesEnabled,
+    openAIImageSizeTiers, accountCategory, openaiResponsesWebSocketV2Mode,
+    openaiHTTPWSMode, openaiOAuthInputMethod: oauthFlowRef.value?.inputMethod, openaiPassthroughEnabled, openaiPassthroughModelFilterEnabled, openaiFlattenNamespacesEnabled,
     codexPrewarmContinuationEnabled, codexFingerprintMode, customBaseUrlEnabled, apiKeyBaseUrl, openAIIgnoreDefaultServiceTierDowngradeEnabled,
     customBaseUrl, codexThinkingTagNormalizationEnabled, openAILongContextBillingEnabled,
     codexCLIOnlyEnabled, codexRequestCompressionEnabled, codexCLIOnlyAppServerEnabled, openAICompactMode,
@@ -1003,6 +978,7 @@ const buildOpenAICodexImportExtra = (): Record<string, unknown> | undefined => {
   if (extra) {
     // Session imports can contain PAT or Agent Identity accounts. These use their own capabilities.
     delete extra.excel_bps_enabled
+    wsModes.keepExplicitOverrides(extra)
     if (!openAILongContextBillingTouched.value) {
       delete extra.openai_long_context_billing_enabled
     }

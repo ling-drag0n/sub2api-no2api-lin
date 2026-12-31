@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	openAIWSConnMaxAge          = 60 * time.Minute
+	openAIWSConnMaxAge          = 50 * time.Minute
 	openAIWSConnHealthCheckIdle = 90 * time.Second
 	// coder/websocket cannot consume pong frames without a reader. Recycle
 	// unsupported idle sockets before the upstream keepalive window expires.
@@ -294,6 +294,8 @@ type openAIWSConn struct {
 
 	readMu              sync.Mutex
 	writeMu             sync.Mutex
+	responseCreateSent  bool
+	initialWebSearch    bool
 	checkpointMu        sync.Mutex
 	checkpoint          *HTTPWSSessionCheckpoint
 	checkpointExpiresAt time.Time
@@ -624,6 +626,9 @@ func (c *openAIWSConn) writeJSON(value any, writeCtx context.Context) error {
 	}
 	if err := c.ws.WriteJSON(writeCtx, value); err != nil {
 		return err
+	}
+	if !c.responseCreateSent {
+		c.recordInitialWebSearch(value)
 	}
 	c.touch()
 	return nil
@@ -1179,14 +1184,71 @@ func (p *OpenAIWSConnPool) hasUsableConnection(connID string) bool {
 	return live
 }
 
+// 同一次获取跨广播重选、递归重试共享排队统计，最终交付时只记一次。
+type openAIWSAcquireQueueWait struct {
+	queued  bool
+	rewoken bool
+	total   time.Duration
+}
+
 func (p *OpenAIWSConnPool) Acquire(ctx context.Context, req OpenAIWSAcquireRequest) (*OpenAIWSConnLease, error) {
 	if p != nil {
 		p.metrics.acquireTotal.Add(1)
 	}
-	return p.acquire(ctx, CloneOpenAIWSAcquireRequest(req), 0)
+	queueWait := &openAIWSAcquireQueueWait{}
+	for {
+		lease, err := p.acquire(ctx, CloneOpenAIWSAcquireRequest(req), 0, queueWait)
+		if err != nil || lease == nil {
+			return lease, err
+		}
+		if queueWait.rewoken {
+			// 广播后重选期间也可能取消，交付前必须归还刚拿到的令牌。
+			if err := ctx.Err(); err != nil {
+				lease.Release()
+				return nil, err
+			}
+		}
+		if !p.retireAgedLease(lease, time.Now()) {
+			if queueWait.total > 0 {
+				lease.queueWait = queueWait.total
+				p.metrics.acquireQueueWaitMs.Add(queueWait.total.Milliseconds())
+			}
+			return lease, nil
+		}
+		// 尚未写入业务帧才能重选；严格续接不得漂移到其他连接。
+		if req.ForcePreferredConn && !req.ForceNewConn {
+			return nil, ErrOpenAIWSPreferredConnUnavailable
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
 }
 
-func (p *OpenAIWSConnPool) acquire(ctx context.Context, req OpenAIWSAcquireRequest, retry int) (*OpenAIWSConnLease, error) {
+// 排队或探活时也可能达到年龄上限；拿到租约后再检查，不抢占使用中的连接。
+func (p *OpenAIWSConnPool) retireAgedLease(lease *OpenAIWSConnLease, now time.Time) bool {
+	conn := lease.conn
+	if conn.age(now) < p.maxConnAge() {
+		return false
+	}
+	ap, ok := p.GetAccountPool(lease.accountID)
+	if !ok {
+		return false
+	}
+	ap.mu.Lock()
+	if ap.conns[conn.id] != conn || p.isConnPinnedLocked(ap, conn.id) {
+		ap.mu.Unlock()
+		return false
+	}
+	delete(ap.conns, conn.id)
+	ap.signalChangedLocked()
+	ap.mu.Unlock()
+	conn.close()
+	lease.Release()
+	return true
+}
+
+func (p *OpenAIWSConnPool) acquire(ctx context.Context, req OpenAIWSAcquireRequest, retry int, queueWait *openAIWSAcquireQueueWait) (*OpenAIWSConnLease, error) {
 	if p == nil || req.Account == nil || req.Account.ID <= 0 {
 		return nil, errors.New("invalid ws acquire request")
 	}
@@ -1277,7 +1339,7 @@ retryAcquire:
 						preferredConn.close()
 						p.EvictConn(accountID, preferredConn.id)
 						if retry < 1 {
-							return p.acquire(ctx, req, retry+1)
+							return p.acquire(ctx, req, retry+1, queueWait)
 						}
 						return nil, err
 					}
@@ -1311,7 +1373,7 @@ retryAcquire:
 
 			if err := preferredConn.acquire(ctx); err != nil {
 				if errors.Is(err, ErrOpenAIWSConnClosed) && retry < 1 {
-					return p.acquire(ctx, req, retry+1)
+					return p.acquire(ctx, req, retry+1, queueWait)
 				}
 				return nil, err
 			}
@@ -1321,19 +1383,19 @@ retryAcquire:
 					preferredConn.close()
 					p.EvictConn(accountID, preferredConn.id)
 					if retry < 1 {
-						return p.acquire(ctx, req, retry+1)
+						return p.acquire(ctx, req, retry+1, queueWait)
 					}
 					return nil, err
 				}
 			}
 
-			queueWait := time.Since(waitStart)
-			p.metrics.acquireQueueWaitMs.Add(queueWait.Milliseconds())
+			preferredWait := time.Since(waitStart)
+			p.metrics.acquireQueueWaitMs.Add(preferredWait.Milliseconds())
 			lease := &OpenAIWSConnLease{
 				pool:      p,
 				accountID: accountID,
 				conn:      preferredConn,
-				queueWait: queueWait,
+				queueWait: preferredWait,
 				connPick:  connPick,
 				reused:    true,
 			}
@@ -1358,7 +1420,7 @@ retryAcquire:
 							conn.close()
 							p.EvictConn(accountID, conn.id)
 							if retry < 1 {
-								return p.acquire(ctx, req, retry+1)
+								return p.acquire(ctx, req, retry+1, queueWait)
 							}
 							return nil, err
 						}
@@ -1390,7 +1452,7 @@ retryAcquire:
 					best.close()
 					p.EvictConn(accountID, best.id)
 					if retry < 1 {
-						return p.acquire(ctx, req, retry+1)
+						return p.acquire(ctx, req, retry+1, queueWait)
 					}
 					return nil, err
 				}
@@ -1422,7 +1484,7 @@ retryAcquire:
 						conn.close()
 						p.EvictConn(accountID, conn.id)
 						if retry < 1 {
-							return p.acquire(ctx, req, retry+1)
+							return p.acquire(ctx, req, retry+1, queueWait)
 						}
 						return nil, err
 					}
@@ -1501,7 +1563,7 @@ dialNew:
 				conn.close()
 			}
 			if retry < 1 {
-				return p.acquire(ctx, req, retry+1)
+				return p.acquire(ctx, req, retry+1, queueWait)
 			}
 			return nil, ErrOpenAIWSConnClosed
 		}
@@ -1519,7 +1581,7 @@ dialNew:
 				conn.close()
 			}
 			if retry < 1 {
-				return p.acquire(ctx, req, retry+1)
+				return p.acquire(ctx, req, retry+1, queueWait)
 			}
 			return nil, ErrOpenAIWSConnClosed
 		}
@@ -1576,21 +1638,27 @@ acquireAtCapacity:
 	ap.mu.Unlock()
 	closeOpenAIWSConns(evicted)
 	waitStart := time.Now()
-	p.metrics.acquireQueueWaitTotal.Add(1)
+	if !queueWait.queued {
+		queueWait.queued = true
+		p.metrics.acquireQueueWaitTotal.Add(1)
+	}
 
 	err := target.acquireOrPoolChanged(ctx, changedCh)
 	target.waiters.Add(-1)
-	queueWait := time.Since(waitStart)
-	p.metrics.acquireQueueWaitMs.Add(queueWait.Milliseconds())
+	queueWait.total += time.Since(waitStart)
 	if err != nil {
 		if errors.Is(err, errOpenAIWSPoolChanged) {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, ctxErr
 			}
+			queueWait.rewoken = true
 			goto retryAcquire
 		}
-		if errors.Is(err, ErrOpenAIWSConnClosed) && retry < 1 {
-			return p.acquire(ctx, req, retry+1)
+		if errors.Is(err, ErrOpenAIWSConnClosed) {
+			p.EvictConn(accountID, target.id)
+			if retry < 1 {
+				return p.acquire(ctx, req, retry+1, queueWait)
+			}
 		}
 		return nil, err
 	}
@@ -1600,13 +1668,13 @@ acquireAtCapacity:
 			target.close()
 			p.EvictConn(accountID, target.id)
 			if retry < 1 {
-				return p.acquire(ctx, req, retry+1)
+				return p.acquire(ctx, req, retry+1, queueWait)
 			}
 			return nil, err
 		}
 	}
 
-	lease := &OpenAIWSConnLease{pool: p, accountID: accountID, conn: target, queueWait: queueWait, connPick: connPick, reused: true}
+	lease := &OpenAIWSConnLease{pool: p, accountID: accountID, conn: target, connPick: connPick, reused: true}
 	p.metrics.acquireReuseTotal.Add(1)
 	p.recordLastSuccessfulAcquire(accountID, acquireGeneration, req)
 	p.ensureTargetIdleAsync(accountID)
@@ -1800,7 +1868,7 @@ func (p *OpenAIWSConnPool) cleanupAccountLocked(ap *openAIWSAccountPool, now tim
 			p.metrics.scaleDownTotal.Add(1)
 			continue
 		}
-		if maxAge > 0 && !conn.IsLeased() && conn.age(now) > maxAge {
+		if maxAge > 0 && conn.age(now) >= maxAge && conn.tryAcquire() {
 			delete(ap.conns, id)
 			if len(ap.pinnedConns) > 0 {
 				delete(ap.pinnedConns, id)
@@ -2378,11 +2446,7 @@ func (p *OpenAIWSConnPool) effectiveMaxConnsByAccount(account *domain.Account) i
 	if hardCap <= 0 {
 		return 0
 	}
-	// Mode-router v2 still rejects accounts with no positive concurrency, but
-	// uses the same explicitly configured session-cap factor as the legacy pool.
-	// Keeping the factor opt-in preserves the fork's conservative 1.0 default
-	// during rolling upgrades while allowing operators to reserve capacity for
-	// idle ctx_pool sessions when they have measured headroom.
+	// 两种路由共用连接池系数，但 v2 仍要求账号并发为正数。
 	if p.modeRouterV2Enabled() && account != nil && account.Concurrency <= 0 {
 		return 0
 	}

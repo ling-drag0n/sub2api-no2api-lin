@@ -312,6 +312,8 @@ func (c *UserMessageQueueConfig) GetEffectiveMode() string {
 // DefaultOpenAIWSClientFirstMessageTimeoutSeconds preserves the legacy ingress deadline.
 const DefaultOpenAIWSClientFirstMessageTimeoutSeconds = 30
 
+const DefaultOpenAIWSSSEAccelerationMaxPayloadBytes = 15 << 20
+
 // GatewayOpenAIWSConfig OpenAI Responses WebSocket 配置。
 // 注意：默认全局开启；如需回滚可使用 force_http 或关闭 enabled。
 type GatewayOpenAIWSConfig struct {
@@ -358,6 +360,8 @@ type GatewayOpenAIWSConfig struct {
 	HTTPBridgeEnabled bool `mapstructure:"http_bridge_enabled"`
 	// HTTPBridgeThresholdBytes: 旧版预分流阈值，保留用于兼容旧配置。
 	HTTPBridgeThresholdBytes int64 `mapstructure:"http_bridge_threshold_bytes"`
+	// 仅限制普通 OAuth 的 HTTP 首轮加速帧，含 JSON 编码器末尾换行。
+	SSEAccelerationMaxPayloadBytes int64 `mapstructure:"sse_acceleration_max_payload_bytes"`
 	// WSMaxRequestBytes: 上游 WS 请求体硬上限，超过后才预分流 HTTP。
 	// Deprecated compatibility alias. API-key accounts use APIKeyWSMaxRequestBytes when set.
 	WSMaxRequestBytes int64 `mapstructure:"ws_max_request_bytes"`

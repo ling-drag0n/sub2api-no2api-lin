@@ -24,24 +24,6 @@ var openAIWebSearchHistoryTool = map[string]any{
 	"external_web_access": false,
 }
 
-func isOpenAIWebSearchToolType(toolType string) bool {
-	return strings.HasPrefix(strings.TrimSpace(toolType), "web_search")
-}
-
-func openAIToolsContainWebSearch(rawTools any) bool {
-	tools, ok := rawTools.([]any)
-	if !ok {
-		return false
-	}
-	for _, rawTool := range tools {
-		tool, ok := rawTool.(map[string]any)
-		if ok && isOpenAIWebSearchToolType(gatewayprotocol.FirstNonEmptyString(tool["type"])) {
-			return true
-		}
-	}
-	return false
-}
-
 // shouldPinOpenAIWebSearchHistoryToolChoice reports whether tool_choice may be
 // forced to "none": only when the caller offered no tools, so the choice
 // cannot meaningfully be anything else.
@@ -64,7 +46,7 @@ func ensureOpenAIOAuthWebSearchToolForHistory(reqBody map[string]any, responsesL
 		return false
 	}
 	input, ok := reqBody["input"].([]any)
-	if !ok || openAIToolsContainWebSearch(reqBody["tools"]) {
+	if !ok || gatewayprotocol.OpenAIToolsContainWebSearch(reqBody["tools"]) {
 		return false
 	}
 	hasWebSearchCall := false
@@ -82,7 +64,7 @@ func ensureOpenAIOAuthWebSearchToolForHistory(reqBody map[string]any, responsesL
 		case openAIWebSearchCallItemType:
 			hasWebSearchCall = true
 		case openAIAdditionalToolsItemType:
-			if openAIToolsContainWebSearch(item["tools"]) {
+			if gatewayprotocol.OpenAIToolsContainWebSearch(item["tools"]) {
 				return false
 			}
 			if tools, _ := item["tools"].([]any); len(tools) > 0 {
@@ -93,7 +75,7 @@ func ensureOpenAIOAuthWebSearchToolForHistory(reqBody map[string]any, responsesL
 			}
 		}
 	}
-	if !hasWebSearchCall || openAIToolsContainWebSearch(reqBody["tools"]) {
+	if !hasWebSearchCall || gatewayprotocol.OpenAIToolsContainWebSearch(reqBody["tools"]) {
 		return false
 	}
 	tools, _ := reqBody["tools"].([]any)
@@ -141,7 +123,7 @@ func ensureOpenAIOAuthWebSearchToolForHistoryBody(body []byte, responsesLite boo
 	// histories with an existing declaration must not copy the input array.
 	view := unsafe.String(unsafe.SliceData(body), len(body))
 	tools := gjson.Get(view, "tools")
-	if gjsonToolsContainWebSearch(tools) {
+	if gatewayprotocol.OpenAIToolsContainWebSearch(tools) {
 		return body, false, nil
 	}
 	input := gjson.Get(view, "input")
@@ -160,7 +142,7 @@ func ensureOpenAIOAuthWebSearchToolForHistoryBody(body []byte, responsesLite boo
 			hasWebSearchCall = true
 		case openAIAdditionalToolsItemType:
 			itemTools := item.Get("tools")
-			if gjsonToolsContainWebSearch(itemTools) {
+			if gatewayprotocol.OpenAIToolsContainWebSearch(itemTools) {
 				alreadyDeclared = true
 				return false
 			}
@@ -223,21 +205,6 @@ func gjsonArrayHasItems(value gjson.Result) bool {
 	if value.IsArray() {
 		value.ForEach(func(_, _ gjson.Result) bool { found = true; return false })
 	}
-	return found
-}
-
-func gjsonToolsContainWebSearch(tools gjson.Result) bool {
-	if !tools.IsArray() {
-		return false
-	}
-	found := false
-	tools.ForEach(func(_, tool gjson.Result) bool {
-		if isOpenAIWebSearchToolType(tool.Get("type").String()) {
-			found = true
-			return false
-		}
-		return true
-	})
 	return found
 }
 

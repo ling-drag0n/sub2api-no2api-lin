@@ -124,6 +124,7 @@ type GatewaySettingsReader interface {
 	OpenAILenovoAttributionEnabled(ctx context.Context) bool
 	OpenAIOAuthAttestationEnabled(ctx context.Context) bool
 	OpenAIStreamRuntimeSettings(ctx context.Context) appsettings.OpenAIStreamRuntimeSettings
+	ResolveOpenAIWebSocketIngressMode(ctx context.Context) string
 	RuntimeConfig() *config.Config
 }
 

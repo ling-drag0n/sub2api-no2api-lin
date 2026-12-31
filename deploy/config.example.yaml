@@ -472,9 +472,9 @@ gateway:
     wait_timeout_seconds: 15
   # OpenAI Responses WebSocket 配置（默认开启，可按需回滚到 HTTP）
   openai_ws:
-    # 新版 WS mode 路由（默认关闭）。关闭时忽略账号级 WS mode（包括 http_bridge），保持 legacy ctx_pool 行为。
-    # 环境变量：GATEWAY_OPENAI_WS_MODE_ROUTER_V2_ENABLED=true；管理端「网关设置」可持久化覆盖并在运行时生效
-    mode_router_v2_enabled: false
+    # 默认开启。关闭时忽略账号模式，只读旧版 enabled 开关；缺少开关时不启用账号 WS。
+    # 管理端「网关服务 → 请求转发行为 → OpenAI WS 账号模式路由」可持久化覆盖此值。
+    mode_router_v2_enabled: true
     # ingress 默认模式：off|ctx_pool|passthrough|http_bridge（仅 mode_router_v2_enabled=true 生效；关闭时账号级 WS mode 被忽略）
     # 兼容旧值：shared/dedicated 会按 ctx_pool 处理。
     ingress_mode_default: ctx_pool
@@ -517,6 +517,8 @@ gateway:
     http_bridge_enabled: true
     # 旧版预分流字段，保留用于混合版本配置兼容。
     http_bridge_threshold_bytes: 15728640
+    # 普通 OAuth 首轮加速：编码后的单帧超过此值时改走 HTTP，不限制 Full 和原生 WS。
+    sse_acceleration_max_payload_bytes: 15728640
     image_compression:
       # enabled=false 保持现有行为；shadow 只测量候选结果，不改变请求体或路由。
       enabled: false
@@ -543,9 +545,10 @@ gateway:
     # 是否按账号并发动态计算连接池上限：
     # effective_max_conns = min(max_conns_per_account, ceil(account.concurrency * factor))
     dynamic_max_conns_by_account_concurrency_enabled: true
-    # 按账号类型分别设置系数（OAuth / API Key）
-    oauth_max_conns_factor: 1.0
-    apikey_max_conns_factor: 1.0
+    # ctx_pool 会话在轮次间也可能持有连接。系数仅扩展连接池容量，不提高账号请求并发。
+    # 空闲连接仍受 max_idle_per_account 限制。
+    oauth_max_conns_factor: 5.0
+    apikey_max_conns_factor: 5.0
     dial_timeout_seconds: 10
     read_timeout_seconds: 900
     write_timeout_seconds: 120

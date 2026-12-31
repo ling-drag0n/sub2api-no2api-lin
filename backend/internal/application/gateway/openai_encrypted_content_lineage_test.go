@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"bufio"
 	"context"
 	"io"
 	"net/http"
@@ -137,16 +136,23 @@ func TestInvalidEncryptedFunctionOutputOverridesPendingReasoning(t *testing.T) {
 }
 
 func TestInvalidEncryptedBridgeAttributesTrailingTerminal(t *testing.T) {
-	service := &OpenAIGatewayService{}
-	scope := openaiws.InvalidEncryptedScope{APIKeyID: 1, AccountID: 2, Session: "thread"}
-	tracker := &openAIInvalidEncryptedTurnTracker{service: service, scope: scope, payload: []byte(lineageFixture)}
-	tracker.record("generic invalid encryption")
-	body := io.NopCloser(strings.NewReader("event: response.failed\ndata: " + `{"type":"response.failed","response":{"error":{"code":"invalid_encrypted_content","message":"The encrypted content for item rs_bad could not be verified."}}}` + "\n\n"))
-	observeInvalidEncryptedTerminal(bufio.NewScanner(body), body, tracker)
-	tracker.flush()
-	other := scope
-	other.Session = "other"
+	const rejected = `{"code":"invalid_encrypted_content","message":"The encrypted content for item rs_bad could not be verified."}`
+	const bare = `data: {"type":"error","error":` + genericEncryptedError + `}` + "\n\n"
+	const failed = "event: response.failed\ndata: " + `{"response":{"status":"failed","error":` + rejected + `}}` + "\n\n"
+	service, _, writes, err := runOpenAIWSHTTPBridgeSSE(t, 2, lineageFixture, bare+failed)
+	require.NoError(t, err)
+	require.Len(t, writes, 1)
+	require.Equal(t, "response.failed", gjson.GetBytes(writes[0], "type").String())
+	other := openaiws.InvalidEncryptedScope{APIKeyID: 1, AccountID: 2, Session: "other"}
 	require.Equal(t, map[string]struct{}{openAIEncryptedContentDigest("bad"): {}}, service.invalidEncryptedLineage.Load().Get(other))
+
+	const recovered = `data: {"type":"error","error":` + rejected + `}` + "\n\n" +
+		`data: {"type":"response.completed","response":{"id":"resp_ok","status":"completed"}}` + "\n\n"
+	service, _, writes, err = runOpenAIWSHTTPBridgeSSE(t, 2, lineageFixture, recovered)
+	require.NoError(t, err)
+	require.Len(t, writes, 1)
+	require.Equal(t, "response.completed", gjson.GetBytes(writes[0], "type").String())
+	require.Nil(t, service.invalidEncryptedLineage.Load())
 }
 
 func TestInvalidEncryptedHTTPRecoveryIsTargetedAndAccountScoped(t *testing.T) {

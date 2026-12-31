@@ -35,6 +35,8 @@ type Usage struct {
 }
 
 type RelayResult struct {
+	// 连接累计 Usage 仅供统计，断连结算只使用仍在进行的这一轮。
+	UnfinishedTurn          *RelayTurnResult
 	OpenAITiming            *openaitiming.Metrics
 	RequestModel            string
 	ResponseModel           string
@@ -109,6 +111,7 @@ type relayState struct {
 	turnWroteDownstream atomic.Bool
 	lastOpenAITiming    *openaitiming.Metrics
 	usage               Usage
+	turnUsage           relayUsageSnapshot
 	requestModelMu      sync.RWMutex
 	requestModel        string
 	lastResponseID      string
@@ -279,6 +282,7 @@ func Relay(
 
 	exitCh := make(chan relayExitSignal, 3)
 	dropDownstreamWrites := atomic.Bool{}
+	var upstreamReader sync.WaitGroup
 	clientReaderStarted := atomic.Bool{}
 	startClientReader := func() {
 		if !clientReaderStarted.CompareAndSwap(false, true) {
@@ -289,32 +293,34 @@ func Relay(
 	if !options.StartClientAfterFirstDownstream {
 		startClientReader()
 	}
-	go runUpstreamToClient(
-		relayCtx,
-		upstreamConn,
-		writeClient,
-		startAt,
-		nowFn,
-		state,
-		options.OnUsageParseFailure,
-		options.OnTurnComplete,
-		options.BeforeWriteClient,
-		options.BufferBeforeFirstSemanticOutput,
-		options.PreOutputBufferLimit,
-		options.BeforeClientWrite,
-		options.AfterClientWrite,
-		func(msgType coderws.MessageType, payload []byte) {
-			if options.StartClientAfterFirstDownstream {
-				startClientReader()
-			}
-		},
-		&dropDownstreamWrites,
-		upstreamToClientFrames,
-		droppedDownstreamFrames,
-		markActivity,
-		onTrace,
-		exitCh,
-	)
+	upstreamReader.Go(func() {
+		runUpstreamToClient(
+			relayCtx,
+			upstreamConn,
+			writeClient,
+			startAt,
+			nowFn,
+			state,
+			options.OnUsageParseFailure,
+			options.OnTurnComplete,
+			options.BeforeWriteClient,
+			options.BufferBeforeFirstSemanticOutput,
+			options.PreOutputBufferLimit,
+			options.BeforeClientWrite,
+			options.AfterClientWrite,
+			func(msgType coderws.MessageType, payload []byte) {
+				if options.StartClientAfterFirstDownstream {
+					startClientReader()
+				}
+			},
+			&dropDownstreamWrites,
+			upstreamToClientFrames,
+			droppedDownstreamFrames,
+			markActivity,
+			onTrace,
+			exitCh,
+		)
+	})
 	go runIdleWatchdog(relayCtx, nowFn, options.IdleTimeout, &lastActivity, onTrace, exitCh)
 
 	firstExit := <-exitCh
@@ -369,7 +375,11 @@ func Relay(
 	relayCancel()
 	_ = upstreamConn.Close()
 
-	enrichResult(&result, state, nowFn().Sub(startAt))
+	// 只等写入用量的上游读协程，独立的客户端读可能要等调用方关闭连接才退出。
+	upstreamReader.Wait()
+	now := nowFn()
+	result.UnfinishedTurn = state.unfinishedTurn(now)
+	enrichResult(&result, state, now.Sub(startAt))
 	result.ClientToUpstreamFrames = clientToUpstreamFrames.Load()
 	result.UpstreamToClientFrames = upstreamToClientFrames.Load()
 	result.DroppedDownstreamFrames = droppedDownstreamFrames.Load()
@@ -621,6 +631,7 @@ func runUpstreamToClient(
 			if isTerminalEvent(strings.TrimSpace(gjson.GetBytes(payload, "type").String())) {
 				state.pendingTurn.Store(false)
 				state.activeTurn = nil
+				state.turnUsage = relayUsageSnapshot{}
 			}
 		}
 		if observedEvent.terminal || strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "error" {
@@ -832,11 +843,10 @@ func observeUpstreamMessage(
 			}
 		}
 	}
-	parsedUsage := parseUsageAndAccumulate(state, message, eventType, onUsageParseFailure)
-	observed := observedUpstreamEvent{
-		eventType:  eventType,
-		responseID: responseID,
-		usage:      parsedUsage,
+	observed := observedUpstreamEvent{eventType: eventType, responseID: responseID}
+	if shouldParseUsage(eventType) {
+		state.turnUsage.bind(responseID, eventType)
+		observed.usage = parseUsageAndAccumulate(state, message, eventType, onUsageParseFailure)
 	}
 	var turnTiming *relayTurnTiming
 	if responseID != "" {
@@ -1111,6 +1121,28 @@ func (s *relayState) takePendingFirstEventTTFT() *int {
 	value := openAIWSRelayCloneIntPtr(s.pendingFirstEventTTFTMs)
 	s.pendingFirstEventTTFTMs = nil
 	return value
+}
+
+func (s *relayState) unfinishedTurn(now time.Time) *RelayTurnResult {
+	if !s.pendingTurn.Load() || s.turnUsage.bareError {
+		return nil
+	}
+	id := s.turnUsage.responseID
+	if id == "" {
+		id = openAIWSRelayActiveTurnID(s)
+	}
+	if id != "" && id == s.lastResponseID {
+		return nil
+	}
+	turn := &RelayTurnResult{RequestID: id, RequestModel: s.currentRequestModel(), Usage: s.turnUsage.usage}
+	if timing := s.turnTimingByID[id]; timing != nil {
+		turn.ResponseModel = relayTurnResponseModel(timing)
+		turn.ResponseModelConflict = timing.responseModelConflict
+		turn.Duration = max(0, now.Sub(timing.startAt))
+		turn.FirstTokenMs = openAIWSRelayCloneIntPtr(timing.firstTokenMs)
+		turn.OpenAITiming = timing.openAITiming.Snapshot()
+	}
+	return turn
 }
 
 func enrichResult(result *RelayResult, state *relayState, duration time.Duration) {

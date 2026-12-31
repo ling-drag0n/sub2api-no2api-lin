@@ -29,6 +29,8 @@ const {
   updateRateLimit429CooldownSettings,
   getHttpToolCompatSettings,
   updateHttpToolCompatSettings,
+  getOpenAIWebSocketIngressSettings,
+  updateOpenAIWebSocketIngressSettings,
   getOpenAIImagesOAuthUnavailableCooldownSettings,
   updateOpenAIImagesOAuthUnavailableCooldownSettings,
   getOAuth401CleanupSettings,
@@ -75,6 +77,8 @@ const {
   updateRateLimit429CooldownSettings: vi.fn(),
   getHttpToolCompatSettings: vi.fn(),
   updateHttpToolCompatSettings: vi.fn(),
+  getOpenAIWebSocketIngressSettings: vi.fn(),
+  updateOpenAIWebSocketIngressSettings: vi.fn(),
   getOpenAIImagesOAuthUnavailableCooldownSettings: vi.fn(),
   updateOpenAIImagesOAuthUnavailableCooldownSettings: vi.fn(),
   getOAuth401CleanupSettings: vi.fn(),
@@ -144,6 +148,7 @@ vi.mock(
       getPanelRateLimitSettings,
       getRateLimit429CooldownSettings,
       getOpenAIImagesOAuthUnavailableCooldownSettings,
+      getOpenAIWebSocketIngressSettings,
       getOAuth401CleanupSettings,
       getRectifierSettings,
       getSettings,
@@ -184,6 +189,7 @@ vi.mock(
       updatePanelRateLimitSettings,
       updateRateLimit429CooldownSettings,
       updateOpenAIImagesOAuthUnavailableCooldownSettings,
+      updateOpenAIWebSocketIngressSettings,
       updateOAuth401CleanupSettings,
       updateRectifierSettings: vi.fn(),
       updateSettings,
@@ -346,6 +352,8 @@ export function resetSettingsPageMocks(
     updateRateLimit429CooldownSettings.mockReset();
     getHttpToolCompatSettings.mockReset().mockResolvedValue({ mode: "off", scope: "selected", api_key_ids: [] });
     updateHttpToolCompatSettings.mockReset().mockImplementation(async (settings) => settings);
+    getOpenAIWebSocketIngressSettings.mockReset().mockResolvedValue({ mode: "auto", enabled: true });
+    updateOpenAIWebSocketIngressSettings.mockReset().mockImplementation(async ({ mode }) => ({ mode, enabled: mode !== "disabled" }));
     getOpenAIImagesOAuthUnavailableCooldownSettings.mockReset();
     updateOpenAIImagesOAuthUnavailableCooldownSettings.mockReset();
     getOAuth401CleanupSettings.mockReset();
@@ -538,6 +546,7 @@ export {
   getOAuth401CleanupSettings,
   getOllamaCloudUsageSettings,
   getHttpToolCompatSettings,
+  getOpenAIWebSocketIngressSettings,
   getOpenAIImagesOAuthUnavailableCooldownSettings,
   getOverloadCooldownSettings,
   getPanelRateLimitSettings,
@@ -561,6 +570,7 @@ export {
   updateOAuth401CleanupSettings,
   updateOllamaCloudUsageSettings,
   updateHttpToolCompatSettings,
+  updateOpenAIWebSocketIngressSettings,
   updateOpenAIImagesOAuthUnavailableCooldownSettings,
   updatePanelRateLimitSettings,
   updateProvider,

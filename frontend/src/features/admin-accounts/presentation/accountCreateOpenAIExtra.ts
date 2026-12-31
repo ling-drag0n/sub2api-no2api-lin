@@ -18,9 +18,8 @@ interface CreateOpenAIExtraState extends OpenAIQuotaPauseState {
   openAIImageSizeTiers: Ref<OpenAIImageSizeTier[]>
   accountCategory: Ref<string>
   openaiOAuthInputMethod?: string
-  openaiOAuthResponsesWebSocketV2Mode: Ref<OpenAIWSMode>
+  openaiResponsesWebSocketV2Mode: Ref<OpenAIWSMode>
   openaiHTTPWSMode: Ref<OpenAIHTTPWSMode>
-  openaiAPIKeyResponsesWebSocketV2Mode: Ref<OpenAIWSMode>
   openaiPassthroughEnabled: Ref<boolean>
   openaiPassthroughModelFilterEnabled: Ref<boolean>
   openaiFlattenNamespacesEnabled: Ref<boolean>
@@ -42,7 +41,7 @@ interface CreateOpenAIExtraState extends OpenAIQuotaPauseState {
 }
 
 export function buildCreateOpenAIExtra(state: CreateOpenAIExtraState, base?: Record<string, unknown>): Record<string, unknown> | undefined {
-  const { form, openAIImageSizeTiers, accountCategory, openaiOAuthInputMethod, openaiOAuthResponsesWebSocketV2Mode, openaiHTTPWSMode, openaiAPIKeyResponsesWebSocketV2Mode, openaiPassthroughEnabled, openaiPassthroughModelFilterEnabled, openaiFlattenNamespacesEnabled, codexPrewarmContinuationEnabled, codexFingerprintMode, customBaseUrlEnabled, customBaseUrl, openAIIgnoreDefaultServiceTierDowngradeEnabled, codexThinkingTagNormalizationEnabled, openAILongContextBillingEnabled, codexCLIOnlyEnabled, codexRequestCompressionEnabled, codexCLIOnlyAppServerEnabled, openAICompactMode, openAITextGenerationCapabilityEnabled, openAIResponsesMode, openAIForceImageAPIEnabled } = state
+  const { form, openAIImageSizeTiers, accountCategory, openaiOAuthInputMethod, openaiResponsesWebSocketV2Mode, openaiHTTPWSMode, openaiPassthroughEnabled, openaiPassthroughModelFilterEnabled, openaiFlattenNamespacesEnabled, codexPrewarmContinuationEnabled, codexFingerprintMode, customBaseUrlEnabled, customBaseUrl, openAIIgnoreDefaultServiceTierDowngradeEnabled, codexThinkingTagNormalizationEnabled, openAILongContextBillingEnabled, codexCLIOnlyEnabled, codexRequestCompressionEnabled, codexCLIOnlyAppServerEnabled, openAICompactMode, openAITextGenerationCapabilityEnabled, openAIResponsesMode, openAIForceImageAPIEnabled } = state
 
   if (form.platform !== 'openai') {
     return base
@@ -51,11 +50,11 @@ export function buildCreateOpenAIExtra(state: CreateOpenAIExtraState, base?: Rec
   const extra: Record<string, unknown> = { ...(base || {}) }
   applyOpenAIImageSizeTiersToExtra(extra, openAIImageSizeTiers.value)
   if (accountCategory.value === 'oauth-based') {
-    extra.openai_oauth_responses_websockets_v2_mode = openaiOAuthResponsesWebSocketV2Mode.value
-    extra.openai_oauth_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiOAuthResponsesWebSocketV2Mode.value)
+    extra.openai_oauth_responses_websockets_v2_mode = openaiResponsesWebSocketV2Mode.value
+    extra.openai_oauth_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiResponsesWebSocketV2Mode.value)
   } else if (accountCategory.value === 'apikey') {
-    extra.openai_apikey_responses_websockets_v2_mode = openaiAPIKeyResponsesWebSocketV2Mode.value
-    extra.openai_apikey_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiAPIKeyResponsesWebSocketV2Mode.value)
+    extra.openai_apikey_responses_websockets_v2_mode = openaiResponsesWebSocketV2Mode.value
+    extra.openai_apikey_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiResponsesWebSocketV2Mode.value)
   }
   const accelerationUnsupportedInput = openaiOAuthInputMethod === 'agent_identity' || openaiOAuthInputMethod === 'codex_pat'
   if (form.type === 'oauth' && !accelerationUnsupportedInput) {

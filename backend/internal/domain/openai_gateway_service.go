@@ -71,6 +71,9 @@ type OpenAIForwardResult struct {
 	RequestedReasoningEffort *string
 	Stream                   bool
 	OpenAIWSMode             bool
+	// 双向桥接分别记录客户端与上游协议，OpenAIWSMode 保留原有计费语义。
+	ClientProtocol   string `json:"-" yaml:"-"`
+	UpstreamProtocol string `json:"-" yaml:"-"`
 	// UpstreamTerminalEvent is the normalized terminal event observed on an
 	// upstream Responses WebSocket turn. Empty preserves legacy/non-WS success.
 	UpstreamTerminalEvent string
@@ -129,10 +132,13 @@ type OpenAIForwardResult struct {
 // that may clear model-scoped transient state. The zero value remains a success
 // for existing non-WS callers.
 func (r *OpenAIForwardResult) SucceededForScheduling() bool {
-	if r == nil || !r.OpenAIWSMode || r.UpstreamTerminalEvent == "" {
+	if r == nil || !r.OpenAIWSMode {
 		return true
 	}
 	switch r.UpstreamTerminalEvent {
+	case "":
+		// 客户端断开时的进度快照可以有用量，但不是上游成功终态。
+		return !r.ClientDisconnect
 	case "response.completed", "response.done":
 		return true
 	default:

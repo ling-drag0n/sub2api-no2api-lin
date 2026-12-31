@@ -1,4 +1,4 @@
-import { OPENAI_WS_MODE_OFF, type OpenAIWSMode } from '@/core/utils/openaiWsMode'
+import { isOpenAIWSModeEnabled, type OpenAIWSModeSelection } from '@/core/utils/openaiWsMode'
 import type { AccountFormTab } from './composables/useAccountFormTab'
 import type { CodexFingerprintMode } from './accountFormPolicy'
 import type { CodexImageToolMode } from './accountEditorContext'
@@ -19,7 +19,7 @@ export interface AccountFormBadgesInput {
   openAIResponsesMode: string
   openAIEndpointCapabilitiesCount: number
   openaiPassthroughEnabled: boolean
-  openaiResponsesWebSocketV2Mode: OpenAIWSMode
+  openaiResponsesWebSocketV2Mode: OpenAIWSModeSelection
   openAILongContextBillingEnabled: boolean
   openAICompactMode: string
   codexImageToolMode: CodexImageToolMode
@@ -59,7 +59,7 @@ export function computeAccountFormBadges(
       if (input.openAIEndpointCapabilitiesCount < 3) openaiCount++
     }
     if (input.openaiPassthroughEnabled) openaiCount++
-    if (input.openaiResponsesWebSocketV2Mode !== OPENAI_WS_MODE_OFF) openaiCount++
+    if (input.openaiResponsesWebSocketV2Mode !== 'inherit' && isOpenAIWSModeEnabled(input.openaiResponsesWebSocketV2Mode)) openaiCount++
     if (input.openAILongContextBillingEnabled) openaiCount++
     if (input.codexCLIOnlyEnabled) openaiCount++
     if (input.openAICompactMode !== 'auto') openaiCount++

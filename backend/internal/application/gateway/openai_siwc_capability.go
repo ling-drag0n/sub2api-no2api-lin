@@ -124,7 +124,7 @@ func (s *OpenAIGatewayService) WithSIWCResponsesTransport(ctx context.Context, c
 		}
 		var conversation string
 		if isOpenAIHTTPWSSessionDecision(decision) && openAIRequestBodyFieldView(c, body, "previous_response_id").Str == "" {
-			conversation, _ = siwcResponsesAffinity(c, body, false)
+			conversation = siwcResponsesAffinity(c, body)
 		}
 		_, key := s.planHTTPWSSessionRoute(ctx, c, account, body, decision, conversation)
 		return key == "" || !s.httpWSSessions.cooling(key, time.Now()) || !openaiws.OpenAIWSHTTPFullInputBody(body)

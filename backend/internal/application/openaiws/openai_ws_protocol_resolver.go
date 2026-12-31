@@ -8,6 +8,7 @@ import (
 // OpenAIWSProtocolResolver 定义 OpenAI 上游协议决策。
 type OpenAIWSProtocolResolver interface {
 	Resolve(account *domain.Account) domain.OpenAIWSProtocolDecision
+	ResolveAccountMode(account *domain.Account) domain.OpenAIWSProtocolDecision
 }
 
 type defaultOpenAIWSProtocolResolver struct {
@@ -35,6 +36,15 @@ func (r *defaultOpenAIWSProtocolResolver) isModeRouterV2Enabled() bool {
 }
 
 func (r *defaultOpenAIWSProtocolResolver) Resolve(account *domain.Account) domain.OpenAIWSProtocolDecision {
+	return r.resolve(account, true)
+}
+
+// 原生 WS 入口和首轮 HTTP 加速共用账号许可；预热不替代 WS 开关。
+func (r *defaultOpenAIWSProtocolResolver) ResolveAccountMode(account *domain.Account) domain.OpenAIWSProtocolDecision {
+	return r.resolve(account, false)
+}
+
+func (r *defaultOpenAIWSProtocolResolver) resolve(account *domain.Account, allowPrewarm bool) domain.OpenAIWSProtocolDecision {
 	if account == nil {
 		return OpenAIWSHTTPDecision("account_missing")
 	}
@@ -66,7 +76,7 @@ func (r *defaultOpenAIWSProtocolResolver) Resolve(account *domain.Account) domai
 	} else {
 		return OpenAIWSHTTPDecision("unknown_auth_type")
 	}
-	if account.IsCodexPrewarmContinuationEnabled() {
+	if allowPrewarm && account.IsCodexPrewarmContinuationEnabled() {
 		if !wsCfg.ResponsesWebsocketsV2 {
 			return OpenAIWSHTTPDecision("codex_prewarm_ws_v2_disabled")
 		}

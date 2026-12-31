@@ -588,7 +588,8 @@ export function useCreateAccountOAuthActions(context: CreateAccountOAuthActionsC
     oauthClient.error.value = ''
 
     try {
-      const extra = buildOpenAICodexImportExtra()
+      // 旧账号若没有显式 HTTP 模式，开启预热也会改变其上游协议。
+      const { codex_prewarm_continuation_enabled: prewarm, ...extra } = buildOpenAICodexImportExtra() ?? {}
       const result = await importCodexSession({
         content: trimmed,
         name: form.name,
@@ -600,6 +601,7 @@ export function useCreateAccountOAuthActions(context: CreateAccountOAuthActionsC
         auto_pause_on_expired: autoPauseOnExpired.value,
         credential_extras: Object.keys(credentialExtras).length > 0 ? credentialExtras : undefined,
         extra,
+        prewarm_on_create: prewarm === true,
         update_existing: true
       })
 

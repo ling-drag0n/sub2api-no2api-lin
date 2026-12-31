@@ -66,6 +66,86 @@ func TestOpenAIWSConnPool_AcquireCleanupInterval(t *testing.T) {
 	require.Less(t, openAIWSAcquireCleanupInterval, openAIWSBackgroundSweepTicker)
 }
 
+func TestOpenAIWSConnPool_CleanupAtMaxAge(t *testing.T) {
+	cfg := &config.Config{}
+	cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 3
+	pool := &OpenAIWSConnPool{cfg: cfg}
+	defer pool.Close()
+	ap := pool.GetOrCreateAccountPool(1)
+	now := time.Now()
+	for _, id := range []string{"young", "expired", "busy"} {
+		conn := NewOpenAIWSConn(id, 1, &openAIWSFakeConn{}, nil)
+		conn.createdAtNano.Store(now.Add(-50 * time.Minute).UnixNano())
+		ap.conns[id] = conn
+	}
+	ap.conns["young"].createdAtNano.Add(1)
+	require.True(t, ap.conns["busy"].tryAcquire())
+	evicted := pool.cleanupAccountLocked(ap, now, pool.maxConnsHardCap())
+	defer closeOpenAIWSConns(evicted)
+	require.Len(t, evicted, 1)
+	require.Equal(t, "expired", evicted[0].id)
+	require.False(t, evicted[0].tryAcquire(), "已移出池的过龄连接不能在实际关闭前再被借走")
+	ap.conns["busy"].release()
+}
+
+func TestOpenAIWSConnPool_AcquireRetiresAgedLease(t *testing.T) {
+	for _, tc := range []struct {
+		name                           string
+		preferred, strict, queued, pin bool
+	}{
+		{name: "ordinary"},
+		{name: "advisory", preferred: true},
+		{name: "required", preferred: true, strict: true},
+		{name: "queued", queued: true},
+		{name: "queued required", preferred: true, strict: true, queued: true},
+		{name: "pinned continuation", preferred: true, strict: true, pin: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := &config.Config{}
+				cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+				cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 1
+				dialer := &openAIWSCountingDialer{}
+				pool := &OpenAIWSConnPool{cfg: cfg, clientDialer: dialer}
+				defer pool.Close()
+				ap := pool.GetOrCreateAccountPool(1)
+				conn := NewOpenAIWSConn("preferred", 1, &openAIWSFakeConn{}, nil)
+				ap.conns[conn.id] = conn
+				ap.lastCleanupAt = time.Now()
+				conn.createdAtNano.Store(time.Now().Add(-50 * time.Minute).UnixNano())
+				req := OpenAIWSAcquireRequest{Account: &domain.Account{ID: 1}, WSURL: "wss://example.invalid/v1/responses"}
+				if tc.preferred {
+					req.PreferredConnID, req.ForcePreferredConn = conn.id, tc.strict
+				}
+				if tc.pin {
+					require.True(t, pool.PinConn(1, conn.id))
+					defer pool.UnpinConn(1, conn.id)
+				}
+				if tc.queued {
+					// 连接在排队时达到年龄上限，必须在拿到租约后重新检查。
+					conn.createdAtNano.Add(int64(time.Second))
+					require.True(t, conn.tryAcquire())
+					time.AfterFunc(time.Second, conn.release)
+				}
+				lease, err := pool.Acquire(t.Context(), req)
+				require.Equal(t, !tc.pin, conn.isClosed())
+				if tc.strict && !tc.pin {
+					require.ErrorIs(t, err, ErrOpenAIWSPreferredConnUnavailable)
+					require.Nil(t, lease)
+					require.Zero(t, dialer.DialCount())
+					return
+				}
+				require.NoError(t, err)
+				defer lease.Release()
+				require.Equal(t, tc.pin, lease.ConnID() == conn.id)
+				if tc.queued {
+					require.Equal(t, time.Second, lease.QueueWaitDuration())
+				}
+			})
+		})
+	}
+}
+
 func TestNormalizeOpenAIWSRoutingAffinityPrefersCanonicalAndSortsVariants(t *testing.T) {
 	headers := http.Header{
 		"X-CODEX-ROUTING-HINT": []string{" variant-uppercase "},
@@ -423,6 +503,74 @@ func TestOpenAIWSConnPool_AcquireQueueWaitMetrics(t *testing.T) {
 		require.Equal(t, wait.Milliseconds(), metrics.AcquireQueueWaitMsTotal)
 		require.GreaterOrEqual(t, metrics.ConnPickTotal, int64(1))
 	})
+}
+
+func TestOpenAIWSConnPool_AcquireAtCapacityWakesOnPoolChange(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		evict, cancelOnDial bool
+	}{
+		{name: "release and reuse"},
+		{name: "evict and dial", evict: true},
+		{name: "canceled during reselection", evict: true, cancelOnDial: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				cfg := &config.Config{}
+				cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 2
+				cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 2
+				pool := &OpenAIWSConnPool{cfg: cfg, clientDialer: &openAIWSFakeDialer{}}
+				defer pool.Close()
+				target := NewOpenAIWSConn("target", 1, &openAIWSFakeConn{}, nil)
+				other := NewOpenAIWSConn("other", 1, &openAIWSFakeConn{}, nil)
+				require.True(t, target.tryAcquire())
+				defer target.release()
+				require.True(t, other.tryAcquire())
+				ap := pool.GetOrCreateAccountPool(1)
+				ap.conns[target.id], ap.conns[other.id] = target, other
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				req := OpenAIWSAcquireRequest{
+					Account: &domain.Account{ID: 1}, WSURL: "wss://example.invalid/v1/responses", PreferredConnID: target.id,
+				}
+				if tc.cancelOnDial {
+					// 广播后重选开始拨号时取消；模拟拨号器仍会交回连接。
+					req.HeadersFactory = func(_ context.Context, headers http.Header) (http.Header, error) {
+						cancel()
+						return headers, nil
+					}
+				}
+				// 第一次广播没有腾出容量，第二次才释放或剔除另一条连接。
+				time.AfterFunc(10*time.Millisecond, func() { pool.notifyAccountPoolChanged(1) })
+				const wait = 40 * time.Millisecond
+				time.AfterFunc(wait, func() {
+					if tc.evict {
+						pool.EvictConn(1, other.id)
+					} else {
+						(&OpenAIWSConnLease{pool: pool, accountID: 1, conn: other}).Release()
+					}
+				})
+				lease, err := pool.Acquire(ctx, req)
+				require.Zero(t, target.waiters.Load())
+				metrics := pool.SnapshotMetrics()
+				if tc.cancelOnDial {
+					require.ErrorIs(t, err, context.Canceled)
+					require.Nil(t, lease)
+					inflight, _, conns := pool.AccountPoolLoad(1)
+					require.Equal(t, 2, conns)
+					require.Equal(t, 1, inflight, "取消后只有原始 target 仍被占用")
+					return
+				}
+				require.NoError(t, err)
+				defer lease.Release()
+				require.Equal(t, !tc.evict, lease.Reused())
+				require.NotEqual(t, target.id, lease.ConnID())
+				require.Equal(t, wait, lease.QueueWaitDuration())
+				require.Equal(t, int64(1), metrics.AcquireQueueWaitTotal)
+				require.Equal(t, wait.Milliseconds(), metrics.AcquireQueueWaitMsTotal)
+			})
+		})
+	}
 }
 
 func TestOpenAIWSConnPool_DialSuccessWakesTopologyWaiterAndCanceledWaiterDoesNotLoseLease(t *testing.T) {
@@ -1075,7 +1223,7 @@ func TestOpenAIWSConnPool_EffectiveMaxConnsByAccount_ModeRouterV2RespectsHardCap
 	cfg.Gateway.OpenAIWS.OAuthMaxConnsFactor = 0.3
 	cfg.Gateway.OpenAIWS.APIKeyMaxConnsFactor = 0.6
 
-	pool := NewOpenAIWSConnPool(cfg)
+	pool := &OpenAIWSConnPool{cfg: cfg}
 
 	high := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Concurrency: 20}
 	require.Equal(t, 6, pool.effectiveMaxConnsByAccount(high), "v2 路径应沿用显式账号类型系数")
@@ -1085,6 +1233,13 @@ func TestOpenAIWSConnPool_EffectiveMaxConnsByAccount_ModeRouterV2RespectsHardCap
 
 	nonPositive := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey, Concurrency: 0}
 	require.Equal(t, 0, pool.effectiveMaxConnsByAccount(nonPositive), "并发数<=0 时应不可调度")
+
+	cfg.Gateway.OpenAIWS.OAuthMaxConnsFactor = 5
+	cfg.Gateway.OpenAIWS.APIKeyMaxConnsFactor = 5
+	for _, typ := range []string{domain.AccountTypeOAuth, domain.AccountTypeAPIKey} {
+		require.Equal(t, 5, pool.effectiveMaxConnsByAccount(&domain.Account{Type: typ, Concurrency: 1}))
+		require.Equal(t, 8, pool.effectiveMaxConnsByAccount(&domain.Account{Type: typ, Concurrency: 2}))
+	}
 }
 
 func TestOpenAIWSConnPool_AcquireRejectsWhenEffectiveMaxConnsIsZero(t *testing.T) {

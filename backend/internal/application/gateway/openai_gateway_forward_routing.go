@@ -71,41 +71,40 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 
 	compactPath := gatewayprotocol.InternalIsOpenAIResponsesCompactPath(c)
 	clientTransport := GetOpenAIClientTransport(c)
-	codexContinuationEnabled := !account.IsOpenAISIWC() && account.IsCodexPrewarmContinuationEnabled()
-	if _, configured := account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey]; configured && clientTransport == OpenAIClientTransportHTTP {
-		// An explicit HTTP transport selection owns HTTP routing. Legacy
-		// accounts without it retain the prewarm bundle's existing behavior.
-		codexContinuationEnabled = false
-	}
-	wsDecision := s.getOpenAIWSProtocolResolver().Resolve(account)
-	if !codexContinuationEnabled || account.ResolveOpenAIHTTPWSSessionMode() == domain.OpenAIHTTPWSSessionModeFullSession {
+	_, explicitHTTPMode := account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey]
+	codexContinuationEnabled := account.IsCodexPrewarmContinuationEnabled() &&
+		(clientTransport != OpenAIClientTransportHTTP || (!explicitHTTPMode && !account.IsOpenAIWSSSEAccelerationEnabled()))
+	resolver := s.getOpenAIWSProtocolResolver()
+	var wsDecision domain.OpenAIWSProtocolDecision
+	if codexContinuationEnabled {
+		// 未配置 HTTP 加速时，保留旧预热账号的原路由。
+		wsDecision = resolver.Resolve(account)
+	} else {
 		wsDecision = resolveOpenAIWSDecisionForHTTPAcceleration(
 			c,
 			account,
 			body,
 			compactPath,
 			clientTransport,
-			wsDecision,
+			resolver.ResolveAccountMode(account),
 			s.openAIHTTPWSSSEAccelerationConfig(),
 		)
 	}
-	// 仅合格的全会话请求共享缓存模板；传输临时降级不改变前缀和身份。
-	siwcFullSession := account.IsOpenAISIWC() && isOpenAIHTTPWSSessionDecision(wsDecision)
-	if wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 && s.isOpenAIWSFallbackCooling(account.ID) {
+	if wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 &&
+		usesOpenAIWSAccountCooldown(account, wsDecision) && s.isOpenAIWSFallbackCooling(account.ID) {
 		wsDecision = openaiws.OpenAIWSHTTPDecision("ws_fallback_cooling")
 	}
-	var siwcConversation, cacheSession string
+	var siwcConversation string
 	previous := openAIRequestBodyFieldView(c, body, "previous_response_id")
 	siwcHTTP := account.IsOpenAISIWC() && !compactPath && clientTransport != OpenAIClientTransportWS
 	if siwcHTTP && previous.Str == "" {
-		siwcConversation, cacheSession = siwcResponsesAffinity(c, body, siwcFullSession)
+		siwcConversation = siwcResponsesAffinity(c, body)
 	}
 	if isOpenAIHTTPWSClientBridgeDecision(wsDecision) {
 		wsDecision = s.routeHTTPWSSession(ctx, c, account, body, fullInput, startTime, wsDecision, siwcConversation)
 	}
 	if clientTransport == OpenAIClientTransportHTTP && previous.String() != "" && !isOpenAIHTTPWSSessionDecision(wsDecision) {
 		_, locallyIssued := s.getOpenAIWSStateStore().GetResponseConn(previous.String())
-		_, explicitHTTPMode := account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey]
 		if account.ResolveOpenAIHTTPWSSessionMode() == domain.OpenAIHTTPWSSessionModeFullSession || (explicitHTTPMode && locallyIssued) {
 			return ctx, openAIResponsesRoute{}, s.writeOpenAIHTTPWSSessionUnavailable(c, account)
 		}
@@ -122,14 +121,12 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 		} else if wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 {
 			transport = siwcTransportWebSocket
 		}
-		options := siwcRequestOptionsForAccount(account)
-		options.prefixGeneratedTools = siwcFullSession
-		plan, planErr := prepareSIWCRequestPlanWithOptions(body, transport, continuation, nil, options)
+		plan, planErr := prepareSIWCRequestPlanWithOptions(body, transport, continuation, nil, siwcRequestOptionsForAccount(account))
 		if planErr != nil {
 			writeSIWCPlanError(c, planErr)
 			return ctx, openAIResponsesRoute{}, planErr
 		}
-		stageSIWCRequestPlan(c, account, plan, cacheSession)
+		stageSIWCRequestPlan(c, account, plan, siwcConversation)
 		body = plan.body
 	} else {
 		if normalizedBody, _, changed := NormalizeCodexCallOutputBootstrapForRequest(c, body); changed {

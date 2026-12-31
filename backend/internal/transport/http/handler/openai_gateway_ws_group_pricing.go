@@ -114,6 +114,27 @@ func refreshOpenAIWSTurnBillingAPIKey(ctx context.Context, lookup openAIWSTurnAP
 	return &turnKey
 }
 
+// 桥接只能在连接已选定的组内重选账号。让本轮的调度与计费共用刚刷新的分组，
+// 不能沿用握手时引用旧 Key 的路由状态，也不修改已提交计费的上一轮快照。
+func openAIWSBridgeTurn(ctx context.Context, key *domain.APIKey) (context.Context, *domain.APIKey) {
+	if key.GroupID == nil || key.Group == nil {
+		return ctx, key
+	}
+	selected := domain.APIKeyRuntimeGroupBinding{APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: *key.GroupID}}
+	for _, binding := range key.GroupBindings {
+		if binding.GroupID == *key.GroupID {
+			selected = binding
+			break
+		}
+	}
+	selected.Group = key.Group
+	turn := *key
+	turn.SetGroupBindings([]domain.APIKeyRuntimeGroupBinding{selected})
+	ctx = domain.WithAPIKeyGroupRouting(ctx, &turn)
+	ctx = domain.WithSelectedAPIKeyGroup(ctx, turn.GroupID)
+	return domain.WithHeaderOverrideRequestScope(ctx, turn.UserID, turn.ID, turn.GroupID), &turn
+}
+
 // withOpenAIWSTurnBillingGroup 把本 turn 的计费分组换进认证分组上下文，使利润门
 // 的售价与本 turn 计费同源。上下文里没有同 ID 的认证分组时不改动。
 func withOpenAIWSTurnBillingGroup(ctx context.Context, turnKey *domain.APIKey) context.Context {

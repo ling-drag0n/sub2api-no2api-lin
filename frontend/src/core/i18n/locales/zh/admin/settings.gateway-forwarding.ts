@@ -6,6 +6,26 @@ export default {
   title: '请求转发行为',
   description: '控制请求转发到上游 OAuth 账号时的行为',
   openAIWSModeRouterV2: 'OpenAI WS 账号模式路由',
+  wsIngress: {
+    title: 'OpenAI WebSocket 入站路由',
+    description: '单独保存此项，控制客户端对 /v1/responses 的 WebSocket 握手。不改变账号的 HTTP → WS 模式。',
+    auto: {
+      title: '自适应（推荐）',
+      description: '没有可用的 WS 账号时可桥接到 HTTP。上游握手失败时，符合条件的请求也可改走 HTTP，并对该账号的 WS 握手设置冷却。'
+    },
+    enabled: {
+      title: '始终允许 WebSocket 入站',
+      description: '允许客户端升级连接。没有可用的 WS 账号时仍可桥接到 HTTP，但不会因上游握手失败自动降级。'
+    },
+    disabled: {
+      title: '关闭 WebSocket 入站',
+      description: '新握手返回 HTTP 426，提示客户端改用 POST /v1/responses。已有连接和普通 HTTP 请求不受影响。'
+    },
+    loadFailed: '读取 WebSocket 入站设置失败，请重试。',
+    saveFailed: '保存 WebSocket 入站设置失败，请重试。',
+    saved: '已保存 WebSocket 入站设置。',
+    mismatch: '服务器返回的模式与提交值不同，已显示实际生效的模式。'
+  },
   openAIWSModeRouterV2Hint: '对应 gateway.openai_ws.mode_router_v2_enabled。开启后按每个 OpenAI 账号的 WS mode 选择 ctx_pool、passthrough、http_bridge 或 off，保存后运行时生效。',
   openAIRequestTimezone: 'OpenAI 请求时区替换',
   openAIRequestTimezoneHint: '统一替换所有 OpenAI 账号请求中的环境上下文和 Web Search 时区。关闭后保留客户端原始时区。',

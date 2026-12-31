@@ -27,6 +27,7 @@ type accelerationDialResult struct {
 	headers http.Header
 	body    []byte
 	err     error
+	cancel  context.CancelFunc
 }
 
 type accelerationSequenceDialer struct {
@@ -46,6 +47,9 @@ func (d *accelerationSequenceDialer) Dial(_ context.Context, _ string, headers h
 		index = len(d.results) - 1
 	}
 	result := d.results[index]
+	if result.cancel != nil {
+		result.cancel()
+	}
 	if result.err != nil {
 		return nil, result.status, openaiws.CloneHeader(result.headers), &openaiws.OpenAIWSHandshakeError{
 			Body: append([]byte(nil), result.body...),
@@ -78,14 +82,13 @@ func (p *accelerationTokenProvider) GetAccessToken(context.Context, *domain.Acco
 type accelerationFailConn struct {
 	writeErr error
 	readErr  error
+	writes   atomic.Int32
 	closed   atomic.Bool
 }
 
 func (c *accelerationFailConn) WriteJSON(context.Context, any) error {
-	if c.writeErr != nil {
-		return c.writeErr
-	}
-	return nil
+	c.writes.Add(1)
+	return c.writeErr
 }
 
 func (c *accelerationFailConn) ReadMessage(context.Context) ([]byte, error) {
@@ -148,8 +151,9 @@ func newHTTPWSSSEAccelerationFlowFixture(
 			"chatgpt_account_id": "fixture-account",
 		},
 		Extra: map[string]any{
-			domain.OpenAIWSSSEAccelerationExtraKey:      true,
-			"openai_oauth_responses_websockets_v2_mode": domain.OpenAIWSIngressModeOff,
+			domain.OpenAIWSSSEAccelerationExtraKey:         true,
+			"openai_oauth_responses_websockets_v2_mode":    domain.OpenAIWSIngressModeCtxPool,
+			"openai_oauth_responses_websockets_v2_enabled": true,
 		},
 	}
 	recorder := httptest.NewRecorder()
@@ -160,7 +164,7 @@ func newHTTPWSSSEAccelerationFlowFixture(
 	return svc, account, c, recorder
 }
 
-func TestHTTPWSSSEAccelerationForwardUsesWSWhenAccountWSModeOff(t *testing.T) {
+func TestHTTPWSSSEAccelerationForwardUsesWSWithContextPool(t *testing.T) {
 	conn := &openAIWSCaptureConn{events: [][]byte{
 		[]byte(`{"type":"response.output_text.delta","response_id":"resp_accel","delta":"ok"}`),
 		[]byte(`{"type":"response.completed","response":{"id":"resp_accel","model":"gpt-5.6","usage":{"input_tokens":4,"output_tokens":2}}}`),
@@ -183,28 +187,170 @@ func TestHTTPWSSSEAccelerationForwardUsesWSWhenAccountWSModeOff(t *testing.T) {
 	require.Contains(t, recorder.Body.String(), "response.completed")
 }
 
-func TestHTTPWSSSEAccelerationHandshake426FallsBackToHTTP(t *testing.T) {
-	dialer := &accelerationSequenceDialer{results: []accelerationDialResult{{
-		status: http.StatusUpgradeRequired,
-		err:    errors.New("upgrade required"),
-	}}}
-	httpUpstream := &testutil.HttpUpstreamRecorder{Resp: &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-		Body: io.NopCloser(strings.NewReader(strings.Join([]string{
-			`data: {"type":"response.completed","response":{"id":"resp_http_fallback","model":"gpt-5.6","usage":{"input_tokens":3,"output_tokens":1}}}`,
-			"",
-		}, "\n"))),
-	}}
-	svc, account, c, recorder := newHTTPWSSSEAccelerationFlowFixture(t, dialer, httpUpstream)
+func TestHTTPWSSSEAccelerationRequiresBothWSAndAcceleration(t *testing.T) {
+	for _, tc := range []struct{ mode, acceleration string }{
+		{domain.OpenAIWSIngressModeOff, domain.OpenAIHTTPWSSessionModeFirstTurn},
+		{domain.OpenAIWSIngressModeHTTPBridge, domain.OpenAIHTTPWSSessionModeFirstTurn},
+		{domain.OpenAIWSIngressModeCtxPool, domain.OpenAIHTTPWSSessionModeOff},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			conn := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_unexpected", "[]"))
+			svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, conn)
+			account.Extra["openai_oauth_responses_websockets_v2_mode"] = tc.mode
+			account.Extra["openai_oauth_responses_websockets_v2_enabled"] = tc.mode != domain.OpenAIWSIngressModeOff
+			account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey] = tc.acceleration
+			upstream.Resp = openAICompatSSECompletedResponse("resp_http", "gpt-5.6")
+			c, _ := newHTTPWSSessionFlowContext()
 
-	result, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.6","stream":true,"store":false,"input":"hello"}`))
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.False(t, result.OpenAIWSMode)
-	require.NotNil(t, httpUpstream.LastReq)
-	require.Equal(t, 1, dialer.callCount())
-	require.Contains(t, recorder.Body.String(), "resp_http_fallback")
+			result, err := svc.Forward(t.Context(), c, account, httpWSSessionFlowRequest(`"hello"`, ""))
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.False(t, result.OpenAIWSMode)
+			require.True(t, result.Stream)
+			require.Zero(t, dialer.callCount())
+			require.Len(t, upstream.Requests, 1)
+		})
+	}
+}
+
+func TestHTTPWSSSEAccelerationRequiresCompleteResponsesPOST(t *testing.T) {
+	for _, tc := range []struct{ name, method, path, input string }{
+		{"chat", http.MethodPost, "/v1/chat/completions", `"hello"`},
+		{"other_method", http.MethodGet, "/v1/responses", `"hello"`},
+		{"missing_call", http.MethodPost, "/v1/responses", `[{"type":"function_call_output","call_id":"call_a","output":"ok"}]`},
+		{"missing_item", http.MethodPost, "/v1/responses", `[{"type":"item_reference","id":"msg_missing"}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, account, _, _ := newHTTPWSSessionFlowFixture(t)
+			account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey] = domain.OpenAIHTTPWSSessionModeFirstTurn
+			c, _ := newHTTPWSSessionFlowContext()
+			c.Request.Method, c.Request.URL.Path = tc.method, tc.path
+			_, route, err := svc.prepareOpenAIResponsesRoute(t.Context(), c, account, httpWSSessionFlowRequest(tc.input, ""))
+			require.NoError(t, err)
+			require.Equal(t, domain.OpenAIUpstreamTransportHTTPSSE, route.wsDecision.Transport)
+		})
+	}
+}
+
+func TestHTTPWSSSEAccelerationIsolatesNativeWSCooldown(t *testing.T) {
+	for _, auth := range []string{"oauth", "siwc"} {
+		t.Run(auth, func(t *testing.T) {
+			conn := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_ws", "[]"))
+			svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, conn)
+			svc.cfg.Gateway.OpenAIWS.FallbackCooldownSeconds = 30
+			account.Credentials["auth_mode"] = auth
+			account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey] = domain.OpenAIHTTPWSSessionModeFirstTurn
+			svc.markOpenAIWSFallbackCooling(account.ID, "upgrade_required")
+			upstream.Resp = openAICompatSSECompletedResponse("resp_http", "gpt-5.6")
+			c, _ := newHTTPWSSessionFlowContext()
+
+			result, err := svc.Forward(t.Context(), c, account, httpWSSessionFlowRequest("["+httpWSSessionFlowUserOne+"]", ""))
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.Equal(t, auth == "oauth", result.OpenAIWSMode)
+			require.True(t, svc.isOpenAIWSFallbackCooling(account.ID), "首轮加速不能提前结束原生 WS 冷却")
+			if auth == "oauth" {
+				require.Len(t, conn.payloads(), 1)
+				require.Empty(t, upstream.Requests)
+			} else {
+				require.Zero(t, dialer.callCount())
+				require.Len(t, upstream.Requests, 1)
+			}
+		})
+	}
+}
+
+func TestHTTPWSSSEAccelerationMatchesNativeRequestOptions(t *testing.T) {
+	for _, tc := range []struct{ name, extra string }{
+		{"store", `,"store":true`},
+		{"background", `,"background":true`},
+		{"conversation", `,"conversation":"conv_test"`},
+		{"lite", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_first", "[]"))
+			svc, account, _, up := newHTTPWSSessionFlowFixture(t, conn)
+			account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey] = domain.OpenAIHTTPWSSessionModeFirstTurn
+			up.Resp = openAICompatSSECompletedResponse("resp_http", "gpt-5.6")
+			c, _ := newHTTPWSSessionFlowContext()
+			if tc.name == "lite" {
+				c.Request.Header.Set("X-OpenAI-Internal-Codex-Responses-Lite", "true")
+			}
+			body := []byte(`{"model":"gpt-5.6","stream":true,"input":"hello"` + tc.extra + `}`)
+			result, err := svc.Forward(t.Context(), c, account, body)
+			require.NoError(t, err)
+			require.True(t, result.OpenAIWSMode)
+			require.Empty(t, up.Requests)
+			require.Len(t, conn.payloads(), 1)
+			frame := conn.payloads()[0]
+			require.Equal(t, gjson.False, gjson.GetBytes(frame, "store").Type)
+			require.False(t, gjson.GetBytes(frame, "background").Exists())
+			if tc.name == "conversation" {
+				require.Equal(t, "conv_test", gjson.GetBytes(frame, "conversation").Str)
+			}
+			if tc.name == "lite" {
+				require.True(t, isOpenAIResponsesLiteWebSocketPayload(frame))
+			}
+		})
+	}
+}
+
+func TestHTTPWSSSEAccelerationHandshakeFallback(t *testing.T) {
+	for _, tc := range []struct {
+		status  int
+		prewarm bool
+	}{
+		{426, false},
+		{500, true},
+		{502, true},
+		{503, true},
+		{504, true},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			dialer := &openAIWSRejectDialer{statusCode: tc.status, err: errors.New("handshake failed")}
+			upstream := &testutil.HttpUpstreamRecorder{Resp: openAICompatSSECompletedResponse("resp_http_fallback", "gpt-5.6")}
+			svc, account, c, recorder := newHTTPWSSSEAccelerationFlowFixture(t, dialer, upstream)
+			if tc.prewarm {
+				account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey] = domain.OpenAIHTTPWSSessionModeFirstTurn
+				account.Extra[domain.CodexPrewarmContinuationExtraKey] = true
+			}
+			result, err := svc.Forward(t.Context(), c, account, httpWSSessionFlowRequest(`"hello"`, ""))
+			if tc.status == http.StatusInternalServerError {
+				require.Error(t, err)
+				require.Empty(t, upstream.Requests)
+				require.Equal(t, int32(1), dialer.dialCount.Load())
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.False(t, result.OpenAIWSMode)
+			require.Equal(t, int32(1), dialer.dialCount.Load())
+			require.Len(t, upstream.Requests, 1)
+			require.Contains(t, recorder.Body.String(), "resp_http_fallback")
+		})
+	}
+}
+
+func TestHTTPWSSSEAccelerationCanceledDialKeepsNextRequestOnWS(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	conn := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_ws", "[]"))
+	svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, conn)
+	svc.cfg.Gateway.OpenAIWS.FallbackCooldownSeconds = 30
+	upstream.Resp = openAICompatSSECompletedResponse("resp_http", "gpt-5.6")
+	account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey] = domain.OpenAIHTTPWSSessionModeFirstTurn
+	dialer.results = append([]accelerationDialResult{{cancel: cancel, err: context.Canceled}}, dialer.results...)
+	c, _ := newHTTPWSSessionFlowContext()
+	c.Request = c.Request.WithContext(ctx)
+	body := httpWSSessionFlowRequest(`"hello"`, "")
+
+	_, err := svc.Forward(ctx, c, account, body)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, c.Writer.Written())
+	forwardHTTPWSSessionFlowTurn(t, svc, account, body)
+	require.Equal(t, 2, dialer.callCount())
+	require.Len(t, conn.payloads(), 1)
+	require.Empty(t, upstream.Requests)
 }
 
 func TestHTTPWSSSEAccelerationRefreshes401AndRetriesSameWSRequest(t *testing.T) {
@@ -231,24 +377,42 @@ func TestHTTPWSSSEAccelerationRefreshes401AndRetriesSameWSRequest(t *testing.T) 
 	require.Nil(t, httpUpstream.LastReq)
 }
 
-func TestHTTPWSSSEAccelerationKeepsInjectedHostedToolsOnHTTP(t *testing.T) {
-	dialer := &accelerationSequenceDialer{}
-	httpUpstream := &testutil.HttpUpstreamRecorder{Resp: &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-		Body:       io.NopCloser(strings.NewReader("data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_http_tool\",\"model\":\"gpt-5.6\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n")),
-	}}
-	svc, account, c, _ := newHTTPWSSSEAccelerationFlowFixture(t, dialer, httpUpstream)
-	svc.cfg.Gateway.CodexImageGenerationBridgeEnabled = true
-	c.Request.Header.Set("User-Agent", "codex_cli_rs/0.100.0")
-	c.Request.Header.Set("originator", "codex_cli_rs")
+func TestHTTPWSSSEAccelerationForwardsCompleteToolRequests(t *testing.T) {
+	const history = `[` + httpWSSessionFlowUserOne + `,{"type":"function_call","id":"fc_item","name":"lookup","call_id":"call_a","arguments":"{}"},{"type":"function_call_output","call_id":"call_a","output":"ok"}]`
+	for _, tc := range []struct{ tool, input, extra string }{
+		{"web_search", `"hello"`, `,"tools":[{"type":"web_search"}]`},
+		{"function", history, `,"tools":[{"type":"function","name":"lookup","parameters":{"type":"object","properties":{}}}]`},
+		{"image_generation", `"hello"`, ""},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			conn := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_tool", "[]"))
+			svc, account, dialer, upstream := newHTTPWSSessionFlowFixture(t, conn)
+			account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey] = domain.OpenAIHTTPWSSessionModeFirstTurn
+			upstream.Resp = openAICompatSSECompletedResponse("resp_unexpected", "gpt-5.6")
+			c, _ := newHTTPWSSessionFlowContext()
+			if tc.tool == "image_generation" {
+				svc.cfg.Gateway.CodexImageGenerationBridgeEnabled = true
+				c.Request.Header.Set("User-Agent", "codex_cli_rs/0.100.0")
+				c.Request.Header.Set("originator", "codex_cli_rs")
+			}
 
-	result, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.6","stream":true,"store":false,"input":"hello"}`))
-	require.NoError(t, err)
-	require.NotNil(t, result)
-	require.False(t, result.OpenAIWSMode)
-	require.Zero(t, dialer.callCount(), "a hosted tool inserted during preparation must keep the request on HTTP")
-	require.NotNil(t, httpUpstream.LastReq)
+			result, err := svc.Forward(t.Context(), c, account, httpWSSessionFlowRequest(tc.input, tc.extra))
+			require.NoError(t, err)
+			require.NotNil(t, result)
+			require.True(t, result.OpenAIWSMode)
+			require.True(t, result.Stream)
+			require.Empty(t, upstream.Requests)
+			require.Equal(t, 1, dialer.callCount())
+			frames := conn.payloads()
+			require.Len(t, frames, 1)
+			frame := gjson.ParseBytes(frames[0])
+			require.True(t, frame.Get(`tools.#(type=="`+tc.tool+`")`).Exists())
+			if tc.tool == "function" {
+				require.Equal(t, "call_a", frame.Get(`input.#(type=="function_call").call_id`).Str)
+				require.Equal(t, "call_a", frame.Get(`input.#(type=="function_call_output").call_id`).Str)
+			}
+		})
+	}
 }
 
 func TestHTTPWSSessionInjectedImageToolRouting(t *testing.T) {
@@ -353,21 +517,26 @@ func TestHTTPWSSessionToolChoiceNoneSkipsImageBridge(t *testing.T) {
 }
 
 func TestHTTPWSSSEAccelerationDoesNotReplayAfterWSWriteOrReadFailure(t *testing.T) {
+	const hosted = `,"tools":[{"type":"web_search"}]`
 	for _, tc := range []struct {
-		name string
-		conn *accelerationFailConn
+		name, extra string
+		conn        *accelerationFailConn
 	}{
 		{name: "write", conn: &accelerationFailConn{writeErr: errors.New("write failed")}},
 		{name: "read", conn: &accelerationFailConn{readErr: errors.New("read failed")}},
+		{name: "hosted_write", extra: hosted, conn: &accelerationFailConn{writeErr: errors.New("write failed")}},
+		{name: "hosted_read", extra: hosted, conn: &accelerationFailConn{readErr: errors.New("read failed")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dialer := &accelerationSequenceDialer{results: []accelerationDialResult{{conn: tc.conn, status: http.StatusSwitchingProtocols}}}
 			httpUpstream := &testutil.HttpUpstreamRecorder{}
 			svc, account, c, _ := newHTTPWSSSEAccelerationFlowFixture(t, dialer, httpUpstream)
 
-			result, err := svc.Forward(context.Background(), c, account, []byte(`{"model":"gpt-5.6","stream":true,"store":false,"input":"hello"}`))
+			result, err := svc.Forward(t.Context(), c, account, httpWSSessionFlowRequest(`"hello"`, tc.extra))
 			require.Error(t, err)
 			require.Nil(t, result)
+			require.Equal(t, int32(1), tc.conn.writes.Load())
+			require.Equal(t, 1, dialer.callCount())
 			var failover *domain.UpstreamFailoverError
 			require.False(t, errors.As(err, &failover), "a request sent to WS must not be replayable on another account")
 			require.Nil(t, httpUpstream.LastReq)

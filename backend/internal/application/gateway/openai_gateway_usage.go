@@ -150,6 +150,16 @@ func openAIUsagePricingAt(input *OpenAIRecordUsageInput) time.Time {
 	return timezone.Now()
 }
 
+func openAIUsageIngress(result *domain.OpenAIForwardResult) string {
+	if result.ClientProtocol == "http" || !result.OpenAIWSMode {
+		return "http"
+	}
+	if result.UpstreamProtocol == "http" {
+		return "ws-bridged"
+	}
+	return "ws-native"
+}
+
 // RecordUsage records usage and deducts balance
 func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRecordUsageInput) error {
 	if input == nil {
@@ -159,6 +169,12 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	if result == nil {
 		return errors.New("openai usage result is nil")
 	}
+	logger.FromContext(ctx).Info("openai.usage_transport",
+		zap.String("ingress", openAIUsageIngress(result)),
+		zap.String("upstream", gatewayprotocol.FirstNonEmptyString(result.UpstreamProtocol, "http")),
+		zap.String("request_id", result.RequestID),
+		zap.Intp("first_token_ms", result.FirstTokenMs),
+	)
 	if result.SucceededForScheduling() && s.rateLimitService != nil && input.Account != nil && input.Account.Platform == domain.PlatformOpenAI {
 		gatewayOptionalRateLimitService(s.rateLimitService).ResetOpenAI403Counter(ctx, input.Account.ID)
 	}

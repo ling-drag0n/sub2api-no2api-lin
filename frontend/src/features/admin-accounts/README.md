@@ -75,7 +75,11 @@ OpenAI 管理员弹窗关闭、卸载，或账号、代理、认证方式、管�
 
 创建和编辑对话框拥有各自的 reactive form，并在 setup 中同步装配 watcher、授权和提交 composable。字段组件只通过明确的 typed context 读写表单与触发动作，不持有 API 或 Store。
 
-普通 OpenAI OAuth 和 SIWC 在创建、编辑和批量编辑中共用「HTTP → WS 模式」的 `off / first_turn / full_session` 选项，保存到 `extra.openai_http_ws_session_mode`。SIWC 只认显式模式，缺省为 `off`，不使用 Codex 预热。普通 OAuth 未设置新模式时，旧加速布尔值为真则显示 `first_turn`；未调整模式的单账号编辑保留旧配置，避免改变原预热路由。HTTP → WS 模式独立于客户端 WS mode，仍受后端全局 WS 能力控制。
+客户端 WS 模式和 HTTP → WS 模式分开配置。手动新建普通 OpenAI OAuth 和 API Key 账号默认使用 `ctx_pool`；SIWC、Agent Identity 和 PAT 保持各自协议默认。编辑已有账号时，缺少账号模式和旧启用字段表示「跟随网关默认」。不调整此项不会改写原设置；主动恢复继承会移除对应账号类型的模式和旧启用字段，不向后端发送 `inherit`。原生入口首轮没有可用候选时，支持 Responses 的 `off` 账号也可以通过 HTTP 桥接。
+
+Codex 会话批量导入只发送手动选择的 WS 模式；后端仅为新增普通 OAuth 补 `ctx_pool` 和 HTTP 模式 `off`。创建时的预热偏好用 `prewarm_on_create` 传递，不覆盖已有账号。
+
+普通 OpenAI OAuth 和 SIWC 在创建、编辑和批量编辑中共用「HTTP → WS 模式」的 `off / first_turn / full_session` 选项，保存到 `extra.openai_http_ws_session_mode`。仅选上下文池不会升级 HTTP 请求。普通 OAuth 的首轮加速要求账号允许 WSv2，可携带工具与完整历史；旧加速布尔值为真且未设置新模式时视为首轮加速。全会话 WS 和 SIWC 的 HTTP → WS 仍独立于客户端 WS 模式；SIWC 只认显式模式，缺省为 `off`，不使用 Codex 预热。
 
 创建/编辑链路直接依赖账号 Query/Action owner：创建、更新、混合渠道预检、Codex 导入、上游模型同步、CPA 测试和创建后主动计费探测均不再经过统一 admin barrel。Web Search 全局开关与 TLS 指纹 profile 列表继续由 `admin-settings` datasource 所有。旧 `accountsAPI` 保持同名函数身份，供旧导入和其他兼容消费者使用；数据导入与 CRS 预览/同步的运行时调用已直接进入明确 owner。
 

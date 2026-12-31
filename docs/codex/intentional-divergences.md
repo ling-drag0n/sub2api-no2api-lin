@@ -45,8 +45,9 @@ OAuth 出站统一使用 JSON 请求、Responses SSE/Compact JSON；token 中存
 即使 full simulation 关闭，普通 Codex OAuth 请求也不能直接复用下游会话标识。HTTP 与 WebSocket
 从 `session-id` / `session_id`、`thread-id`、`client_metadata` 和 `prompt_cache_key` 中选择稳定信号，
 再按账号的 `CodexVirtualClientKey` 命名空间派生 `session-id`、`thread-id`，并固定
-`x-client-request-id == thread-id`。没有任何客户端会话信号时，session/thread 回退到账号稳定派生值，
-不再每次请求生成新的随机主体。账号没有持久化 `openai_device_id` 时，installation/device 标识也按同一
+`x-client-request-id == thread-id`。每轮变化的请求 ID 不参与反向推导。缺少明确会话、线程和缓存键时，
+原生 HTTP Responses 优先复用入站时按 Key 隔离的 Claude 元数据或首问摘要，其余情况回退到账号稳定派生值。
+账号没有持久化 `openai_device_id` 时，installation/device 标识也按同一
 账号 key 稳定派生；客户端传入的 installation、session、thread、turn、window、approval 值不具备权威性。
 普通 HTTP body 可安全重建时，`client_metadata` 的 session/thread/installation 投影同步改写；账号指纹计划
 仍是最终覆盖者。旧的 `session_id` / `conversation_id` 只作为网关内部兼容投影保留，不得把下游原值直接

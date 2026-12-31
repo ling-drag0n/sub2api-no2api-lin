@@ -6,6 +6,26 @@ export default {
   title: 'Request Forwarding',
   description: 'Control how requests are forwarded to upstream OAuth accounts',
   openAIWSModeRouterV2: 'OpenAI WS account mode router',
+  wsIngress: {
+    title: 'OpenAI WebSocket ingress routing',
+    description: 'Save this setting separately to control WebSocket handshakes on /v1/responses. It does not change HTTP → WS modes on individual accounts.',
+    auto: {
+      title: 'Adaptive (recommended)',
+      description: 'Bridge to HTTP when no WS account is available. If an upstream handshake fails, eligible requests can also switch to HTTP and WS handshakes for that account enter cooldown.'
+    },
+    enabled: {
+      title: 'Always allow WebSocket ingress',
+      description: 'Allow client upgrades. HTTP bridging is still available if no WS account is eligible, but an upstream handshake failure does not trigger automatic fallback.'
+    },
+    disabled: {
+      title: 'Disable WebSocket ingress',
+      description: 'Return HTTP 426 for new handshakes and suggest POST /v1/responses. Existing connections and regular HTTP requests are unaffected.'
+    },
+    loadFailed: 'Could not load WebSocket ingress settings. Please retry.',
+    saveFailed: 'Could not save WebSocket ingress settings. Please retry.',
+    saved: 'WebSocket ingress settings saved.',
+    mismatch: 'The server returned a different mode. The selected mode reflects the active setting.'
+  },
   openAIWSModeRouterV2Hint: 'Web control for gateway.openai_ws.mode_router_v2_enabled. When enabled, each OpenAI account\'s WS mode selects ctx_pool, passthrough, http_bridge, or off. Changes apply at runtime.',
   openAIRequestTimezone: 'OpenAI request timezone replacement',
   openAIRequestTimezoneHint: 'Replace environment-context and Web Search timezones for all OpenAI accounts. Disable to preserve the client timezone.',

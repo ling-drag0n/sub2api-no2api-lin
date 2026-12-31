@@ -19,38 +19,30 @@ import (
 
 const siwcSessionScopeHeader = "X-Sub2API-SIWC-Session-Scope"
 
-// HTTP 入站无显式线程时，首问区分候选连接；模板只用于缓存，不能用于续接。
-func siwcResponsesAffinity(c *gin.Context, body []byte, fullSession bool) (conversation, cacheSession string) {
+// HTTP 入站缺少显式线程时，出站会话和候选连接使用同一信号，传输方式不参与推导。
+func siwcResponsesAffinity(c *gin.Context, body []byte) string {
 	keyID := gatewayprotocol.GetAPIKeyIDFromContext(c)
 	if keyID <= 0 {
-		return "", ""
+		return ""
 	}
 	session := responsesSessionFromContext(c)
 	if session.source == "" {
 		// 复合池可直接进入 Forward，不在此处重复登记选号并发。
 		session = stageResponsesSession(c, body)
 	}
-	template := session.template
 	switch session.source {
-	case "claude_metadata":
-		return session.scoped, session.scoped
-	case "content":
-		conversation = session.scoped
+	case "claude_metadata", "content":
+		return session.scoped
 	case "prompt_cache_key":
-		seed, prefix := gatewayprotocol.DeriveResponsesAffinitySeeds(c, body)
+		// 客户端可以跨对话复用缓存键，仍需首问区分会话。
+		seed := gatewayprotocol.DeriveResponsesAffinitySeed(c, body)
 		if seed == "" {
-			return "", ""
+			return ""
 		}
 		cacheKey := openAIRequestBodyFieldView(c, body, "prompt_cache_key").Str
-		conversation = isolateOpenAISessionID(keyID, seed+":"+cacheKey)
-		if fullSession && prefix != "" {
-			template = prefix + ":" + cacheKey
-		}
+		return isolateOpenAISessionID(keyID, seed+":"+cacheKey)
 	}
-	if fullSession && template != "" {
-		return conversation, isolateOpenAISessionID(keyID, template)
-	}
-	return conversation, conversation
+	return ""
 }
 
 // WS 构建器可能多次投影同一握手。只读取原始入站信号，避免重复散列

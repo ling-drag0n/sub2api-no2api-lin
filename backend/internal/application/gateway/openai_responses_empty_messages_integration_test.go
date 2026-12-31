@@ -287,20 +287,19 @@ func TestResponsesEmptyMessagesHTTPBridgePreservesReplay(t *testing.T) {
 	var output [][]byte
 	result, err := svc.proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 		context.Background(), c, &domain.Account{ID: 1, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey},
-		"sk-test", payload, len(payload), "gpt-5", "", "", "", "", 1, nil, collector,
+		"sk-test", payload, len(payload), "gpt-5", "", "", "", "", 1, nil, collector, "",
 		func(event []byte) error { output = append(output, bytes.Clone(event)); return nil },
 	)
 	require.NoError(t, err)
 	require.Equal(t, 19, result.Usage.OutputTokens)
 	require.Len(t, output, 8)
 	require.NotContains(t, string(bytes.Join(output, nil)), "msg_blank")
-	allItems := collector.AllItems()
-	require.Len(t, allItems, 4)
-	require.Equal(t, "msg_blank", gjson.GetBytes(allItems[0], "id").Str)
-	require.Equal(t, " ", gjson.GetBytes(allItems[0], "content.0.text").Str)
-	require.Equal(t, "opaque-reasoning-preserved", gjson.GetBytes(allItems[1], "encrypted_content").Str)
-	require.Len(t, collector.Items(), 1)
-	require.Equal(t, "call_1", gjson.GetBytes(collector.Items()[0], "call_id").Str)
+	require.Empty(t, collector.AllItems(), "不重复保留投影前的原始事件")
+	require.Equal(t, result.WsReplayInput, result.WsAccountFailoverReplayInput)
+	require.Len(t, result.WsReplayInput, 3)
+	require.Equal(t, "opaque-reasoning-preserved", gjson.GetBytes(result.WsReplayInput[0], "encrypted_content").Str)
+	require.Equal(t, "call_1", gjson.GetBytes(result.WsReplayInput[1], "call_id").Str)
+	require.Equal(t, "msg_visible", gjson.GetBytes(result.WsReplayInput[2], "id").Str)
 }
 
 func BenchmarkResponsesEmptyMessagesHTTP(b *testing.B) {

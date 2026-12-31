@@ -36,6 +36,76 @@ func TestHTTPWSSessionIdentityUsesExplicitSessionAndThreadNamespaces(t *testing.
 func TestHTTPWSSessionIdentityDoesNotUsePromptCacheOnly(t *testing.T) {
 	c := newHTTPWSSessionIdentityContext()
 	require.Empty(t, httpWSSessionIdentity(c, []byte(`{"prompt_cache_key":"cache-only"}`)))
+	c.Request.Header.Set("X-Session-Affinity", "routing-only")
+	require.Empty(t, httpWSSessionIdentity(c, []byte(`{}`)))
+}
+
+func TestHTTPWSSessionIdentityMatchesDeclaredMetadata(t *testing.T) {
+	c := newHTTPWSSessionIdentityContext()
+	identity := func(metadata string) string {
+		return httpWSSessionIdentity(c, []byte(`{"client_metadata":`+metadata+`}`))
+	}
+	session := identity(`{"session_id":"s"}`)
+	require.NotEmpty(t, session)
+	require.Equal(t, session, identity(`{"session-id":"s"}`))
+	thread := identity(`{"thread_id":"t"}`)
+	require.NotEmpty(t, thread)
+	require.Equal(t, thread, identity(`{"thread-id":"t"}`))
+	c.Request.Header.Set("X-Codex-Turn-Metadata", `{"thread_id":"old"}`)
+	require.Equal(t, thread, identity(`{"thread-id":"t"}`))
+	require.Equal(t, thread, identity(`{"thread_id":"old","x-codex-turn-metadata":{"thread_id":"t"}}`))
+	c.Request.Header.Set("Thread-Id", "t")
+	require.Equal(t, thread, identity(`{"thread_id":"old","x-codex-turn-metadata":{"thread_id":"old"}}`))
+}
+
+func TestHTTPWSSessionFullUsesOutboundThread(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, next, firstHeader, nextHeader string
+		session, reuse                             bool
+	}{
+		{"canonical", `"thread_id":"A"`, `"thread_id":"A"`, "", "", false, true},
+		{"alias", `"thread-id":"A"`, `"thread-id":"A"`, "", "", false, true},
+		{"spelling", `"thread_id":"A"`, `"thread-id":"A"`, "", "", false, true},
+		{"change", `"thread_id":"A"`, `"thread_id":"B"`, "", "", true, false},
+		{"change_alias", `"thread-id":"A"`, `"thread-id":"B"`, "", "", true, false},
+		{"same_header", `"thread_id":"A"`, `"thread_id":"B"`, "A", "A", false, true},
+		{"changed_header", `"thread_id":"A"`, `"thread_id":"A"`, "A", "B", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			second := httpWSSessionFlowCompleted("resp_second", "[]")
+			one := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_first", "["+httpWSSessionFlowAnswerOne+"]"), second)
+			two := newHTTPWSSessionFlowConn(second)
+			svc, account, dialer, _ := newHTTPWSSessionFlowFixture(t, one, two)
+			full := "[" + httpWSSessionFlowUserOne + "," + httpWSSessionFlowAnswerOne + "," + httpWSSessionFlowUserTwo + "]"
+			for i, input := range []string{"[" + httpWSSessionFlowUserOne + "]", full} {
+				c, _ := newHTTPWSSessionFlowContext()
+				if !tc.session {
+					c.Request.Header.Del("session_id")
+				}
+				if h := [2]string{tc.firstHeader, tc.nextHeader}[i]; h != "" {
+					c.Request.Header.Set("Thread-Id", h)
+				}
+				body := httpWSSessionFlowRequest(input, `,"client_metadata":{`+[2]string{tc.first, tc.next}[i]+`}`)
+				stageResponsesSession(c, body)
+				_, err := svc.Forward(t.Context(), c, account, body)
+				require.NoError(t, err)
+			}
+			sent := append(one.payloads(), two.payloads()...)
+			require.Len(t, sent, 2)
+			firstThread := gjson.GetBytes(sent[0], "client_metadata.thread_id").Str
+			require.NotEmpty(t, firstThread)
+			require.Equal(t, tc.reuse, firstThread == gjson.GetBytes(sent[1], "client_metadata.thread_id").Str)
+			parent := gjson.GetBytes(sent[1], "previous_response_id")
+			if tc.reuse {
+				require.Equal(t, "resp_first", parent.Str)
+				require.Equal(t, 1, dialer.callCount())
+				require.Len(t, gjson.GetBytes(sent[1], "input").Array(), 1)
+			} else {
+				require.False(t, parent.Exists())
+				require.JSONEq(t, full, gjson.GetBytes(sent[1], "input").Raw)
+			}
+		})
+	}
 }
 
 func TestHTTPWSSessionIdentitySeparatesTurnMetadataLanes(t *testing.T) {

@@ -9,8 +9,7 @@ import (
 	"github.com/tidwall/sjson"
 )
 
-// The native Codex upstream requires list input. Transform only the outgoing
-// frame so comparisons and HTTP bridge replay keep the original client input.
+// Codex 出站帧与本地重放历史共用同一份列表输入，原始帧仍用于亲和计算。
 func NormalizeOpenAIWSCodexStringInput(account *domain.Account, payload []byte) ([]byte, error) {
 	if !account.IsOpenAIOAuth() {
 		return payload, nil

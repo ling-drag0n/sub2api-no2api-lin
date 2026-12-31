@@ -120,12 +120,12 @@ func (p *openAIWSIngressPooledSession) preparePool() error {
 	return nil
 }
 
-func (p *openAIWSIngressPooledSession) acquireTurnLease(turn int, preferred string, forcePreferredConn bool) (*openaiws.OpenAIWSConnLease, error) {
+func (p *openAIWSIngressPooledSession) acquireTurnLease(forcePreferredConn, forceNew bool) error {
 	req := openaiws.CloneOpenAIWSAcquireRequest(p.acquireRequest)
-	req.PreferredConnID = strings.TrimSpace(preferred)
+	req.PreferredConnID = strings.TrimSpace(p.preferredConnID)
 	req.ForcePreferredConn = forcePreferredConn
 	// dedicated 模式下每次获取均新建连接，避免跨会话复用残留上下文。
-	req.ForceNewConn = p.dedicated
+	req.ForceNewConn = p.dedicated || forceNew
 	acquireCtx, acquireCancel := context.WithTimeout(p.ctx, p.acquireTimeout)
 	lease, acquireErr := p.pool.Acquire(acquireCtx, req)
 	acquireCancel()
@@ -133,9 +133,9 @@ func (p *openAIWSIngressPooledSession) acquireTurnLease(turn int, preferred stri
 	if acquireErr != nil && p.service.isAgentIdentityAccount(p.ctx, p.account) && errors.As(acquireErr, &dialErr) && isAgentIdentityTaskInvalidWSDialError(dialErr) && !p.agentTaskRecoveryTried {
 		p.agentTaskRecoveryTried = true
 		if recoveryErr := p.service.recoverAgentIdentityTask(p.ctx, p.account, p.account.GetCredential("task_id")); recoveryErr != nil {
-			return nil, fmt.Errorf("agent identity task recovery failed: %w", recoveryErr)
+			return fmt.Errorf("agent identity task recovery failed: %w", recoveryErr)
 		}
-		return p.acquireTurnLease(turn, preferred, forcePreferredConn)
+		return p.acquireTurnLease(forcePreferredConn, forceNew)
 	}
 	if acquireErr != nil {
 		canonicalModel := canonicalOpenAIAccountSchedulingModel(p.account, p.originalModel)
@@ -144,7 +144,7 @@ func (p *openAIWSIngressPooledSession) acquireTurnLease(turn int, preferred stri
 		openaiws.LogOpenAIWSModeInfo(
 			"ingress_ws_upstream_acquire_fail account_id=%d turn=%d reason=%s dial_status=%d dial_class=%s dial_close_status=%s dial_close_reason=%s dial_resp_server=%s dial_resp_via=%s dial_resp_cf_ray=%s dial_resp_x_request_id=%s cause=%s preferred_conn_id=%s force_preferred_conn=%v ws_host=%s ws_path=%s proxy_enabled=%v",
 			p.account.ID,
-			turn,
+			p.turn,
 			openaiws.NormalizeOpenAIWSLogValue(openaiws.ClassifyOpenAIWSAcquireError(acquireErr)),
 			dialStatus,
 			dialClass,
@@ -155,7 +155,7 @@ func (p *openAIWSIngressPooledSession) acquireTurnLease(turn int, preferred stri
 			dialRespCFRay,
 			dialRespReqID,
 			openaiws.TruncateOpenAIWSLogValue(acquireErr.Error(), openaiws.OpenAIWSLogValueMaxLen),
-			openaiws.TruncateOpenAIWSLogValue(preferred, openaiws.OpenAIWSIDValueMaxLen),
+			openaiws.TruncateOpenAIWSLogValue(req.PreferredConnID, openaiws.OpenAIWSIDValueMaxLen),
 			forcePreferredConn,
 			p.host,
 			p.path,
@@ -164,28 +164,31 @@ func (p *openAIWSIngressPooledSession) acquireTurnLease(turn int, preferred stri
 		var dialErr *openaiws.OpenAIWSDialError
 		if errors.As(acquireErr, &dialErr) && dialErr != nil && dialErr.StatusCode == http.StatusTooManyRequests {
 			p.service.persistOpenAIWSRateLimitSignal(p.ctx, p.account, dialErr.ResponseHeaders, nil, "rate_limit_exceeded", "rate_limit_error", strings.TrimSpace(acquireErr.Error()))
-			return nil, &domain.UpstreamFailoverError{
+			return &domain.UpstreamFailoverError{
 				StatusCode:      http.StatusTooManyRequests,
 				ResponseHeaders: openaiws.CloneHeader(dialErr.ResponseHeaders),
 			}
 		}
 		if errors.Is(acquireErr, openaiws.ErrOpenAIWSPreferredConnUnavailable) {
-			return nil, openaiws.NewOpenAIWSClientCloseError(
+			return openaiws.NewOpenAIWSClientCloseError(
 				coderws.StatusPolicyViolation,
 				"upstream continuation connection is unavailable; please restart the conversation",
 				acquireErr,
 			)
 		}
 		if errors.Is(acquireErr, context.DeadlineExceeded) || errors.Is(acquireErr, openaiws.ErrOpenAIWSConnQueueFull) {
-			return nil, openaiws.NewOpenAIWSClientCloseError(
+			return openaiws.NewOpenAIWSClientCloseError(
 				coderws.StatusTryAgainLater,
 				"upstream websocket is busy, please retry later",
 				acquireErr,
 			)
 		}
-		return nil, acquireErr
+		return acquireErr
 	}
 	connID := strings.TrimSpace(lease.ConnID())
+	if p.turn == 1 {
+		p.service.openaiWSIngressHandshakeUntil.Delete(p.account.ID)
+	}
 	handshakeTurnState := strings.TrimSpace(lease.HandshakeHeader(openaiws.OpenAIWSTurnStateHeader))
 	observedTurnState := handshakeTurnState
 	if lease.Reused() {
@@ -208,14 +211,16 @@ func (p *openAIWSIngressPooledSession) acquireTurnLease(turn int, preferred stri
 	openaiws.LogOpenAIWSModeInfo(
 		"ingress_ws_upstream_connected account_id=%d turn=%d conn_id=%s conn_reused=%v conn_pick_ms=%d queue_wait_ms=%d preferred_conn_id=%s",
 		p.account.ID,
-		turn,
+		p.turn,
 		openaiws.TruncateOpenAIWSLogValue(connID, openaiws.OpenAIWSIDValueMaxLen),
 		lease.Reused(),
 		lease.ConnPickDuration().Milliseconds(),
 		lease.QueueWaitDuration().Milliseconds(),
-		openaiws.TruncateOpenAIWSLogValue(preferred, openaiws.OpenAIWSIDValueMaxLen),
+		openaiws.TruncateOpenAIWSLogValue(req.PreferredConnID, openaiws.OpenAIWSIDValueMaxLen),
 	)
-	return lease, nil
+	p.lease, p.connID = lease, connID
+	p.pinConn(connID)
+	return nil
 }
 
 func (p *openAIWSIngressPooledSession) isStrictAffinityTurn(payload []byte) bool {
@@ -286,25 +291,12 @@ func (p *openAIWSIngressPooledSession) handleAcquireFailure(firstClientMessage [
 	if denied := openAIWSDialWorkspaceIPFailure(p.account, acquireErr); denied != nil {
 		return denied
 	}
-	fallbackReason, canFallback := classifyOpenAIWSDialHTTPFallback(acquireErr)
-	if p.turn == 1 && !codexContinuationRecoveryForbidden(p.c) && canFallback {
-		p.service.markOpenAIWSFallbackCooling(p.account.ID, fallbackReason)
-		p.c.Set("openai_ws_force_http_bridge_fallback", true)
-		openaiws.LogOpenAIWSModeInfo(
-			"ingress_ws_fallback_http_bridge account_id=%d mode=%s reason=%s",
-			p.account.ID,
-			openaiws.NormalizeOpenAIWSLogValue(p.mode),
-			openaiws.NormalizeOpenAIWSLogValue(fallbackReason),
-		)
-		return p.service.ProxyResponsesWebSocketFromClient(
-			p.ctx,
-			p.c,
-			p.clientConn,
-			p.account,
-			p.token,
-			firstClientMessage,
-			openaiws.SkipFirstOpenAIWSBeforeTurnHook(p.hooks),
-		)
+	if p.turn == 1 && p.turnRetry == 0 && p.fallbackOnHandshake(acquireErr, p.current.previousResponseID, p.mode) {
+		// 仅当前候选改走 HTTP。复用已解析的首帧，不携带连接池恢复的 turn state。
+		p.bridgeHTTP = true
+		p.turnState = strings.TrimSpace(p.c.GetHeader(openaiws.OpenAIWSTurnStateHeader))
+		p.hooks = openaiws.SkipFirstOpenAIWSBeforeTurnHook(p.hooks)
+		return p.relayHTTP(p.current, firstClientMessage)
 	}
 	if forcePreferredConn && codexContinuationRequiresExactConnection(p.c) {
 		return wrapCodexContinuationIngressError(newCodexContinuationTerminalError(
@@ -315,7 +307,40 @@ func (p *openAIWSIngressPooledSession) handleAcquireFailure(firstClientMessage [
 	return fmt.Errorf("acquire upstream websocket: %w", acquireErr)
 }
 
-func (p *openAIWSIngressPooledSession) checkLeaseBeforeTurn(continuation openAIWSIngressTurnContinuation) (retry bool, err error) {
+func (p *openAIWSIngressPooledSession) usesOAuthReplay() bool {
+	return p.account.UsesOpenAICodexProtocol() && !p.account.IsOpenAISIWC()
+}
+
+func (p *openAIWSIngressPooledSession) activateWebSearch() error {
+	if codexContinuationRecoveryForbidden(p.c) || codexContinuationRequiresExactConnection(p.c) {
+		return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "web search activation cannot replay protected continuation", nil)
+	}
+	full, safe, err := openaiws.BuildOpenAIWSCurrentTurnRetryPayload(
+		p.current.payloadRaw, p.replayInput, p.replayInputExists && p.replayInputComplete, "")
+	if err != nil {
+		return fmt.Errorf("rebuild websocket input for web search activation: %w", err)
+	}
+	if !safe {
+		return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "web search activation requires complete input history; please reconnect with full input", nil)
+	}
+	p.resetLease(true)
+	if err := p.acquireTurnLease(false, true); err != nil {
+		return fmt.Errorf("acquire upstream websocket for web search activation: %w", err)
+	}
+	p.current.payloadRaw, p.current.payloadBytes = full, len(full)
+	p.current.previousResponseID = ""
+	return nil
+}
+
+func (p *openAIWSIngressPooledSession) checkLeaseBeforeTurn(continuation *openAIWSIngressTurnContinuation) (retry bool, err error) {
+	if continuation.webSearchDeclared && p.lease.InitializedWithoutWebSearch() {
+		if err := p.activateWebSearch(); err != nil {
+			return false, err
+		}
+		continuation.previousResponseID = ""
+		continuation.forcePreferredConnection = false
+		return false, nil
+	}
 	currentPreviousResponseID := continuation.previousResponseID
 	hasFunctionCallOutput := continuation.hasFunctionCallOutput
 	forcePreferredConn := continuation.forcePreferredConnection
@@ -422,14 +447,8 @@ func (p *openAIWSIngressPooledSession) checkLeaseBeforeTurn(continuation openAIW
 			}
 			p.resetLease(true)
 
-			acquiredLease, acquireErr := p.acquireTurnLease(p.turn, p.preferredConnID, forcePreferredConn)
-			if acquireErr != nil {
-				return false, fmt.Errorf("acquire upstream websocket after preflight ping fail: %w", acquireErr)
-			}
-			p.lease = acquiredLease
-			p.connID = strings.TrimSpace(p.lease.ConnID())
-			if p.storeDisabled {
-				p.pinConn(p.connID)
+			if err := p.acquireTurnLease(forcePreferredConn, false); err != nil {
+				return false, fmt.Errorf("acquire upstream websocket after preflight ping fail: %w", err)
 			}
 		}
 	}

@@ -112,7 +112,12 @@
         </p>
       </div>
       <div class="w-full shrink-0 sm:w-56">
-        <Select v-model="openaiResponsesWebSocketV2Mode" :options="openAIWSModeOptions" />
+        <Select
+          v-model="openaiResponsesWebSocketV2Mode"
+          :options="openAIWSModeOptions"
+          data-testid="create-openai-ws-mode-select"
+          :aria-label="t('admin.accounts.openai.wsMode')"
+        />
       </div>
     </div>
 

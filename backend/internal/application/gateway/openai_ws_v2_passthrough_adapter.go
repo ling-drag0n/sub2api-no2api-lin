@@ -352,6 +352,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		statusCode,
 		openaiws.OpenAIWSHeaderValueForLog(handshakeHeaders, "x-request-id"),
 	)
+	s.openaiWSIngressHandshakeUntil.Delete(account.ID)
 	s.observeOpenAICodexTurnState(ctx, c, account, capturedSessionModel, extractOpenAICodexTurnState(handshakeHeaders))
 
 	upstreamFrameConn, ok := upstreamConn.(openaiwsv2.FrameConn)
@@ -416,6 +417,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			return
 		}
 		turnImages.take(result)
+		if result != nil && result.ImageCount == 0 && !openAIUsageHasBillableTokens(result.Usage) {
+			result = nil
+		}
 		if hooks != nil && hooks.AfterTurn != nil {
 			hooks.AfterTurn(int(turnNo), result, turnErr)
 		}
@@ -767,46 +771,15 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			},
 			OnTurnComplete: func(turn openaiwsv2.RelayTurnResult) {
 				turnNo := int(completedTurns.Add(1))
-				turnRequestModel, turnUpstreamModel := usageMeta.turnModels(turn.RequestModel)
-				terminalEvent := openaiws.NormalizeOpenAIWSTerminalEvent(turn.TerminalEventType)
+				turnResult := usageMeta.turnResult(&turn, handshakeHeaders)
+				upstreamModel := gatewayprotocol.FirstNonEmptyString(turnResult.UpstreamModel, turnResult.Model, capturedSessionModel)
+				terminalEvent := turnResult.UpstreamTerminalEvent
 				if terminalEvent == "response.completed" || terminalEvent == "response.done" {
 					turnState := ""
 					if captured := responseTurnState.Swap(nil); captured != nil {
 						turnState = *captured
 					}
-					model := strings.TrimSpace(turnUpstreamModel)
-					if model == "" {
-						model = capturedSessionModel
-					}
-					s.observeOpenAICodexTurnState(ctx, c, account, model, turnState)
-				}
-				turnResult := &domain.OpenAIForwardResult{
-					RequestID: turn.RequestID,
-					Usage: domain.OpenAIUsage{
-						InputTokens:                 turn.Usage.InputTokens,
-						ImageInputTokens:            turn.Usage.ImageInputTokens,
-						OutputTokens:                turn.Usage.OutputTokens,
-						ReasoningTokens:             turn.Usage.ReasoningTokens,
-						CacheCreationInputTokens:    turn.Usage.CacheCreationInputTokens,
-						CacheCreation30mInputTokens: turn.Usage.CacheCreation30mTokens,
-						CacheCreation12hInputTokens: turn.Usage.CacheCreation12hTokens,
-						CacheReadInputTokens:        turn.Usage.CacheReadInputTokens,
-						ImageOutputTokens:           turn.Usage.ImageOutputTokens,
-					},
-					Model:                         turnRequestModel,
-					UpstreamModel:                 openAIWSDifferentModel(turnRequestModel, turnUpstreamModel),
-					UpstreamResponseModel:         turn.ResponseModel,
-					UpstreamResponseModelConflict: turn.ResponseModelConflict,
-					ServiceTier:                   usageMeta.serviceTier.Load(),
-					ReasoningEffort:               usageMeta.reasoningEffort.Load(),
-					RequestedReasoningEffort:      usageMeta.requestedReasoningEffort.Load(),
-					Stream:                        true,
-					OpenAIWSMode:                  true,
-					UpstreamTerminalEvent:         terminalEvent,
-					ResponseHeaders:               openaiws.CloneHeader(handshakeHeaders),
-					Duration:                      turn.Duration,
-					FirstTokenMs:                  turn.FirstTokenMs,
-					OpenAITiming:                  turn.OpenAITiming,
+					s.observeOpenAICodexTurnState(ctx, c, account, upstreamModel, turnState)
 				}
 				logOpenAIWSV2Passthrough(
 					"relay_turn_completed account_id=%d turn=%d request_id=%s terminal_event=%s turn_requested_model=%s turn_upstream_model=%s duration_ms=%d first_token_ms=%d input_tokens=%d output_tokens=%d cache_read_tokens=%d",
@@ -814,8 +787,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					turnNo,
 					openaiws.TruncateOpenAIWSLogValue(turnResult.RequestID, openaiws.OpenAIWSIDValueMaxLen),
 					openaiws.TruncateOpenAIWSLogValue(turn.TerminalEventType, openaiws.OpenAIWSLogValueMaxLen),
-					openaiws.TruncateOpenAIWSLogValue(turnRequestModel, openaiws.OpenAIWSLogValueMaxLen),
-					openaiws.TruncateOpenAIWSLogValue(turnUpstreamModel, openaiws.OpenAIWSLogValueMaxLen),
+					openaiws.TruncateOpenAIWSLogValue(turnResult.Model, openaiws.OpenAIWSLogValueMaxLen),
+					openaiws.TruncateOpenAIWSLogValue(upstreamModel, openaiws.OpenAIWSLogValueMaxLen),
 					turnResult.Duration.Milliseconds(),
 					openAIWSFirstTokenMsForLog(turnResult.FirstTokenMs),
 					turnResult.Usage.InputTokens,
@@ -985,23 +958,26 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		return turnErr
 	}
 
-	result := usageMeta.finalResult(&relayResult, handshakeHeaders)
 	turnCount := int(completedTurns.Load())
 	if relayExit == nil {
 		logOpenAIWSV2Passthrough(
 			"relay_completed account_id=%d request_id=%s terminal_event=%s duration_ms=%d c2u_frames=%d u2c_frames=%d dropped_frames=%d turns=%d",
 			account.ID,
-			openaiws.TruncateOpenAIWSLogValue(result.RequestID, openaiws.OpenAIWSIDValueMaxLen),
+			openaiws.TruncateOpenAIWSLogValue(relayResult.RequestID, openaiws.OpenAIWSIDValueMaxLen),
 			openaiws.TruncateOpenAIWSLogValue(relayResult.TerminalEventType, openaiws.OpenAIWSLogValueMaxLen),
-			result.Duration.Milliseconds(),
+			relayResult.Duration.Milliseconds(),
 			relayResult.ClientToUpstreamFrames,
 			relayResult.UpstreamToClientFrames,
 			relayResult.DroppedDownstreamFrames,
 			turnCount,
 		)
-		// Terminal turns have already completed their hook. A graceful client close
-		// can still leave the current turn active, so release that turn exactly once.
-		closeActiveHookTurn(result, nil)
+		// 已完成的轮次由 OnTurnComplete 结算。无本轮用量时只释放槽位。
+		var unfinished *domain.OpenAIForwardResult
+		if turn := relayResult.UnfinishedTurn; turn != nil {
+			unfinished = usageMeta.turnResult(turn, handshakeHeaders)
+			unfinished.ClientDisconnect = true
+		}
+		closeActiveHookTurn(unfinished, nil)
 		return nil
 	}
 	logOpenAIWSV2Passthrough(
@@ -1010,7 +986,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		openaiws.TruncateOpenAIWSLogValue(relayExit.Stage, openaiws.OpenAIWSLogValueMaxLen),
 		relayExit.WroteDownstream,
 		openaiws.TruncateOpenAIWSLogValue(relayErrorText(relayExit.Err), openaiws.OpenAIWSLogValueMaxLen),
-		result.Duration.Milliseconds(),
+		relayResult.Duration.Milliseconds(),
 		relayResult.ClientToUpstreamFrames,
 		relayResult.UpstreamToClientFrames,
 		relayResult.DroppedDownstreamFrames,

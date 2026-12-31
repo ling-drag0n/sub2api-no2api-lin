@@ -13,8 +13,7 @@ import {
   defaultCNAdaptiveBaseURLs,
   normalizeOpenCodeProtocolRules,
 } from '@/core/constants/account'
-import type { OpenAIWSMode } from '@/core/utils/openaiWsMode'
-import { isOpenAIWSModeEnabled } from '@/core/utils/openaiWsMode'
+import { updateOpenAIWSMode } from '@/core/utils/openaiWsMode'
 import {
   applyAntigravityProjectID,
   applyHeaderOverride,
@@ -128,6 +127,7 @@ type EditorFields =
     | 'openaiFlattenNamespacesEnabled'
     | 'openaiPassthroughEnabled'
     | 'openaiPassthroughModelFilterEnabled'
+    | 'openaiResponsesWebSocketV2Mode'
     | 'openAISiwcAgentPlaintextCompatEnabled'
     | 'upstreamBillingAutoProbeEnabled'
     | 'upstreamBillingRateSyncEnabled'
@@ -183,8 +183,6 @@ export interface EditAccountUpdatePayloadContext extends EditorFields {
   notifications: {
     showError: (message: string) => void
   }
-  openaiAPIKeyResponsesWebSocketV2Mode: Ref<OpenAIWSMode>
-  openaiOAuthResponsesWebSocketV2Mode: Ref<OpenAIWSMode>
   openaiHTTPWSMode: Ref<OpenAIHTTPWSMode>
   t: ReturnType<typeof useI18n>['t']
   writeQuotaNotifyToExtra: ReturnType<typeof useQuotaNotifyState>['writeToExtra']
@@ -911,21 +909,7 @@ function applyOpenAIExtra(
   const extra: UpdatePayload = { ...currentExtra }
   const hadCodexCLIOnlyEnabled = currentExtra.codex_cli_only === true
 
-  if (account.type === 'oauth' || account.type === 'setup-token') {
-    extra.openai_oauth_responses_websockets_v2_mode =
-      context.openaiOAuthResponsesWebSocketV2Mode.value
-    extra.openai_oauth_responses_websockets_v2_enabled =
-      isOpenAIWSModeEnabled(
-        context.openaiOAuthResponsesWebSocketV2Mode.value,
-      )
-  } else {
-    extra.openai_apikey_responses_websockets_v2_mode =
-      context.openaiAPIKeyResponsesWebSocketV2Mode.value
-    extra.openai_apikey_responses_websockets_v2_enabled =
-      isOpenAIWSModeEnabled(
-        context.openaiAPIKeyResponsesWebSocketV2Mode.value,
-      )
-  }
+  updateOpenAIWSMode(extra, account.type, context.openaiResponsesWebSocketV2Mode.value)
   const siwc = openAIAuthMode(account.credentials) === 'siwc'
   if (isOpenAIWSSSEAccelerationEligible(account)) {
     const mode = context.openaiHTTPWSMode.value
@@ -942,8 +926,6 @@ function applyOpenAIExtra(
     delete extra.openai_http_ws_session_mode
     delete extra.openai_oauth_ws_sse_acceleration
   }
-  delete extra.responses_websockets_v2_enabled
-  delete extra.openai_ws_enabled
 
   // OpenAI OAuth/Codex model traffic may use a custom relay. Keep the value
   // in account extra while leaving setup-token/API-key accounts unchanged.

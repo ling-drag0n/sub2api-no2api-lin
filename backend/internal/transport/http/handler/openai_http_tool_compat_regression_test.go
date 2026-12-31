@@ -434,23 +434,32 @@ func TestHTTPToolCompatParallelResume(t *testing.T) {
 	const output2 = `{"type":"function_call_output","call_id":"fc_fixture","output":"second result"}`
 	parent := strings.Replace(toolRetryParent, toolRetryCall, toolRetryCall+","+call2, 1)
 
-	for _, pass := range []bool{false, true} {
-		t.Run(fmt.Sprintf("pass=%v", pass), func(t *testing.T) {
+	for _, tc := range []struct {
+		name, callID string
+		pass         bool
+	}{
+		{"native", "call_fixture", false},
+		{"passthrough", "call_fixture", true},
+		// 旧式 fixture 仍需规范到 fc_fixture，和第二个调用确实冲突。
+		{"legacy_collision", "fixture", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			u := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{
-				httpToolResponse(parent),
+				httpToolResponse(strings.Replace(parent, "call_fixture", tc.callID, 1)),
 				httpToolResponse(toolRetryCompleted),
 			}}
 			h, _ := compatHandler(t, u, "on", nil, func(accounts *[]service.Account, _ *config.Config) {
 				*accounts = (*accounts)[:1]
-				(*accounts)[0].Extra = map[string]any{"openai_passthrough": pass}
+				(*accounts)[0].Extra = map[string]any{"openai_passthrough": tc.pass}
 			})
 
 			status, reply := httpToolRequest(t, h, false, true, httpToolFirst)
 			require.Equal(t, http.StatusOK, status)
 			require.NotEqual(t, gjson.Get(reply, "output.1.call_id").Str, gjson.Get(reply, "output.2.call_id").Str)
 
-			status, wire := httpToolRequest(t, h, false, true, toolRetryResult+","+output2)
-			if !pass {
+			result := strings.Replace(toolRetryResult, "call_fixture", tc.callID, 1)
+			status, wire := httpToolRequest(t, h, false, true, result+","+output2)
+			if tc.callID == "fixture" {
 				require.Equal(t, http.StatusBadRequest, status, wire)
 				require.Contains(t, wire, "one-to-one")
 				require.Len(t, u.Bodies, 1, "OAuth ID collision must be rejected before dispatch")
@@ -461,6 +470,8 @@ func TestHTTPToolCompatParallelResume(t *testing.T) {
 			sent := gjson.GetBytes(u.LastBody, "input").Array()
 			require.Len(t, sent, 6)
 			firstID, secondID := sent[2].Get("call_id").Str, sent[3].Get("call_id").Str
+			require.Equal(t, "call_fixture", firstID)
+			require.Equal(t, "fc_fixture", secondID)
 			require.Equal(t, firstID, sent[4].Get("call_id").Str)
 			require.Equal(t, secondID, sent[5].Get("call_id").Str)
 			require.NotEqual(t, firstID, secondID, "parallel calls require one-to-one outgoing IDs")

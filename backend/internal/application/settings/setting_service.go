@@ -113,6 +113,10 @@ type SettingService struct {
 	openAIWSModeRouterV2Loaded  atomic.Int64
 	openAIWSModeRouterV2SF      singleflight.Group
 
+	openAIWebSocketIngressCache atomic.Pointer[cachedOpenAIWebSocketIngressMode]
+	openAIWebSocketIngressMu    sync.Mutex
+	openAIWebSocketIngressSF    singleflight.Group
+
 	// OpenAI OAuth force-relay settings are read on every Codex model request.
 	// Keep this cache per SettingService so tests and multiple application
 	// instances never share a stale relay target.

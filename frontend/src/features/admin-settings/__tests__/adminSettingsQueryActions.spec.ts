@@ -27,6 +27,7 @@ import {
   getOverloadCooldownSettings,
   getOAuth401CleanupSettings,
   getOpenAIImagesOAuthUnavailableCooldownSettings,
+  getOpenAIWebSocketIngressSettings,
   getPanelRateLimitSettings,
   getRateLimit429CooldownSettings,
   getRectifierSettings,
@@ -56,6 +57,7 @@ import {
   updateOverloadCooldownSettings,
   updateOAuth401CleanupSettings,
   updateOpenAIImagesOAuthUnavailableCooldownSettings,
+  updateOpenAIWebSocketIngressSettings,
   updatePanelRateLimitSettings,
   updateRateLimit429CooldownSettings,
   updateRectifierSettings,
@@ -98,6 +100,18 @@ describe("admin settings query and action owners", () => {
     expect(legacyBuildAuthSourceDefaultsState).toBe(
       buildAuthSourceDefaultsState,
     );
+  });
+
+  it("uses the dedicated WebSocket ingress endpoint for reads and writes", async () => {
+    const path = "/admin/settings/openai-websocket-ingress";
+    const current = { mode: "auto", enabled: true };
+    const saved = { mode: "disabled", enabled: false };
+    get.mockResolvedValueOnce({ data: current });
+    put.mockResolvedValueOnce({ data: saved });
+    await expect(getOpenAIWebSocketIngressSettings()).resolves.toBe(current);
+    await expect(updateOpenAIWebSocketIngressSettings({ mode: "disabled" })).resolves.toBe(saved);
+    expect(get).toHaveBeenCalledWith(path);
+    expect(put).toHaveBeenCalledWith(path, { mode: "disabled" });
   });
 
   it("preserves the unified settings query and update contract", async () => {

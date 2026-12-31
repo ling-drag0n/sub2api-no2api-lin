@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	appbilling "github.com/DR-lin-eng/sub2api-no2api/internal/application/billing"
+	gatewaycore "github.com/DR-lin-eng/sub2api-no2api/internal/application/gateway"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	coderws "github.com/coder/websocket"
@@ -79,6 +80,7 @@ func newOpenAIWSUnsupportedModelSwitchError(model string) error {
 func shouldReportOpenAIWSProxyAccountFailure(err error) bool {
 	return err != nil &&
 		!errors.Is(err, errOpenAIWSUnsupportedModelSwitch) &&
+		!errors.Is(err, gatewaycore.ErrOpenAIWSUnsupportedWarmup) &&
 		!openAIWSIngressEndedByClient(err)
 }
 

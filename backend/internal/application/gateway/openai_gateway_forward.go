@@ -66,10 +66,10 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if err != nil {
 		return nil, err
 	}
-	// Account/model preparation can inject hosted tools. Recheck the actual
-	// outbound body before borrowing a WS connection, not just the client body.
+	// 改写后的工具历史也必须自洽；借用连接前复核实际出站请求。
 	if isOpenAIHTTPWSSSEAccelerationDecision(route.wsDecision) &&
-		!httpStreamWSAccelerationEligible(c, account, payload.body, route.compact, s.openAIHTTPWSSSEAccelerationConfig()) {
+		(!httpStreamWSAccelerationEligible(c, account, payload.body, route.compact, s.openAIHTTPWSSSEAccelerationConfig()) ||
+			(!account.IsOpenAISIWC() && !openaiws.OpenAIWSHTTPFullInputBody(payload.body))) {
 		route.wsDecision = openaiws.OpenAIWSHTTPDecision("http_sse_acceleration_payload_ineligible")
 	} else if isOpenAIHTTPWSSessionDecision(route.wsDecision) &&
 		!httpWSSessionEligible(c, account, payload.body, route.compact, s.openAIHTTPWSSSEAccelerationConfig()) {

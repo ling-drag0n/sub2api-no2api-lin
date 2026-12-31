@@ -162,6 +162,13 @@ export interface OpenAIImagesOAuthUnavailableCooldownSettings {
   cooldown_minutes: number;
 }
 
+export type OpenAIWebSocketIngressMode = "auto" | "enabled" | "disabled";
+
+export interface OpenAIWebSocketIngressSettings {
+  mode?: OpenAIWebSocketIngressMode;
+  enabled: boolean;
+}
+
 export interface OAuth401CleanupSettings {
   enabled: boolean;
   revoke_same_workspace?: boolean;

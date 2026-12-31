@@ -43,6 +43,46 @@ func IsCodexToolCallOutputItemType(typ string) bool {
 	}
 }
 
+// ReplayToolPairs 校验独立重放的完整工具历史。已消费的 ID 留在表内，防止重复调用或重复回执。
+type ReplayToolPairs struct {
+	calls   map[string]string
+	pending int
+}
+
+func (p *ReplayToolPairs) Add(kind, id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false
+	}
+	expected, seen := p.calls[id]
+	if IsCodexToolCallContextItemType(kind) {
+		if seen {
+			return false
+		}
+		if p.calls == nil {
+			p.calls = make(map[string]string)
+		}
+		switch kind {
+		case "function_call", "local_shell_call", "tool_call":
+			p.calls[id] = "function_call_output"
+		case "tool_search_call":
+			p.calls[id] = "tool_search_output"
+		default:
+			p.calls[id] = kind + "_output"
+		}
+		p.pending++
+		return true
+	}
+	if expected == "" || expected != kind {
+		return false
+	}
+	p.calls[id] = ""
+	p.pending--
+	return true
+}
+
+func (p *ReplayToolPairs) Complete() bool { return p.pending == 0 }
+
 // ToolCallOutputContextCoverage 描述 input 中工具输出与可重建上下文的覆盖关系，
 // 用于判断剥离 previous_response_id 后上游能否仅凭 input 重建工具续链。
 type ToolCallOutputContextCoverage struct {

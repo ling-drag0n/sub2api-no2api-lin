@@ -8,7 +8,8 @@ import {
   normalizeOpenAIWSMode,
   openAIWSModeFromEnabled,
   resolveOpenAIWSModeConcurrencyHintKey,
-  resolveOpenAIWSModeFromExtra
+  resolveOpenAIWSModeFromExtra,
+  updateOpenAIWSMode
 } from '@/core/utils/openaiWsMode'
 
 describe('openaiWsMode utils', () => {
@@ -34,22 +35,17 @@ describe('openaiWsMode utils', () => {
       openai_oauth_responses_websockets_v2_enabled: false,
       responses_websockets_v2_enabled: false
     }
-    const mode = resolveOpenAIWSModeFromExtra(extra, {
-      modeKey: 'openai_oauth_responses_websockets_v2_mode',
-      enabledKey: 'openai_oauth_responses_websockets_v2_enabled',
-      fallbackEnabledKeys: ['responses_websockets_v2_enabled', 'openai_ws_enabled']
-    })
-    expect(mode).toBe(OPENAI_WS_MODE_PASSTHROUGH)
+    expect(resolveOpenAIWSModeFromExtra(extra, 'oauth')).toBe(OPENAI_WS_MODE_PASSTHROUGH)
+    expect(resolveOpenAIWSModeFromExtra(extra, 'apikey')).toBe(OPENAI_WS_MODE_OFF)
   })
 
-  it('falls back to default when nothing is present', () => {
-    const mode = resolveOpenAIWSModeFromExtra({}, {
-      modeKey: 'openai_apikey_responses_websockets_v2_mode',
-      enabledKey: 'openai_apikey_responses_websockets_v2_enabled',
-      fallbackEnabledKeys: ['responses_websockets_v2_enabled', 'openai_ws_enabled'],
-      defaultMode: OPENAI_WS_MODE_OFF
-    })
-    expect(mode).toBe(OPENAI_WS_MODE_OFF)
+  it('distinguishes inheritance from explicit off and preserves untouched legacy flags', () => {
+    expect(resolveOpenAIWSModeFromExtra({}, 'apikey')).toBe('inherit')
+    expect(resolveOpenAIWSModeFromExtra({ openai_apikey_responses_websockets_v2_enabled: false }, 'apikey')).toBe('off')
+    const legacy = { openai_ws_enabled: true }
+    expect(resolveOpenAIWSModeFromExtra(legacy, 'oauth')).toBe('ctx_pool')
+    updateOpenAIWSMode(legacy, 'oauth', 'ctx_pool')
+    expect(legacy).toEqual({ openai_ws_enabled: true })
   })
 
   it('treats off as disabled and non-off modes as enabled', () => {
@@ -70,7 +66,7 @@ describe('openaiWsMode utils', () => {
       'admin.accounts.openai.wsModePassthroughHint'
     )
     expect(resolveOpenAIWSModeConcurrencyHintKey(OPENAI_WS_MODE_HTTP_BRIDGE)).toBe(
-      'admin.accounts.openai.wsModePassthroughHint'
+      'admin.accounts.openai.wsModeHttpBridgeHint'
     )
   })
 })

@@ -255,7 +255,7 @@ func TestSIWCResponsesCapabilityFollowsBridge(t *testing.T) {
 		original := svc.ReplaceModelInBody(mapped, "public")
 		hash, _ := svc.GenerateResponsesSessionHashForRequest(c, nil, original)
 		svc.ReleaseOpenAIContentSessionRequest(c.Request.Context(), nil, hash)
-		conversation, _ := siwcResponsesAffinity(c, mapped, true)
+		conversation := siwcResponsesAffinity(c, mapped)
 		require.NotEmpty(t, conversation)
 		svc.httpWSSessions.disable(openAIHTTPWSSessionScope(c, account, "siwc:"+conversation), "upgrade_required", now, now, 0)
 		attempt := WithOpenAIForwardModel(WithSIWCCapabilityRequirements(c.Request.Context(), original), "gpt-5.6", false)

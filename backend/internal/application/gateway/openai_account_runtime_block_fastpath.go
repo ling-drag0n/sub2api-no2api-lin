@@ -367,6 +367,7 @@ func (s *OpenAIGatewayService) DeleteAccountRuntimeState(accountID int64) {
 	s.openaiAccountRuntimeBlockGeneration.Store(accountID, s.openaiAccountRuntimeBlockSequence.Add(1))
 	mu.Unlock()
 	s.openaiWSFallbackUntil.Delete(accountID)
+	s.openaiWSIngressHandshakeUntil.Delete(accountID)
 	s.openaiCompatSessionResponses.DeletePrefix(strconv.FormatInt(accountID, 10) + "\x00")
 	s.openaiCompatAnthropicDigestSessions.DeletePrefix(strconv.FormatInt(accountID, 10) + "|")
 	if s.openaiAccountStats != nil {

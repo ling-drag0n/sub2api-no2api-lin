@@ -21,6 +21,9 @@ func (p *openAIWSIngressPooledSession) prepareTurn() (openAIWSIngressTurnContinu
 		}
 	}
 	p.skipBeforeTurn = false
+	if err := p.current.normalizeStringInput(p.account); err != nil {
+		return openAIWSIngressTurnContinuation{}, err
+	}
 	boundaryPayload, contextWindowBoundary, boundaryErr := openaiws.NormalizeOpenAIWSContextWindowBoundary(
 		p.current.payloadRaw,
 		p.current.clientWindowID,
@@ -91,12 +94,21 @@ func (p *openAIWSIngressPooledSession) prepareTurn() (openAIWSIngressTurnContinu
 			)
 		}
 	}
-	nextReplayInput, nextReplayInputExists, replayInputErr := openaiws.BuildOpenAIWSReplayInputSequence(
-		p.previous.replayInput,
-		p.previous.replayInputExists,
-		p.current.payloadRaw,
-		currentPreviousResponseID != "",
-	)
+	searchDeclared := p.usesOAuthReplay() && (p.lease == nil || p.lease.InitializedWithoutWebSearch()) &&
+		openaiws.WebSearchDeclared(p.current.payloadRaw)
+	var replayInputErr error
+	if searchDeclared && currentPreviousResponseID != "" && p.previous.replayInputExists {
+		// 新连接要校验所有并行工具，不能先删除缺少结果的调用再检查配对。
+		input, _, err := openaiws.OpenAIWSExtractNormalizedInputSequence(p.current.payloadRaw)
+		replayInputErr = err
+		if err == nil {
+			p.replayInput = openaiws.MergeOpenAIWSFailoverInput(p.previous.replayInput, input)
+			p.replayInputExists = true
+		}
+	} else {
+		p.replayInput, p.replayInputExists, replayInputErr = openaiws.BuildOpenAIWSReplayInputSequence(
+			p.previous.replayInput, p.previous.replayInputExists, p.current.payloadRaw, currentPreviousResponseID != "")
+	}
 	if replayInputErr != nil {
 		openaiws.LogOpenAIWSModeInfo(
 			"ingress_ws_replay_input_skip account_id=%d turn=%d conn_id=%s reason=build_error cause=%s",
@@ -107,20 +119,20 @@ func (p *openAIWSIngressPooledSession) prepareTurn() (openAIWSIngressTurnContinu
 		)
 		p.replayInput = nil
 		p.replayInputExists = false
-	} else {
-		p.replayInput = nextReplayInput
-		p.replayInputExists = nextReplayInputExists
 	}
 	// The local replay only stands in for previous_response_id when it holds the
 	// whole chain: either no anchor is needed or the anchor is the last turn and
 	// every one of its output items was captured.
-	p.replayInputComplete = replayInputErr == nil && (currentPreviousResponseID == "" ||
-		(p.previous.replayInputComplete && currentPreviousResponseID == expectedPrev))
+	p.replayInputComplete = replayInputErr == nil &&
+		(currentPreviousResponseID == "" || p.previous.replayInputComplete && currentPreviousResponseID == expectedPrev) &&
+		(!p.usesOAuthReplay() || !openaiws.WSInputRequiresServerState(p.current.payloadRaw))
 	replayHasFunctionCallOutput := p.replayInputExists &&
 		openaiws.OpenAIWSRawItemsHasFunctionCallOutput(p.replayInput)
 	hasFunctionCallOutput = hasFunctionCallOutput || replayHasFunctionCallOutput
 
-	currentPreviousResponseID = p.reconcilePreviousResponseID(currentPreviousResponseID, expectedPrev, hasFunctionCallOutput)
+	if !searchDeclared {
+		currentPreviousResponseID = p.reconcilePreviousResponseID(currentPreviousResponseID, expectedPrev, hasFunctionCallOutput)
+	}
 	// 后续帧先等连接池补全续接 ID。窗口切换或补全失败时按完整历史复核。
 	if p.account.IsOpenAISIWC() && p.turn > 1 && currentPreviousResponseID == "" {
 		prepared, problem := prepareSIWCInputWithOptions(p.current.payloadRaw, false, siwcRequestOptionsForAccount(p.account))
@@ -132,6 +144,7 @@ func (p *openAIWSIngressPooledSession) prepareTurn() (openAIWSIngressTurnContinu
 	forcePreferredConn := p.isStrictAffinityTurn(p.current.payloadRaw) || codexContinuationRequiresExactConnection(p.c)
 
 	return openAIWSIngressTurnContinuation{
+		webSearchDeclared:  searchDeclared,
 		windowID:           contextWindowBoundary.WindowID,
 		previousResponseID: currentPreviousResponseID, expectedResponseID: expectedPrev,
 		hasFunctionCallOutput: hasFunctionCallOutput, forcePreferredConnection: forcePreferredConn,
@@ -140,6 +153,10 @@ func (p *openAIWSIngressPooledSession) prepareTurn() (openAIWSIngressTurnContinu
 
 func (p *openAIWSIngressPooledSession) reconcilePreviousResponseID(currentPreviousResponseID, expectedPrev string, hasFunctionCallOutput bool) string {
 	if p.storeDisabled && p.turn > 1 && currentPreviousResponseID != "" {
+		// 收集到上一轮的全文，不代表它属于客户端指定的父响应。
+		if p.usesOAuthReplay() && (!p.replayInputComplete || codexContinuationRecoveryForbidden(p.c)) {
+			return currentPreviousResponseID
+		}
 		shouldKeepPreviousResponseID := false
 		strictReason := ""
 		var strictErr error

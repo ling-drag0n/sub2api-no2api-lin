@@ -14,6 +14,7 @@ import (
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 
 	appscheduler "github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
+	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/testutil"
@@ -106,6 +107,8 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_KeepLeaseAcrossT
 		},
 	}
 
+	// 模拟选号后另一条并发连接握手失败，当前连接首轮成功应解除冷却。
+	svc.openaiWSIngressHandshakeUntil.Store(account.ID, time.Now().Add(time.Minute))
 	serverErrCh := make(chan error, 1)
 	turnTerminalCh := make(chan string, 2)
 	hooks := &openaiws.OpenAIWSIngressHooks{
@@ -203,6 +206,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_KeepLeaseAcrossT
 	metrics := svc.SnapshotOpenAIWSPoolMetrics()
 	require.Equal(t, int64(1), metrics.AcquireTotal, "同一 ingress 会话多 turn 应只获取一次上游 lease")
 	require.Equal(t, 1, captureDialer.DialCount(), "同一 ingress 会话应保持同一上游连接")
+	require.False(t, openAIWSCooling(&svc.openaiWSIngressHandshakeUntil, account.ID))
 	require.Len(t, captureConn.writes, 2, "应向同一上游连接发送两轮 response.create")
 	firstWrite := requestToJSONString(captureConn.writes[0])
 	require.Equal(t, "message", gjson.Get(firstWrite, "input.0.type").String(), "Codex bootstrap 应在 WS ingress 转成普通输入")
@@ -966,6 +970,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PassthroughModeR
 		},
 	}
 
+	svc.openaiWSIngressHandshakeUntil.Store(account.ID, time.Now().Add(time.Minute))
 	serverErrCh := make(chan error, 1)
 	resultCh := make(chan *domain.OpenAIForwardResult, 1)
 	hooks := &openaiws.OpenAIWSIngressHooks{
@@ -1060,6 +1065,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_PassthroughModeR
 	}
 
 	require.Equal(t, 1, captureDialer.DialCount(), "passthrough 模式应直接建立上游 websocket")
+	require.False(t, openAIWSCooling(&svc.openaiWSIngressHandshakeUntil, account.ID))
 	require.Len(t, upstreamConn.writes, 1, "passthrough 模式应透传首条 response.create")
 }
 
@@ -1413,6 +1419,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_Dial426FallsBack
 		hookMu.Unlock()
 		return nil
 	}}
+	var nextCandidate openAIWSIngressSession
 	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := coderws.Accept(w, r, nil)
 		if err != nil {
@@ -1427,7 +1434,12 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_Dial426FallsBack
 			serverErrCh <- readErr
 			return
 		}
-		serverErrCh <- svc.ProxyResponsesWebSocketFromClient(r.Context(), ginCtx, conn, account, "sk-test", firstMessage, hooks)
+		proxyErr := svc.ProxyResponsesWebSocketFromClient(appsettings.WithOpenAIWSAdaptiveIngress(r.Context()), ginCtx, conn, account, "sk-test", firstMessage, hooks)
+		// 同一个客户端连接切换候选时，handler 会复用 Gin 上下文。
+		nextCandidate = openAIWSIngressSession{ctx: context.Background(), c: ginCtx, service: svc, account: &domain.Account{
+			ID: account.ID + 1, Platform: account.Platform, Type: account.Type, Concurrency: 1, Extra: account.Extra,
+		}}
+		serverErrCh <- proxyErr
 	}))
 	defer wsServer.Close()
 
@@ -1450,7 +1462,13 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_Dial426FallsBack
 	require.Equal(t, 1, dialer.DialCount())
 	require.NotNil(t, upstream.LastReq)
 	require.Equal(t, "image_generation", gjson.GetBytes(upstream.LastBody, "tools.0.type").String())
-	require.True(t, svc.isOpenAIWSFallbackCooling(account.ID))
+	require.True(t, openAIWSCooling(&svc.openaiWSIngressHandshakeUntil, account.ID))
+	require.False(t, svc.isOpenAIWSFallbackCooling(account.ID))
+	handled, routeErr := nextCandidate.selectRoute(request)
+	require.NoError(t, routeErr)
+	require.False(t, handled)
+	require.False(t, nextCandidate.forceHTTPBridge, "previous candidate's 426 must not force HTTP")
+	require.Equal(t, domain.OpenAIWSIngressModeCtxPool, nextCandidate.mode)
 	hookMu.Lock()
 	require.Equal(t, 1, beforeTurnCount, "426 fallback must not acquire the turn twice")
 	hookMu.Unlock()
@@ -1493,6 +1511,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ModeOffReturnsPo
 		},
 	}
 
+	svc.openaiWSIngressHandshakeUntil.Store(account.ID, time.Now().Add(time.Minute))
 	serverErrCh := make(chan error, 1)
 	wsServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		conn, err := coderws.Accept(w, r, &coderws.AcceptOptions{

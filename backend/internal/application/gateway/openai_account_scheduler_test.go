@@ -3625,6 +3625,66 @@ func TestDefaultOpenAIAccountScheduler_IsAccountTransportCompatible_Branches(t *
 	require.False(t, scheduler.IsAccountTransportCompatible(account, domain.OpenAIUpstreamTransportResponsesWebsocketV2Ingress))
 }
 
+func TestWSIngressEligibilityMatchesNativeRoute(t *testing.T) {
+	cfg := newSchedulerTestOpenAIWSV2Config()
+	svc := &OpenAIGatewayService{cfg: cfg}
+	account := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Concurrency: 1,
+		Extra: map[string]any{domain.CodexPrewarmContinuationExtraKey: true}}
+	const mode = "openai_oauth_responses_websockets_v2_mode"
+	available := func() bool {
+		return svc.IsOpenAIAccountTransportCompatible(account, domain.OpenAIUpstreamTransportResponsesWebsocketV2Ingress)
+	}
+
+	account.Extra["openai_oauth_responses_websockets_v2_enabled"] = false
+	require.False(t, available(), "prewarm must not enable a disabled legacy WS account")
+	cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+	for _, value := range []string{domain.OpenAIWSIngressModeCtxPool, domain.OpenAIWSIngressModePassthrough} {
+		account.Extra[mode] = value
+		require.True(t, available())
+		account.Extra["openai_ws_force_http"] = true
+		require.False(t, available(), "do not schedule a native WS route that will reject the connection")
+		delete(account.Extra, "openai_ws_force_http")
+	}
+	account.Concurrency = 0
+	require.False(t, available())
+	require.False(t, svc.IsOpenAIAccountTransportCompatible(account, domain.OpenAIUpstreamTransportResponsesWebsocketV2HTTPBridgeFallback),
+		"invalid WS concurrency is not a request to use the HTTP bridge")
+	account.Concurrency = 1
+	account.Extra[mode] = domain.OpenAIWSIngressModeHTTPBridge
+	require.True(t, available())
+	require.NotEqual(t, domain.OpenAIUpstreamTransportResponsesWebsocketV2, svc.getOpenAIWSProtocolResolver().ResolveAccountMode(account).Transport)
+	account.Extra[mode] = domain.OpenAIWSIngressModeOff
+	require.False(t, available())
+	account.Concurrency = 0
+	require.True(t, svc.IsOpenAIAccountTransportCompatible(account, domain.OpenAIUpstreamTransportResponsesWebsocketV2HTTPBridgeFallback),
+		"an HTTP-only account does not use the WS pool")
+}
+
+func TestWSIngressHTTPBridgeFallbackAccounts(t *testing.T) {
+	svc := &OpenAIGatewayService{cfg: newSchedulerTestOpenAIWSV2Config()}
+	for _, tc := range []struct {
+		name, platform, kind, auth string
+		extra                      map[string]any
+		want                       bool
+	}{
+		{"off", domain.PlatformOpenAI, domain.AccountTypeOAuth, "", map[string]any{"openai_oauth_responses_websockets_v2_mode": "off"}, true},
+		{"force HTTP", domain.PlatformOpenAI, domain.AccountTypeAPIKey, "", map[string]any{"openai_ws_force_http": true}, true},
+		{"pat", domain.PlatformOpenAI, domain.AccountTypeOAuth, domain.OpenAIAuthModePersonalAccessToken, nil, true},
+		{"agent", domain.PlatformOpenAI, domain.AccountTypeOAuth, domain.OpenAIAuthModeAgentIdentity, nil, true},
+		{"siwc", domain.PlatformOpenAI, domain.AccountTypeOAuth, domain.OpenAIAuthModeSIWC, nil, false},
+		{"bps", domain.PlatformOpenAI, domain.AccountTypeOAuth, "", map[string]any{domain.ExcelBPSEnabledExtraKey: true}, false},
+		{"chat only", domain.PlatformOpenAI, domain.AccountTypeAPIKey, "", map[string]any{"openai_responses_mode": "force_chat_completions"}, false},
+		{"no responses", domain.PlatformOpenAI, domain.AccountTypeAPIKey, "", map[string]any{"openai_responses_supported": false}, false},
+		{"grok", domain.PlatformGrok, domain.AccountTypeAPIKey, "", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := &domain.Account{Platform: tc.platform, Type: tc.kind, Concurrency: 1,
+				Credentials: map[string]any{"auth_mode": tc.auth}, Extra: tc.extra}
+			require.Equal(t, tc.want, svc.IsOpenAIAccountTransportCompatible(account, domain.OpenAIUpstreamTransportResponsesWebsocketV2HTTPBridgeFallback))
+		})
+	}
+}
+
 func TestOpenAIGatewayService_SelectAccountWithScheduler_StickyWeightedFallbackSkipsOutOfGroupStickyAccount(t *testing.T) {
 	scheduler.ResetOpenAIAdvancedSchedulerSettingCacheForTest()
 

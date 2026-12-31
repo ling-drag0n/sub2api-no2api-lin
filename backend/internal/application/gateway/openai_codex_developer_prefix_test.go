@@ -10,6 +10,7 @@ import (
 
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openai"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -95,6 +96,58 @@ func TestOpenAIGatewayService_CodexOAuthPreservesDeveloperPrefix(t *testing.T) {
 			require.Equal(t, incoming.String(), outgoing.String(), "must preserve explicit instructions")
 			require.JSONEq(t, gjson.Get(body, "input").Raw, gjson.GetBytes(upstream.LastBody, "input").Raw)
 		})
+	}
+}
+
+func TestSol61InstructionsAliasesAndClientModes(t *testing.T) {
+	for _, model := range []string{"gpt-6.1-sol", "openai/gpt-6.1-sol", "GPT-6.1-SOL", "gpt-6.1-sol-xhigh", "gpt-6.1-sol-openai-compact"} {
+		for _, cli := range []bool{false, true} {
+			body := map[string]any{"model": model, "input": "hello"}
+			applyCodexOAuthTransformWithOptions(body, codexOAuthTransformOptions{IsCodexCLI: cli})
+			require.Equal(t, "", body["instructions"], model)
+			require.False(t, applyInstructions(body, model), model)
+			body["instructions"] = openai.DefaultInstructions
+			applyCodexOAuthTransformWithOptions(body, codexOAuthTransformOptions{IsCodexCLI: cli})
+			require.Equal(t, openai.DefaultInstructions, body["instructions"], model)
+		}
+	}
+	require.NotEmpty(t, DefaultCodexSynthInstructions("gpt-5.6"))
+}
+
+func TestResponsesOAuthPromotesSystemOnce(t *testing.T) {
+	const user = `{"type":"message","role":"user","content":"hello"}`
+	const system = `{"type":"message","role":"system","content":[{"type":"input_text","text":"JSON policy"}]}`
+	for _, tc := range []struct {
+		name, input, extra, instructions, firstRole string
+	}{
+		{"missing", user, "", "", "user"},
+		{"null", user, `,"instructions":null`, "", "user"},
+		{"empty", user, `,"instructions":" "`, "", "user"},
+		{"caller", user, `,"instructions":"  caller  "`, "  caller  ", "user"},
+		{"explicit base", user, `,"instructions":` + jsonQuote(openai.DefaultInstructions), openai.DefaultInstructions, "user"},
+		{"padded base", user, `,"instructions":` + jsonQuote(" "+openai.DefaultInstructions+" "), " " + openai.DefaultInstructions + " ", "user"},
+		{"system and base", system + "," + user, `,"instructions":` + jsonQuote(openai.DefaultInstructions), "JSON policy\n\n" + openai.DefaultInstructions, "user"},
+		{"promote", system + "," + user, "", "JSON policy", "user"},
+		{"explicit", system + "," + user, `,"instructions":"caller"`, "JSON policy\n\ncaller", "user"},
+		{"json object", system + "," + user, `,"text":{"format":{"type":"json_object"}}`, "JSON policy", "developer"},
+		{"later guidance", user + "," + system, "", "", "user"},
+		{"linked history", system + "," + user, `,"conversation":"conv_1"`, "JSON policy", "developer"},
+	} {
+		for _, stream := range []string{"true", "false"} {
+			t.Run(tc.name+"/stream="+stream, func(t *testing.T) {
+				upstream := instructionsEchoUpstream("null")
+				body := `{"model":"gpt-6.1-sol","stream":` + stream + `,"input":[` + tc.input + `]` + tc.extra + `}`
+				_, _, err := instructionsEchoForward(t, instructionsEchoOAuthAccount(false), upstream, body)
+				require.NoError(t, err)
+				wire := gjson.ParseBytes(upstream.LastBody)
+				require.Equal(t, gjson.String, wire.Get("instructions").Type)
+				require.Equal(t, tc.instructions, wire.Get("instructions").Str)
+				require.Equal(t, tc.firstRole, wire.Get("input.0.role").Str)
+				if tc.input == user+","+system {
+					require.Equal(t, "developer", wire.Get("input.1.role").Str)
+				}
+			})
+		}
 	}
 }
 

@@ -79,6 +79,8 @@ func (p *openAIWSIngressPooledSession) sendAndRelay() (*domain.OpenAIForwardResu
 	if err := relay.sendRequest(); err != nil {
 		return nil, err
 	}
+	// 首帧未声明搜索时，后续启用搜索可能需要在新连接重建完整的对话。
+	relay.replayCollector.allOnly = p.usesOAuthReplay() && p.lease.InitializedWithoutWebSearch()
 	relay.prepareResponse()
 	return relay.readResponse()
 }
@@ -95,11 +97,7 @@ func (r *openAIWSIngressRelay) sendRequest() error {
 		return mappedErr
 	}
 	r.startedAt = time.Now()
-	upstreamPayload, err := openaiws.NormalizeOpenAIWSCodexStringInput(r.account, r.payload.payloadRaw)
-	if err != nil {
-		return openaiws.WrapOpenAIWSIngressTurnError("normalize_input", err, false)
-	}
-	upstreamPayload, err = normalizeCodexPromptCache(upstreamPayload, r.account, r.url)
+	upstreamPayload, err := normalizeCodexPromptCache(r.payload.payloadRaw, r.account, r.url)
 	if err != nil {
 		return openaiws.WrapOpenAIWSIngressTurnError("normalize_prompt_cache", err, false)
 	}
@@ -257,7 +255,6 @@ func (r *openAIWSIngressRelay) relayEvent(upstreamMessage []byte) (*domain.OpenA
 			}
 			r.semanticPreamble = append(r.semanticPreamble, buffered)
 			r.semanticPreambleBytes += len(buffered)
-			r.replayCollector.AddEvent(eventType, buffered)
 			return nil, nil
 		}
 		if err := r.flushSemanticPreamble("buffer_limit"); err != nil {
@@ -328,10 +325,7 @@ func (r *openAIWSIngressRelay) relayEvent(upstreamMessage []byte) (*domain.OpenA
 				upstreamMessage = corrected
 			}
 		}
-		r.replayCollector.AddEvent(eventType, upstreamMessage)
-		if r.toolHistory != nil {
-			r.toolHistory.observe(eventType, upstreamMessage)
-		}
+		r.recordReplayEvent(eventType, upstreamMessage)
 		// Only rewrite the downstream copy. Account health and retry
 		// classification below must continue to inspect the original code.
 		clientMessage := upstreamMessage
@@ -520,6 +514,8 @@ func (r *openAIWSIngressRelay) completeResponse(upstreamMessage []byte) *domain.
 		RequestedReasoningEffort:      r.payload.requestedReasoningEffort,
 		Stream:                        r.stream,
 		OpenAIWSMode:                  true,
+		ClientProtocol:                "ws",
+		UpstreamProtocol:              "ws",
 		UpstreamTerminalEvent:         terminalEvent,
 		ResponseHeaders:               r.lease.HandshakeHeaders(),
 		Duration:                      time.Since(r.startedAt),
@@ -533,10 +529,16 @@ func (r *openAIWSIngressRelay) completeResponse(upstreamMessage []byte) *domain.
 	}
 	if !r.terminateOnRelayedError {
 		result.WsReplayOutputsComplete = r.replayCollector.ReplayComplete()
-		if replayInput := r.replayCollector.Items(); len(replayInput) > 0 {
-			result.WsReplayInput = replayInput
-			result.WsReplayInputExists = true
+		if r.replayCollector.allOnly {
+			result.WsReplayInput = r.replayCollector.AllItems()
+			if !prepareOAuthReplayOutputs(result.WsReplayInput) {
+				result.WsReplayInput = nil
+				result.WsReplayOutputsComplete = false
+			}
+		} else {
+			result.WsReplayInput = r.replayCollector.Items()
 		}
+		result.WsReplayInputExists = len(result.WsReplayInput) > 0
 	}
 	if imageCount > 0 {
 		result.ImageCount = imageCount
@@ -617,6 +619,13 @@ func (r *openAIWSIngressRelay) discardRateLimitsPreamble(reason string) {
 	r.rateLimitsPreambleBytes = 0
 }
 
+func (r *openAIWSIngressRelay) recordReplayEvent(kind string, message []byte) {
+	r.replayCollector.AddEvent(kind, message)
+	if r.toolHistory != nil {
+		r.toolHistory.observe(kind, message)
+	}
+}
+
 func (r *openAIWSIngressRelay) flushSemanticPreamble(reason string) error {
 	if len(r.semanticPreamble) == 0 {
 		return nil
@@ -625,6 +634,7 @@ func (r *openAIWSIngressRelay) flushSemanticPreamble(reason string) error {
 		if err := r.writeDownstreamMessage(buffered); err != nil {
 			return err
 		}
+		r.recordReplayEvent(gjson.Get(gatewayprotocol.RequestJSONReadOnlyString(buffered), "type").Str, buffered)
 	}
 	if r.debug {
 		openaiws.LogOpenAIWSModeDebug(

@@ -15,14 +15,19 @@ func (s *OpenAIGatewayService) openAIWSHTTPBridgeThreshold(account *domain.Accou
 	local := s.openAIWSHTTPBridgeLocalThresholdBytesForAccount(account)
 	if account != nil {
 		if limit, ok := openaiws.OpenAIWSUpstreamMessageLimits.Lookup(account.ID, time.Now()); ok {
-			upstream := limit - openaiws.OpenAIWSUpstreamMessageLimitMargin
-			if upstream <= 0 {
-				upstream = limit
-			}
-			if local <= 0 || upstream < local {
-				return upstream, openaiws.OpenAIWSBridgeThresholdSourceUpstream
-			}
+			return openAIWSBridgeThresholdForLimit(local, limit)
 		}
+	}
+	return local, openaiws.OpenAIWSBridgeThresholdSourceConfig
+}
+
+func openAIWSBridgeThresholdForLimit(local, limit int64) (int64, string) {
+	upstream := limit - openaiws.OpenAIWSUpstreamMessageLimitMargin
+	if upstream <= 0 {
+		upstream = limit
+	}
+	if local <= 0 || upstream < local {
+		return upstream, openaiws.OpenAIWSBridgeThresholdSourceUpstream
 	}
 	return local, openaiws.OpenAIWSBridgeThresholdSourceConfig
 }

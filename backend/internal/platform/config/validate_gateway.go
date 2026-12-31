@@ -258,6 +258,9 @@ func validateGatewayOpenAIWebSocket(c *Config) error {
 	if c.Gateway.OpenAIWS.HTTPBridgeEnabled && c.Gateway.OpenAIWS.HTTPBridgeThresholdBytes == 0 {
 		return fmt.Errorf("gateway.openai_ws.http_bridge_threshold_bytes must be positive when http_bridge_enabled is true")
 	}
+	if c.Gateway.OpenAIWS.SSEAccelerationMaxPayloadBytes <= 0 {
+		return fmt.Errorf("gateway.openai_ws.sse_acceleration_max_payload_bytes must be positive")
+	}
 	if c.Gateway.OpenAIWS.WSMaxRequestBytes <= 0 {
 		return fmt.Errorf("gateway.openai_ws.ws_max_request_bytes must be positive")
 	}

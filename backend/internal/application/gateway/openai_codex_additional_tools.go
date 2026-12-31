@@ -27,22 +27,6 @@ func normalizeCodexAdditionalToolsID(id string) string {
 	return "at_" + compactUUID
 }
 
-func codexAdditionalToolsIDMappings(input []any) map[string]string {
-	mappings := make(map[string]string)
-	for _, rawItem := range input {
-		item, ok := rawItem.(map[string]any)
-		if !ok || item["type"] != "additional_tools" {
-			continue
-		}
-		if id, ok := item["id"].(string); ok {
-			if normalizedID := normalizeCodexAdditionalToolsID(id); normalizedID != id {
-				mappings[id] = normalizedID
-			}
-		}
-	}
-	return mappings
-}
-
 // The passthrough/WebSocket compatibility path must not decode and re-encode
 // whole requests. Patch only declaration IDs and references to those declarations.
 func normalizeCodexAdditionalToolsIDsBody(body []byte) ([]byte, bool, error) {
