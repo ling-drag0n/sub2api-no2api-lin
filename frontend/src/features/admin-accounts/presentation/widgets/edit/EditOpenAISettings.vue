@@ -34,7 +34,7 @@
 
     <!-- Codex Prewarm Continuation (OAuth) -->
     <div
-      v-if="account?.platform === 'openai' && account?.type === 'oauth'"
+      v-if="account?.platform === 'openai' && account.type === 'oauth' && openAIAuthMode(account.credentials) !== 'siwc'"
       class="flex items-center justify-between gap-4 border-t border-gray-100 pt-4 dark:border-dark-700"
     >
       <div class="min-w-0">
@@ -466,7 +466,7 @@ import type {
   EditAccountPolicyContext,
 } from '../../accountEditorContext'
 import { isCustomOpenAIBaseUrl } from '../../openAIServiceTierBilling'
-import { isOpenAIWSSSEAccelerationEligible } from '../../accountFormPolicy'
+import { isOpenAIWSSSEAccelerationEligible, openAIAuthMode } from '../../accountFormPolicy'
 import { openAIHTTPWSModeOptions } from '../../openAIHTTPWSMode'
 
 const props = defineProps<{

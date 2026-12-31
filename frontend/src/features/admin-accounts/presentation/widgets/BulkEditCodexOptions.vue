@@ -32,7 +32,7 @@
     </div>
   </div>
 
-  <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
+  <div v-if="prewarmEligible" class="border-t border-gray-200 pt-4 dark:border-dark-600">
     <div class="mb-3 flex items-center justify-between">
       <label
         id="bulk-edit-codex-prewarm-continuation-label"
@@ -75,6 +75,7 @@ import {
 } from '@/features/admin-accounts/presentation/accountFormPolicy'
 
 const { t } = useI18n()
+defineProps<{ prewarmEligible: boolean }>()
 
 const enableFingerprint = defineModel<boolean>('enableFingerprint', { required: true })
 const fingerprintMode = defineModel<CodexFingerprintMode>('fingerprintMode', { required: true })

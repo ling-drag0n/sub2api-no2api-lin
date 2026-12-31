@@ -8,6 +8,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func PlanHTTPWSSessionTurn(body []byte, scope string, accountID int64, previous *openaiws.HTTPWSSessionCheckpoint) (HTTPWSSessionTurnPlan, error) {
+	return planHTTPWSSessionTurn(body, scope, accountID, previous, false)
+}
+
 func sessionPlanCheckpoint(t *testing.T, body []byte, scope, responseID string) openaiws.HTTPWSSessionCheckpoint {
 	t.Helper()
 	plan, err := PlanHTTPWSSessionTurn(body, scope, 7, nil)

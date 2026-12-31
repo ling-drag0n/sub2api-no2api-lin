@@ -30,9 +30,9 @@ func TestSIWCToolsMaterializesCurrentDeclarations(t *testing.T) {
 	}`
 	var request map[string]any
 	require.NoError(t, decodeOpenAIJSONUseNumber([]byte(body), &request))
-	changed, err := normalizeSIWCTools(request)
+	change, err := normalizeSIWCTools(request)
 	require.NoError(t, err)
-	require.True(t, changed)
+	require.Equal(t, siwcToolsRewritten, change)
 	out, err := json.Marshal(request)
 	require.NoError(t, err)
 	require.JSONEq(t, `[
@@ -48,9 +48,9 @@ func TestSIWCToolsMaterializesCurrentDeclarations(t *testing.T) {
 	for _, path := range []string{"input.0", "input.2", "input.3", "tool_choice"} {
 		require.JSONEq(t, gjson.Get(body, path).Raw, gjson.GetBytes(out, path).Raw, path)
 	}
-	changed, err = normalizeSIWCTools(request)
+	change, err = normalizeSIWCTools(request)
 	require.NoError(t, err)
-	require.False(t, changed)
+	require.Equal(t, siwcToolsUnchanged, change)
 	again, err := json.Marshal(request)
 	require.NoError(t, err)
 	require.JSONEq(t, string(out), string(again))
@@ -60,15 +60,26 @@ func TestSIWCToolsPreservesUserFunctionNamedToolSearch(t *testing.T) {
 	const body = `{"tools":[{"type":"function","name":"tool_search"}],"input":"hello","tool_choice":{"type":"function","name":"tool_search"}}`
 	var request map[string]any
 	require.NoError(t, decodeOpenAIJSONUseNumber([]byte(body), &request))
-	changed, err := normalizeSIWCTools(request)
+	change, err := normalizeSIWCTools(request)
 	require.NoError(t, err)
-	require.True(t, changed)
+	require.Equal(t, siwcToolsAppended, change)
 	out, err := json.Marshal(request)
 	require.NoError(t, err)
 	require.False(t, gjson.GetBytes(out, "tools").Exists())
 	require.Equal(t, "hello", gjson.GetBytes(out, "input.0.content").Str)
 	require.JSONEq(t, gjson.Get(body, "tools").Raw, gjson.GetBytes(out, "input.1.tools").Raw)
 	require.JSONEq(t, gjson.Get(body, "tool_choice").Raw, gjson.GetBytes(out, "tool_choice").Raw)
+}
+
+func TestSIWCToolsPrefixGeneratedGroupForTextInput(t *testing.T) {
+	const body = `{"tools":[{"type":"function","name":"lookup"}],"input":"hello"}`
+	opts := siwcRequestOptions{prefixGeneratedTools: true}
+	plan, err := prepareSIWCRequestPlanWithOptions([]byte(body), siwcTransportWebSocket, false, nil, opts)
+	require.NoError(t, err)
+	require.JSONEq(t, `[
+		{"type":"additional_tools","role":"developer","tools":[{"type":"function","name":"lookup"}]},
+		{"type":"message","role":"user","content":"hello"}
+	]`, gjson.GetBytes(plan.body, "input").Raw)
 }
 
 func TestSIWCToolsMergesBeforeRemovingUnreferencedSearchGroups(t *testing.T) {
@@ -84,9 +95,9 @@ func TestSIWCToolsMergesBeforeRemovingUnreferencedSearchGroups(t *testing.T) {
 	}`
 	var request map[string]any
 	require.NoError(t, decodeOpenAIJSONUseNumber([]byte(body), &request))
-	changed, err := normalizeSIWCTools(request)
+	change, err := normalizeSIWCTools(request)
 	require.NoError(t, err)
-	require.True(t, changed)
+	require.Equal(t, siwcToolsRewritten, change)
 	out, err := json.Marshal(request)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"input":[
@@ -128,8 +139,8 @@ func TestSIWCToolsRejectsUnresolvedDiscoveryAndConflicts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var request map[string]any
 			require.NoError(t, decodeOpenAIJSONUseNumber([]byte(tc.body), &request))
-			changed, err := normalizeSIWCTools(request)
-			require.False(t, changed)
+			change, err := normalizeSIWCTools(request)
+			require.Equal(t, siwcToolsUnchanged, change)
 			require.ErrorContains(t, err, tc.want)
 			var issue *siwcInputError
 			require.ErrorAs(t, err, &issue)
@@ -157,9 +168,9 @@ func TestSIWCToolsReportsOnlySemanticChanges(t *testing.T) {
 		t.Run(body, func(t *testing.T) {
 			var request map[string]any
 			require.NoError(t, decodeOpenAIJSONUseNumber([]byte(body), &request))
-			changed, err := normalizeSIWCTools(request)
+			change, err := normalizeSIWCTools(request)
 			require.NoError(t, err)
-			require.False(t, changed)
+			require.Equal(t, siwcToolsUnchanged, change)
 			after, err := json.Marshal(request)
 			require.NoError(t, err)
 			require.JSONEq(t, body, string(after))
@@ -172,9 +183,9 @@ func TestSIWCToolsAcceptsAlreadyLoweredClientSearch(t *testing.T) {
 	changed, err := lowerSIWCClientSearch(request, nil)
 	require.NoError(t, err)
 	require.True(t, changed)
-	changed, err = normalizeSIWCTools(request)
+	change, err := normalizeSIWCTools(request)
 	require.NoError(t, err)
-	require.True(t, changed)
+	require.Equal(t, siwcToolsAppended, change)
 	out, err := json.Marshal(request)
 	require.NoError(t, err)
 	require.False(t, gjson.GetBytes(out, "tools").Exists())

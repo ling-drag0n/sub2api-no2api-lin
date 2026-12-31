@@ -16,9 +16,9 @@ import (
 )
 
 const (
-	openAISIWCPermissionCode                                 = "subscription_sharing_user_not_eligible"
-	openAISIWCCapabilityCode                                 = "subscription_sharing_unsupported_capability"
-	siwcCapabilityMismatchReason domain.GatewayFailureReason = "openai_siwc_capability_mismatch"
+	openAISIWCPermissionCode                                       = "subscription_sharing_user_not_eligible"
+	openAISIWCCapabilityCode                                       = "subscription_sharing_unsupported_capability"
+	OpenAISIWCCapabilityMismatchReason domain.GatewayFailureReason = "openai_siwc_capability_mismatch"
 )
 
 type siwcRejection struct {
@@ -43,18 +43,6 @@ func (e *siwcRejection) maySwitch() bool {
 	return e != nil && !e.replayUnsafe && (e.capabilityMismatch() || e.sharingLimit())
 }
 
-// 在脱敏前保存上游用量。已经执行过的请求不重放，也不据此更新能力缓存。
-func (e *siwcRejection) withExecutionState(body []byte) *siwcRejection {
-	if usage, ok := gatewayprotocol.ExtractOpenAIUsageFromJSONBytes(body); ok && openAIResponseHasReportedUsage(&usage) {
-		e.usage = &usage
-	}
-	e.replayUnsafe = e.usage != nil || openAIResponseFailureReportsUsage(body) || openAIJSONFailureHasSemanticOutput(body)
-	if e.replayUnsafe {
-		e.evidence = 0
-	}
-	return e
-}
-
 // 能力不匹配只影响本次请求。共享额度耗尽属于账号，不得在原账号重放。
 func (e *siwcRejection) failoverError() *domain.UpstreamFailoverError {
 	if !e.maySwitch() {
@@ -67,7 +55,7 @@ func (e *siwcRejection) failoverError() *domain.UpstreamFailoverError {
 		StatusCode:        e.status,
 		ResponseBody:      body,
 		Scope:             domain.GatewayFailureScopeRequest,
-		Reason:            siwcCapabilityMismatchReason,
+		Reason:            OpenAISIWCCapabilityMismatchReason,
 		NextAccountAction: domain.NextAccountRetry,
 		ClientStatusCode:  e.status,
 		ClientMessage:     e.message,
@@ -91,9 +79,13 @@ func siwcFailover(c *gin.Context, e *siwcRejection) *domain.UpstreamFailoverErro
 // 先处理账号级状态，是否能换号由各传输路径按下游是否已有输出决定。
 func (s *OpenAIGatewayService) observeSIWCRejection(c *gin.Context, account *domain.Account, status int, body []byte) *siwcRejection {
 	rejection := classifySIWCDispatchRejection(c, account, status, body)
-	if !rejection.sharingLimit() {
-		return rejection
+	if rejection.sharingLimit() {
+		s.observeSIWCUsageLimit(c, account, rejection)
 	}
+	return rejection
+}
+
+func (s *OpenAIGatewayService) observeSIWCUsageLimit(c *gin.Context, account *domain.Account, rejection *siwcRejection) {
 	ctx := context.Background()
 	if c != nil {
 		if c.Request != nil {
@@ -109,7 +101,6 @@ func (s *OpenAIGatewayService) observeSIWCRejection(c *gin.Context, account *dom
 	if s != nil && gatewayprotocol.PauseSIWCUsageLimit(ctx, s.accountRepo, account) == nil {
 		s.BlockAccountScheduling(account, time.Time{}, domain.AccountPauseSourceSIWCUsageLimit)
 	}
-	return rejection
 }
 
 // 资格、额度和能力拒绝只读取已知错误字段。流内错误
@@ -119,14 +110,31 @@ func classifySIWCRejection(account *domain.Account, status int, body []byte) *si
 }
 
 func classifySIWCDispatchRejection(c *gin.Context, account *domain.Account, status int, body []byte) *siwcRejection {
+	rejection := parseSIWCRejection(c, account, status, body)
+	if rejection == nil {
+		return nil
+	}
+	// HTTP 在脱敏前保留执行证据，已执行的请求不重放、不更新能力缓存。
+	if usage, ok := gatewayprotocol.ExtractOpenAIUsageFromJSONBytes(body); ok && openAIResponseHasReportedUsage(&usage) {
+		rejection.usage = &usage
+	}
+	rejection.replayUnsafe = rejection.usage != nil || openAIResponseFailureReportsUsage(body) || openAIJSONFailureHasSemanticOutput(body)
+	if rejection.replayUnsafe {
+		rejection.evidence = 0
+	}
+	return rejection
+}
+
+// 分类只读取业务错误。WS 中继已逐帧计量，不再从错误信封提取另一份用量。
+func parseSIWCRejection(c *gin.Context, account *domain.Account, status int, body []byte) *siwcRejection {
 	if account == nil || !account.IsOpenAISIWC() {
 		return nil
 	}
 	if gatewayprotocol.IsSIWCUsageLimitError(body) {
-		return (&siwcRejection{
+		return &siwcRejection{
 			status: http.StatusTooManyRequests, code: gatewayprotocol.SIWCUsageLimitCode,
 			message: "Subscription sharing usage limit reached.",
-		}).withExecutionState(body)
+		}
 	}
 	var eventType string
 	if status == http.StatusOK {
@@ -134,27 +142,30 @@ func classifySIWCDispatchRejection(c *gin.Context, account *domain.Account, stat
 		if eventType != "" && eventType != "error" && eventType != "response.failed" {
 			return nil
 		}
-		if _, failed := extractOpenAIJSONFailureEnvelope(body); !failed {
-			return nil
-		}
 		status = openAIWSEventStatus(body)
+		if _, failed := extractOpenAIJSONFailureEnvelope(body); !failed {
+			// 无 type 的 WS 错误也可直接携带数值状态和 error 对象。
+			if status < http.StatusBadRequest || !gjson.ValidBytes(body) || !gjson.GetBytes(body, "error").IsObject() {
+				return nil
+			}
+		}
 	} else if !gjson.ValidBytes(body) {
 		return nil
 	}
 	code := firstSIWCJSONCode(body)
 	if (status == 0 || status == http.StatusForbidden || status == http.StatusBadGateway) && code == openAISIWCPermissionCode {
-		return (&siwcRejection{
+		return &siwcRejection{
 			status: http.StatusForbidden, code: openAISIWCPermissionCode,
 			message: "Subscription sharing is unavailable for this account.",
-		}).withExecutionState(body)
+		}
 	}
 	if (status == 0 || status == http.StatusBadRequest) &&
 		(code == openAISIWCCapabilityCode || code == "codex_unsupported_capability") {
-		return (&siwcRejection{
+		return &siwcRejection{
 			status: http.StatusBadRequest, code: code,
 			message:  "This account does not support the requested capability.",
 			evidence: inferSIWCCapabilityEvidence(body),
-		}).withExecutionState(body)
+		}
 	}
 	// 只有明确的失败事件才可补足缺失状态，保留上游显式状态。
 	if status == 0 && eventType != "" {
@@ -194,10 +205,10 @@ func siwcMultimodalRejection(c *gin.Context, account *domain.Account, status int
 	if evidence&requested == 0 {
 		return nil
 	}
-	return (&siwcRejection{
+	return &siwcRejection{
 		status: status, code: code, evidence: evidence,
 		message: "This account does not support image or file input.",
-	}).withExecutionState(body)
+	}
 }
 
 // 只匹配完整的拒绝语句。后面带尺寸、格式、detail 等限定条件时不推断账号能力。

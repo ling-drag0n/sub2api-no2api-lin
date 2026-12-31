@@ -181,6 +181,7 @@
 
       <BulkEditCodexOptions
         v-if="allOpenAIOAuthOnly"
+        :prewarm-eligible="allCodexPrewarmEligible"
         v-model:enable-fingerprint="enableCodexFingerprintMode"
         v-model:fingerprint-mode="codexFingerprintMode"
         v-model:enable-prewarm="enableCodexPrewarmContinuation"
@@ -548,7 +549,7 @@
 </template>
 
 <script setup lang="ts">
-import { ACCOUNT_ERROR_CODE_OPTIONS, getOpenAIWSModeOptions, type CodexFingerprintMode, type ModelMapping } from '@/features/admin-accounts/presentation/accountFormPolicy'
+import { ACCOUNT_ERROR_CODE_OPTIONS, getOpenAIWSModeOptions, supportsOpenAIHTTPWSAuthMode, type CodexFingerprintMode, type ModelMapping } from '@/features/admin-accounts/presentation/accountFormPolicy'
 import { ref, watch, computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useAppStore } from '@/core/stores/appStore'
@@ -658,19 +659,14 @@ const allOpenAIOAuthOnly = computed(() => {
   )
 })
 
-const allOpenAIWSSSEAccelerationEligible = computed(() => {
-  if (targetSelectedHasShadowAccounts.value) return false
-  if (!allOpenAIOAuthOnly.value || targetSelectedAuthModes.value.length === 0) {
-    return allOpenAIOAuthOnly.value
-  }
-  return targetSelectedAuthModes.value.every(mode => {
-    const normalized = mode.trim().toLowerCase()
-    return normalized !== 'siwc' &&
-      normalized !== 'agentidentity' &&
-      normalized !== 'personalaccesstoken' &&
-      normalized !== 'personal_access_token'
-  })
-})
+const allOpenAIWSSSEAccelerationEligible = computed(() =>
+  allOpenAIOAuthOnly.value && !targetSelectedHasShadowAccounts.value &&
+  targetSelectedAuthModes.value.every(supportsOpenAIHTTPWSAuthMode)
+)
+
+const allCodexPrewarmEligible = computed(() =>
+  allOpenAIOAuthOnly.value && !targetSelectedAuthModes.value.some(mode => mode.trim().toLowerCase() === 'siwc')
+)
 
 const allOpenAISiwcOAuth = computed(() => {
   return (
@@ -1066,7 +1062,7 @@ const buildUpdatePayload = (): Record<string, unknown> | null => {
     openaiHTTPWSMode: openaiHTTPWSMode.value,
     enableCodexFingerprintMode: enableCodexFingerprintMode.value,
     codexFingerprintMode: codexFingerprintMode.value,
-    enableCodexPrewarmContinuation: enableCodexPrewarmContinuation.value,
+    enableCodexPrewarmContinuation: enableCodexPrewarmContinuation.value && allCodexPrewarmEligible.value,
     codexPrewarmContinuationEnabled: codexPrewarmContinuationEnabled.value,
     enableCodexThinkingTagNormalization: enableCodexThinkingTagNormalization.value,
     codexThinkingTagNormalizationEnabled: codexThinkingTagNormalizationEnabled.value,
@@ -1172,9 +1168,9 @@ const handleSubmit = async () => {
     enableGroups.value ||
     enableOpenAIWSMode.value ||
     enableOpenAIAPIKeyWSMode.value ||
-    enableOpenAIWSSSEAcceleration.value ||
+    (enableOpenAIWSSSEAcceleration.value && allOpenAIWSSSEAccelerationEligible.value) ||
     enableCodexFingerprintMode.value ||
-    enableCodexPrewarmContinuation.value ||
+    (enableCodexPrewarmContinuation.value && allCodexPrewarmEligible.value) ||
     enableCodexThinkingTagNormalization.value ||
     enableUpstreamBillingAutoProbe.value ||
     enableCodexCLIOnly.value ||

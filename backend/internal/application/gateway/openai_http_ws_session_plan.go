@@ -22,16 +22,17 @@ type HTTPWSSessionTurnPlan struct {
 	CheckpointReusable bool
 	Reason             string
 	NextCheckpoint     openaiws.HTTPWSSessionCheckpoint
+	siwc               bool
 }
 
 const httpWSSessionMaxBaseline = 2048
 
-// PlanHTTPWSSessionTurn is pure: the caller owns session/connection affinity
+// planHTTPWSSessionTurn is pure: the caller owns session/connection affinity
 // and invokes it only after acquiring that socket's exclusive lease. The next
 // checkpoint is committed only after a completed response, using
 // CompleteHTTPWSSessionTurn.
-func PlanHTTPWSSessionTurn(body []byte, scope string, accountID int64, previous *openaiws.HTTPWSSessionCheckpoint) (HTTPWSSessionTurnPlan, error) {
-	var plan HTTPWSSessionTurnPlan
+func planHTTPWSSessionTurn(body []byte, scope string, accountID int64, previous *openaiws.HTTPWSSessionCheckpoint, siwc bool) (HTTPWSSessionTurnPlan, error) {
+	plan := HTTPWSSessionTurnPlan{siwc: siwc}
 	if scope == "" {
 		return HTTPWSSessionTurnPlan{Payload: body, Reason: "anonymous"}, nil
 	}
@@ -50,7 +51,7 @@ func PlanHTTPWSSessionTurn(body []byte, scope string, accountID int64, previous 
 	if previous != nil {
 		prefix = len(previous.InputItemHashes)
 	}
-	history, reason, err := readHTTPWSSessionHistory(request["input"], prefix, httpWSSessionMaxBaseline)
+	history, reason, err := readHTTPWSSessionHistory(request["input"], prefix, httpWSSessionMaxBaseline, false)
 	if err != nil || reason != "" {
 		plan.Reason = reason
 		return plan, err
@@ -76,6 +77,10 @@ func PlanHTTPWSSessionTurn(body []byte, scope string, accountID int64, previous 
 	}
 	if !httpWSSessionHashPrefix(previous.InputItemHashes, history.hashes) {
 		plan.Reason = "history_prefix_changed"
+		return plan, nil
+	}
+	if siwc && len(history.hashes) == prefix {
+		plan.Reason = "history_not_extended"
 		return plan, nil
 	}
 	if !plan.CheckpointReusable || !history.tools[history.priorTools:].paired(previous.PendingToolCalls) {
@@ -115,7 +120,7 @@ func CompleteHTTPWSSessionTurn(plan HTTPWSSessionTurnPlan, responseID string, ou
 	if len(output) > 0 && !json.Valid(output) {
 		return openaiws.HTTPWSSessionCheckpoint{}, false, fmt.Errorf("decode HTTP WS output: invalid JSON")
 	}
-	history, reason, err := readHTTPWSSessionHistory(output, 0, httpWSSessionMaxBaseline-len(plan.NextCheckpoint.InputItemHashes))
+	history, reason, err := readHTTPWSSessionHistory(output, 0, httpWSSessionMaxBaseline-len(plan.NextCheckpoint.InputItemHashes), plan.siwc)
 	if err != nil || reason != "" || plan.NextCheckpoint.Scope == "" {
 		return openaiws.HTTPWSSessionCheckpoint{}, false, err
 	}
@@ -223,7 +228,7 @@ type httpWSSessionHistory struct {
 
 // 输入来自已校验的 JSON。一个 decoder 逐项生成摘要，只保留配对所需的工具项。
 // 用原数组的字节偏移截取增量，避免将比较时规范化的字段发回上游。
-func readHTTPWSSessionHistory(raw json.RawMessage, prefix, limit int) (httpWSSessionHistory, string, error) {
+func readHTTPWSSessionHistory(raw json.RawMessage, prefix, limit int, siwcOutput bool) (httpWSSessionHistory, string, error) {
 	var history httpWSSessionHistory
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
@@ -244,6 +249,13 @@ func readHTTPWSSessionHistory(raw json.RawMessage, prefix, limit int) (httpWSSes
 		var item map[string]any
 		if err := decoder.Decode(&item); err != nil || item == nil {
 			return httpWSSessionHistory{}, "non_self_contained_input", nil
+		}
+		if siwcOutput {
+			// 与下一轮 SIWC 回放投影一致，只删除临时 item ID，保留 call_id。
+			kind, _ := item["type"].(string)
+			if siwcDropsReplayID(kind, item["role"] != nil) {
+				delete(item, "id")
+			}
 		}
 		hash, eligible, err := httpWSSessionDecodedItemDigest(item)
 		if err != nil || !eligible {

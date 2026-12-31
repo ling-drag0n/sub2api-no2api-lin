@@ -397,6 +397,11 @@ func (h *OpenAIGatewayHandler) handleFailoverExhausted(c *gin.Context, failoverE
 	if h.applyOpenAIFailoverPassthroughRule(c, statusCode, responseBody, streamStarted) {
 		return
 	}
+	if failoverErr.Reason == gatewaycore.OpenAISIWCCapabilityMismatchReason {
+		// 已脱敏的能力拒绝不是网关故障。候选耗尽后仍保留原始 400/422 语义。
+		h.handleStreamingAwareError(c, failoverErr.ClientStatusCode, "invalid_request_error", failoverErr.ClientMessage, streamStarted)
+		return
+	}
 
 	// 使用默认的错误映射
 	if failoverErr.StreamReadErrorCode != "" {

@@ -519,7 +519,37 @@ describe('EditAccountModal', () => {
     expect(mountModal(buildOpenAIPATAccount()).find('[data-testid="edit-openai-http-ws-sse-acceleration"]').exists()).toBe(false)
   })
 
-  it.each(['siwc', 'agentIdentity', 'personalAccessToken'])(
+  it('only opts SIWC into HTTP WS via the explicit mode, never legacy acceleration or prewarm', async () => {
+    const account = {
+      ...buildAccount(),
+      type: 'oauth',
+      credentials: { auth_mode: 'siwc' },
+      extra: { openai_oauth_ws_sse_acceleration: true, codex_prewarm_continuation_enabled: true },
+    }
+    updateAccountMock.mockReset().mockResolvedValue(account)
+    checkMixedChannelRiskMock.mockReset().mockResolvedValue({ has_risk: false })
+    const wrapper = mountModal(account)
+    const select = () => wrapper.get<HTMLSelectElement>('[data-testid="edit-openai-http-ws-sse-acceleration"]')
+    expect(select().element.value).toBe('off')
+    expect(wrapper.find('[data-testid="edit-codex-prewarm-continuation"]').exists()).toBe(false)
+    await select().setValue('first_turn')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(1))
+    const extra = updateAccountMock.mock.calls[0]?.[1]?.extra
+    expect(extra.openai_http_ws_session_mode).toBe('first_turn')
+    expect(extra).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
+    expect(extra).not.toHaveProperty('codex_prewarm_continuation_enabled')
+
+    await wrapper.setProps({ account: { ...account, extra: { openai_http_ws_session_mode: 'full_session' } } })
+    expect(select().element.value).toBe('full_session')
+    await select().setValue('off')
+    await wrapper.get('form#edit-account-form').trigger('submit.prevent')
+    await vi.waitFor(() => expect(updateAccountMock).toHaveBeenCalledTimes(2))
+    expect(updateAccountMock.mock.calls[1]?.[1]?.extra?.openai_http_ws_session_mode).toBe('off')
+    wrapper.unmount()
+  })
+
+  it.each(['agentIdentity', 'personalAccessToken'])(
     'clears stale HTTP WS acceleration when editing %s accounts', async authMode => {
       const account = {
         ...buildAccount(),

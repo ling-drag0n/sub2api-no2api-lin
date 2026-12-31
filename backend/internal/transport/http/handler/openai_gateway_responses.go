@@ -479,6 +479,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					requiredCapability = openAIResponsesRequiredCapabilityForRequest(imageIntent,
 						compactionRoute.requiresResponses(), requestPlatform, reqModel, mapping.Mapped, mapping.MappedModel)
 				}
+				attempt = h.gatewayService.WithSIWCResponsesTransport(attempt, c, mappedBody(mapping.Mapped, mapping.MappedModel))
 				return h.gatewayService.SelectAccountWithSchedulerForCapability(attempt, id, previousResponseID,
 					sessionHash, reqModel, failedAccountIDs, requiredTransport, requiredCapability, requireCompact,
 					false, !imageIntent, requestPlatform)

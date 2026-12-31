@@ -2,15 +2,16 @@ package protocol
 
 import (
 	"strconv"
+	"strings"
 
 	"github.com/cespare/xxhash/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
 
-// DeriveResponsesAffinitySeed 为软选号和 SIWC HTTP 缓存计算首轮摘要。
-// 追加历史、调用结果和单独的模型名不构成会话，也不参与硬续接。
-func DeriveResponsesAffinitySeed(c *gin.Context, body []byte) string {
+// DeriveResponsesAffinitySeeds 一次扫描，分别返回包含首问的选号摘要和不含首问的模板摘要。
+// 模板仅用于上游缓存亲和，不授予续接权限。
+func DeriveResponsesAffinitySeeds(c *gin.Context, body []byte) (conversation, template string) {
 	index := OpenAIRequestBodyIndexFor(c, body)
 	input := index.Lookup("input")
 	h := xxhash.New()
@@ -28,8 +29,10 @@ func DeriveResponsesAffinitySeed(c *gin.Context, body []byte) string {
 	if tools := index.Lookup("tools"); tools.IsArray() && tools.Get("0").Exists() {
 		write("tools", tools)
 	}
+	hasPrefix := false
 	if instructions := index.Lookup("instructions"); instructions.Str != "" {
 		write("instructions", instructions)
+		hasPrefix = strings.TrimSpace(instructions.Str) != ""
 	}
 	var first gjson.Result
 	if input.Type == gjson.String {
@@ -37,30 +40,41 @@ func DeriveResponsesAffinitySeed(c *gin.Context, body []byte) string {
 	} else if input.IsArray() {
 		prefix := true
 		input.ForEach(func(_, item gjson.Result) bool {
-			switch role := item.Get("role").Str; role {
-			case "system", "developer":
-				if prefix {
-					write(role, responsesAffinityContent(item.Get("content")))
-				}
-				return true
-			case "user":
+			role := item.Get("role").Str
+			if role == "user" {
 				first = responsesAffinityContent(item.Get("content"))
 				return false
-			case "":
-				if item.Get("type").Str == "input_text" {
-					first = item.Get("text")
-					return false
-				}
 			}
-			prefix = false
+			kind := item.Get("type").Str
+			switch {
+			case kind == "additional_tools":
+				// 显式声明可省略 role 或使用 developer，不打断后续指令前缀。
+				if tools := item.Get("tools"); tools.IsArray() && tools.Get("0").Exists() {
+					write("additional_tools", tools)
+				}
+			case role == "system" || role == "developer":
+				if prefix {
+					content := responsesAffinityContent(item.Get("content"))
+					write(role, content)
+					hasPrefix = hasPrefix || hasMeaningfulOpenAIContent(content)
+				}
+			case role == "" && kind == "input_text":
+				first = item.Get("text")
+				return false
+			default:
+				prefix = false
+			}
 			return true
 		})
 	}
 	if !hasMeaningfulOpenAIContent(first) {
-		return ""
+		return "", ""
+	}
+	if hasPrefix {
+		template = ContentSessionSeedPrefix + "template:" + strconv.FormatUint(h.Sum64(), 16)
 	}
 	write("user", first)
-	return ContentSessionSeedPrefix + "responses:" + strconv.FormatUint(h.Sum64(), 16)
+	return ContentSessionSeedPrefix + "responses:" + strconv.FormatUint(h.Sum64(), 16), template
 }
 
 // 仅折叠单一纯文本块，保留混合内容、块顺序和额外字段。

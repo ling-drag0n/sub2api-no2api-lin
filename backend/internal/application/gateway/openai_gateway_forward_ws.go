@@ -34,7 +34,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesWS(ctx context.Context, c *
 		return nil, err, false
 	}
 	clearOpenCodeInboundBody(c)
-	_, hasPreviousResponseID := wsReqBody["previous_response_id"]
+	hasPreviousResponseID := openaiws.OpenAIWSPayloadString(wsReqBody, "previous_response_id") != ""
 	openaiws.LogOpenAIWSModeDebug(
 		"forward_start account_id=%d account_type=%s model=%s stream=%v has_previous_response_id=%v",
 		account.ID,
@@ -52,6 +52,7 @@ func (s *OpenAIGatewayService) forwardOpenAIResponsesWS(ctx context.Context, c *
 	wsAttempts := 0
 	var wsResult *domain.OpenAIForwardResult
 	var wsErr error
+	var rejection *siwcRejection
 	wsLastFailureReason := ""
 	agentTaskRecoveryTried := false
 	wsPrevResponseRecoveryTried := false
@@ -146,15 +147,8 @@ wsRetryLoop:
 			fingerprintIDs,
 			!wsAuthRecoveryTried && !httpWSClientBridge,
 		)
-		if wsErr == nil {
-			break
-		}
-		var rejection *siwcRejection
-		if errors.As(wsErr, &rejection) {
-			return wsResult, rejection.writeHTTP(c, http.StatusOK), false
-		}
-		// 转发层已交回本轮结果，保留原计价信息并停止重连或换协议重放。
-		if wsResult != nil {
+		// 业务拒绝和已产生用量的失败都走统一计价收尾，不在重连循环内重放。
+		if wsErr == nil || errors.As(wsErr, &rejection) || wsResult != nil {
 			break
 		}
 		var fallback *openaiws.OpenAIWSFallbackError
@@ -327,18 +321,27 @@ wsRetryLoop:
 		if wsResult.BillingModel == "" {
 			wsResult.BillingModel = billingModel
 		}
-		if wsResult.ImageCount > 0 {
+		if wsResult.ImageCount > 0 && imageBillingModel != "" {
 			wsResult.ImageSize = imageSizeTier
 			wsResult.ImageInputSize = imageInputSize
 			wsResult.BillingModel = imageBillingModel
 		}
 	}
-	if wsErr == nil || (wsResult != nil && wsResult.ClientDisconnect) {
-		if wsErr != nil {
-			// The client left before the terminal event: settle drained usage
-			// without HTTP replay or account failover.
-			return wsResult, wsErr, false
+	if wsErr != nil && wsResult != nil && wsResult.ClientDisconnect {
+		// 客户端断开后只结算已读到的用量，不重放或再次下发错误。
+		return wsResult, wsErr, false
+	}
+	if rejection != nil {
+		// 仅客户端指定的 parent 依赖原连接；自动裁剪前的完整历史仍在调用方。
+		if httpWSClientBridge && wsResult == nil && !hasPreviousResponseID {
+			if failover := siwcFailover(c, rejection); failover != nil {
+				learnSIWCCapabilityEvidence(c, account, rejection.evidence)
+				return nil, failover, false
+			}
 		}
+		return wsResult, rejection.writeHTTP(c, http.StatusOK), false
+	}
+	if wsErr == nil {
 		s.clearOpenAIWSFallbackCooling(account.ID)
 		firstTokenMs := int64(0)
 		hasFirstTokenMs := wsResult != nil && wsResult.FirstTokenMs != nil

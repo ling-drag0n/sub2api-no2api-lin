@@ -15,6 +15,7 @@ import {
   formatPoolModeRetryStatusCodes,
   isOpenAIPersonalAccessTokenCredentials,
   isOpenAIWSSSEAccelerationEligible,
+  openAIAuthMode,
   normalizeCodexFingerprintMode,
   normalizePoolModeRetryCount,
   parseTempUnschedRules,
@@ -141,8 +142,9 @@ function syncOpenAIFields(
     fallbackEnabledKeys: ['responses_websockets_v2_enabled', 'openai_ws_enabled'],
     defaultMode: OPENAI_WS_MODE_OFF,
   })
+  const siwc = openAIAuthMode(credentials) === 'siwc'
   state.openaiHTTPWSMode.value =
-    isOpenAIWSSSEAccelerationEligible(newAccount) ? readOpenAIHTTPWSMode(extra) : 'off'
+    isOpenAIWSSSEAccelerationEligible(newAccount) ? readOpenAIHTTPWSMode(extra, !siwc) : 'off'
   state.openaiAPIKeyResponsesWebSocketV2Mode.value = resolveOpenAIWSModeFromExtra(extra, {
     modeKey: 'openai_apikey_responses_websockets_v2_mode',
     enabledKey: 'openai_apikey_responses_websockets_v2_enabled',
@@ -152,7 +154,7 @@ function syncOpenAIFields(
   state.codexFingerprintMode.value = newAccount.type === 'oauth'
     ? normalizeCodexFingerprintMode(extra?.codex_fingerprint_mode)
     : 'off'
-  state.codexPrewarmContinuationEnabled.value = newAccount.type === 'oauth' && extra?.codex_prewarm_continuation_enabled === true
+  state.codexPrewarmContinuationEnabled.value = newAccount.type === 'oauth' && !siwc && extra?.codex_prewarm_continuation_enabled === true
   state.codexThinkingTagNormalizationEnabled.value = newAccount.type === 'apikey' && extra?.codex_thinking_tag_normalization_enabled === true
 
   if (newAccount.type === 'oauth' || newAccount.type === 'setup-token') {

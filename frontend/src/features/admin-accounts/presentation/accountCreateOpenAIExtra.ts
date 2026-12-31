@@ -57,7 +57,7 @@ export function buildCreateOpenAIExtra(state: CreateOpenAIExtraState, base?: Rec
     extra.openai_apikey_responses_websockets_v2_mode = openaiAPIKeyResponsesWebSocketV2Mode.value
     extra.openai_apikey_responses_websockets_v2_enabled = isOpenAIWSModeEnabled(openaiAPIKeyResponsesWebSocketV2Mode.value)
   }
-  const accelerationUnsupportedInput = openaiOAuthInputMethod === 'siwc' || openaiOAuthInputMethod === 'agent_identity' || openaiOAuthInputMethod === 'codex_pat'
+  const accelerationUnsupportedInput = openaiOAuthInputMethod === 'agent_identity' || openaiOAuthInputMethod === 'codex_pat'
   if (form.type === 'oauth' && !accelerationUnsupportedInput) {
     extra.openai_http_ws_session_mode = openaiHTTPWSMode.value
   } else {
@@ -83,7 +83,7 @@ export function buildCreateOpenAIExtra(state: CreateOpenAIExtraState, base?: Rec
   } else {
     delete extra.openai_responses_flatten_namespaces
   }
-  if (form.type === 'oauth' && codexPrewarmContinuationEnabled.value) {
+  if (form.type === 'oauth' && openaiOAuthInputMethod !== 'siwc' && codexPrewarmContinuationEnabled.value) {
     extra.codex_prewarm_continuation_enabled = true
   } else {
     delete extra.codex_prewarm_continuation_enabled

@@ -21,15 +21,15 @@ func TestSIWCToolContractEquivalentDeclarations(t *testing.T) {
 				body := `{"tools":[{"type":"function","name":"lookup","description":"current","defer_loading":false,"` + top + `":` + schema + `}],
 					"input":[{"type":"additional_tools","id":"at_keep","tools":[{"type":"function","name":"lookup","description":"old","defer_loading":true,"` + carrier + `":` + schema + `}]}]}`
 				request := decodeSIWCSearchFixture(t, body)
-				changed, err := normalizeSIWCTools(request)
+				change, err := normalizeSIWCTools(request)
 				require.NoError(t, err)
-				require.True(t, changed)
+				require.Equal(t, siwcToolsRewritten, change)
 				out, err := json.Marshal(request)
 				require.NoError(t, err)
 				require.JSONEq(t, `{"input":[{"type":"additional_tools","id":"at_keep","tools":[{"type":"function","name":"lookup","description":"current","parameters":`+schema+`}]}]}`, string(out))
-				changed, err = normalizeSIWCTools(request)
+				change, err = normalizeSIWCTools(request)
 				require.NoError(t, err)
-				require.False(t, changed)
+				require.Equal(t, siwcToolsUnchanged, change)
 			})
 		}
 	}
@@ -44,9 +44,9 @@ func TestSIWCToolContractMultipleGroups(t *testing.T) {
 		{"type":"additional_tools","id":"at_keep","tools":[{"type":"function","name":"lookup"},{"type":"custom","name":"edit"}]}
 	]}`
 	request := decodeSIWCSearchFixture(t, body)
-	changed, err := normalizeSIWCTools(request)
+	change, err := normalizeSIWCTools(request)
 	require.NoError(t, err)
-	require.True(t, changed)
+	require.Equal(t, siwcToolsRewritten, change)
 	out, err := json.Marshal(request)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"input":[
@@ -63,9 +63,9 @@ func TestSIWCToolContractDeduplicatesTopLevelAcrossCarriers(t *testing.T) {
 		{"type":"additional_tools","tools":[{"type":"function","name":"lookup","description":"older","parameters":{"type":"object"}}]}
 	]}`
 	request := decodeSIWCSearchFixture(t, body)
-	changed, err := normalizeSIWCTools(request)
+	change, err := normalizeSIWCTools(request)
 	require.NoError(t, err)
-	require.True(t, changed)
+	require.Equal(t, siwcToolsRewritten, change)
 	out, err := json.Marshal(request)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"input":[{"type":"additional_tools","tools":[{"type":"function","name":"lookup","description":"current","parameters":{"type":"object"}}]}]}`, string(out))
@@ -75,9 +75,9 @@ func TestSIWCToolContractNamespace(t *testing.T) {
 	const current = `{"type":"namespace","name":"team","description":"current","tools":[{"type":"function","name":"read","parameters":{"type":"object"}},{"type":"custom","name":"write"}]}`
 	const old = `{"type":"namespace","name":"team","description":"old","tools":[{"type":"custom","name":"write"},{"type":"function","name":"read","description":"old","input_schema":{"type":"object"}}]}`
 	request := decodeSIWCSearchFixture(t, `{"tools":[`+current+`],"input":[{"type":"additional_tools","tools":[`+old+`]}]}`)
-	changed, err := normalizeSIWCTools(request)
+	change, err := normalizeSIWCTools(request)
 	require.NoError(t, err)
-	require.True(t, changed)
+	require.Equal(t, siwcToolsRewritten, change)
 	out, err := json.Marshal(request)
 	require.NoError(t, err)
 	require.JSONEq(t, `{"tools":[`+current+`],"input":[]}`, string(out))
@@ -126,10 +126,10 @@ func TestSIWCToolContractRejectsConflictsAtomically(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			body := `{"tools":[{"type":"function","name":"valid","defer_loading":true}],"input":[{"type":"additional_tools","tools":[` + tools + `]}]}`
 			request := decodeSIWCSearchFixture(t, body)
-			changed, err := normalizeSIWCTools(request)
+			change, err := normalizeSIWCTools(request)
 			require.ErrorContains(t, err, "conflicting")
 			require.NotContains(t, err.Error(), "private")
-			require.False(t, changed)
+			require.Equal(t, siwcToolsUnchanged, change)
 			out, err := json.Marshal(request)
 			require.NoError(t, err)
 			require.JSONEq(t, body, string(out))

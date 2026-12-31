@@ -200,3 +200,66 @@ func TestSIWCCompactSelectionUsesSupportedAccounts(t *testing.T) {
 		})
 	}
 }
+
+func TestSIWCResponsesCapabilityFollowsBridge(t *testing.T) {
+	resetSIWCCapabilityStoreForTest(t)
+	conn := newHTTPWSSessionFlowConn(`{"type":"error","status":400,"error":{"code":"subscription_sharing_unsupported_capability","param":"tools"}}`)
+	svc, account, _, _ := newHTTPWSSessionFlowFixture(t, conn)
+	account.Credentials["auth_mode"] = "siwc"
+	svc.cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = true
+	body := httpWSSessionFlowRequest("["+httpWSSessionFlowUserOne+"]", `,"tools":[{"type":"web_search"}]`)
+	_, _, err := forwardSIWCHTTPWSToolTurn(t, svc, account, body)
+	var failure *domain.UpstreamFailoverError
+	require.ErrorAs(t, err, &failure)
+	c, _ := newHTTPWSSessionFlowContext()
+	ctx := WithSIWCCapabilityRequirements(c.Request.Context(), body)
+	require.True(t, siwcCapabilityVetoed(WithSIWCCapabilityTransport(ctx, "ws"), account, "gpt-5.6", false))
+	require.False(t, siwcCapabilityVetoed(ctx, account, "gpt-5.6", false), "other HTTP endpoints")
+	selection := WithSIWCCapabilityTransport(svc.WithSIWCResponsesTransport(ctx, c, body), "any")
+	veto := func() bool { return siwcCapabilityVetoed(selection, account, "gpt-5.6", false) }
+	require.True(t, veto(), "WS rejection must affect the next bridged HTTP request")
+	require.True(t, siwcCapabilityVetoed(WithOpenAIForwardModel(selection, "gpt-5.6", false), account, "public", false))
+	account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey] = domain.OpenAIHTTPWSSessionModeFirstTurn
+	require.False(t, veto(), "first_turn does not bridge tools")
+	account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey] = domain.OpenAIHTTPWSSessionModeFullSession
+	account.Extra["openai_ws_force_http"] = true
+	require.False(t, veto(), "account forces HTTP")
+	account.Extra["openai_ws_force_http"] = false
+	svc.cfg.Gateway.OpenAIWS.Enabled = false
+	require.False(t, veto(), "global WS disabled")
+	svc.cfg.Gateway.OpenAIWS.Enabled = true
+	now := time.Now()
+	svc.httpWSSessions.disable(openAIHTTPWSSessionScope(c, account, httpWSSessionIdentity(c, body)), "upgrade_required", now, now, 0)
+	require.False(t, veto(), "session already fell back to HTTP")
+	require.Empty(t, currentHTTPWSSession(c).originalBody, "selection must not stage a dispatch")
+
+	t.Run("candidate group owns fallback and transport policy", func(t *testing.T) {
+		candidate := &domain.Group{ID: 12, Platform: domain.PlatformOpenAI, Status: domain.StatusActive, Hydrated: true}
+		next := domain.WithAPIKeyGroupRoutingAttempt(ctx, domain.APIKeyRuntimeGroupBinding{
+			APIKeyGroupBinding: domain.APIKeyGroupBinding{GroupID: candidate.ID}, Group: candidate,
+		})
+		attempt := svc.WithSIWCResponsesTransport(next, c, body)
+		require.True(t, siwcCapabilityVetoed(attempt, account, "gpt-5.6", false), "do not inherit the old group's fallback")
+		key := httpWSSessionScopeForGroup(candidate.ID, 0, account, httpWSSessionIdentity(c, body))
+		svc.httpWSSessions.disable(key, "upgrade_required", now, now, 0)
+		require.False(t, siwcCapabilityVetoed(attempt, account, "gpt-5.6", false), "candidate group is on HTTP")
+		candidate.IsDistillationGroup = true
+		require.True(t, siwcCapabilityVetoed(attempt, account, "gpt-5.6", false), "candidate group disallows HTTP fallback")
+	})
+
+	for _, extra := range []string{"", `,"previous_response_id":null`, `,"previous_response_id":""`} {
+		c, _ := newHTTPWSSessionFlowContext()
+		c.Request.Header.Del("session_id")
+		c.Set("api_key", &domain.APIKey{ID: 73})
+		mapped := httpWSSessionFlowRequest("["+httpWSSessionFlowUserOne+"]", `,"tools":[{"type":"web_search"}],"prompt_cache_key":"shared"`+extra)
+		original := svc.ReplaceModelInBody(mapped, "public")
+		hash, _ := svc.GenerateResponsesSessionHashForRequest(c, nil, original)
+		svc.ReleaseOpenAIContentSessionRequest(c.Request.Context(), nil, hash)
+		conversation, _ := siwcResponsesAffinity(c, mapped, true)
+		require.NotEmpty(t, conversation)
+		svc.httpWSSessions.disable(openAIHTTPWSSessionScope(c, account, "siwc:"+conversation), "upgrade_required", now, now, 0)
+		attempt := WithOpenAIForwardModel(WithSIWCCapabilityRequirements(c.Request.Context(), original), "gpt-5.6", false)
+		require.False(t, siwcCapabilityVetoed(svc.WithSIWCResponsesTransport(attempt, c, mapped), account, "public", false),
+			"mapped request should use its HTTP fallback: %s", extra)
+	}
+}

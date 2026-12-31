@@ -43,11 +43,14 @@ func httpWSSessionIdentity(c *gin.Context, body []byte) string {
 }
 
 func httpWSAccountIdentity(account *domain.Account) string {
+	if account.IsOpenAISIWC() {
+		return fmt.Sprintf("%d:siwc:%q", account.ID, account.GetCredential("siwc_subject"))
+	}
 	return fmt.Sprintf("%d:%q:%q", account.ID, account.CodexVirtualClientKey(), account.GetCredential("chatgpt_account_id"))
 }
 
-// 自动裁剪按 Key 隔离。客户端显式给出 parent 时，可由同组同用户的其他 Key
-// 续接，但同一账号行换绑到另一个上游身份后，旧响应不再可用。
+// 普通 OAuth 的显式 parent 可由同组同用户的其他 Key 续接。
+// SIWC 必须回到原握手，归属与 socket 一样按 Key 隔离。
 func httpWSResponseOwner(key *domain.APIKey, account *domain.Account) string {
 	if key == nil || key.ID <= 0 {
 		return ""
@@ -63,5 +66,8 @@ func httpWSResponseOwner(key *domain.APIKey, account *domain.Account) string {
 		return ""
 	}
 	scope := fmt.Sprintf("%d:%d:%s", gatewayprotocol.DerefGroupID(key.GroupID), userID, httpWSAccountIdentity(account))
+	if account.IsOpenAISIWC() {
+		scope += fmt.Sprintf(":k%d", key.ID)
+	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(scope)))
 }

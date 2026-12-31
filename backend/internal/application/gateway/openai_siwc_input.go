@@ -219,12 +219,12 @@ func prepareNormalizedSIWCInput(body []byte, continuation bool, options siwcRequ
 		}
 		return true
 	})
-	if problem != nil || !needsRewrite {
+	if problem != nil {
 		return body, problem
 	}
 
 	changed := false
-	input.ForEach(func(index, item gjson.Result) bool {
+	rewriteItem := func(index, item gjson.Result) bool {
 		i := int(index.Int())
 		kind := item.Get("type").Str
 		raw := normalizedItems[i]
@@ -241,8 +241,7 @@ func prepareNormalizedSIWCInput(body []byte, continuation bool, options siwcRequ
 			}
 		}
 		_, keepID := referenced[item.Get("id").Str]
-		if id := item.Get("id"); err == nil && id.Exists() && !keepID &&
-			(kind == "message" || (kind == "" && item.Get("role").Exists()) || kind == "reasoning" || isCodexToolCallItemType(kind)) {
+		if id := item.Get("id"); err == nil && id.Exists() && !keepID && siwcDropsReplayID(kind, item.Get("role").Exists()) {
 			raw, err = sjson.Delete(raw, "id")
 		}
 		if err != nil {
@@ -252,11 +251,25 @@ func prepareNormalizedSIWCInput(body []byte, continuation bool, options siwcRequ
 		changed = changed || raw != item.Raw
 		normalizedItems[i] = raw
 		return true
-	})
+	}
+	if needsRewrite {
+		input.ForEach(rewriteItem)
+	}
+	// 先按原下标校验，再把合成声明放在历史之前，避免每轮追加破坏前缀。
+	if options.prefixGeneratedTools && problem == nil && len(normalizedItems) > 1 {
+		last := normalizedItems[len(normalizedItems)-1]
+		copy(normalizedItems[1:], normalizedItems)
+		normalizedItems[0] = last
+		changed = true
+	}
 	if problem != nil || !changed {
 		return body, problem
 	}
 	return replaceOpenAIRawInput(body, input, normalizedItems), nil
+}
+
+func siwcDropsReplayID(kind string, hasRole bool) bool {
+	return kind == "message" || (kind == "" && hasRole) || kind == "reasoning" || isCodexToolCallItemType(kind)
 }
 
 // normalizeSIWCInputItemsForWireWithOptions is the final, context-free item contract

@@ -229,7 +229,7 @@ func TestSIWCSharingLimitTransport(t *testing.T) {
 					usage = &domain.OpenAIUsage{}
 					relay := openAIWSResponseRelay{openAIWSForwardAttempt: &openAIWSForwardAttempt{
 						service: s, ctx: ctx, c: c, account: account,
-					}, usage: usage, wroteDownstream: scenario == "output"}
+					}, usage: usage, imageCounter: gatewayprotocol.NewOpenAIImageOutputCounter(), wroteDownstream: scenario == "output"}
 					_, err = relay.acceptEvent([]byte(frame))
 				} else {
 					usage, err = runSIWCNonStreamingTransport(s, c, resp, account, transport, body)
@@ -306,7 +306,7 @@ func TestSIWCCapabilityRejectionTransportReplayBoundary(t *testing.T) {
 						usage = &domain.OpenAIUsage{}
 						relay := openAIWSResponseRelay{openAIWSForwardAttempt: &openAIWSForwardAttempt{
 							service: s, ctx: ctx, c: c, account: account,
-						}, usage: usage}
+						}, usage: usage, imageCounter: gatewayprotocol.NewOpenAIImageOutputCounter()}
 						if scenario == "output" {
 							_, outputErr := relay.acceptEvent([]byte(`{"type":"response.output_text.delta","delta":"visible answer"}`))
 							require.NoError(t, outputErr)

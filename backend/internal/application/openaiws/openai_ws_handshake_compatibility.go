@@ -24,6 +24,9 @@ type openAIWSHandshakeCompatibilityKey struct {
 	betaFeatures     string
 	routingOverride  string
 	chatGPTAccountID string
+	siwcBridgeMode   string
+	siwcSessionID    string
+	siwcScope        string
 	fedRAMP          string
 	responsesLite    string
 	subagent         string
@@ -44,6 +47,11 @@ type openAIWSHandshakeCompatibilityKey struct {
 
 func OpenAIWSAcquireCompatibility(req OpenAIWSAcquireRequest) openAIWSHandshakeCompatibilityKey {
 	compatibility := NormalizeOpenAIWSHandshakeCompatibility(req.Headers)
+	if req.SIWCBridgeMode != "" {
+		compatibility.siwcBridgeMode = req.SIWCBridgeMode
+		compatibility.siwcSessionID = req.Headers.Get("session_id")
+		compatibility.siwcScope = req.SIWCBridgeScope
+	}
 	// A nil header set is used by lightweight pool callers/tests that seed a
 	// connection without a real handshake. Keep that legacy zero key reusable;
 	// all production WS paths provide the final handshake headers, so routed URL

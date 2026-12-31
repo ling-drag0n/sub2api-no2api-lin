@@ -10,11 +10,19 @@ import (
 
 const siwcSearchHint = "Use client tool_search or declare tools explicitly"
 
+type siwcToolChange uint8
+
+const (
+	siwcToolsUnchanged siwcToolChange = iota
+	siwcToolsRewritten
+	siwcToolsAppended // 仅此状态表示在 input 末尾新建了工具组。
+)
+
 // 移植自 DeanZFC/sub2api-custom 9db5762d 的静态工具声明契约。
 // 客户端搜索先由 lowerSIWCClientSearch 降级；此处实体化声明并移除旧搜索标记。
-func normalizeSIWCTools(request map[string]any) (bool, error) {
+func normalizeSIWCTools(request map[string]any) (siwcToolChange, error) {
 	if siwcSearchChoice(request["tool_choice"]) {
-		return false, &siwcInputError{"tool_choice", "invalid_tools", "cannot select tool_search. " + siwcSearchHint}
+		return siwcToolsUnchanged, &siwcInputError{"tool_choice", "invalid_tools", "cannot select tool_search. " + siwcSearchHint}
 	}
 	var state siwcToolDeclarations
 	var kept, moved []any
@@ -22,12 +30,12 @@ func normalizeSIWCTools(request map[string]any) (bool, error) {
 	placed := make(siwcToolSet)
 	tools, ok := request["tools"].([]any)
 	if !ok && request["tools"] != nil {
-		return false, &siwcInputError{"tools", "invalid_tools", "tools must be an array"}
+		return siwcToolsUnchanged, &siwcInputError{"tools", "invalid_tools", "tools must be an array"}
 	}
 	for i, raw := range tools {
 		tool, err := state.unique(raw, current)
 		if err != nil {
-			return false, siwcDeclarationError(fmt.Sprintf("tools[%d]", i), err)
+			return siwcToolsUnchanged, siwcDeclarationError(fmt.Sprintf("tools[%d]", i), err)
 		}
 		if tool == nil {
 			continue
@@ -56,7 +64,7 @@ func normalizeSIWCTools(request map[string]any) (bool, error) {
 		}
 		declarations, ok := item["tools"].([]any)
 		if !ok {
-			return false, &siwcInputError{fmt.Sprintf("input[%d].tools", i), "invalid_tools", "additional_tools.tools must be an array"}
+			return siwcToolsUnchanged, &siwcInputError{fmt.Sprintf("input[%d].tools", i), "invalid_tools", "additional_tools.tools must be an array"}
 		}
 		if target == nil {
 			input = append([]any(nil), input...)
@@ -65,14 +73,14 @@ func normalizeSIWCTools(request map[string]any) (bool, error) {
 		for j, declaration := range declarations {
 			tool, err := state.unique(declaration, placed)
 			if err != nil {
-				return false, siwcDeclarationError(fmt.Sprintf("input[%d].tools[%d]", i, j), err)
+				return siwcToolsUnchanged, siwcDeclarationError(fmt.Sprintf("input[%d].tools[%d]", i, j), err)
 			}
 			if tool == nil {
 				continue
 			}
 			if preferred := current[siwcToolName(tool)]; preferred != nil {
 				if !sameSIWCToolContract(preferred, tool) {
-					return false, siwcSearchToolsProblem(errSIWCToolConflict.Error())
+					return siwcToolsUnchanged, siwcSearchToolsProblem(errSIWCToolConflict.Error())
 				}
 				tool = preferred
 			}
@@ -89,14 +97,19 @@ func normalizeSIWCTools(request map[string]any) (bool, error) {
 		}
 	}
 	if state.search && !state.static {
-		return false, &siwcInputError{"tools", "invalid_tools", "Cannot resolve tool_search without explicit tools. " + siwcSearchHint}
+		return siwcToolsUnchanged, &siwcInputError{"tools", "invalid_tools", "Cannot resolve tool_search without explicit tools. " + siwcSearchHint}
 	}
+	if !state.changed {
+		return siwcToolsUnchanged, nil
+	}
+	change := siwcToolsRewritten
 	if target == nil && len(moved) > 0 {
 		var err error
 		input, err = appendOpenAIResponsesLiteAdditionalTools(request["input"], moved)
 		if err != nil {
-			return false, &siwcInputError{"input", "invalid_input", "provide a string or array of input items"}
+			return siwcToolsUnchanged, &siwcInputError{"input", "invalid_input", "provide a string or array of input items"}
 		}
+		change = siwcToolsAppended
 	} else if target != nil {
 		targetTools, _ := target["tools"].([]any)
 		for _, raw := range moved {
@@ -116,16 +129,13 @@ func normalizeSIWCTools(request map[string]any) (bool, error) {
 			}
 			for key := range item {
 				if key != "tools" && key != "type" && (key != "role" || item[key] != "developer") {
-					return false, &siwcInputError{fmt.Sprintf("input[%d]", i), "invalid_tools", "cannot remove a referenced tool group. Start a new session."}
+					return siwcToolsUnchanged, &siwcInputError{fmt.Sprintf("input[%d]", i), "invalid_tools", "cannot remove a referenced tool group. Start a new session."}
 				}
 			}
 			keptInput = append(keptInput, input[start:i]...)
 			start = i + 1
 		}
 		input = append(keptInput, input[start:]...)
-	}
-	if !state.changed {
-		return false, nil
 	}
 	if len(moved) > 0 || target != nil {
 		request["input"] = input
@@ -137,7 +147,7 @@ func normalizeSIWCTools(request map[string]any) (bool, error) {
 			request["tools"] = kept
 		}
 	}
-	return true, nil
+	return change, nil
 }
 
 func siwcSearchChoice(raw any) bool {

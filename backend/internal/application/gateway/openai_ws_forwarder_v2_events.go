@@ -25,14 +25,6 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 	}
 
 	eventType, eventResponseID, response := openaiws.ParseOpenAIWSEventEnvelope(message)
-	if rejection := r.service.siwcEventRejection(r.c, r.account, eventType, message); rejection != nil {
-		rejection.captureStreamUsage(r.usage)
-		if r.responseID == "" {
-			r.responseID = eventResponseID
-		}
-		r.upstreamTerminalEvent = eventType
-		return false, rejection
-	}
 	if r.httpWSSession && r.httpWSSessionPlan.CheckpointReusable {
 		r.httpWSSessionOutput.Observe(original, eventType)
 	}
@@ -48,6 +40,19 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 		r.upstreamProgress = true
 	}
 	failureEvent := eventType == "error" || eventType == "response.failed" || eventType == ""
+	if failureEvent {
+		if rejection := parseSIWCRejection(r.c, r.account, http.StatusOK, message); rejection != nil {
+			if rejection.sharingLimit() {
+				r.service.observeSIWCUsageLimit(r.c, r.account, rejection)
+			}
+			r.upstreamProgress = r.upstreamProgress || openAIJSONFailureHasSemanticOutput(message)
+			if r.responseID == "" {
+				r.responseID = eventResponseID
+			}
+			r.upstreamTerminalEvent = gatewayprotocol.FirstNonEmptyString(eventType, "error")
+			return false, rejection
+		}
+	}
 	if failureEvent && r.canReplay() && openAIHTTPToolResultRetry(r.c, r.account, message) {
 		r.lease.MarkBroken()
 		return false, r.service.toolResultFailover(r.ctx, r.c, r.account, r.lease.HandshakeHeaders(), message, r.mappedModel)

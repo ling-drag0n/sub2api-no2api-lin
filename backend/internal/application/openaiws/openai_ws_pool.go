@@ -95,6 +95,9 @@ type OpenAIWSAcquireRequest struct {
 	ForceNewConn bool
 	// ForcePreferredConn: 强制本次只使用 PreferredConnID，禁止漂移到其它连接。
 	ForcePreferredConn bool
+	// 同模板的不同对话可以共享缓存提示，不能覆盖彼此的连接检查点。
+	SIWCBridgeMode  string
+	SIWCBridgeScope string
 }
 
 type OpenAIWSConnLease struct {
@@ -1227,6 +1230,13 @@ retryAcquire:
 				return nil, ErrOpenAIWSPreferredConnUnavailable
 			}
 			preferredConn, ok := ap.conns[preferredConnID]
+			if preferredConn != nil && req.SIWCBridgeMode != "" && compatibility.siwcSessionID == "" {
+				// 显式 parent 可以省略会话头，归属和交付点在原连接租约上复核。
+				compatibility.siwcSessionID = preferredConn.handshakeCompatibility.siwcSessionID
+				if compatibility.siwcScope == "" {
+					compatibility.siwcScope = preferredConn.handshakeCompatibility.siwcScope
+				}
+			}
 			if !ok || preferredConn == nil || preferredConn.isClosed() || preferredConn.isUnusable() || !preferredConn.matchesHandshakeCompatibility(compatibility) {
 				if ok && preferredConn != nil && (preferredConn.isClosed() || preferredConn.isUnusable()) {
 					delete(ap.conns, preferredConn.id)

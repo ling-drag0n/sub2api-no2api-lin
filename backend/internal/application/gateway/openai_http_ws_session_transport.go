@@ -97,30 +97,57 @@ func (r *httpWSSessionRoutes) remember(key, reason string, started, now time.Tim
 	r.entries[key] = state
 }
 
-func (s *OpenAIGatewayService) routeHTTPWSSession(ctx context.Context, c *gin.Context, account *domain.Account, body []byte, now time.Time, decision domain.OpenAIWSProtocolDecision) domain.OpenAIWSProtocolDecision {
+// 选号只读会话降级状态，不消费过期后的首次恢复机会，也不发布候选账号的路由。
+func (r *httpWSSessionRoutes) cooling(key string, now time.Time) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.entries[key].active(now)
+}
+
+func (s *OpenAIGatewayService) planHTTPWSSessionRoute(ctx context.Context, c *gin.Context, account *domain.Account, body []byte, decision domain.OpenAIWSProtocolDecision, siwcAffinity string) (httpWSSessionRoute, string) {
+	// 跨组选号成功后才会更新 Gin 中的 API Key，预测期间应使用本次候选分组。
+	groupID, attempting := ctx.Value(domain.ApiKeyGroupRoutingAttemptKey{}).(int64)
+	if !attempting {
+		groupID = openaiws.GetOpenAIGroupIDFromContext(c)
+	}
+	keyID := gatewayprotocol.GetAPIKeyIDFromContext(c)
 	firstTurn := isOpenAIHTTPWSSSEAccelerationDecision(decision)
 	route := httpWSSessionRoute{originalBody: body}
 	if !firstTurn {
 		route.identity = httpWSSessionIdentity(c, body)
+		if account.IsOpenAISIWC() {
+			if !validSIWCConversationHeaders(c.Request.Header) {
+				route.identity = ""
+			} else if route.identity == "" && siwcAffinity != "" {
+				// 仅用于找到候选 socket。能否增量由独占租约上的历史比对决定。
+				route.identity = "siwc:" + siwcAffinity
+			}
+		}
 		if route.identity != "" {
-			route.scope = openAIHTTPWSSessionScope(c, account, route.identity)
+			route.scope = httpWSSessionScopeForGroup(groupID, keyID, account, route.identity)
 		}
 	}
 	if firstTurn || (s.openAIWSHTTPTransportAllowed(ctx, c, account) && gjson.GetBytes(body, "previous_response_id").String() == "") {
-		route.edgeKey = fmt.Sprintf("edge:%d:%d:%d:%x", openaiws.GetOpenAIGroupIDFromContext(c), gatewayprotocol.GetAPIKeyIDFromContext(c), account.ID, sha256.Sum256([]byte(account.EgressRoute().CacheKey()+"\x00"+gjson.GetBytes(body, "model").String())))
+		route.edgeKey = fmt.Sprintf("edge:%d:%d:%d:%x", groupID, keyID, account.ID, sha256.Sum256([]byte(account.EgressRoute().CacheKey()+"\x00"+gjson.GetBytes(body, "model").String())))
 		key := route.scope
 		if key == "" && s.openAIWSFallbackCooldown() > 0 {
 			// 首轮和匿名请求只短暂避开相同路由，独立于 403 退避和会话历史。
 			route.dialKey = "dial:" + route.edgeKey
 			key = route.dialKey
 		}
-		if key != "" {
-			reason, resume := s.httpWSSessions.lookup(key, now)
-			if reason != "" && (firstTurn || openaiws.OpenAIWSHTTPFullInputBody(body)) {
-				return openaiws.OpenAIWSHTTPDecision("ws_session_fallback:" + reason)
-			}
-			route.recovering = resume
+		return route, key
+	}
+	return route, ""
+}
+
+func (s *OpenAIGatewayService) routeHTTPWSSession(ctx context.Context, c *gin.Context, account *domain.Account, body []byte, now time.Time, decision domain.OpenAIWSProtocolDecision, siwcAffinity string) domain.OpenAIWSProtocolDecision {
+	route, key := s.planHTTPWSSessionRoute(ctx, c, account, body, decision, siwcAffinity)
+	if key != "" {
+		reason, resume := s.httpWSSessions.lookup(key, now)
+		if reason != "" && openaiws.OpenAIWSHTTPFullInputBody(body) {
+			return openaiws.OpenAIWSHTTPDecision("ws_session_fallback:" + reason)
 		}
+		route.recovering = resume
 	}
 	c.Set(openAIHTTPWSSessionKey, route)
 	return decision

@@ -57,6 +57,29 @@ func TestResponsesAffinityStableFirstInput(t *testing.T) {
 		hash(1, `{"model":"m","tools":[{"name":"x", "type":"function"}],"input":"hi"}`))
 }
 
+func TestResponsesAffinityAdditionalToolsPrefix(t *testing.T) {
+	const tool = `{"type":"additional_tools","tools":[{"type":"function","name":"lookup"}]}`
+	const prefix = `{"model":"m","input":[` + tool + `,{"role":"developer","content":"rules"},{"role":"user","content":"hello"}`
+	const first = prefix + `]}`
+	derive := func(body string) responsesSession {
+		return stageResponsesSession(responsesAffinityContext(7), []byte(body))
+	}
+	want := derive(first)
+	require.NotEmpty(t, want.scoped)
+	require.NotEmpty(t, want.template)
+	require.Equal(t, want, derive(strings.Replace(first, `"type":"additional_tools"`, `"role":"developer","type":"additional_tools"`, 1)))
+	require.Equal(t, want, derive(strings.Replace(first, `"type":"function","name":"lookup"`, `"name":"lookup", "type":"function"`, 1)))
+	require.Equal(t, want, derive(prefix+`,`+strings.Replace(tool, "lookup", "later", 1)+`]}`))
+	for _, field := range []string{"lookup", "rules"} {
+		changed := derive(strings.Replace(first, field, "changed", 1))
+		require.NotEqual(t, want.scoped, changed.scoped, field)
+		require.NotEqual(t, want.template, changed.template, field)
+	}
+	other := derive(strings.Replace(first, "hello", "another question", 1))
+	require.NotEqual(t, want.scoped, other.scoped)
+	require.Equal(t, want.template, other.template)
+}
+
 func TestResponsesAffinityToolLoop(t *testing.T) {
 	const start = `{"model":"gpt-5.4","input":[{"role":"system","content":"rules"},{"role":"user","content":"check"}`
 	const first = start + `]}`
@@ -232,7 +255,7 @@ func BenchmarkResponsesAffinity(b *testing.B) {
 			for b.Loop() {
 				c.Request = req
 				svc.GenerateResponsesSessionHashForRequest(c, nil, body)
-				siwcResponsesCacheSession(c, body)
+				siwcResponsesAffinity(c, body, true)
 			}
 		})
 	}

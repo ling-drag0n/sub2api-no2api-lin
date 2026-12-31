@@ -9,6 +9,7 @@ import (
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/ctxkey"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -19,11 +20,16 @@ func (s *OpenAIGatewayService) openAIWSHTTPTransportAllowed(ctx context.Context,
 	if !s.openAIWSHTTPBridgeEnabled() || account == nil || !account.IsOpenAI() || account.IsOpenAIAgentIdentity() ||
 		(ctx != nil && ctx.Err() != nil) || c == nil || c.Request == nil || c.Request.Context().Err() != nil ||
 		GetOpenAIClientTransport(c) == OpenAIClientTransportWS ||
-		s.IsDistillationGroupRequest(c, account) || codexContinuationRecoveryForbidden(c) || codexContinuationRequiresExactConnection(c) ||
+		codexContinuationRecoveryForbidden(c) || codexContinuationRequiresExactConnection(c) ||
 		ops.IsResponseCommitted(c) || openAIStreamClientOutputStarted(c, false) {
 		return false
 	}
-	return true
+	// 选号时 Gin 仍指向上一个分组，回退策略必须与候选分组一致。
+	if ctx != nil && ctx.Value(domain.ApiKeyGroupRoutingAttemptKey{}) != nil {
+		group, _ := ctx.Value(ctxkey.Group).(*domain.Group)
+		return !distillationAppliesToAccount(group, account)
+	}
+	return !s.IsDistillationGroupRequest(c, account)
 }
 
 func (s *OpenAIGatewayService) openAIWSHTTPRoutingAllowed(ctx context.Context, c *gin.Context, account *domain.Account, body, canonicalBody []byte) bool {

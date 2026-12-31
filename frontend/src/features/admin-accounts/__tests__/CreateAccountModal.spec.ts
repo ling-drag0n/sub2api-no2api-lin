@@ -635,7 +635,7 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     wrapper.unmount()
   })
 
-  it('does not persist HTTP WS acceleration after the SIWC authorization-code flow', async () => {
+  it('preserves explicit HTTP WS mode without Codex prewarm after SIWC authorization', async () => {
     const wrapper = await openAcceleratedOAuthStep()
     const flow = wrapper.getComponent(OAuthAuthorizationFlowStub)
     flow.vm.inputMethod = 'siwc'
@@ -657,8 +657,10 @@ describe('CreateAccountModal OpenAI long-context billing', () => {
     })
     expect(createAccountMock).toHaveBeenCalledTimes(1)
     expect(createAccountMock.mock.calls[0][0].credentials.auth_mode).toBe('siwc')
-    expect(createAccountMock.mock.calls[0][0].extra ?? {}).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
-    expect(createAccountMock.mock.calls[0][0].extra ?? {}).not.toHaveProperty('openai_http_ws_session_mode')
+    const extra = createAccountMock.mock.calls[0][0].extra
+    expect(extra.openai_http_ws_session_mode).toBe('full_session')
+    expect(extra).not.toHaveProperty('openai_oauth_ws_sse_acceleration')
+    expect(extra).not.toHaveProperty('codex_prewarm_continuation_enabled')
     wrapper.unmount()
   })
 

@@ -56,11 +56,14 @@ func distillationGroupFromGin(c *gin.Context) *domain.Group {
 	return nil
 }
 
-// isDistillationGroupRequest is the single runtime gate for the lightweight
+func isDistillationGroupRequest(c *gin.Context, account *domain.Account) bool {
+	return distillationAppliesToAccount(distillationGroupFromGin(c), account)
+}
+
+// distillationAppliesToAccount is the single runtime gate for the lightweight
 // distillation path. Anthropic and OpenAI OAuth accounts have upstream session
 // identity projections that can be rewritten safely; API-key accounts do not.
-func isDistillationGroupRequest(c *gin.Context, account *domain.Account) bool {
-	group := distillationGroupFromGin(c)
+func distillationAppliesToAccount(group *domain.Group, account *domain.Account) bool {
 	return group != nil && group.IsDistillationGroup && account != nil &&
 		(account.IsAnthropicOAuthOrSetupToken() || account.IsOpenAIOAuth())
 }

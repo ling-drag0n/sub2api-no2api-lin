@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/jsonview"
 	"github.com/gin-gonic/gin"
@@ -50,6 +52,7 @@ type siwcCapabilityRequest struct {
 	transport string
 	body      []byte
 	cache     *siwcCapabilityRequestCache
+	bridgeWS  func(*domain.Account) bool
 }
 
 type siwcCapabilityRequestCache struct {
@@ -103,6 +106,28 @@ func WithSIWCCapabilityRequirements(ctx context.Context, body []byte) context.Co
 	req := siwcCapabilityRequest{mask: profile.mask, transport: "any", body: body}
 	if req.mask != 0 {
 		req.cache = &siwcCapabilityRequestCache{}
+	}
+	return context.WithValue(ctx, siwcCapabilityContextKey{}, req)
+}
+
+// WithSIWCResponsesTransport 仅用于本次 Responses 选号，不改变 Chat、Messages 或原生 WS。
+func (s *OpenAIGatewayService) WithSIWCResponsesTransport(ctx context.Context, c *gin.Context, body []byte) context.Context {
+	req, _ := ctx.Value(siwcCapabilityContextKey{}).(siwcCapabilityRequest)
+	if req.mask == 0 || GetOpenAIClientTransport(c) != OpenAIClientTransportHTTP {
+		return ctx
+	}
+	req.bridgeWS = func(account *domain.Account) bool {
+		decision := resolveOpenAIWSDecisionForHTTPAcceleration(c, account, body, false, OpenAIClientTransportHTTP,
+			domain.OpenAIWSProtocolDecision{}, s.openAIHTTPWSSSEAccelerationConfig())
+		if !isOpenAIHTTPWSClientBridgeDecision(decision) || s.isOpenAIWSFallbackCooling(account.ID) {
+			return false
+		}
+		var conversation string
+		if isOpenAIHTTPWSSessionDecision(decision) && openAIRequestBodyFieldView(c, body, "previous_response_id").Str == "" {
+			conversation, _ = siwcResponsesAffinity(c, body, false)
+		}
+		_, key := s.planHTTPWSSessionRoute(ctx, c, account, body, decision, conversation)
+		return key == "" || !s.httpWSSessions.cooling(key, time.Now()) || !openaiws.OpenAIWSHTTPFullInputBody(body)
 	}
 	return context.WithValue(ctx, siwcCapabilityContextKey{}, req)
 }
@@ -220,6 +245,7 @@ func siwcCapabilityVetoed(ctx context.Context, account *domain.Account, requeste
 	if !ok || req.mask == 0 {
 		return false
 	}
+	requestedModel = scheduler.OpenAIRequestModelForSupport(ctx, requestedModel)
 	model := domain.ResolveOpenAIAccountUpstreamModelForRequest(account, requestedModel, requireCompact)
 	if model == "" {
 		model = requestedModel
@@ -231,6 +257,15 @@ func siwcCapabilityVetoed(ctx context.Context, account *domain.Account, requeste
 		credHash:  siwcCredentialHash(account),
 	}
 	mask, ok := getSIWCCapabilities(key)
+	if !requireCompact && req.transport == "any" && req.bridgeWS != nil && account.ResolveOpenAIHTTPWSSessionMode() != domain.OpenAIHTTPWSSessionModeOff {
+		// 无已知拒绝时不解析候选请求；仅命中负缓存后才需要确认真实出口。
+		wsKey := key
+		wsKey.transport = "ws"
+		wsMask, wsOK := getSIWCCapabilities(wsKey)
+		if (ok || wsOK) && req.bridgeWS(account) {
+			key, mask, ok = wsKey, wsMask, wsOK
+		}
+	}
 	if !ok {
 		return false
 	}

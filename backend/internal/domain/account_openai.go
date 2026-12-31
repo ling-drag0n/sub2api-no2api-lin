@@ -199,7 +199,7 @@ func NormalizeOpenAIHTTPWSSessionMode(mode string) string {
 // Explicit mode wins; the legacy acceleration boolean remains first_turn for
 // existing accounts. Ineligible accounts always resolve to off.
 func (a *Account) ResolveOpenAIHTTPWSSessionMode() string {
-	if a == nil || !a.IsOpenAIOAuth() || a.IsOpenAISIWC() || a.IsShadow() || a.IsOpenAIAgentIdentity() || a.IsOpenAIPersonalAccessToken() {
+	if a == nil || !a.IsOpenAIOAuth() || a.IsShadow() || a.IsOpenAIAgentIdentity() || a.IsOpenAIPersonalAccessToken() {
 		return OpenAIHTTPWSSessionModeOff
 	}
 	if a.Extra != nil {

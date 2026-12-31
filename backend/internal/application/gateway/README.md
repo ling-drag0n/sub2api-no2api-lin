@@ -11,7 +11,7 @@
 | 组合账号归属与跨平台池 | `composite_model_ownership.go`、`composite_pool_accounts.go`、`composite_pool_channel.go` |
 | 无可用账号诊断与恢复提示 | `gateway_model_availability.go`、`model_availability_diagnosis_cache.go`、`model_availability_recovery.go` |
 | 转发阶段 | `openai_gateway_forward*.go`、`gateway_forward*.go` |
-| HTTP → WS 模式 | `openai_http_ws_acceleration.go` 选择普通 OAuth 的 `off/first_turn/full_session`；`openai_http_ws_session_plan.go` 判断逐轮增量，`_output.go` 收集完整输出。管理端创建、编辑和批编写入 `openai_http_ws_session_mode` |
+| HTTP → WS 模式 | `openai_http_ws_acceleration.go` 选择普通 OAuth 和 SIWC 的 `off/first_turn/full_session`；`openai_http_ws_session_plan.go` 判断逐轮增量，`_output.go` 收集完整输出。管理端创建、编辑和批编写入 `openai_http_ws_session_mode` |
 | OpenAI Responses 自动透传 | `openai_gateway_passthrough.go` 持有请求编排；`openai_gateway_passthrough_request.go` 构建上游请求；`openai_gateway_passthrough_stream.go`、`_stream_support.go`、`_stream_errors.go` 分别处理流转发、事件状态与失败映射；`_nonstream.go`、`_errors.go`、`_headers.go` 处理聚合响应、错误响应和头部策略 |
 | SIWC 直接授权 | `openai_siwc_contract.go` 编排请求，`openai_siwc_input.go`、`_agent.go` 与 `_tools.go` 处理输入和工具声明，`openai_siwc_search*.go` 与 `_response.go` 处理客户端搜索转换及回程，`_gateway.go`、`_history.go`、`_diagnostics.go` 和 `_rejection.go` 分别处理出站、可选去重、形状统计与明确拒绝。见 [SIWC 请求适配](../../../../docs/OPENAI_SIWC.md)及[重构记录](../../../../docs/reviews/siwc-compat-20261225/transport-refactor.md)。 |
 | HTTP/SSE 单次尝试 | `openai_gateway_forward_http.go`、`openai_gateway_stream*.go` |
@@ -31,13 +31,15 @@
 
 [openaiws](../openaiws/README.md) 管理连接池、租约和连接读写生命周期；网关拥有请求重放、身份、准入和逐轮结算。单次 SSE 提交状态、WS 会话状态和逐轮用量保持各自生命周期，状态字段不对其他应用包开放。
 
-HTTP → WS 与账号 WS ingress mode 独立，复用全局 `enabled`、`oauth_enabled`、`responses_websockets_v2` 门槛及 `force_http`。账号字段缺省时，旧 `openai_oauth_ws_sse_acceleration=true` 仍解析为 `first_turn`，其余为 `off`；显式新字段优先。`first_turn` 保持原有资格边界，工具、显式续接、非流式、Compact、Messages、Lite 与自动透传保留原路径。
+HTTP → WS 与账号 WS ingress mode 独立，复用全局 `enabled`、`oauth_enabled`、`responses_websockets_v2` 门槛及 `force_http`。仅普通 OAuth 可在新字段缺省时将旧 `openai_oauth_ws_sse_acceleration=true` 解析为 `first_turn`；SIWC 缺省为 `off`。`first_turn` 保持原有资格边界，工具、显式续接、非流式、Compact、Messages、Lite 与自动透传保留原路径。
 
 `full_session` 让普通 OAuth 的每轮 Responses（包括工具和显式续接）使用现有 WSv2 relay，流式客户端仍收 SSE，非流式客户端仍收 JSON。借到独占 socket 后才读取该连接的 checkpoint；分组、API Key、账号、会话、窗口、请求字段及 input/output 历史摘要匹配时，只发送新增 input 和 `previous_response_id`，历史相等时发送 `input=[]`。不匹配的完整请求继续全量走 WS。function/custom、local shell、客户端 tool search 分别按真实结果类型配对，exec 进度通知保留完整输入。完整的 hosted tool 和加密压缩项可建立新基线，未知或不完整项只放弃增量优化。工具 ID 保留上游原值；reasoning 比较采用既有 OAuth 输入投影，推理密文不变。成功终态含完整输出时才发布下一 checkpoint，稀疏终态用 `output_item.done` 补齐，超限或不完整时只跳过增量优化。
 
-自动增量只认客户端在 OAuth 改写前声明的线程或会话。线程优先于会话，独立的记忆任务分开处理。匿名请求、只有 prompt_cache_key 或正文相似的请求各自发送完整历史。检查点随本机 socket 存活，历史摘要 10 分钟过期。连接关闭或写入新帧会使前一份检查点失效。多实例部署要复用同一条连接仍需会话亲和。
+普通 OAuth 自动增量只认客户端在改写前声明的线程或会话。线程优先于会话，独立的记忆任务分开处理。检查点随本机 socket 存活，历史摘要 10 分钟过期。连接关闭或写入新帧会使前一份检查点失效。多实例部署要复用同一条连接仍需会话亲和。
 
-客户端显式提供 `previous_response_id` 时，调度前校验分组、用户、账号和上游身份，同一用户在组内可换 API Key。普通 OAuth 优先原连接，丢失后可在新连接原样提交该 ID，由上游决定是否接受。显式续接不参与自动历史拼接，下一轮完整输入重新建立基线。失效或归属未知时返回错误，不移除客户端锚点。账号粘性和归属摘要使用既有状态存储，Redis 不保存会话正文。
+SIWC 共用同一套中继、计量和检查点，不预热。HTTP 桥接的连接按模式、出站会话 UUID 和本地对话隔离。全会话缺少显式线程时，首问摘要只定位候选连接；输入须严格追加到该连接上一次已交付的输入和实际输出之后，历史相等也不发空增量。显式 parent 还要求同 Key、同一物理连接和最新交付点，丢失时要求客户端重发完整历史。详见 [SIWC 请求适配](../../../../docs/OPENAI_SIWC.md#请求适配)。
+
+客户端显式提供 `previous_response_id` 时，调度前校验分组、用户、账号和上游身份。普通 OAuth 允许同一用户在组内换 API Key，优先原连接，丢失后可在新连接原样提交该 ID，由上游决定是否接受。显式续接不参与自动历史拼接，下一轮完整输入重新建立基线。失效或归属未知时返回错误，不移除客户端锚点。账号粘性和归属摘要使用既有状态存储，Redis 不保存会话正文。
 
 `full_session` 包含 Responses Lite，握手和帧按最终映射模型统一其标记。预热沿用全局或账号开关，对符合条件的非官方客户端在新连接上发送一次 `generate=false,input=[]`，只用预热 ID 连接首个业务帧。官方客户端、显式生成控制、续接及恢复不额外预热。旧账号的原生 WS 和缺省模式仍按原设置处理。
 

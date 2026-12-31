@@ -33,10 +33,12 @@ export function buildAPIKeySearchExtra(
   return Object.keys(extra).length > 0 ? extra : undefined
 }
 
+export function openAIAuthMode(credentials?: Record<string, unknown>): string {
+  return String(credentials?.auth_mode ?? credentials?.openai_auth_mode ?? '').trim().toLowerCase()
+}
+
 export function isOpenAIPersonalAccessTokenCredentials(credentials?: Record<string, unknown>): boolean {
-  const authMode = String(credentials?.auth_mode ?? credentials?.openai_auth_mode ?? '')
-    .trim()
-    .toLowerCase()
+  const authMode = openAIAuthMode(credentials)
   return authMode === 'personalaccesstoken' || authMode === 'personal_access_token'
 }
 
@@ -49,12 +51,13 @@ export function getOpenAIWSModeOptions(t: (key: string) => string): Array<{ valu
   ]
 }
 
+export function supportsOpenAIHTTPWSAuthMode(mode: string): boolean {
+  return !['agentidentity', 'agent_identity', 'personalaccesstoken', 'personal_access_token'].includes(mode.trim().toLowerCase())
+}
+
 export function isOpenAIWSSSEAccelerationEligible(account: Pick<Account, 'platform' | 'type' | 'parent_account_id' | 'credentials'>): boolean {
-  if (account.platform !== 'openai' || account.type !== 'oauth' || account.parent_account_id != null) return false
-  const authMode = String(account.credentials?.auth_mode ?? account.credentials?.openai_auth_mode ?? '')
-    .trim()
-    .toLowerCase()
-  return !['siwc', 'agentidentity', 'agent_identity', 'personalaccesstoken', 'personal_access_token'].includes(authMode)
+  return account.platform === 'openai' && account.type === 'oauth' && account.parent_account_id == null &&
+    supportsOpenAIHTTPWSAuthMode(openAIAuthMode(account.credentials))
 }
 
 export function readCodexWebSearchEnabled(credentials?: Record<string, unknown>): boolean {

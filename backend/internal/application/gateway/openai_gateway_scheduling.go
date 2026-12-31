@@ -118,24 +118,36 @@ func (s *OpenAIGatewayService) GenerateSessionHashForRequest(c *gin.Context, gro
 // GenerateResponsesSessionHashForRequest 在选号前从原始请求取一次软亲和信号。
 // 来源用于完成日志。哈希不传给上游，也不授予任何历史续接权限。
 func (s *OpenAIGatewayService) GenerateResponsesSessionHashForRequest(c *gin.Context, groupID *int64, body []byte) (string, string) {
+	session := stageResponsesSession(c, body)
+	return s.trackSessionHash(c, groupID, session.scoped, session.source == "content", true), session.source
+}
+
+func stageResponsesSession(c *gin.Context, body []byte) responsesSession {
 	seed, source := responsesConversationSignal(c, body)
+	var template string
 	if seed == "" {
-		seed, source = gatewayprotocol.DeriveResponsesAffinitySeed(c, body), "content"
+		seed, template = gatewayprotocol.DeriveResponsesAffinitySeeds(c, body)
+		source = "content"
 		if seed == "" {
 			source = "none"
 		}
 	}
 	// 只保留固定长度的摘要。换号和协议转换都从同一个入站快照出发。
-	scoped := isolateOpenAISessionID(gatewayprotocol.GetAPIKeyIDFromContext(c), seed)
-	c.Set(responsesSessionContextKey, responsesSession{source, scoped})
-	return s.trackSessionHash(c, groupID, scoped, source == "content", true), source
+	session := responsesSession{
+		source:   source,
+		scoped:   isolateOpenAISessionID(gatewayprotocol.GetAPIKeyIDFromContext(c), seed),
+		template: template,
+	}
+	c.Set(responsesSessionContextKey, session)
+	return session
 }
 
 const responsesSessionContextKey = "openai_responses_session"
 
 type responsesSession struct {
-	source string
-	scoped string
+	source   string
+	scoped   string
+	template string
 }
 
 func responsesSessionFromContext(c *gin.Context) responsesSession {

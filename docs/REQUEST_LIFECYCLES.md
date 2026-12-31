@@ -16,7 +16,7 @@ OpenAI OAuth 账号创建或完整重授权后由后台 HTTP 首查，空闲时�
 
 网关实现入口在 `application/gateway`；`scheduler` 提供相同的账号快照、并发槽位和限流对象，`openaiws` 管理连接池与租约。入口转发和逐轮编排通过这些消费接口协作；用量继续交给 `billing` 的持久、幂等结算。OAuth 同步与定时刷新分别由 `upstream` 和 `tokenrefresh` 拥有；依赖装配保留原启动顺序。
 
-普通 OpenAI OAuth 的 HTTP → WS 模式可在创建、编辑和批量编辑账号时选择。`first_turn` 保持首轮流式加速，`full_session` 让后续 HTTP 及工具轮次继续使用上游 WS，下行保留 SSE 或 JSON。网关先按客户端声明的线程或会话隔离请求，取得独占 socket 后核对历史前缀和请求属性，匹配时只发送新增输入。普通 OpenAI 入口按组和用户确认显式父响应归属并固定上游账号，允许同用户换 Key，原连接失效时保留 ID 尝试新 WS。跨平台混合分组委派给 OpenAI 时同样按 HTTP 模式选路。混合分组入口要求完整历史，显式传入 `previous_response_id` 仍返回 400。架构、预热和回退规则见[网关实现索引](../backend/internal/application/gateway/README.md)。
+普通 OpenAI OAuth 与 SIWC 的 HTTP → WS 模式可在创建、编辑和批量编辑账号时选择。`first_turn` 保持首轮流式加速，`full_session` 让后续 HTTP 及工具轮次继续使用上游 WS，下行保留 SSE 或 JSON。网关取得独占 socket 后核对历史前缀和请求属性，匹配时只发送新增输入。普通 OAuth 允许同组同用户换 Key，原连接失效时保留显式父响应 ID 尝试新 WS。SIWC 显式续接只认同 Key、原连接的最新交付点。跨平台混合分组委派给 OpenAI 时同样按 HTTP 模式选路。混合分组入口要求完整历史，显式传入 `previous_response_id` 仍返回 400。见[网关实现索引](../backend/internal/application/gateway/README.md)。
 
 在 `full_session` 中，网关自动添加 `image_generation` 不改变已经选定的传输协议。已发送的请求含托管工具时，即使只收到控制帧就断开，也不据此重放。
 
@@ -105,9 +105,9 @@ OpenAI OAuth 和 Setup Token 通过 `/backend-api/codex/responses` 或其 `compa
 单个纯文本块和同文字符串使用相同摘要。追加的历史不参与计算，没有首问也没有显式信号时不绑定。
 绑定按调用方 Key 和调度分组隔离。上游的 `previous_response_id`、连接归属和历史续接仍独立校验。
 
-SIWC 出站会话头使用账号隔离的 UUID。仅原生 HTTP 和透传在缺少明确会话时补首问摘要。
-共享 `prompt_cache_key` 还需结合首问，不能单独作为会话。相同调用方、账号和首轮前缀可能得到
-相同的推导值，客户端可通过稳定的 `session-id` 区分。网关不合成 SIWC 指令，不补正文缓存键。
+SIWC 出站会话头使用账号隔离的 UUID。HTTP 入站缺少明确会话时，首问摘要可结合客户端的
+`prompt_cache_key` 定位候选连接；全会话模式下有稳定指令前缀时，出站缓存身份按模板推导。
+共享模板或缓存键不代表同一对话。网关不合成 SIWC 指令，不补正文缓存键。
 
 完成日志 `http.access` 的 `affinity_source` 和 `affinity_id` 记录选号来源和脱敏标识，
 `sticky_hit` 区分前序响应、会话粘性和无命中，`switch_count` 记录换号次数。

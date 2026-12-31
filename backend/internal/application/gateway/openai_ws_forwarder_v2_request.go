@@ -151,13 +151,13 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 		turnState = strings.TrimSpace(a.c.GetHeader(openaiws.OpenAIWSTurnStateHeader))
 		turnMetadata = strings.TrimSpace(a.c.GetHeader(openaiws.OpenAIWSTurnMetadataHeader))
 	}
+	httpWSSession := isOpenAIHTTPWSSessionDecision(a.decision)
 	if !a.account.IsOpenAISIWC() {
 		turnMetadata = rewriteCodexTurnMetadataValue(turnMetadata, a.fingerprintIDs)
-	}
-	openaiws.SetOpenAIWSTurnMetadata(payload, turnMetadata)
-	httpWSSession := isOpenAIHTTPWSSessionDecision(a.decision)
-	if httpWSSession {
-		projectHTTPWSSessionLite(payload, isOpenAIResponsesLiteHeader(a.c.GetHeader(gatewayprotocol.ResponsesLiteHeader)))
+		openaiws.SetOpenAIWSTurnMetadata(payload, turnMetadata)
+		if httpWSSession {
+			projectHTTPWSSessionLite(payload, isOpenAIResponsesLiteHeader(a.c.GetHeader(gatewayprotocol.ResponsesLiteHeader)))
+		}
 	}
 	payloadEventType := openaiws.OpenAIWSPayloadString(payload, "type")
 	if payloadEventType == "" {
@@ -192,7 +192,7 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 			// 匿名完整请求不共享增量，但显式 ID 仍需校验调用方和账号。
 			httpWSSessionScope = openAIHTTPWSSessionScope(a.c, a.account, "")
 		}
-	} else {
+	} else if !a.account.IsOpenAISIWC() || !isOpenAIHTTPWSSSEAccelerationDecision(a.decision) {
 		sessionHash, _ = openaiws.OpenAIWSSessionHashesFromID(gatewayprotocol.FirstNonEmptyString(
 			explicitOpenAIRequestSessionID(a.c, nil), promptCacheKey))
 	}
@@ -237,7 +237,8 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 			if grant.responseID != previousResponseID || grant.owner != httpWSResponseOwner(gatewayprotocol.GetAPIKeyFromContext(a.c), a.account) {
 				return openaiws.WrapOpenAIWSFallback("http_ws_continuation_unavailable", errors.New("HTTP WebSocket continuation owner changed"))
 			}
-			a.httpWSParentVerified = !forcePreferredConn
+			// SIWC 不存储远端历史。归属匹配也必须回到原连接的最新交付点。
+			a.httpWSParentVerified = !forcePreferredConn && !a.account.IsOpenAISIWC()
 		}
 		if preferredConnID == "" && !a.httpWSParentVerified {
 			return openaiws.WrapOpenAIWSFallback("http_ws_continuation_unavailable", errors.New("HTTP WebSocket continuation is no longer available; resend the complete input history"))
@@ -372,6 +373,12 @@ func (a *openAIWSForwardAttempt) acquire(acquireCtx context.Context, agentTaskRe
 		}(),
 	}
 	var edgeKey string
+	if a.account.IsOpenAISIWC() && isOpenAIHTTPWSClientBridgeDecision(a.decision) {
+		request.SIWCBridgeMode = a.decision.Reason
+		if a.sessionHash != "" {
+			request.SIWCBridgeScope = a.httpWSSessionScope
+		}
+	}
 	if a.httpWSSession {
 		edgeKey = currentHTTPWSSession(a.c).edgeKey
 		if edgeKey != "" {
@@ -413,6 +420,13 @@ func (a *openAIWSForwardAttempt) acquire(acquireCtx context.Context, agentTaskRe
 			}
 			return nil, &agentIdentityTaskRecoveredError{}
 		}
+		var dialErr *openaiws.OpenAIWSDialError
+		if request.SIWCBridgeMode != "" && errors.As(err, &dialErr) {
+			// 已明确的资格、能力和额度拒绝不是传输故障，不能降级后再发一次。
+			if rejection := service.observeSIWCRejection(a.c, a.account, dialErr.StatusCode, dialErr.ResponseBody); rejection != nil {
+				return nil, rejection
+			}
+		}
 		service.handleOpenAIWSDialTransientFailure(a.ctx, a.account, a.mappedModel, err)
 		dialStatus, dialClass, dialCloseStatus, dialCloseReason, dialRespServer, dialRespVia, dialRespCFRay, dialRespReqID := openaiws.SummarizeOpenAIWSDialError(err)
 		openaiws.LogOpenAIWSModeInfo(
@@ -436,7 +450,6 @@ func (a *openAIWSForwardAttempt) acquire(acquireCtx context.Context, agentTaskRe
 			a.path,
 			a.account.ProxyID != nil && a.account.Proxy != nil,
 		)
-		var dialErr *openaiws.OpenAIWSDialError
 		if a.httpWSSession && errors.As(err, &dialErr) {
 			service.httpWSSessions.observeDial(edgeKey, dialErr, time.Now())
 			if dialErr.StatusCode == http.StatusForbidden {
@@ -577,11 +590,7 @@ func (a *openAIWSForwardAttempt) sendRequest(lease *openaiws.OpenAIWSConnLease, 
 	}
 	a.service.scheduleOpenAILenovoAttribution(a.account)
 	if a.account.IsOpenAISIWC() {
-		wire, err := json.Marshal(a.payload)
-		if err != nil {
-			return err
-		}
-		WithSIWCCapabilityDispatch(a.c, a.account, wire, "ws")
+		WithSIWCCapabilityDispatch(a.c, a.account, a.resolvePayloadJSON(), "ws")
 	}
 	a.requestWriteStarted = true
 	if err := lease.WriteJSONWithContextTimeout(a.ctx, a.payload, a.service.openAIWSWriteTimeout()); err != nil {

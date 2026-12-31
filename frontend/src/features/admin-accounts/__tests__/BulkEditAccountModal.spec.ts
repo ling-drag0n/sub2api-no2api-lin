@@ -525,12 +525,12 @@ describe('BulkEditAccountModal', () => {
       await flushPromises()
       expect(bulkUpdate).not.toHaveBeenCalled()
 
-      const siwcWrapper = mountModal({
+      const unsupportedWrapper = mountModal({
         selectedPlatforms: ['openai'],
         selectedTypes: ['oauth'],
-        selectedAuthModes: ['siwc']
+        selectedAuthModes: ['siwc', 'agent_identity']
       })
-      expect(siwcWrapper.find('#bulk-edit-openai-http-ws-sse-acceleration-enabled').exists()).toBe(false)
+      expect(unsupportedWrapper.find('#bulk-edit-openai-http-ws-sse-acceleration-enabled').exists()).toBe(false)
 
       const shadowWrapper = mountModal({
         selectedPlatforms: ['openai'],
@@ -566,12 +566,18 @@ describe('BulkEditAccountModal', () => {
       expect(bulkUpdate).not.toHaveBeenCalled()
     })
 
-    it('仅勾选 HTTP 流式 WS 加速时可以提交开启值', async () => {
+    it.each([
+      { selectedAuthModes: ['codex'] },
+      { selectedAuthModes: ['siwc'] },
+      { selectedAuthModes: ['siwc', 'codex'] },
+    ])('批量编辑 $selectedAuthModes 只提交显式的 HTTP → WS 选择', async ({ selectedAuthModes }) => {
       const wrapper = mountModal({
         selectedPlatforms: ['openai'],
-        selectedTypes: ['oauth']
+        selectedTypes: ['oauth'],
+        selectedAuthModes,
       })
 
+      expect(wrapper.find('#bulk-edit-codex-prewarm-continuation-enabled').exists()).toBe(!selectedAuthModes.includes('siwc'))
       await wrapper.get('#bulk-edit-openai-http-ws-sse-acceleration-enabled').setValue(true)
       await wrapper.get('#bulk-edit-openai-http-ws-sse-acceleration').setValue('full_session')
       await wrapper.get('#bulk-edit-account-form').trigger('submit.prevent')

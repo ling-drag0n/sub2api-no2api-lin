@@ -43,8 +43,10 @@ func (s *OpenAIGatewayService) PrepareHTTPWSSessionContinuation(ctx context.Cont
 }
 
 func openAIHTTPWSSessionScope(c *gin.Context, account *domain.Account, sessionHash string) string {
-	groupID := openaiws.GetOpenAIGroupIDFromContext(c)
-	apiKeyID := gatewayprotocol.GetAPIKeyIDFromContext(c)
+	return httpWSSessionScopeForGroup(openaiws.GetOpenAIGroupIDFromContext(c), gatewayprotocol.GetAPIKeyIDFromContext(c), account, sessionHash)
+}
+
+func httpWSSessionScopeForGroup(groupID, apiKeyID int64, account *domain.Account, sessionHash string) string {
 	principal, _ := gatewayprotocol.DeriveOpenAISessionHashes(httpWSAccountIdentity(account))
 	return fmt.Sprintf("g:%d:k:%d:a:%d:p:%s:s:%s", groupID, apiKeyID, account.ID, principal, sessionHash)
 }
@@ -76,7 +78,7 @@ func (a *openAIWSForwardAttempt) prepareHTTPWSSessionTurn(lease *openaiws.OpenAI
 	if a.sessionHash == "" {
 		scope = ""
 	}
-	planned, err := PlanHTTPWSSessionTurn(a.resolvePayloadJSON(), scope, a.account.ID, previous)
+	planned, err := planHTTPWSSessionTurn(a.resolvePayloadJSON(), scope, a.account.ID, previous, a.account.IsOpenAISIWC())
 	if err != nil {
 		return fmt.Errorf("plan HTTP WS session turn: %w", err)
 	}

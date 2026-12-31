@@ -63,7 +63,7 @@ func httpWSAccelerationEligible(c *gin.Context, account *domain.Account, body []
 	if wsCfg.ForceHTTP || !wsCfg.Enabled || !wsCfg.OAuthEnabled || !wsCfg.ResponsesWebsocketsV2 || compact {
 		return false
 	}
-	if account.IsOpenAISIWC() || isOpenAICompatMessagesBridgeBodyForRequest(c, body) ||
+	if isOpenAICompatMessagesBridgeBodyForRequest(c, body) ||
 		domain.ShouldForwardOpenAIResponsesViaRawChatCompletions(account) ||
 		shouldForwardDeepSeekCompatViaChatCompletions(c, account, body) {
 		return false

@@ -68,8 +68,9 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 	}
 
 	compactPath := gatewayprotocol.InternalIsOpenAIResponsesCompactPath(c)
+	clientTransport := GetOpenAIClientTransport(c)
 	codexContinuationEnabled := !account.IsOpenAISIWC() && account.IsCodexPrewarmContinuationEnabled()
-	if _, configured := account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey]; configured && GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP {
+	if _, configured := account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey]; configured && clientTransport == OpenAIClientTransportHTTP {
 		// An explicit HTTP transport selection owns HTTP routing. Legacy
 		// accounts without it retain the prewarm bundle's existing behavior.
 		codexContinuationEnabled = false
@@ -81,21 +82,27 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 			account,
 			body,
 			compactPath,
-			GetOpenAIClientTransport(c),
+			clientTransport,
 			wsDecision,
 			s.openAIHTTPWSSSEAccelerationConfig(),
 		)
 	}
+	// 仅合格的全会话请求共享缓存模板；传输临时降级不改变前缀和身份。
+	siwcFullSession := account.IsOpenAISIWC() && isOpenAIHTTPWSSessionDecision(wsDecision)
 	if wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 && s.isOpenAIWSFallbackCooling(account.ID) {
 		wsDecision = openaiws.OpenAIWSHTTPDecision("ws_fallback_cooling")
 	}
-	if isOpenAIHTTPWSClientBridgeDecision(wsDecision) {
-		wsDecision = s.routeHTTPWSSession(ctx, c, account, body, startTime, wsDecision)
+	var siwcConversation, cacheSession string
+	previous := openAIRequestBodyFieldView(c, body, "previous_response_id")
+	siwcHTTP := account.IsOpenAISIWC() && !compactPath && clientTransport != OpenAIClientTransportWS
+	if siwcHTTP && previous.Str == "" {
+		siwcConversation, cacheSession = siwcResponsesAffinity(c, body, siwcFullSession)
 	}
-	if GetOpenAIClientTransport(c) == OpenAIClientTransportHTTP &&
-		gjson.GetBytes(body, "previous_response_id").String() != "" &&
-		!isOpenAIHTTPWSSessionDecision(wsDecision) {
-		_, locallyIssued := s.getOpenAIWSStateStore().GetResponseConn(gjson.GetBytes(body, "previous_response_id").String())
+	if isOpenAIHTTPWSClientBridgeDecision(wsDecision) {
+		wsDecision = s.routeHTTPWSSession(ctx, c, account, body, startTime, wsDecision, siwcConversation)
+	}
+	if clientTransport == OpenAIClientTransportHTTP && previous.String() != "" && !isOpenAIHTTPWSSessionDecision(wsDecision) {
+		_, locallyIssued := s.getOpenAIWSStateStore().GetResponseConn(previous.String())
 		_, explicitHTTPMode := account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey]
 		if account.ResolveOpenAIHTTPWSSessionMode() == domain.OpenAIHTTPWSSessionModeFullSession || (explicitHTTPMode && locallyIssued) {
 			return ctx, openAIResponsesRoute{}, s.writeOpenAIHTTPWSSessionUnavailable(c, account)
@@ -106,21 +113,19 @@ func (s *OpenAIGatewayService) prepareOpenAIResponsesRoute(ctx context.Context, 
 	// bootstrap, restriction, metadata, namespace or fingerprint rewrite.
 	if account.IsOpenAISIWC() {
 		continuation := !compactPath && wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 &&
-			openAIResponseIDPattern.MatchString(gjson.GetBytes(body, "previous_response_id").Str)
+			openAIResponseIDPattern.MatchString(previous.Str)
 		transport := siwcTransportHTTP
 		if compactPath {
 			transport = siwcTransportCompact
 		} else if wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 {
 			transport = siwcTransportWebSocket
 		}
-		plan, planErr := prepareSIWCRequestPlanWithOptions(body, transport, continuation, nil, siwcRequestOptionsForAccount(account))
+		options := siwcRequestOptionsForAccount(account)
+		options.prefixGeneratedTools = siwcFullSession
+		plan, planErr := prepareSIWCRequestPlanWithOptions(body, transport, continuation, nil, options)
 		if planErr != nil {
 			writeSIWCPlanError(c, planErr)
 			return ctx, openAIResponsesRoute{}, planErr
-		}
-		var cacheSession string
-		if transport == siwcTransportHTTP {
-			cacheSession = siwcResponsesCacheSession(c, body)
 		}
 		stageSIWCRequestPlan(c, account, plan, cacheSession)
 		body = plan.body

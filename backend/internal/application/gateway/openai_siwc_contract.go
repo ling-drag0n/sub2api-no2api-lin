@@ -34,6 +34,7 @@ const siwcAgentPlaintextCompatExtraKey = "openai_siwc_agent_plaintext_compat"
 
 type siwcRequestOptions struct {
 	agentPlaintextCompat bool
+	prefixGeneratedTools bool
 }
 
 func siwcRequestOptionsForAccount(account *domain.Account) siwcRequestOptions {
@@ -85,11 +86,12 @@ func prepareSIWCRequestPlanWithOptions(body []byte, transport siwcRequestTranspo
 	if err != nil {
 		return nil, err
 	}
-	toolsChanged, err := normalizeSIWCTools(request)
+	toolChange, err := normalizeSIWCTools(request)
 	if err != nil {
 		return nil, err
 	}
-	if clientSearch || toolsChanged || singleInput {
+	options.prefixGeneratedTools = options.prefixGeneratedTools && toolChange == siwcToolsAppended
+	if clientSearch || toolChange != siwcToolsUnchanged || singleInput {
 		body, err = json.Marshal(request)
 		if err != nil {
 			return invalid("tools", "invalid_tools", "provide encodable client search tools")

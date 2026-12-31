@@ -33,11 +33,13 @@ type accelerationSequenceDialer struct {
 	mu      sync.Mutex
 	results []accelerationDialResult
 	calls   int
+	headers []http.Header
 }
 
-func (d *accelerationSequenceDialer) Dial(context.Context, string, http.Header, string) (openaiws.OpenAIWSClientConn, int, http.Header, error) {
+func (d *accelerationSequenceDialer) Dial(_ context.Context, _ string, headers http.Header, _ string) (openaiws.OpenAIWSClientConn, int, http.Header, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.headers = append(d.headers, headers.Clone())
 	index := d.calls
 	d.calls++
 	if index >= len(d.results) {

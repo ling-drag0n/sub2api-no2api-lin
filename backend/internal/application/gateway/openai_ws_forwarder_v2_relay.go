@@ -136,6 +136,9 @@ func (r *openAIWSResponseRelay) run(reqBody map[string]any) (*domain.OpenAIForwa
 	}
 	var rejection *siwcRejection
 	if errors.As(err, &rejection) {
+		if r.canReplay() {
+			return nil, rejection
+		}
 		return r.buildResult(reqBody), err
 	}
 	// 读事件和组装非流式响应都可能在计量后失败。缺失最终响应时，即使

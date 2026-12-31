@@ -27,6 +27,7 @@ import (
 type httpWSSessionHandlerUpstream struct {
 	service.HTTPUpstream
 	imageBridge bool
+	siwc        bool
 	mu          sync.Mutex
 	requests    [][]byte
 	responses   []string
@@ -153,6 +154,44 @@ func runHTTPWSSessionHandlerToolContinuation(t *testing.T, compatMode string, en
 		case <-time.After(3 * time.Second):
 			t.Fatal("missing HTTP→WS turn usage log")
 		}
+	}
+}
+
+func TestHTTPWSSessionHandlerSIWCToolAndExplicitContinuation(t *testing.T) {
+	const (
+		user = `{"type":"message","role":"user","content":"lookup"}`
+		call = `{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{}","status":"completed"}`
+		done = `{"type":"function_call_output","call_id":"call_1","output":"done"}`
+	)
+	upstream := &httpWSSessionHandlerUpstream{siwc: true}
+	for i, output := range []string{"[" + call + "]", "[]", "[]"} {
+		upstream.responses = append(upstream.responses, fmt.Sprintf(
+			`{"type":"response.completed","response":{"id":"resp_siwc_%d","model":"gpt-5.6","status":"completed","output":%s,"usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":4},"output_tokens":3}}}`, i+1, output))
+	}
+	post, usage := newHTTPWSSessionHandler(t, upstream, "off", false)
+	for i, input := range []string{
+		`"input":[` + user + `]`,
+		`"input":[` + user + `,` + call + `,` + done + `]`,
+		`"previous_response_id":"resp_siwc_2","input":[{"role":"user","content":"continue"}]`,
+	} {
+		status, body := post(`{"model":"gpt-5.6","stream":true,"tools":[{"type":"function","name":"lookup"}],` + input + `}`)
+		require.Equal(t, http.StatusOK, status, "turn %d: %s", i+1, body)
+		require.Contains(t, string(body), fmt.Sprintf("resp_siwc_%d", i+1))
+	}
+	require.Equal(t, int32(1), upstream.wsDials.Load())
+	require.Zero(t, upstream.httpCalls.Load())
+	frames := upstream.payloads()
+	require.Len(t, frames, 3)
+	require.Equal(t, "resp_siwc_1", gjson.GetBytes(frames[1], "previous_response_id").Str)
+	require.JSONEq(t, "["+done+"]", gjson.GetBytes(frames[1], "input").Raw)
+	require.Equal(t, "resp_siwc_2", gjson.GetBytes(frames[2], "previous_response_id").Str)
+	require.Len(t, usage, 3)
+	for range 3 {
+		log := <-usage
+		require.True(t, log.OpenAIWSMode)
+		require.Equal(t, 7, log.InputTokens)
+		require.Equal(t, 4, log.CacheReadTokens)
+		require.Equal(t, 3, log.OutputTokens)
 	}
 }
 
@@ -319,6 +358,42 @@ func TestHTTPWSHandlerErrorUsageValidation(t *testing.T) {
 	}
 }
 
+func TestHTTPWSHandlerSIWCRejectionUsage(t *testing.T) {
+	const rejection = `{"type":"error","status":400,"error":{"code":"subscription_sharing_unsupported_capability"},`
+	const valid = `"usage":{"input_tokens":11,"input_tokens_details":{"cached_tokens":4},"output_tokens":3}`
+	for _, stream := range []bool{false, true} {
+		for _, tc := range []struct {
+			name, events string
+			metered      bool
+		}{
+			{"echo", rejection + `"data":{"usage":{"input_tokens":999}}}`, false},
+			{"fraction", rejection + `"usage":{"input_tokens":12.5}}`, false},
+			{"duplicate", rejection + `"usage":{"input_tokens":12,"input_tokens":18}}`, false},
+			{"valid", rejection + valid + "}", true},
+			{"prior_usage", `{"type":"response.in_progress","response":{` + valid + "}}\n" + rejection + `"data":{"usage":{"input_tokens":999}}}`, true},
+		} {
+			t.Run(fmt.Sprintf("%s/stream=%t", tc.name, stream), func(t *testing.T) {
+				upstream := &httpWSSessionHandlerUpstream{siwc: true, responses: []string{tc.events}}
+				post, usage := newHTTPWSSessionHandler(t, upstream, "off", false)
+				status, body := post(fmt.Sprintf(`{"model":"gpt-5.6","stream":%t,"input":[{"role":"user","content":"hello"}]}`, stream))
+				require.Len(t, upstream.payloads(), 1)
+				require.Zero(t, upstream.httpCalls.Load())
+				require.Equal(t, http.StatusBadRequest, status, "%s", body)
+				if !tc.metered {
+					require.Empty(t, usage)
+					return
+				}
+				require.Len(t, usage, 1)
+				log := <-usage
+				require.True(t, log.OpenAIWSMode)
+				require.Equal(t, 7, log.InputTokens)
+				require.Equal(t, 4, log.CacheReadTokens)
+				require.Equal(t, 3, log.OutputTokens)
+			})
+		}
+	}
+}
+
 func TestHTTPWSSessionHandlerReportedImages(t *testing.T) {
 	const item = `{"type":"response.output_item.done","item":{"type":"image_generation_call","id":"ig_test","status":"completed","result":"final-image"}}`
 	const final = `{"type":"response.completed","response":{"id":"resp_images","status":"completed","output":[],"tool_usage":{"image_gen":{"images":2}}}}`
@@ -410,6 +485,9 @@ func newHTTPWSSessionHandler(t *testing.T, upstream *httpWSSessionHandlerUpstrea
 	cfg := &config.Config{RunMode: config.RunModeSimple}
 	cfg.Default.RateMultiplier = 1
 	configureHTTPWSHandler(t, cfg, &account, upstream, domain.OpenAIHTTPWSSessionModeFullSession, domain.OpenAIWSIngressModeOff)
+	if upstream.siwc {
+		account.Credentials = map[string]any{"access_token": "fixture-oauth-token", "auth_mode": "siwc", "siwc_subject": "fixture"}
+	}
 	cfg.Gateway.CodexImageGenerationBridgeEnabled = upstream.imageBridge
 	cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = upstream.imageBridge
 	if enforce {
@@ -456,7 +534,9 @@ func newHTTPWSSessionHandler(t *testing.T, upstream *httpWSSessionHandlerUpstrea
 		req, err := http.NewRequest(http.MethodPost, server.URL+"/v1/responses", strings.NewReader(request))
 		require.NoError(t, err)
 		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("session_id", "handler-full-ws-session")
+		if !upstream.siwc {
+			req.Header.Set("session_id", "handler-full-ws-session")
+		}
 		if upstream.imageBridge {
 			req.Header.Set("User-Agent", "codex_cli_rs/0.100.0")
 			req.Header.Set("originator", "codex_cli_rs")

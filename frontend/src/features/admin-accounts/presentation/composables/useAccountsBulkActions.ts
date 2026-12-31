@@ -1,6 +1,7 @@
 import { computed, onScopeDispose, ref, shallowRef, toRaw, watch, type ComputedRef, type Ref } from 'vue'
 import * as accountQueries from '@/features/admin-accounts/data/datasources/adminAccountQueries'
 import * as accountActions from '@/features/admin-accounts/data/datasources/adminAccountActions'
+import { openAIAuthMode } from '@/features/admin-accounts/presentation/accountFormPolicy'
 import { fetchAllAccountIds } from '@/features/admin-accounts/presentation/composables/accountSelection'
 import { useAccountUpstreamModelSync } from '@/features/admin-accounts/presentation/composables/useAccountUpstreamModelSync'
 import { useAccountEmailCopy } from './useAccountEmailCopy'
@@ -148,10 +149,7 @@ export function useAccountsBulkActions(options: UseAccountsBulkActionsOptions) {
     return [...types]
   })
 
-  const accountAuthMode = (account: Account): string => {
-    const credentials = account.credentials as Record<string, unknown> | undefined
-    return String(credentials?.auth_mode ?? credentials?.openai_auth_mode ?? '').trim().toLowerCase()
-  }
+  const accountAuthMode = (account: Account) => openAIAuthMode(account.credentials)
 
   const selAuthModes = computed<string[]>(() => {
     const modes = new Set(

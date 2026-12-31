@@ -30,6 +30,20 @@ func TestAccountResolveOpenAIHTTPWSSessionMode(t *testing.T) {
 	}
 }
 
+func TestAccountResolveOpenAIHTTPWSSessionModeSIWCRequiresExplicitMode(t *testing.T) {
+	account := &Account{
+		Platform: PlatformOpenAI, Type: AccountTypeOAuth,
+		Credentials: map[string]any{"auth_mode": "siwc"},
+		Extra:       map[string]any{OpenAIWSSSEAccelerationExtraKey: true},
+	}
+	require.Equal(t, OpenAIHTTPWSSessionModeOff, account.ResolveOpenAIHTTPWSSessionMode())
+	for _, mode := range []string{OpenAIHTTPWSSessionModeFirstTurn, OpenAIHTTPWSSessionModeFullSession, OpenAIHTTPWSSessionModeOff} {
+		account.Extra[OpenAIHTTPWSSessionModeExtraKey] = mode
+		require.Equal(t, mode, account.ResolveOpenAIHTTPWSSessionMode())
+		require.False(t, account.IsCodexPrewarmContinuationEnabled())
+	}
+}
+
 func TestAccountResolveOpenAIHTTPWSSessionModeExcludesUnsupportedAccounts(t *testing.T) {
 	parentID := int64(1)
 	for _, account := range []*Account{
@@ -37,7 +51,6 @@ func TestAccountResolveOpenAIHTTPWSSessionModeExcludesUnsupportedAccounts(t *tes
 		{Platform: PlatformAnthropic, Type: AccountTypeOAuth},
 		{Platform: PlatformOpenAI, Type: AccountTypeAPIKey},
 		{Platform: PlatformOpenAI, Type: AccountTypeOAuth, ParentAccountID: &parentID},
-		{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{"auth_mode": "siwc"}},
 		{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{OpenAIAuthModeCredentialKey: OpenAIAuthModeAgentIdentity}},
 		{Platform: PlatformOpenAI, Type: AccountTypeOAuth, Credentials: map[string]any{OpenAIAuthModeCredentialKey: OpenAIAuthModePersonalAccessToken}},
 	} {

@@ -33,6 +33,7 @@ import {
   normalizePoolModeRetryCount,
   parsePoolModeRetryStatusCodes,
   isOpenAIWSSSEAccelerationEligible,
+  openAIAuthMode,
 } from './accountFormPolicy'
 import type {
   EditAccountAdvancedContext,
@@ -925,10 +926,12 @@ function applyOpenAIExtra(
         context.openaiAPIKeyResponsesWebSocketV2Mode.value,
       )
   }
+  const siwc = openAIAuthMode(account.credentials) === 'siwc'
   if (isOpenAIWSSSEAccelerationEligible(account)) {
     const mode = context.openaiHTTPWSMode.value
-    // 无关编辑保留旧预热路由；只有实际调整模式时才迁移旧配置。
+    // SIWC 只认显式模式；普通 OAuth 未调整模式时保留旧预热路由。
     if (
+      siwc ||
       Object.prototype.hasOwnProperty.call(extra, 'openai_http_ws_session_mode') ||
       mode !== readOpenAIHTTPWSMode(account.extra)
     ) {
@@ -984,7 +987,7 @@ function applyOpenAIExtra(
     } else {
       extra.codex_fingerprint_mode = context.codexFingerprintMode.value
     }
-    if (context.codexPrewarmContinuationEnabled.value) {
+    if (!siwc && context.codexPrewarmContinuationEnabled.value) {
       extra.codex_prewarm_continuation_enabled = true
     } else {
       delete extra.codex_prewarm_continuation_enabled
