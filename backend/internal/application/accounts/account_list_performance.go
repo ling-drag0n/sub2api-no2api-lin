@@ -115,7 +115,11 @@ func (s *AccountUsageService) GetAccountListHourlyUsageStatsBatch(ctx context.Co
 	if err != nil {
 		return result, err
 	}
-	for id, stats := range raw.(listUsageRows) {
+	fresh, ok := raw.(listUsageRows)
+	if !ok {
+		return result, fmt.Errorf("unexpected account performance result type %T", raw)
+	}
+	for id, stats := range fresh {
 		result[id] = stats
 	}
 	return result, nil

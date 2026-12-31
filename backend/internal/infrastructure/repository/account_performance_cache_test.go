@@ -82,7 +82,8 @@ func TestAccountPerformanceCacheSkipsCorruptValuesAndPropagatesCancellation(t *t
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
 	t.Cleanup(func() { _ = client.Close() })
 	cfg := &config.Config{Database: config.DatabaseConfig{DBName: "metrics"}}
-	cache := NewAccountPerformanceCache(client, cfg).(*accountPerformanceCache)
+	cache, ok := NewAccountPerformanceCache(client, cfg).(*accountPerformanceCache)
+	require.True(t, ok)
 	rows := map[int64]*usagestats.AccountHourlyUsageStats{
 		1: {Performance: &usagestats.AccountPerformanceStats{WindowMinutes: 60, CapturedAt: time.Now().UTC()}},
 	}
