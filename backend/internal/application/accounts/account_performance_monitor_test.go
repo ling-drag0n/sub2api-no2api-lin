@@ -200,6 +200,25 @@ func TestAccountPerformanceRefreshUsesDedicatedEvidenceAndClearsDisabled(t *test
 	require.Empty(t, accounts.updated)
 }
 
+func TestAccountPerformanceRefreshRejectsSupersededPolicy(t *testing.T) {
+	svc, accounts, repo := performanceMonitorFixture(t)
+	settings := DefaultAccountInspectionSettings()
+	settings.Performance.SchedulingEnabled, settings.Performance.CacheWeight = true, 12
+	_, err := svc.UpdateSettings(t.Context(), &settings)
+	require.NoError(t, err)
+	repo.afterRead = func() {
+		settings.Performance.CacheWeight = 6
+		_, err := svc.UpdateSettings(t.Context(), &settings)
+		require.NoError(t, err)
+	}
+	require.ErrorContains(t, svc.refreshPerformanceScores(t.Context()), "policy changed")
+	id := accounts.accounts[0].ID
+	require.Zero(t, gatewayprotocol.AccountPerformanceScoreDelta(id, time.Now()))
+	repo.afterRead = nil
+	require.NoError(t, svc.refreshPerformanceScores(t.Context()))
+	require.Equal(t, -3.0, gatewayprotocol.AccountPerformanceScoreDelta(id, time.Now()))
+}
+
 func TestAccountPerformanceRefreshPublishesAllPagesTogether(t *testing.T) {
 	svc, _, repo := performanceMonitorFixture(t)
 	settings := DefaultAccountInspectionSettings()

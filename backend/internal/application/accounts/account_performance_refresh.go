@@ -81,9 +81,13 @@ func (s *AccountInspectionService) refreshPerformanceScores(ctx context.Context)
 	s.performanceMu.Lock()
 	defer s.performanceMu.Unlock()
 	current, err := s.GetSettings(ctx)
-	if err != nil || !reflect.DeepEqual(settings.Performance, current.Performance) || ctx.Err() != nil {
+	if err != nil || ctx.Err() != nil {
 		gatewayprotocol.ClearAccountPerformanceScores()
 		return errors.Join(err, ctx.Err())
+	}
+	if !reflect.DeepEqual(settings.Performance, current.Performance) {
+		gatewayprotocol.ClearAccountPerformanceScores()
+		return errors.New("performance policy changed during score refresh")
 	}
 	scores.Publish()
 	return nil

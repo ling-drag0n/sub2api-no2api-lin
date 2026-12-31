@@ -145,11 +145,12 @@ func addQualityObservations(p *usagestats.AccountPerformanceStats, account *doma
 		}
 		raw, _ := entry["checked_at"].(string)
 		checkedAt, err := time.Parse(time.RFC3339Nano, raw)
-		if err != nil || checkedAt.After(now) {
+		// 展示和策略都按 [start, now) 计数，避免同一窗口出现两个分母。
+		if err != nil || !checkedAt.Before(now) {
 			return
 		}
 		age := now.Sub(checkedAt)
-		if !checkedAt.Before(start) && checkedAt.Before(now) {
+		if !checkedAt.Before(start) {
 			p.QualityWindow.Total++
 			if answer == "wrong" {
 				p.QualityWindow.Wrong++

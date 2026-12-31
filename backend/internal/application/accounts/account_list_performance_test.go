@@ -93,7 +93,7 @@ func TestAccountListUsageWithObservationsCountsOnlyRetainedAnswers(t *testing.T)
 		return map[string]any{"checked_at": now.Add(-age).Format(time.RFC3339Nano), "answer_outcome": answer}
 	}
 	history := []map[string]any{
-		entry(0, "passed"), entry(30*time.Minute, "wrong"),
+		entry(0, "wrong"), entry(time.Nanosecond, "passed"), entry(30*time.Minute, "wrong"),
 		entry(60*time.Minute, "passed"), entry(180*time.Minute, "wrong"),
 		entry(180*time.Minute+time.Nanosecond, "wrong"), entry(-time.Nanosecond, "wrong"),
 		entry(time.Second, "uncertain"), entry(time.Second, "error"),
@@ -105,7 +105,7 @@ func TestAccountListUsageWithObservationsCountsOnlyRetainedAnswers(t *testing.T)
 		decoded = append(decoded, item)
 	}
 	captured := now.Add(-10 * time.Second)
-	stats := &usagestats.AccountHourlyUsageStats{Performance: &usagestats.AccountPerformanceStats{CapturedAt: captured}}
+	stats := &usagestats.AccountHourlyUsageStats{Performance: &usagestats.AccountPerformanceStats{CapturedAt: captured, WindowMinutes: 60}}
 	for _, raw := range []any{history, decoded} {
 		account := &domain.Account{ID: 42, Extra: map[string]any{domain.AccountQualityHistoryExtraKey: raw}}
 		row := AccountListUsageWithObservations(stats, account, now)
@@ -114,7 +114,8 @@ func TestAccountListUsageWithObservationsCountsOnlyRetainedAnswers(t *testing.T)
 		require.Equal(t, captured, row.Performance.CapturedAt)
 		require.Equal(t, usagestats.AccountPerformanceQuality{Wrong: 1, Total: 2}, row.Performance.Quality30m)
 		require.Equal(t, usagestats.AccountPerformanceQuality{Wrong: 1, Total: 3}, row.Performance.Quality60m)
+		require.Equal(t, row.Performance.QualityWindow, row.Performance.Quality60m, "both 60-minute windows use [start, now)")
 		require.Equal(t, usagestats.AccountPerformanceQuality{Wrong: 2, Total: 4}, row.Performance.Quality180m)
-		require.Equal(t, usagestats.AccountPerformanceStats{CapturedAt: captured}, *stats.Performance)
+		require.Equal(t, usagestats.AccountPerformanceStats{CapturedAt: captured, WindowMinutes: 60}, *stats.Performance)
 	}
 }
