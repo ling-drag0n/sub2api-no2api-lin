@@ -557,7 +557,7 @@ func (s *OpenAIGatewayService) resolveAccountByPreviousResponseIDForCapability(
 	}
 	// HTTP Responses 的父响应可归属原 API Key；OAuth 的连接状态不能迁移到 HTTP。
 	stored, _ := ctx.Value(openAIWSStoredParentKey{}).(bool)
-	if !(stored && account.IsOpenAIApiKey()) && s.getOpenAIWSProtocolResolver().Resolve(account).Transport != domain.OpenAIUpstreamTransportResponsesWebsocketV2 {
+	if (!stored || !account.IsOpenAIApiKey()) && s.getOpenAIWSProtocolResolver().Resolve(account).Transport != domain.OpenAIUpstreamTransportResponsesWebsocketV2 {
 		return 0, nil, "", nil
 	}
 	if gatewayprotocol.ShouldClearStickySessionWithContext(ctx, account, requestedModel) || !account.IsOpenAI() || !account.IsSchedulableWithContext(ctx) {

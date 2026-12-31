@@ -581,7 +581,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 	var delivered *openAIWSBridgeDelivery
 	// 非存储型 API Key 和普通 OAuth 共享交付历史。persistent 仍按原始事件保留时钟与推理项。
 	if !replayCollector.disabled && !replayCollector.allOnly && usesOpenAIWSBridgeHistory(account) &&
-		!(account.IsOpenAIApiKey() && gjson.GetBytes(payload, "store").Type == gjson.True) {
+		(!account.IsOpenAIApiKey() || gjson.GetBytes(payload, "store").Type != gjson.True) {
 		budget := replayCollector.budget
 		if budget == nil {
 			budget = &openAIWSBridgeHistoryBudget{}

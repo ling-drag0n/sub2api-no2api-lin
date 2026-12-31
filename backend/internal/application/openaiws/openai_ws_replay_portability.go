@@ -66,7 +66,7 @@ func ReplayItemsPortable(items []json.RawMessage) bool {
 			((kind == "tool_search_call" || kind == "tool_search_output") && value.Get("execution").Str == "server") {
 			continue
 		}
-		if isOutput && !value.Get("output").Exists() && !(kind == "tool_search_output" && value.Get("tools").IsArray()) {
+		if isOutput && !value.Get("output").Exists() && (kind != "tool_search_output" || !value.Get("tools").IsArray()) {
 			return false
 		}
 		if !pairs.Add(kind, id) {
