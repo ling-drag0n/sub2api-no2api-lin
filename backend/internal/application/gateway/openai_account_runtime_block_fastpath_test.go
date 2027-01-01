@@ -120,7 +120,7 @@ func newOpenAI429CircuitGateway(t *testing.T, liveAfter time.Duration) (*OpenAIG
 	return svc, repo, counter
 }
 
-func TestOpenAI429FastPath_CodexPrewarmContinuationKeepsAccountEligible(t *testing.T) {
+func TestOpenAI429FastPath_CodexPrewarmRespectsFailureCircuit(t *testing.T) {
 	svc, _, counter := newOpenAI429CircuitGateway(t, 0)
 	account := &domain.Account{
 		ID:          420,
@@ -134,20 +134,21 @@ func TestOpenAI429FastPath_CodexPrewarmContinuationKeepsAccountEligible(t *testi
 		context.Background(), account, http.StatusTooManyRequests, http.Header{}, nil,
 	)
 
-	require.False(t, shouldDisable)
-	require.Zero(t, counter.Count)
-	require.False(t, svc.IsOpenAIAccountRuntimeBlocked(account))
-	require.Zero(t, svc.openaiOAuth429WindowCount.Load(), "opted 429s must not arm the global storm breaker")
+	require.True(t, shouldDisable)
+	require.Equal(t, int64(1), counter.Count)
+	require.False(t, account.Schedulable)
+	require.True(t, svc.IsOpenAIAccountRuntimeBlocked(account))
+	require.EqualValues(t, 1, svc.openaiOAuth429WindowCount.Load())
 }
 
-func TestOpenAIRuntimeBlock_CodexPrewarmContinuationClearsOnly429Reason(t *testing.T) {
+func TestOpenAIRuntimeBlock_EnablingCodexPrewarmPreservesExistingBlocks(t *testing.T) {
 	svc := &OpenAIGatewayService{}
 	account := &domain.Account{ID: 421, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth}
 
 	svc.BlockAccountScheduling(account, time.Now().Add(time.Hour), "429")
 	require.True(t, svc.IsOpenAIAccountRuntimeBlocked(account))
 	account.Extra = map[string]any{domain.CodexPrewarmContinuationExtraKey: true}
-	require.False(t, svc.IsOpenAIAccountRuntimeBlocked(account), "enabling the switch should clear a stale local 429 block")
+	require.True(t, svc.IsOpenAIAccountRuntimeBlocked(account), "enabling prewarm must not clear an active 429 block")
 
 	svc.BlockAccountScheduling(account, time.Now().Add(time.Hour), "oauth_401")
 	require.True(t, svc.IsOpenAIAccountRuntimeBlocked(account), "authentication blocks must remain effective")
@@ -675,7 +676,7 @@ func TestShouldStopOpenAIOAuth429Failover_OnlyDuringStorm(t *testing.T) {
 	require.False(t, svc.ShouldStopOpenAIOAuth429Failover(account, &domain.UpstreamFailoverError{StatusCode: http.StatusTooManyRequests}, 0, &state))
 }
 
-func TestShouldStopOpenAIOAuth429Failover_CodexPrewarmIgnoresStormButKeepsCallerBudget(t *testing.T) {
+func TestShouldStopOpenAIOAuth429Failover_CodexPrewarmRespectsStormBreaker(t *testing.T) {
 	svc := &OpenAIGatewayService{}
 	account := &domain.Account{
 		ID:       420,
@@ -688,9 +689,7 @@ func TestShouldStopOpenAIOAuth429Failover_CodexPrewarmIgnoresStormButKeepsCaller
 	}
 
 	var state OpenAIOAuth429FailoverState
-	require.False(t, svc.ShouldStopOpenAIOAuth429Failover(account, &domain.UpstreamFailoverError{StatusCode: http.StatusTooManyRequests}, 1, &state))
-	require.False(t, svc.ShouldStopOpenAIOAuth429Failover(account, &domain.UpstreamFailoverError{StatusCode: http.StatusTooManyRequests}, 50, &state),
-		"the handler maxAccountSwitches remains the independent hard retry bound")
+	require.True(t, svc.ShouldStopOpenAIOAuth429Failover(account, &domain.UpstreamFailoverError{StatusCode: http.StatusTooManyRequests}, 1, &state))
 }
 
 func TestShouldStopOpenAIOAuth429Failover_TracksOneGrokFollowupAttempt(t *testing.T) {

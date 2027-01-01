@@ -106,7 +106,7 @@ func BenchmarkAccount_IsCodexPrewarmContinuationEnabled(b *testing.B) {
 	}
 }
 
-func TestAccount_CodexPrewarmContinuationBypassesOnlyLocal429Blocks(t *testing.T) {
+func TestAccount_CodexPrewarmContinuationDoesNotBypassLocal429Blocks(t *testing.T) {
 	future := time.Now().Add(time.Hour)
 	enabledExtra := map[string]any{CodexPrewarmContinuationExtraKey: true}
 	newAccount := func() *Account {
@@ -119,17 +119,17 @@ func TestAccount_CodexPrewarmContinuationBypassesOnlyLocal429Blocks(t *testing.T
 		}
 	}
 
-	t.Run("account rate limit remains schedulable", func(t *testing.T) {
+	t.Run("account rate limit blocks", func(t *testing.T) {
 		account := newAccount()
 		account.RateLimitResetAt = &future
-		require.True(t, account.IsSchedulable())
+		require.False(t, account.IsSchedulable())
 	})
 
-	t.Run("429 temp state remains schedulable", func(t *testing.T) {
+	t.Run("429 temp state blocks", func(t *testing.T) {
 		account := newAccount()
 		account.TempUnschedulableUntil = &future
 		account.TempUnschedulableReason = `{"status_code":429,"error_message":"limited"}`
-		require.True(t, account.IsSchedulable())
+		require.False(t, account.IsSchedulable())
 	})
 
 	t.Run("401 temp state still blocks", func(t *testing.T) {
@@ -160,20 +160,19 @@ func TestAccount_CodexPrewarmContinuationBypassesOnlyLocal429Blocks(t *testing.T
 	})
 }
 
-func TestAccount_CodexPrewarmContinuationBypassesOnly429ModelLimits(t *testing.T) {
+func TestAccount_CodexPrewarmContinuationDoesNotBypass429ModelLimits(t *testing.T) {
 	resetAt := time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 	tests := []struct {
 		name   string
 		reason string
-		want   bool
 	}{
-		{name: "Codex quota 429", reason: OpenAIModelRateLimitReason, want: true},
-		{name: "Codex fallback 429", reason: OpenAIModelRateLimitReason + ":no_reset_time", want: true},
-		{name: "custom temp 429", reason: `{"status_code":429}`, want: true},
-		{name: "model not found", reason: UpstreamModelNotFoundReason, want: false},
-		{name: "plan gated", reason: UpstreamCodexPlanGatedModelReason, want: false},
-		{name: "custom temp 503", reason: `{"status_code":503}`, want: false},
-		{name: "unknown legacy reason", reason: "", want: false},
+		{name: "Codex quota 429", reason: OpenAIModelRateLimitReason},
+		{name: "Codex fallback 429", reason: OpenAIModelRateLimitReason + ":no_reset_time"},
+		{name: "custom temp 429", reason: `{"status_code":429}`},
+		{name: "model not found", reason: UpstreamModelNotFoundReason},
+		{name: "plan gated", reason: UpstreamCodexPlanGatedModelReason},
+		{name: "custom temp 503", reason: `{"status_code":503}`},
+		{name: "unknown legacy reason"},
 	}
 
 	for _, tc := range tests {
@@ -193,17 +192,14 @@ func TestAccount_CodexPrewarmContinuationBypassesOnly429ModelLimits(t *testing.T
 					},
 				},
 			}
-			require.Equal(t, tc.want, account.IsSchedulableForModelWithContext(context.Background(), "gpt-5.5"))
-			if tc.want {
-				require.Zero(t, account.GetModelRateLimitRemainingTime("gpt-5.5"))
-			} else {
-				require.Positive(t, account.GetModelRateLimitRemainingTime("gpt-5.5"))
-			}
+			require.False(t, account.IsSchedulableForModelWithContext(context.Background(), "gpt-5.5"))
+			require.Positive(t, account.GetModelRateLimitRemainingTime("gpt-5.5"))
+			require.True(t, account.IsSchedulableForModelWithContext(context.Background(), "gpt-5.4"))
 		})
 	}
 }
 
-func BenchmarkAccount_IsSchedulableCodex429Bypass(b *testing.B) {
+func BenchmarkAccount_IsSchedulableCodex429Cooldown(b *testing.B) {
 	future := time.Now().Add(time.Hour)
 	accounts := map[string]*Account{
 		"account_rate_limit": {

@@ -57,7 +57,7 @@ func (r *accountRepository) schedulableAccountsQuery(ctx context.Context, now ti
 		Where(
 			dbaccount.StatusEQ(domain.StatusActive),
 			accountSchedulingSwitchPredicate(ctx),
-			schedulableTempUnschedulablePredicate(),
+			tempUnschedulablePredicate(),
 			notExpiredPredicate(now),
 			dbaccount.Or(dbaccount.OverloadUntilIsNil(), dbaccount.OverloadUntilLTE(now)),
 			schedulableRateLimitPredicate(now),
@@ -100,7 +100,7 @@ func (r *accountRepository) ListSchedulableCapacityByGroupIDs(ctx context.Contex
 		return rows, nil
 	}
 
-	rows, err := r.sql.QueryContext(ctx, fmt.Sprintf(`
+	rows, err := r.sql.QueryContext(ctx, `
 		SELECT
 			ag.group_id,
 			a.id AS account_id,
@@ -115,12 +115,12 @@ func (r *accountRepository) ListSchedulableCapacityByGroupIDs(ctx context.Contex
 			AND a.deleted_at IS NULL
 			AND a.status = $2
 			AND a.schedulable = TRUE
-			AND %s
+			AND (a.temp_unschedulable_until IS NULL OR a.temp_unschedulable_until <= $3)
 			AND (a.expires_at IS NULL OR a.expires_at > $3 OR a.auto_pause_on_expired = FALSE)
 			AND (a.overload_until IS NULL OR a.overload_until <= $3)
-			AND %s
+			AND (a.rate_limit_reset_at IS NULL OR a.rate_limit_reset_at <= $3)
 		ORDER BY ag.group_id ASC, ag.priority ASC, a.priority ASC, a.id ASC
-	`, strings.ReplaceAll(accountSchedulableTempUnschedulableSQL(), "NOW()", "$3"), strings.ReplaceAll(accountSchedulableRateLimitSQL(), "NOW()", "$3")), pgsql.Array(groupIDs), domain.StatusActive, time.Now())
+	`, pgsql.Array(groupIDs), domain.StatusActive, time.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -163,7 +163,7 @@ func (r *accountRepository) ListSchedulableByPlatform(ctx context.Context, platf
 			dbaccount.PlatformEQ(platform),
 			dbaccount.StatusEQ(domain.StatusActive),
 			accountSchedulingSwitchPredicate(ctx),
-			schedulableTempUnschedulablePredicate(),
+			tempUnschedulablePredicate(),
 			notExpiredPredicate(now),
 			dbaccount.Or(dbaccount.OverloadUntilIsNil(), dbaccount.OverloadUntilLTE(now)),
 			schedulableRateLimitPredicate(now),
@@ -197,7 +197,7 @@ func (r *accountRepository) ListSchedulableByPlatforms(ctx context.Context, plat
 			dbaccount.PlatformIn(platforms...),
 			dbaccount.StatusEQ(domain.StatusActive),
 			accountSchedulingSwitchPredicate(ctx),
-			schedulableTempUnschedulablePredicate(),
+			tempUnschedulablePredicate(),
 			notExpiredPredicate(now),
 			dbaccount.Or(dbaccount.OverloadUntilIsNil(), dbaccount.OverloadUntilLTE(now)),
 			schedulableRateLimitPredicate(now),
@@ -218,7 +218,7 @@ func (r *accountRepository) ListSchedulableUngroupedByPlatform(ctx context.Conte
 			dbaccount.StatusEQ(domain.StatusActive),
 			accountSchedulingSwitchPredicate(ctx),
 			dbaccount.Not(dbaccount.HasAccountGroups()),
-			schedulableTempUnschedulablePredicate(),
+			tempUnschedulablePredicate(),
 			notExpiredPredicate(now),
 			dbaccount.Or(dbaccount.OverloadUntilIsNil(), dbaccount.OverloadUntilLTE(now)),
 			schedulableRateLimitPredicate(now),
@@ -242,7 +242,7 @@ func (r *accountRepository) ListSchedulableUngroupedByPlatforms(ctx context.Cont
 			dbaccount.StatusEQ(domain.StatusActive),
 			accountSchedulingSwitchPredicate(ctx),
 			dbaccount.Not(dbaccount.HasAccountGroups()),
-			schedulableTempUnschedulablePredicate(),
+			tempUnschedulablePredicate(),
 			notExpiredPredicate(now),
 			dbaccount.Or(dbaccount.OverloadUntilIsNil(), dbaccount.OverloadUntilLTE(now)),
 			schedulableRateLimitPredicate(now),

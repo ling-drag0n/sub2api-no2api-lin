@@ -28,6 +28,19 @@ import (
 
 const openaiWSV2PassthroughModeFields = "ws_mode=passthrough ws_router=v2"
 
+// 透传的首帧和后续帧都只改写一次，避免把隔离后的 ID 当成新的客户端输入。
+func projectWSRawSessionMetadata(c *gin.Context, account *domain.Account, body []byte, plan *codexFingerprintIDs) ([]byte, error) {
+	if !account.IsOpenAIOAuth() || account.IsOpenAISIWC() {
+		return body, nil
+	}
+	if plan.ownsSession() {
+		out, _, err := applyCodexFingerprintClientMetadataToBody(body, plan, c)
+		return out, err
+	}
+	ids := resolveCodexOutboundSessionIDs(c, account, body, "")
+	return rewriteCodexOutboundSessionMetadata(body, account, ids, c)
+}
+
 func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	ctx context.Context,
 	c *gin.Context,
@@ -161,18 +174,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	// first passthrough frame is prepared before the WS handshake is built, so
 	// stage it explicitly for semantic metadata normalization below.
 	stageCodexFingerprintIDs(c, fingerprintIDs)
-	if fingerprinted, changed, fingerprintErr := applyCodexFingerprintClientMetadataToBody(firstClientMessage, fingerprintIDs, c); fingerprintErr != nil {
-		return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", fingerprintErr)
-	} else if changed {
-		firstClientMessage = fingerprinted
-	}
-	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && (fingerprintIDs == nil || fingerprintIDs.mode == domain.CodexFingerprintOff) {
-		ids := resolveCodexOutboundSessionIDs(c, account, firstClientMessage, "")
-		rewritten, rewriteErr := rewriteCodexOutboundSessionMetadata(firstClientMessage, account, ids, c)
-		if rewriteErr != nil {
-			return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", rewriteErr)
-		}
-		firstClientMessage = rewritten
+	firstClientMessage, frameErr = projectWSRawSessionMetadata(c, account, firstClientMessage, fingerprintIDs)
+	if frameErr != nil {
+		return openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", frameErr)
 	}
 	if prepared, compressionResult := s.prepareOpenAIWSImagePayloadForAccount(account, firstClientMessage); compressionResult.Changed {
 		firstClientMessage = prepared
@@ -638,20 +642,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if attempt, ok := codexSimulationAttemptFromGin(c); ok && attempt.fingerprint != nil {
 					turnFingerprintIDs = attempt.fingerprint
 				}
-				fingerprinted, changed, fingerprintErr := applyCodexFingerprintClientMetadataToBody(out, turnFingerprintIDs, c)
-				if fingerprintErr != nil {
-					return payload, nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", fingerprintErr)
-				}
-				if changed {
-					out = fingerprinted
-				}
-				if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && (turnFingerprintIDs == nil || turnFingerprintIDs.mode == domain.CodexFingerprintOff) {
-					ids := resolveCodexOutboundSessionIDs(c, account, out, "")
-					rewritten, rewriteErr := rewriteCodexOutboundSessionMetadata(out, account, ids, c)
-					if rewriteErr != nil {
-						return payload, nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", rewriteErr)
-					}
-					out = rewritten
+				out, policyErr = projectWSRawSessionMetadata(c, account, out, turnFingerprintIDs)
+				if policyErr != nil {
+					return payload, nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", policyErr)
 				}
 			}
 			// 多轮 passthrough usage：仅在成功（non-block / non-err）
@@ -740,6 +733,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		}
 	}
 
+	// RunEntry 返回前会等待上游读循环退出，断流时再提交未配对的裸错。
+	var pendingLimit openAIWSPendingLimit
 	relayResult, relayExit := openaiwsv2.RunEntry(openaiwsv2.EntryInput{
 		Ctx:                ctx,
 		ClientConn:         policyClientConn,
@@ -824,7 +819,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 				// 按原始上游事件统计图片，再由逐轮 take 结算一次。
 				turnImages.observe(string(payload))
-				eventType, _, _ := openaiws.ParseOpenAIWSEventEnvelope(payload)
+				eventType, _, response := openaiws.ParseOpenAIWSEventEnvelope(payload)
 				if s.siwcEventRejection(c, account, eventType, payload) != nil {
 					// 保留原始事件给用量统计，WriteFrame 仅回写脱敏副本。
 					return nil
@@ -864,11 +859,14 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 						return nil
 					}
 				}
-				if openaiws.IsOpenAIWSTerminalEvent(eventType) {
-					s.handleOpenAIWSTerminalTransientFailure(ctx, account, capturedSessionModel, handshakeHeaders, payload)
+				if eventType == "response.created" {
+					pendingLimit.flush(ctx, s, account)
 				}
-				if eventType == "error" {
-					s.handleOpenAIWSErrorEventTransientFailure(ctx, account, capturedSessionModel, handshakeHeaders, payload)
+				terminal := openAIWSTerminalEvent(eventType, response, payload)
+				pendingLimit.discardOnSuccess(terminal)
+				if eventType == "error" || terminal == "response.failed" {
+					_, model := usageMeta.turnModels("")
+					pendingLimit.observe(ctx, s, account, model, handshakeHeaders, payload)
 				}
 				if account.Platform == domain.PlatformOpenAI && !wroteDownstream && openaiws.IsOpenAIWSOverloadPayload(payload) {
 					if completedTurns.Load() > 0 {
@@ -890,10 +888,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					return nil
 				}
 				errCodeRaw, errTypeRaw, errMsgRaw := openaiws.ParseOpenAIWSErrorEventFields(payload)
-				if !openaiws.IsOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw) {
+				if !openAIWSQuotaCanFailover(payload) {
 					return nil
 				}
-				s.persistOpenAIWSRateLimitSignal(ctx, account, handshakeHeaders, payload, errCodeRaw, errTypeRaw, errMsgRaw)
 				logOpenAIWSV2Passthrough(
 					"relay_rate_limit_failover account_id=%d err_code=%s err_type=%s err_message=%s",
 					account.ID,
@@ -944,6 +941,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			},
 		},
 	})
+	pendingLimit.flush(ctx, s, account)
 	if cause := context.Cause(ctx); cause != nil {
 		status := coderws.StatusGoingAway
 		reason := "websocket request canceled"

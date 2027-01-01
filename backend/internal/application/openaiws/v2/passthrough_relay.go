@@ -129,6 +129,7 @@ type relayState struct {
 	isFirstTokenEvent       func(eventType string, message []byte) bool
 	turnTimingByID          map[string]*relayTurnTiming
 	activeTurn              *relayTurnTiming
+	pendingBareError        *observedUpstreamEvent
 }
 
 type relayExitSignal struct {
@@ -356,6 +357,7 @@ func Relay(
 	// 只等写入用量的上游读协程，独立的客户端读可能要等调用方关闭连接才退出。
 	upstreamReader.Wait()
 	now := nowFn()
+	emitTurnComplete(options.OnTurnComplete, state, finalizePendingBareError(state, now))
 	result.UnfinishedTurn = state.unfinishedTurn(now)
 	enrichResult(&result, state, now.Sub(startAt))
 	result.ClientToUpstreamFrames = clientToUpstreamFrames.Load()
@@ -559,6 +561,7 @@ func runUpstreamToClient(
 	for {
 		msgType, payload, err := upstreamConn.ReadFrame(ctx)
 		if err != nil {
+			emitTurnComplete(onTurnComplete, state, finalizePendingBareError(state, nowFn()))
 			graceful := isDisconnectError(err)
 			// A clean WebSocket close is only a transport handshake. Once a
 			// Responses turn is active, success still requires a terminal event.
@@ -603,18 +606,19 @@ func runUpstreamToClient(
 		observedEvent := observedUpstreamEvent{}
 		switch msgType {
 		case coderws.MessageText:
+			if state.pendingBareError != nil && shouldFinalizePendingBareError(state.pendingBareError.responseID, payload) {
+				emitTurnComplete(onTurnComplete, state, finalizePendingBareError(state, nowFn()))
+			}
 			observedEvent = observeUpstreamMessage(state, payload, startAt, nowFn, onUsageParseFailure)
 		case coderws.MessageBinary:
 			// Binary payloads stay opaque to billing; JSON terminals still settle lifecycle.
 			if isTerminalEvent(strings.TrimSpace(gjson.GetBytes(payload, "type").String())) {
 				state.pendingTurn.Store(false)
-				state.activeTurn = nil
+				openAIWSRelayDiscardActiveTurnTiming(state)
+				state.pendingBareError = nil
 				state.turnUsage = relayUsageSnapshot{}
+				state.clearFirstEventTTFT()
 			}
-		}
-		if observedEvent.terminal || strings.TrimSpace(gjson.GetBytes(payload, "type").String()) == "error" {
-			state.pendingTurn.Store(false)
-			state.resetFirstEventTTFT()
 		}
 		emitTurnComplete(onTurnComplete, state, observedEvent)
 		if dropDownstreamWrites != nil && dropDownstreamWrites.Load() {
@@ -775,14 +779,7 @@ func observeUpstreamMessage(
 	if eventType == "" {
 		return observedUpstreamEvent{}
 	}
-	responseID := strings.TrimSpace(values[1].String())
-	if responseID == "" {
-		responseID = strings.TrimSpace(values[2].String())
-	}
-	// 仅 terminal 事件兜底读取顶层 id，避免把 event_id 当成 response_id 关联到 turn。
-	if responseID == "" && isTerminalEvent(eventType) {
-		responseID = strings.TrimSpace(values[3].String())
-	}
+	responseID := relayResponseID(eventType, values)
 	now := nowFn()
 	// Telemetry attaches only to an existing turn. Unknown/late IDs never
 	// create a turn or change active-turn timing.
@@ -856,20 +853,76 @@ func observeUpstreamMessage(
 	if turnTiming != nil {
 		turnTiming.openAITiming.Observe(message, eventType)
 	}
+	if eventType == "error" {
+		// 同一轮的真实终态会替换裸错；仅在换轮或断流时按裸错结算。
+		if observed.responseID == "" {
+			observed.responseID = openAIWSRelayActiveTurnID(state)
+		}
+		pending := observed
+		state.pendingBareError = &pending
+		return observed
+	}
 	if !isTerminalEvent(eventType) {
 		return observed
 	}
+	state.pendingBareError = nil
+	return finalizeObservedRelayTerminal(state, observed, now)
+}
+
+func shouldFinalizePendingBareError(pendingID string, payload []byte) bool {
+	values := gjson.GetManyBytes(payload, "type", "response.id", "response_id", "id")
+	eventType := strings.TrimSpace(values[0].Str)
+	if eventType == "" || eventType == "error" {
+		return false
+	}
+	responseID := relayResponseID(eventType, values)
+	if isTerminalEvent(eventType) {
+		// 缺少 ID 时，只将紧随其后的 failed 与裸错关联。
+		if responseID == "" || pendingID == "" {
+			return eventType != "response.failed"
+		}
+		return responseID != pendingID
+	}
+	return eventType == "response.created" || responseID != "" && pendingID != "" && responseID != pendingID
+}
+
+func relayResponseID(eventType string, fields []gjson.Result) string {
+	id := strings.TrimSpace(fields[1].String())
+	if id == "" {
+		id = strings.TrimSpace(fields[2].String())
+	}
+	// 非终态顶层 id 可能是事件标识。
+	if id == "" && isTerminalEvent(eventType) {
+		id = strings.TrimSpace(fields[3].String())
+	}
+	return id
+}
+
+func finalizePendingBareError(state *relayState, now time.Time) observedUpstreamEvent {
+	if state == nil || state.pendingBareError == nil {
+		return observedUpstreamEvent{}
+	}
+	observed := *state.pendingBareError
+	state.pendingBareError = nil
+	return finalizeObservedRelayTerminal(state, observed, now)
+}
+
+func finalizeObservedRelayTerminal(state *relayState, observed observedUpstreamEvent, now time.Time) observedUpstreamEvent {
+	if observed.eventType == "error" {
+		observed.usage = state.settleTurnUsage(state.turnUsage.usage)
+	}
 	observed.terminal = true
-	state.terminalEventType = eventType
+	state.terminalEventType = observed.eventType
+	responseID := strings.TrimSpace(observed.responseID)
 	if responseID != "" {
 		state.lastResponseID = responseID
-		if isSuccessfulLocalTTFTTerminal(eventType) {
+		if isSuccessfulLocalTTFTTerminal(observed.eventType) {
 			if firstEvent := state.firstEventTTFT(); firstEvent != nil {
 				state.firstTokenMs = firstEvent
 			}
 		}
 		if turnTiming, ok := openAIWSRelayDeleteTurnTiming(state, responseID); ok {
-			if isSuccessfulLocalTTFTTerminal(eventType) && turnTiming.firstEventTTFTMs != nil {
+			if isSuccessfulLocalTTFTTerminal(observed.eventType) && turnTiming.firstEventTTFTMs != nil {
 				turnTiming.firstTokenMs = openAIWSRelayCloneIntPtr(turnTiming.firstEventTTFTMs)
 			}
 			observed.openAITiming = turnTiming.openAITiming.Snapshot()
@@ -885,11 +938,19 @@ func observeUpstreamMessage(
 			observed.duration = duration
 			observed.firstToken = openAIWSRelayCloneIntPtr(turnTiming.firstTokenMs)
 		}
+	} else {
+		openAIWSRelayDiscardActiveTurnTiming(state)
 	}
-	// The aggregate first-token value is already retained above; clear the
-	// turn-local candidate before the next response.create frame.
+	state.pendingTurn.Store(false)
 	state.clearFirstEventTTFT()
 	return observed
+}
+
+func openAIWSRelayDiscardActiveTurnTiming(state *relayState) {
+	if id := openAIWSRelayActiveTurnID(state); id != "" {
+		delete(state.turnTimingByID, id)
+	}
+	state.activeTurn = nil
 }
 
 func emitTurnComplete(
@@ -901,7 +962,7 @@ func emitTurnComplete(
 		return
 	}
 	responseID := strings.TrimSpace(observed.responseID)
-	if responseID == "" {
+	if responseID == "" && strings.TrimSpace(observed.eventType) != "error" {
 		return
 	}
 	requestModel := ""

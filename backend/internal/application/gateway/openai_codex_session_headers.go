@@ -222,9 +222,7 @@ func deriveCodexOutboundSessionUUID(kind, namespace, raw string) string {
 	return deriveCodexStableUUID(seed)
 }
 
-// applyCodexOutboundSessionHeaders is called before fingerprint headers are
-// staged.  A non-off fingerprint plan therefore remains the final authority;
-// this function only removes untrusted raw aliases in that case.
+// 会话由 session/full 接管时只清除旧别名；其余模式使用同一份隔离结果。
 func applyCodexOutboundSessionHeaders(
 	c *gin.Context,
 	account *domain.Account,
@@ -305,10 +303,7 @@ func applyResolvedCodexOutboundSessionHeaders(
 	} {
 		headers.Del(name)
 	}
-	if fingerprintIDs != nil && fingerprintIDs.mode != domain.CodexFingerprintOff {
-		return
-	}
-	if ids == nil {
+	if fingerprintIDs.ownsSession() || ids == nil {
 		return
 	}
 	headers.Set("session-id", ids.sessionID)

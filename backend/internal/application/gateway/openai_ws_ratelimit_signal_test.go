@@ -33,6 +33,7 @@ type openAIWSRateLimitSignalRepo struct {
 	stubOpenAIAccountRepo
 	rateLimitCalls      []time.Time
 	modelRateLimitCalls []string
+	modelResetAt        time.Time
 	updateExtra         []map[string]any
 }
 
@@ -47,8 +48,9 @@ func (r *openAIWSRateLimitSignalRepo) SetRateLimited(_ context.Context, _ int64,
 	return nil
 }
 
-func (r *openAIWSRateLimitSignalRepo) SetModelRateLimit(_ context.Context, _ int64, scope string, _ time.Time, _ ...string) error {
+func (r *openAIWSRateLimitSignalRepo) SetModelRateLimit(_ context.Context, _ int64, scope string, until time.Time, _ ...string) error {
 	r.modelRateLimitCalls = append(r.modelRateLimitCalls, scope)
+	r.modelResetAt = until
 	return nil
 }
 
@@ -237,8 +239,8 @@ func TestOpenAIGatewayService_Forward_WSv2Handshake429PersistsRateLimit(t *testi
 	require.Equal(t, http.StatusTooManyRequests, rec.Code)
 	require.Nil(t, upstream.LastReq, "WS 握手 429 不应回退到同账号 HTTP")
 	require.Len(t, repo.rateLimitCalls, 1)
-	require.NotEmpty(t, repo.updateExtra, "握手 429 的 x-codex 头应立即落库")
-	require.Contains(t, repo.updateExtra[0], "codex_usage_updated_at")
+	require.Empty(t, repo.updateExtra, "API Key 不继承中转上游的 Codex 用量快照")
+	require.WithinDuration(t, time.Now().Add(appscheduler.DefaultRateLimit429CooldownSeconds*time.Second), repo.rateLimitCalls[0], 2*time.Second)
 }
 
 func TestOpenAIGatewayService_Forward_WSv2Handshake502RecordsModelTransient(t *testing.T) {
@@ -286,7 +288,7 @@ func TestOpenAIGatewayService_Forward_WSv2Handshake502RecordsModelTransient(t *t
 	require.True(t, svc.isOpenAIAccountModelRuntimeBlocked(&account, "gpt-5.5"))
 }
 
-func TestOpenAIGatewayService_Forward_CodexPrewarmRateLimits429ReturnsFailoverWithoutLocalBlock(t *testing.T) {
+func TestOpenAIGatewayService_Forward_CodexPrewarmRateLimits429ReturnsFailoverWithLocalBlock(t *testing.T) {
 
 	rec := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(rec)
@@ -345,26 +347,36 @@ func TestOpenAIGatewayService_Forward_CodexPrewarmRateLimits429ReturnsFailoverWi
 	require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
 	require.Empty(t, rec.Body.Bytes(), "rate_limits preamble and account 429 must not reach the client before failover")
 	require.Len(t, captureConn.writes, 2, "empty prewarm and business request must both be sent")
-	require.Empty(t, repo.rateLimitCalls)
+	require.Len(t, repo.rateLimitCalls, 1)
 	require.Empty(t, repo.modelRateLimitCalls)
-	require.True(t, account.IsSchedulable())
+	require.True(t, svc.IsOpenAIAccountRuntimeBlocked(&account))
 }
 
 func TestOpenAIGatewayService_CodexPrewarmTerminalFailureFailsOverBeforeBusinessWrite(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		statusCode int
-		errorBody  string
+		event      string
 	}{
 		{
 			name:       "rate limited",
 			statusCode: http.StatusTooManyRequests,
-			errorBody:  `{"status_code":429,"code":"rate_limit_exceeded","message":"limited"}`,
+			event:      `{"type":"response.failed","response":{"id":"resp_prewarm_failed","error":{"status_code":429,"code":"rate_limit_exceeded","message":"limited"}}}`,
+		},
+		{
+			name:       "numeric error",
+			statusCode: http.StatusTooManyRequests,
+			event:      `{"type":"error","error":{"status_code":429,"message":"limited"}}`,
+		},
+		{
+			name:       "numeric envelope",
+			statusCode: http.StatusTooManyRequests,
+			event:      `{"type":"error","status":429,"error":{"message":"limited"}}`,
 		},
 		{
 			name:       "bad gateway",
 			statusCode: http.StatusBadGateway,
-			errorBody:  `{"status_code":502,"code":"server_error","message":"bad gateway"}`,
+			event:      `{"type":"response.failed","response":{"id":"resp_prewarm_failed","error":{"status_code":502,"code":"server_error","message":"bad gateway"}}}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -372,9 +384,7 @@ func TestOpenAIGatewayService_CodexPrewarmTerminalFailureFailsOverBeforeBusiness
 			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
 			cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0
 			cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 1
-			captureConn := &openAIWSCaptureConn{events: [][]byte{
-				[]byte(`{"type":"response.failed","response":{"id":"resp_prewarm_failed","error":` + tc.errorBody + `}}`),
-			}}
+			captureConn := &openAIWSCaptureConn{events: [][]byte{[]byte(tc.event)}}
 			pool := openaiws.NewOpenAIWSConnPool(cfg)
 			pool.SetClientDialerForTest(&openAIWSCaptureDialer{conn: captureConn})
 			account := domain.Account{
@@ -410,6 +420,10 @@ func TestOpenAIGatewayService_CodexPrewarmTerminalFailureFailsOverBeforeBusiness
 			require.ErrorAs(t, err, &failoverErr)
 			require.Equal(t, tc.statusCode, failoverErr.StatusCode)
 			require.Len(t, captureConn.writes, 1, "failed prewarm must not send the business request on the same account")
+			if tc.statusCode == http.StatusTooManyRequests {
+				require.Len(t, repo.rateLimitCalls, 1)
+				require.True(t, svc.IsOpenAIAccountRuntimeBlocked(&account))
+			}
 			require.Empty(t, rec.Body.Bytes())
 		})
 	}
@@ -524,13 +538,14 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ErrorEventUsageL
 }
 
 type codex429IngressHarness struct {
+	service   *OpenAIGatewayService
 	client    *coderws.Conn
 	serverErr <-chan error
 	repo      *openAIWSRateLimitSignalRepo
 	account   *domain.Account
 }
 
-func startCodex429IngressHarness(t *testing.T, events ...[]byte) *codex429IngressHarness {
+func startCodex429IngressHarness(t *testing.T, prewarm bool, events ...[]byte) *codex429IngressHarness {
 	t.Helper()
 
 	cfg := newOpenAIWSV2TestConfig()
@@ -557,7 +572,7 @@ func startCodex429IngressHarness(t *testing.T, events ...[]byte) *codex429Ingres
 		Concurrency: 1,
 		Credentials: map[string]any{"access_token": "oauth-token"},
 		Extra: map[string]any{
-			domain.CodexPrewarmContinuationExtraKey:        true,
+			domain.CodexPrewarmContinuationExtraKey:        prewarm,
 			"openai_oauth_responses_websockets_v2_enabled": true,
 		},
 	}
@@ -615,11 +630,442 @@ func startCodex429IngressHarness(t *testing.T, events ...[]byte) *codex429Ingres
 	cancelWrite()
 	require.NoError(t, err)
 
-	return &codex429IngressHarness{client: clientConn, serverErr: serverErrCh, repo: repo, account: account}
+	return &codex429IngressHarness{service: svc, client: clientConn, serverErr: serverErrCh, repo: repo, account: account}
+}
+
+type wsFailurePolicyRecorder struct {
+	GatewayRateLimitPolicy
+	statuses []int
+}
+
+func (p *wsFailurePolicyRecorder) HandleUpstreamError(_ context.Context, _ *domain.Account, status int, _ http.Header, _ []byte, _ ...string) bool {
+	p.statuses = append(p.statuses, status)
+	return false
+}
+
+func TestWSQuotaCanFailoverOnlyBeforeExecution(t *testing.T) {
+	require.True(t, openAIWSQuotaCanFailover([]byte(`{"type":"error","status_code":429}`)))
+	require.False(t, openAIWSQuotaCanFailover([]byte(`{"type":"error","status_code":429,"usage":{"input_tokens":1}}`)))
+	require.False(t, openAIWSQuotaCanFailover([]byte(`{"type":"error","status_code":429,"output":[{"type":"function_call","name":"f"}]}`)))
+}
+
+func TestWSTerminalAccountSignals(t *testing.T) {
+	for _, tc := range []struct {
+		event string
+		want  []int
+	}{
+		{`{"type":"response.failed","response":{"error":{"status_code":529}}}`, []int{529}},
+		{`{"type":"response.failed","response":{"error":{"status":401,"code":"invalid_api_key"}}}`, []int{401}},
+		{`{"type":"response.failed","response":{"error":{"status":403,"code":"workspace_disabled"}}}`, []int{403}},
+		{`{"type":"response.failed","response":{"error":{"status":403,"code":"permission_denied"}}}`, nil},
+		{`{"type":"response.failed","response":{"error":{"message":"invalid_api_key"}}}`, nil},
+		{`{"type":"error","status":401,"error":{"code":"invalid_api_key"}}`, nil},
+	} {
+		svc, account, _, _ := newHTTPWSSessionFlowFixture(t)
+		spy := &wsFailurePolicyRecorder{GatewayRateLimitPolicy: appscheduler.NewRateLimitService(&openAIWSRateLimitSignalRepo{}, nil, nil, nil, nil)}
+		svc.rateLimitService = spy
+		svc.handleOpenAIWSFailure(t.Context(), account, "gpt-5", nil, []byte(tc.event))
+		require.Equal(t, tc.want, spy.statuses, tc.event)
+	}
+}
+
+func TestWSQuotaEventDoesNotReuseHandshakeWindow(t *testing.T) {
+	headers := make(http.Header)
+	headers.Set("x-codex-primary-used-percent", "100")
+	headers.Set("x-codex-primary-reset-after-seconds", "21600")
+	headers.Set("x-codex-primary-window-minutes", "300")
+	account := &domain.Account{ID: 501, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth}
+	for _, tc := range []struct {
+		model string
+		want  time.Duration
+	}{
+		{"gpt-5.5", 2 * time.Hour},
+		{"gpt-5.3-codex-spark", 6 * time.Hour},
+	} {
+		repo := &openAIWSRateLimitSignalRepo{}
+		svc := &OpenAIGatewayService{rateLimitService: appscheduler.NewRateLimitService(repo, nil, nil, nil, nil)}
+		svc.handleOpenAIWSFailure(t.Context(), account, tc.model, headers,
+			[]byte(`{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","resets_in_seconds":7200}}}`))
+		require.Empty(t, repo.rateLimitCalls)
+		require.Equal(t, []string{tc.model}, repo.modelRateLimitCalls)
+		require.WithinDuration(t, time.Now().Add(tc.want), repo.modelResetAt, 2*time.Second)
+	}
+}
+
+func TestWSIngress429RecordsOnceWithoutChangingDelivery(t *testing.T) {
+	delta := []byte(`{"type":"response.output_text.delta","response_id":"resp_limit","delta":"hello"}`)
+	bare := []byte(`{"type":"error","error":{"code":"rate_limit_exceeded"}}`)
+	failed := []byte(`{"type":"response.failed","response":{"id":"resp_limit","error":{"status_code":429,"code":"rate_limit_exceeded"}}}`)
+	codeOnly := []byte(`{"type":"response.failed","response":{"id":"resp_limit","error":{"code":"rate_limit_exceeded"}}}`)
+	withReset := []byte(`{"type":"response.failed","response":{"id":"resp_limit","error":{"code":"rate_limit_exceeded","resets_in_seconds":7200}}}`)
+	bareWithReset := []byte(`{"type":"error","error":{"code":"rate_limit_exceeded","resets_in_seconds":7200}}`)
+	retryOnly := []byte(`{"type":"response.failed","response":{"id":"resp_limit","error":{"code":"rate_limit_exceeded","headers":{"retry-after":"10"}}}}`)
+	bare60 := []byte(`{"type":"error","error":{"code":"rate_limit_exceeded","resets_in_seconds":60}}`)
+	reset60 := []byte(`{"type":"response.failed","response":{"id":"resp_limit","error":{"code":"rate_limit_exceeded","resets_in_seconds":60}}}`)
+	retry7200 := []byte(`{"type":"response.failed","response":{"id":"resp_limit","error":{"code":"rate_limit_exceeded","headers":{"retry-after":"7200"}}}}`)
+	for _, tc := range []struct {
+		name         string
+		prewarm      bool
+		events       [][]byte
+		modelLimited bool
+		clearPending bool
+	}{
+		{"no prewarm", false, [][]byte{failed}, false, false},
+		{"semantic code", true, [][]byte{codeOnly}, false, false},
+		{"after output", true, [][]byte{delta, failed}, false, false},
+		{"paired errors", false, [][]byte{delta, bare, failed}, false, false},
+		{"reset in terminal only", false, [][]byte{delta, bare, withReset}, true, false},
+		{"retry hint does not replace reset", false, [][]byte{delta, bareWithReset, retryOnly}, true, false},
+		{"reset60 then retry7200", false, [][]byte{delta, bare60, retry7200}, true, false},
+		{"reset7200 then reset60", false, [][]byte{delta, bareWithReset, reset60}, true, false},
+		{"completed clears bare error", false, [][]byte{delta, bareWithReset, []byte(`{"type":"response.completed","response":{"id":"resp_limit","status":"completed"}}`)}, false, true},
+		{"done clears bare error", false, [][]byte{delta, bareWithReset, []byte(`{"type":"response.done","response":{"id":"resp_limit","status":"completed"}}`)}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := startCodex429IngressHarness(t, tc.prewarm, tc.events...)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			for _, event := range tc.events {
+				_, frame, err := h.client.Read(ctx)
+				require.NoError(t, err)
+				require.JSONEq(t, string(event), string(frame))
+			}
+			require.NoError(t, h.client.Close(coderws.StatusNormalClosure, "done"))
+			select {
+			case err := <-h.serverErr:
+				require.NoError(t, err)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if tc.modelLimited {
+				require.Empty(t, h.repo.rateLimitCalls)
+				require.Equal(t, []string{"gpt-5.5"}, h.repo.modelRateLimitCalls)
+				require.WithinDuration(t, time.Now().Add(2*time.Hour), h.repo.modelResetAt, 2*time.Second)
+				return
+			}
+			if tc.clearPending {
+				require.Empty(t, h.repo.rateLimitCalls)
+				require.Empty(t, h.repo.modelRateLimitCalls)
+				return
+			}
+			require.Len(t, h.repo.rateLimitCalls, 1)
+			require.Empty(t, h.repo.modelRateLimitCalls)
+			require.True(t, h.service.IsOpenAIAccountRuntimeBlocked(h.account))
+		})
+	}
+}
+
+func TestWSIngress429KeepsModelResetBeforeFailover(t *testing.T) {
+	h := startCodex429IngressHarness(t, true, []byte(`{"type":"response.failed","response":{"id":"resp_limit","error":{"status_code":429,"type":"usage_limit_reached","resets_in_seconds":7200}}}`))
+	select {
+	case err := <-h.serverErr:
+		var failure *domain.UpstreamFailoverError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, http.StatusTooManyRequests, failure.StatusCode)
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiting for ingress 429 failover timed out")
+	}
+	require.Empty(t, h.repo.rateLimitCalls)
+	require.Equal(t, []string{"gpt-5.5"}, h.repo.modelRateLimitCalls)
+	require.WithinDuration(t, time.Now().Add(2*time.Hour), h.repo.modelResetAt, 2*time.Second)
+	require.False(t, h.service.IsOpenAIAccountRuntimeBlocked(h.account))
+}
+
+func TestWSIngressBareStatus429BeforeOutputFailsOverOnce(t *testing.T) {
+	h := startCodex429IngressHarness(t, true, []byte(`{"type":"error","error":{"status_code":429}}`))
+	select {
+	case err := <-h.serverErr:
+		var failure *domain.UpstreamFailoverError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, http.StatusTooManyRequests, failure.StatusCode)
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiting for bare 429 failover timed out")
+	}
+	require.Len(t, h.repo.rateLimitCalls, 1)
+	require.Empty(t, h.repo.modelRateLimitCalls)
+}
+
+func TestHTTPWSFailed429NoReplay(t *testing.T) {
+	const failed = `{"type":"response.failed","response":{"id":"resp_limit","status":"failed","error":{"code":"rate_limit_exceeded","resets_in_seconds":7200}}}`
+	for _, stream := range []string{"true", "false"} {
+		t.Run("stream="+stream, func(t *testing.T) {
+			conn := newHTTPWSSessionFlowConn(failed)
+			svc, account, _, upstream := newHTTPWSSessionFlowFixture(t, conn)
+			repo := &openAIWSRateLimitSignalRepo{}
+			svc.rateLimitService = appscheduler.NewRateLimitService(repo, nil, nil, nil, nil)
+			c, rec := newHTTPWSSessionFlowContext()
+			result, err := svc.Forward(t.Context(), c, account, []byte(`{"model":"gpt-5.6","stream":`+stream+`,"store":false,"input":"hello"}`))
+			require.NoError(t, err)
+			require.Len(t, conn.writes, 1)
+			require.Empty(t, upstream.Requests)
+			require.NotNil(t, result)
+			require.Equal(t, "response.failed", result.UpstreamTerminalEvent)
+			require.Contains(t, rec.Body.String(), "rate_limit_exceeded")
+			require.Empty(t, repo.rateLimitCalls)
+			require.Equal(t, []string{gjson.GetBytes(conn.writes[0], "model").Str}, repo.modelRateLimitCalls)
+			require.WithinDuration(t, time.Now().Add(2*time.Hour), repo.modelResetAt, 2*time.Second)
+		})
+	}
+}
+
+func runWSHTTPBridge429Case(t *testing.T, turn int, stream string, writeErr func([]byte) error) (*openAIWSRateLimitSignalRepo, [][]byte, error) {
+	t.Helper()
+	const request = `{"type":"response.create","model":"gpt-5","input":"hi"}`
+	svc, account, _, upstream := newHTTPWSSessionFlowFixture(t)
+	c, _ := newHTTPWSSessionFlowContext()
+	upstream.Resp = &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader(stream)),
+	}
+	repo := &openAIWSRateLimitSignalRepo{}
+	svc.rateLimitService = appscheduler.NewRateLimitService(repo, nil, nil, nil, nil)
+	writes := make([][]byte, 0, 3)
+	_, err := svc.proxyOpenAIWSHTTPBridgeTurn(t.Context(), c, account, "fixture", []byte(request), len(request),
+		"gpt-5", "", "", "", "", turn, func(frame []byte) error {
+			writes = append(writes, append([]byte(nil), frame...))
+			if writeErr != nil {
+				return writeErr(frame)
+			}
+			return nil
+		})
+	return repo, writes, err
+}
+
+func TestWSHTTPBridge429RecordedBeforeAndAfterOutput(t *testing.T) {
+	const delta = `data: {"type":"response.output_text.delta","delta":"partial"}` + "\n\n"
+	const bare = `data: {"type":"error","error":{"code":"rate_limit_exceeded"}}` + "\n\n"
+	const failed = `data: {"type":"response.failed","response":{"id":"resp_limit","status":"failed","error":{"code":"rate_limit_exceeded","resets_in_seconds":7200}}}` + "\n\n"
+	const bareWithReset = `data: {"type":"error","error":{"code":"rate_limit_exceeded","resets_in_seconds":7200}}` + "\n\n"
+	const failedWithoutReset = `data: {"type":"response.failed","response":{"id":"resp_limit","status":"failed","error":{"code":"rate_limit_exceeded"}}}` + "\n\n"
+	for _, tc := range []struct {
+		name       string
+		stream     string
+		wantFail   bool
+		wantReset  bool
+		wantWrites int
+	}{
+		{"before_output", failed, true, true, 0},
+		{"after_output", delta + bare + failed, false, true, 2},
+		{"bare_reset_then_terminal", delta + bareWithReset + failedWithoutReset, false, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, writes, err := runWSHTTPBridge429Case(t, 1, tc.stream, nil)
+			var failure *domain.UpstreamFailoverError
+			if tc.wantFail {
+				require.ErrorAs(t, err, &failure)
+			} else {
+				require.NotErrorAs(t, err, &failure)
+			}
+			require.Len(t, writes, tc.wantWrites)
+			if tc.wantWrites > 0 {
+				require.Equal(t, "response.output_text.delta", gjson.GetBytes(writes[0], "type").String())
+				require.Equal(t, "response.failed", gjson.GetBytes(writes[1], "type").String())
+				require.Equal(t, "resp_limit", gjson.GetBytes(writes[1], "response.id").String())
+				require.Equal(t, tc.wantReset, gjson.GetBytes(writes[1], "response.error.resets_in_seconds").Exists())
+			}
+			require.Empty(t, repo.rateLimitCalls)
+			require.Equal(t, []string{"gpt-5"}, repo.modelRateLimitCalls)
+			require.WithinDuration(t, time.Now().Add(2*time.Hour), repo.modelResetAt, 2*time.Second)
+		})
+	}
+}
+
+func TestWSHTTPBridge429NoMessageOnlyReplay(t *testing.T) {
+	const message = `{"type":"error","error":{"message":"rate_limit"}}`
+	repo, writes, err := runWSHTTPBridge429Case(t, 2, "data: "+message+"\n\n", nil)
+	var failure *domain.UpstreamFailoverError
+	require.NotErrorAs(t, err, &failure)
+	require.NotEmpty(t, writes)
+	require.Empty(t, repo.rateLimitCalls)
+	require.Empty(t, repo.modelRateLimitCalls)
+}
+
+func TestWSPassthrough429PairedErrorsOncePerTurn(t *testing.T) {
+	upstream := newStagedPassthroughConn()
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+	repo := &openAIWSRateLimitSignalRepo{}
+	svc.rateLimitService = appscheduler.NewRateLimitService(repo, nil, nil, nil, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	server, done := startPassthroughLifecycleServer(t, ctx, svc, passthroughLifecycleAccount())
+	defer server.Close()
+	client := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = client.CloseNow() }()
+	for i, id := range []string{"resp_first", "resp_second"} {
+		if i > 0 {
+			require.NoError(t, client.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","input":"again"}`)))
+		}
+		requirePassthroughUpstreamWrite(t, upstream, time.Second)
+		for _, frame := range []string{
+			`{"type":"response.output_text.delta","response_id":"` + id + `","delta":"partial"}`,
+			`{"type":"error","error":{"code":"rate_limit_exceeded"}}`,
+			`{"type":"response.failed","response":{"id":"` + id + `","error":{"code":"rate_limit_exceeded"}}}`,
+		} {
+			upstream.Send(frame)
+			_, _, err := client.Read(ctx)
+			require.NoError(t, err)
+		}
+	}
+	require.NoError(t, client.Close(coderws.StatusNormalClosure, "done"))
+	select {
+	case <-done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.Len(t, repo.rateLimitCalls, 2)
+	require.Empty(t, repo.modelRateLimitCalls)
+}
+
+func TestWSPassthroughBareStatus429BeforeOutputFailsOverOnce(t *testing.T) {
+	upstream := newStagedPassthroughConn()
+	repo := &openAIWSRateLimitSignalRepo{}
+	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+	svc.rateLimitService = appscheduler.NewRateLimitService(repo, nil, nil, nil, nil)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	server, done := startPassthroughLifecycleServer(t, ctx, svc, passthroughLifecycleAccount())
+	defer server.Close()
+	client := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = client.CloseNow() }()
+	requirePassthroughUpstreamWrite(t, upstream, time.Second)
+
+	upstream.Send(`{"type":"error","error":{"status_code":429}}`)
+	select {
+	case err := <-done:
+		var failure *domain.UpstreamFailoverError
+		require.ErrorAs(t, err, &failure)
+		require.Equal(t, http.StatusTooManyRequests, failure.StatusCode)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	require.Len(t, repo.rateLimitCalls, 1)
+	require.Empty(t, repo.modelRateLimitCalls)
+}
+
+func TestWSHTTPBridge429KeepsLongestModelResetAcrossOutput(t *testing.T) {
+	const delta = `{"type":"response.output_text.delta","response_id":"resp_limit","delta":"partial"}`
+	const bare60 = `{"type":"error","error":{"code":"rate_limit_exceeded","resets_in_seconds":60}}`
+	const bare7200 = `{"type":"error","error":{"code":"rate_limit_exceeded","resets_in_seconds":7200}}`
+	const failedRetry60 = `{"type":"response.failed","response":{"id":"resp_limit","status":"failed","error":{"code":"rate_limit_exceeded","headers":{"retry-after":"60"}}}}`
+	const failedRetry7200 = `{"type":"response.failed","response":{"id":"resp_limit","status":"failed","error":{"code":"rate_limit_exceeded","headers":{"retry-after":"7200"}}}}`
+	for _, tc := range []struct {
+		name   string
+		stream string
+	}{
+		{"reset60_then_retry7200", "data: " + delta + "\n\ndata: " + bare60 + "\n\ndata: " + failedRetry7200 + "\n\n"},
+		{"reset7200_then_retry60", "data: " + delta + "\n\ndata: " + bare7200 + "\n\ndata: " + failedRetry60 + "\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo, writes, err := runWSHTTPBridge429Case(t, 1, tc.stream, nil)
+			require.NoError(t, err)
+			require.Len(t, writes, 2)
+			require.Equal(t, "response.output_text.delta", gjson.GetBytes(writes[0], "type").String())
+			require.Equal(t, "partial", gjson.GetBytes(writes[0], "delta").String())
+			require.Equal(t, "response.failed", gjson.GetBytes(writes[1], "type").String())
+			require.Equal(t, "resp_limit", gjson.GetBytes(writes[1], "response.id").String())
+			require.Empty(t, repo.rateLimitCalls)
+			require.Equal(t, []string{"gpt-5"}, repo.modelRateLimitCalls)
+			require.WithinDuration(t, time.Now().Add(2*time.Hour), repo.modelResetAt, 2*time.Second)
+		})
+	}
+}
+
+func TestWSPassthrough429ClearsPendingLimitOnSuccessTerminal(t *testing.T) {
+	const delta = `{"type":"response.output_text.delta","response_id":"resp_limit","delta":"partial"}`
+	const bare = `{"type":"error","error":{"code":"rate_limit_exceeded","resets_in_seconds":7200}}`
+	for _, tc := range []struct {
+		name     string
+		terminal string
+	}{
+		{"completed", "response.completed"},
+		{"done", "response.done"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := newStagedPassthroughConn()
+			repo := &openAIWSRateLimitSignalRepo{}
+			svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+			svc.rateLimitService = appscheduler.NewRateLimitService(repo, nil, nil, nil, nil)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			server, done := startPassthroughLifecycleServer(t, ctx, svc, passthroughLifecycleAccount())
+			defer server.Close()
+			client := dialPassthroughLifecycleClient(t, server)
+			defer func() { _ = client.CloseNow() }()
+			requirePassthroughUpstreamWrite(t, upstream, time.Second)
+
+			terminal := `{"type":"` + tc.terminal + `","response":{"id":"resp_limit","status":"completed"}}`
+			for _, want := range []string{delta, bare, terminal} {
+				upstream.Send(want)
+				_, got, err := client.Read(ctx)
+				require.NoError(t, err)
+				require.JSONEq(t, want, string(got))
+			}
+			require.NoError(t, client.Close(coderws.StatusNormalClosure, "done"))
+			select {
+			case <-done:
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			require.Empty(t, repo.rateLimitCalls)
+			require.Empty(t, repo.modelRateLimitCalls)
+		})
+	}
+}
+
+func TestWSHTTPBridge429RetainsPendingModelResetOnTerminalEdgeCases(t *testing.T) {
+	const delta = `{"type":"response.output_text.delta","response_id":"resp_limit","delta":"partial"}`
+	const bare7200 = `{"type":"error","error":{"code":"rate_limit_exceeded","resets_in_seconds":7200}}`
+	const bareNoReset = `{"type":"error","error":{"code":"rate_limit_exceeded"}}`
+	const failedNoReset = `{"type":"response.failed","response":{"id":"resp_limit","status":"failed","error":{"code":"rate_limit_exceeded"}}}`
+	const failedEmpty = `{"type":"response.failed","response":{"id":"resp_limit","status":"failed"}}`
+	for _, tc := range []struct {
+		name       string
+		streamTail string
+		writeError bool
+	}{
+		{"continuous_bare_then_failed", bare7200 + "\n\ndata: " + bareNoReset + "\n\ndata: " + failedNoReset + "\n\n", false},
+		{"empty_failed_terminal", bare7200 + "\n\ndata: " + failedEmpty + "\n\n", false},
+		{"client_write_timeout", bare7200 + "\n\ndata: " + failedNoReset + "\n\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := "data: " + delta + "\n\ndata: " + tc.streamTail
+			repo, writes, err := runWSHTTPBridge429Case(t, 1, stream, func(frame []byte) error {
+				if tc.writeError && gjson.GetBytes(frame, "type").String() == "response.failed" {
+					return context.DeadlineExceeded
+				}
+				return nil
+			})
+			if tc.writeError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.NotEmpty(t, writes)
+			require.Equal(t, "response.output_text.delta", gjson.GetBytes(writes[0], "type").String())
+			require.Equal(t, "partial", gjson.GetBytes(writes[0], "delta").String())
+			require.Len(t, repo.modelRateLimitCalls, 1)
+			require.Equal(t, "gpt-5", repo.modelRateLimitCalls[0])
+			require.Empty(t, repo.rateLimitCalls)
+			require.WithinDuration(t, time.Now().Add(2*time.Hour), repo.modelResetAt, 2*time.Second)
+		})
+	}
+}
+
+func TestWSHTTPBridgeSecondTurnNumeric429FailoverOnly(t *testing.T) {
+	const event = `{"type":"error","status":429,"error":{"message":"limited"}}`
+	const requestTurn = 2
+	repo, writes, err := runWSHTTPBridge429Case(t, requestTurn, "data: "+event+"\n\n", nil)
+	var failoverErr *domain.UpstreamFailoverError
+	require.ErrorAs(t, err, &failoverErr)
+	require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
+	require.Empty(t, writes)
+	require.Len(t, repo.rateLimitCalls, 1)
+	require.Empty(t, repo.modelRateLimitCalls)
 }
 
 func TestOpenAIGatewayService_IngressCodexRateLimitsPreamble429IsHiddenForFailover(t *testing.T) {
-	harness := startCodex429IngressHarness(t,
+	harness := startCodex429IngressHarness(t, true,
 		[]byte(`{"type":"rate_limits","rate_limits":[{"name":"codex","remaining":0}]}`),
 		[]byte(`{"type":"response.failed","response":{"id":"resp_ingress_429","error":{"status_code":429,"code":"rate_limit_exceeded","message":"limited"}}}`),
 	)
@@ -638,15 +1084,15 @@ func TestOpenAIGatewayService_IngressCodexRateLimitsPreamble429IsHiddenForFailov
 	cancelRead()
 	require.Error(t, readErr)
 	require.Empty(t, payload, "buffered rate_limits and response.failed 429 must not reach the client")
-	require.Empty(t, harness.repo.rateLimitCalls)
+	require.Len(t, harness.repo.rateLimitCalls, 1)
 	require.Empty(t, harness.repo.modelRateLimitCalls)
-	require.True(t, harness.account.IsSchedulable())
+	require.True(t, harness.service.IsOpenAIAccountRuntimeBlocked(harness.account))
 }
 
 func TestOpenAIGatewayService_IngressOversizedRateLimitsPreamble429IsHiddenForFailover(t *testing.T) {
 	oversizedPreamble := []byte(`{"type":"rate_limits","padding":"` +
 		strings.Repeat("x", appbilling.OpenAIStreamPreOutputBufferLimit) + `"}`)
-	harness := startCodex429IngressHarness(t,
+	harness := startCodex429IngressHarness(t, true,
 		oversizedPreamble,
 		[]byte(`{"type":"response.failed","response":{"id":"resp_ingress_oversized_429","error":{"status_code":429,"code":"rate_limit_exceeded","message":"limited"}}}`),
 	)
@@ -665,13 +1111,13 @@ func TestOpenAIGatewayService_IngressOversizedRateLimitsPreamble429IsHiddenForFa
 	cancelRead()
 	require.Error(t, readErr)
 	require.Empty(t, payload, "oversized rate_limits preamble and 429 must not reach the client")
-	require.Empty(t, harness.repo.rateLimitCalls)
+	require.Len(t, harness.repo.rateLimitCalls, 1)
 	require.Empty(t, harness.repo.modelRateLimitCalls)
-	require.True(t, harness.account.IsSchedulable())
+	require.True(t, harness.service.IsOpenAIAccountRuntimeBlocked(harness.account))
 }
 
 func TestOpenAIGatewayService_IngressCodexRateLimitsPreambleFlushesBeforeBusinessFrames(t *testing.T) {
-	harness := startCodex429IngressHarness(t,
+	harness := startCodex429IngressHarness(t, true,
 		[]byte(`{"type":"rate_limits","rate_limits":[{"name":"codex","remaining":9}]}`),
 		[]byte(`{"type":"response.created","response":{"id":"resp_ingress_ok","model":"gpt-5.5"}}`),
 		[]byte(`{"type":"response.completed","response":{"id":"resp_ingress_ok","model":"gpt-5.5","usage":{"input_tokens":1,"output_tokens":1}}}`),

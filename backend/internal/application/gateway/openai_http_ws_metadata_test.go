@@ -23,9 +23,14 @@ func TestHTTPWSTurnMetadataMatchesHTTP(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var want [3]string
-			for _, mode := range []string{"off", "first_turn", "full_session"} {
+			for _, path := range []struct{ fingerprint, mode string }{
+				{"off", "off"}, {"off", "first_turn"}, {"off", "full_session"},
+				{"device", "off"}, {"device", "first_turn"}, {"device", "full_session"},
+			} {
+				mode := path.mode
 				conn := newHTTPWSSessionFlowConn(httpWSSessionFlowCompleted("resp_ws", "[]"))
 				svc, account, dialer, up := newHTTPWSSessionFlowFixture(t, conn)
+				account.Extra[domain.CodexFingerprintModeExtraKey] = path.fingerprint
 				account.Extra[domain.OpenAIHTTPWSSessionModeExtraKey] = mode
 				up.Resp = &http.Response{
 					StatusCode: http.StatusOK,
@@ -40,17 +45,27 @@ func TestHTTPWSTurnMetadataMatchesHTTP(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, mode != "off", result.OpenAIWSMode)
 				require.Equal(t, "http", openAIUsageIngress(result), mode)
+				var h http.Header
+				var frame []byte
 				if mode == "off" {
-					h := up.LastReq.Header
-					want = [3]string{h.Get("session-id"), h.Get("thread-id"), gjson.GetBytes(up.LastBody, "prompt_cache_key").Str}
+					h, frame = up.LastReq.Header, up.LastBody
+				} else {
+					require.Equal(t, "ws", result.UpstreamProtocol)
+					h, frame = dialer.headers[0], conn.payloads()[0]
+				}
+				got := [3]string{h.Get("session-id"), h.Get("thread-id"), gjson.GetBytes(frame, "prompt_cache_key").Str}
+				if path.fingerprint == "off" && mode == "off" {
+					want = got
 					require.NotEmpty(t, want[0])
 					require.NotEmpty(t, want[1])
-					continue
+					require.NotEqual(t, "room", want[0])
+					require.NotEqual(t, "thread-a", want[1])
 				}
-				require.Equal(t, "ws", result.UpstreamProtocol)
-				h, frame := dialer.headers[0], conn.payloads()[0]
-				require.Equal(t, want, [3]string{h.Get("session-id"), h.Get("thread-id"), gjson.GetBytes(frame, "prompt_cache_key").Str}, mode)
-				meta := gjson.GetBytes(frame, "client_metadata."+openaiws.OpenAIWSTurnMetadataHeader).Str
+				require.Equal(t, want, got, path)
+				meta := h.Get(openaiws.OpenAIWSTurnMetadataHeader)
+				if mode != "off" {
+					meta = gjson.GetBytes(frame, "client_metadata."+openaiws.OpenAIWSTurnMetadataHeader).Str
+				}
 				require.Equal(t, want[0], gjson.Get(meta, "session_id").Str, mode)
 				require.Equal(t, want[1], gjson.Get(meta, "thread_id").Str, mode)
 				require.False(t, gjson.Get(meta, "sandbox").Exists())
@@ -64,13 +79,20 @@ func TestHTTPWSTurnMetadataMatchesHTTP(t *testing.T) {
 }
 
 func TestWSHTTPBridgeUsesSingleSessionProjection(t *testing.T) {
+	for _, mode := range []string{"off", "device"} {
+		t.Run(mode, func(t *testing.T) { testWSHTTPBridgeProjection(t, mode) })
+	}
+}
+
+func testWSHTTPBridgeProjection(t *testing.T, mode string) {
 	c := newHTTPWSSessionIdentityContext()
 	SetOpenAIClientTransport(c, OpenAIClientTransportWS)
 	svc, account, _, _ := newHTTPWSSessionFlowFixture(t)
-	account.Extra[domain.CodexFingerprintModeExtraKey] = "off"
+	account.Extra[domain.CodexFingerprintModeExtraKey] = mode
+	plan := ResolveCodexFingerprintIDsFromRequest(account, c.Request.Header)
 	for _, header := range []string{"", `{"thread_id":"initial","session_id":"fallback"}`} {
 		c.Request.Header.Set(openaiws.OpenAIWSTurnMetadataHeader, header)
-		session := openAIWSIngressSession{ctx: t.Context(), c: c, account: account, service: svc, activeTurnMetadata: header}
+		session := openAIWSIngressSession{ctx: t.Context(), c: c, account: account, service: svc, activeTurnMetadata: header, fingerprintIDs: plan}
 		raw := []byte(`{"type":"response.create","model":"gpt-5.1","input":"hello","client_metadata":{"session-id":"room","thread-id":"current"}}`)
 		ids := resolveCodexOutboundSessionIDs(c, account, raw, "")
 		frame, err := session.parseClientPayload(1, raw)
@@ -79,7 +101,7 @@ func TestWSHTTPBridgeUsesSingleSessionProjection(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, gjson.GetBytes(body, "client_metadata.thread-id").Exists())
 		require.False(t, gjson.GetBytes(body, "client_metadata.session-id").Exists())
-		req, err := svc.buildUpstreamRequestOpenAIPassthrough(t.Context(), c, account, body, "test")
+		req, err := svc.buildUpstreamRequestOpenAIPassthroughWithFingerprint(t.Context(), c, account, body, "test", plan)
 		require.NoError(t, err)
 		require.Equal(t, ids.threadID, req.Header.Get("thread-id"))
 		require.Equal(t, ids.sessionID, req.Header.Get("session-id"))
@@ -87,7 +109,7 @@ func TestWSHTTPBridgeUsesSingleSessionProjection(t *testing.T) {
 		require.Equal(t, ids.sessionID, gjson.GetBytes(body, "client_metadata.session_id").Str)
 	}
 	// 上帧有线程和会话，本帧只覆盖线程；未声明的会话继续继承。
-	session := openAIWSIngressSession{ctx: t.Context(), c: c, account: account, service: svc,
+	session := openAIWSIngressSession{ctx: t.Context(), c: c, account: account, service: svc, fingerprintIDs: plan,
 		activeTurnMetadata: `{"thread_id":"previous","session_id":"kept"}`}
 	frame, err := session.parseClientPayload(2, []byte(`{"type":"response.create","model":"gpt-5.1","input":"hello","client_metadata":{"thread_id":"next"}}`))
 	require.NoError(t, err)

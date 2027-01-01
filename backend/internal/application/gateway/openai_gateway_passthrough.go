@@ -230,7 +230,7 @@ func (s *OpenAIGatewayService) forwardOpenAIPassthroughOnce(
 				body = replayBody
 			}
 		}
-		if !gatewayprotocol.InternalIsOpenAIResponsesCompactPath(c) || (fingerprintIDs != nil && fingerprintIDs.fullSimulation) {
+		if fingerprintIDs.ownsSession() && (!gatewayprotocol.InternalIsOpenAIResponsesCompactPath(c) || fingerprintIDs.fullSimulation) {
 			fingerprintedBody, fingerprinted, fingerprintErr := applyCodexFingerprintClientMetadataToBody(body, fingerprintIDs, c)
 			if fingerprintErr != nil {
 				return nil, fingerprintErr

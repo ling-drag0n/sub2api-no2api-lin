@@ -157,9 +157,6 @@ const (
 // 自定义错误码开启时覆盖后续所有逻辑（包括临时不可调度）。
 func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *domain.Account, statusCode int, responseBody []byte, requestedModel ...string) domain.ErrorPolicyResult {
 	ctx = withTempUnschedulableModel(ctx, requestedModel)
-	if statusCode == http.StatusTooManyRequests && account.BypassesLocalOpenAI429SchedulingBlocks() {
-		return ErrorPolicySkipped
-	}
 	if account.IsCustomErrorCodesEnabled() {
 		if account.ShouldHandleErrorCode(statusCode) {
 			return ErrorPolicyMatched
@@ -195,9 +192,6 @@ func (s *RateLimitService) HandleUpstreamError(ctx context.Context, account *dom
 	}
 	if s.HandleUpstreamInsufficientBalance(ctx, account, statusCode, responseBody) {
 		return true
-	}
-	if statusCode == http.StatusTooManyRequests && account.BypassesLocalOpenAI429SchedulingBlocks() {
-		return false
 	}
 	customErrorCodesEnabled := account.IsCustomErrorCodesEnabled()
 
@@ -768,10 +762,6 @@ func (s *RateLimitService) HandleAuthError(ctx context.Context, account *domain.
 
 // HasAccountRepository reports whether central account persistence is configured.
 func (s *RateLimitService) HasAccountRepository() bool { return s.accountRepo != nil }
-
-func (s *RateLimitService) PersistOpenAI429PlanType(ctx context.Context, account *domain.Account, responseBody []byte) {
-	PersistOpenAI429PlanType(ctx, s.accountRepo, account, responseBody)
-}
 
 // SettingRepository exposes the already-injected read port to scheduler policy loaders.
 func (s *RateLimitService) SettingRepository() ports.SettingRepository {

@@ -22,9 +22,6 @@ func (s *RateLimitService) HandleOpenAIImageRateLimit(ctx context.Context, accou
 	if account.Platform != domain.PlatformOpenAI {
 		return false
 	}
-	if statusCode == http.StatusTooManyRequests && account.BypassesLocalOpenAI429SchedulingBlocks() {
-		return false
-	}
 	if !account.ShouldHandleErrorCode(statusCode) {
 		slog.Info("openai_image_rate_limit_skipped_by_error_code_policy", "account_id", account.ID, "status_code", statusCode)
 		return false
@@ -33,7 +30,7 @@ func (s *RateLimitService) HandleOpenAIImageRateLimit(ctx context.Context, accou
 		return false
 	}
 
-	resetAt := openAIImageRateLimitResetAt(headers, responseBody)
+	resetAt := openAIImageRateLimitResetAt(account, headers, responseBody)
 	if err := s.accountRepo.SetModelRateLimit(ctx, account.ID, domain.OpenAIImageGenerationRateLimitKey, resetAt, domain.OpenAIImageRateLimitReason); err != nil {
 		slog.Warn("openai_image_rate_limit_set_model_rate_limit_failed", "account_id", account.ID, "scope", domain.OpenAIImageGenerationRateLimitKey, "error", err)
 		return true
@@ -60,8 +57,8 @@ func IsOpenAIImageRateLimitError(statusCode int, body []byte) bool {
 	return false
 }
 
-func openAIImageRateLimitResetAt(headers http.Header, body []byte) time.Time {
-	if resetAt := gatewayprotocol.OpenAI429ResetTime(headers, body); resetAt != nil {
+func openAIImageRateLimitResetAt(account *domain.Account, headers http.Header, body []byte) time.Time {
+	if resetAt := gatewayprotocol.OpenAI429AccountResetTime(account, headers, body); resetAt != nil {
 		return *resetAt
 	}
 	now := time.Now()

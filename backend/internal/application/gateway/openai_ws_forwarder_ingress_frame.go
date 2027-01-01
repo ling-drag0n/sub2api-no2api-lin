@@ -388,14 +388,13 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 	} else if turn > 1 {
 		turnFingerprintIDs = nextCodexFingerprintTurn(u.fingerprintIDs)
 	}
-	fingerprinted, changed, fingerprintErr := applyCodexFingerprintClientMetadataToBody(normalized, turnFingerprintIDs, u.c)
-	if fingerprintErr != nil {
-		return openAIWSClientPayload{}, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", fingerprintErr)
-	}
-	if changed {
+	if turnFingerprintIDs.ownsSession() {
+		fingerprinted, _, err := applyCodexFingerprintClientMetadataToBody(normalized, turnFingerprintIDs, u.c)
+		if err != nil {
+			return openAIWSClientPayload{}, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", err)
+		}
 		normalized = fingerprinted
-	}
-	if u.account.IsOpenAIOAuth() && (turnFingerprintIDs == nil || turnFingerprintIDs.mode == domain.CodexFingerprintOff) {
+	} else if u.account.IsOpenAIOAuth() {
 		// 从补默认值前的帧读取身份。继承的轮次元数据仅补缺失字段。
 		inheritedTurn := ""
 		if frameTurnMetadata == "" {

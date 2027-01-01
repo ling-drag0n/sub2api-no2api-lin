@@ -24,7 +24,7 @@ const (
 // handle429 处理429限流错误
 // 解析响应头获取重置时间，标记账号为限流状态
 func (s *RateLimitService) Handle429(ctx context.Context, account *domain.Account, headers http.Header, responseBody []byte, requestedModel string) {
-	if account == nil || account.BypassesLocalOpenAI429SchedulingBlocks() {
+	if account == nil {
 		return
 	}
 	// Spark 影子：限流/熔断状态 100% 由 QueryUsage(/wham/usage body 的 codex_bengalfox)驱动。
@@ -53,9 +53,8 @@ func (s *RateLimitService) Handle429(ctx context.Context, account *domain.Accoun
 	}
 	// 1. OpenAI：统一解析额度窗口、结构化重置时间和 Retry-After。
 	if account.Platform == domain.PlatformOpenAI {
-		PersistOpenAI429PlanType(ctx, s.accountRepo, account, responseBody)
-		s.PersistOpenAICodexSnapshot(ctx, account, headers)
-		if resetAt := gatewayprotocol.OpenAI429ResetTime(headers, responseBody); resetAt != nil {
+		s.observeOpenAI429(ctx, account, headers, responseBody)
+		if resetAt := gatewayprotocol.OpenAI429AccountResetTime(account, headers, responseBody); resetAt != nil {
 			if s.setOpenAIModelRateLimit(ctx, account, requestedModel, *resetAt, "") {
 				return
 			}
@@ -193,7 +192,7 @@ func (s *RateLimitService) setOpenAIModelRateLimit(ctx context.Context, account 
 }
 
 func (s *RateLimitService) apply429FallbackRateLimit(ctx context.Context, account *domain.Account, reason string, requestedModel ...string) {
-	if account == nil || account.BypassesLocalOpenAI429SchedulingBlocks() {
+	if account == nil {
 		return
 	}
 	cooldown, enabled := s.Get429FallbackCooldown(ctx, account)
@@ -249,8 +248,14 @@ func (s *RateLimitService) CalculateOpenAI429ResetTime(headers http.Header) *tim
 	return gatewayprotocol.CalculateOpenAI429ResetTime(headers)
 }
 
+// 自定义停调规则会提前返回，仍需与常规 429 一样保留套餐和额度快照。
+func (s *RateLimitService) observeOpenAI429(ctx context.Context, account *domain.Account, headers http.Header, body []byte) {
+	PersistOpenAI429PlanType(ctx, s.accountRepo, account, body)
+	s.PersistOpenAICodexSnapshot(ctx, account, headers)
+}
+
 func (s *RateLimitService) PersistOpenAICodexSnapshot(ctx context.Context, account *domain.Account, headers http.Header) {
-	if s == nil || s.accountRepo == nil || account == nil || headers == nil {
+	if s == nil || s.accountRepo == nil || account == nil || !account.IsOpenAIOAuth() || headers == nil {
 		return
 	}
 	// spark 影子的 codex_* 仅由 QueryUsage(/wham/usage bengalfox 道)更新,不能被 /responses 的
@@ -293,7 +298,7 @@ func parseOpenAIRateLimitPlanType(body []byte) string {
 }
 
 func PersistOpenAI429PlanType(ctx context.Context, repo ports.AccountRepository, account *domain.Account, body []byte) {
-	if repo == nil || account == nil || account.Platform != domain.PlatformOpenAI {
+	if repo == nil || account == nil || !account.IsOpenAIOAuth() {
 		return
 	}
 	// spark 影子账号恒不持凭据:即便收到带 plan_type 的 429,也不能把 plan_type 写进影子 credentials

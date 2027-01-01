@@ -145,7 +145,7 @@ func (a *openAIWSForwardAttempt) prepare(reqBody map[string]any, token string, a
 		turnMetadata = strings.TrimSpace(a.c.GetHeader(openaiws.OpenAIWSTurnMetadataHeader))
 	}
 	httpWSSession := isOpenAIHTTPWSSessionDecision(a.decision)
-	if usesCodexProjection && (a.fingerprintIDs == nil || a.fingerprintIDs.mode == domain.CodexFingerprintOff) {
+	if usesCodexProjection && !a.fingerprintIDs.ownsSession() {
 		turnMetadata = projectOpenAIWSClientMetadata(a.c, a.account, payload, turnMetadata, promptCacheKey)
 	} else if !a.account.IsOpenAISIWC() {
 		turnMetadata = rewriteCodexTurnMetadataValue(turnMetadata, a.fingerprintIDs)

@@ -1129,7 +1129,7 @@ func (s *AccountRepoSuite) TestListSchedulableByPlatform() {
 	s.Require().Equal(service.PlatformAnthropic, accounts[0].Platform)
 }
 
-func (s *AccountRepoSuite) TestCodexPrewarm429SoftBlocksRemainInAllSchedulingQueries() {
+func (s *AccountRepoSuite) TestCodexPrewarm429RespectsCooldownsInAllSchedulingQueries() {
 	future := time.Now().Add(time.Hour)
 	enabledExtra := map[string]any{service.CodexPrewarmContinuationExtraKey: true}
 	group := mustCreateGroup(s.T(), s.client, &service.Group{Name: "g-codex-429-soft", Platform: service.PlatformOpenAI})
@@ -1141,6 +1141,7 @@ func (s *AccountRepoSuite) TestCodexPrewarm429SoftBlocksRemainInAllSchedulingQue
 		mustBindAccountToGroup(s.T(), s.client, account.ID, group.ID, 1)
 		return account
 	}
+	healthy := createOpenAI("codex-429-healthy", service.AccountTypeOAuth, enabledExtra)
 	optedRate := createOpenAI("codex-429-opted-rate", service.AccountTypeOAuth, enabledExtra)
 	s.Require().NoError(s.client.Account.UpdateOneID(optedRate.ID).SetRateLimitResetAt(future).Exec(s.ctx))
 	optedTemp429 := createOpenAI("codex-429-opted-temp", service.AccountTypeOAuth, enabledExtra)
@@ -1160,8 +1161,9 @@ func (s *AccountRepoSuite) TestCodexPrewarm429SoftBlocksRemainInAllSchedulingQue
 
 	assertSchedulingSet := func(accounts []service.Account) {
 		ids := idsOfAccounts(accounts)
-		s.Contains(ids, optedRate.ID)
-		s.Contains(ids, optedTemp429.ID)
+		s.Contains(ids, healthy.ID)
+		s.NotContains(ids, optedRate.ID)
+		s.NotContains(ids, optedTemp429.ID)
 		s.NotContains(ids, optedTemp401.ID)
 		s.NotContains(ids, disabledRate.ID)
 		s.NotContains(ids, apiKeyWithFlag.ID)
@@ -1181,11 +1183,8 @@ func (s *AccountRepoSuite) TestCodexPrewarm429SoftBlocksRemainInAllSchedulingQue
 
 	capacity, err := s.repo.ListSchedulableCapacityByGroupIDs(s.ctx, []int64{group.ID})
 	s.Require().NoError(err)
-	capacityIDs := make([]int64, 0, len(capacity))
-	for _, row := range capacity {
-		capacityIDs = append(capacityIDs, row.AccountID)
-	}
-	s.ElementsMatch([]int64{optedRate.ID, optedTemp429.ID}, capacityIDs)
+	s.Require().Len(capacity, 1)
+	s.Equal(healthy.ID, capacity[0].AccountID)
 
 	active, _, err := s.repo.ListWithFilters(
 		s.ctx,
@@ -1210,7 +1209,7 @@ func (s *AccountRepoSuite) TestCodexPrewarm429SoftBlocksRemainInAllSchedulingQue
 		"",
 	)
 	s.Require().NoError(err)
-	s.ElementsMatch([]int64{disabledRate.ID, apiKeyWithFlag.ID}, idsOfAccounts(rateLimited))
+	s.ElementsMatch([]int64{optedRate.ID, disabledRate.ID, apiKeyWithFlag.ID}, idsOfAccounts(rateLimited))
 	tempBlocked, _, err := s.repo.ListWithFilters(
 		s.ctx,
 		pagination.PaginationParams{Page: 1, PageSize: 20},
@@ -1222,7 +1221,7 @@ func (s *AccountRepoSuite) TestCodexPrewarm429SoftBlocksRemainInAllSchedulingQue
 		"",
 	)
 	s.Require().NoError(err)
-	s.ElementsMatch([]int64{optedTemp401.ID}, idsOfAccounts(tempBlocked))
+	s.ElementsMatch([]int64{optedTemp429.ID, optedTemp401.ID}, idsOfAccounts(tempBlocked))
 }
 
 func (s *AccountRepoSuite) TestListSchedulableByGroupIDAndPlatform() {

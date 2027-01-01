@@ -66,6 +66,7 @@ type EditorFields =
       | 'codexCLIOnlyAppServerEnabled'
     | 'codexCLIOnlyEnabled'
     | 'codexRequestCompressionEnabled'
+    | 'codexRequestCompressionTouched'
     | 'interceptWarmupRequests'
     | 'openAICompactModelMappings'
     | 'openAIEndpointCapabilities'
@@ -119,6 +120,7 @@ export function useCreateAccountEditorPolicy(context: CreateAccountEditorPolicyC
     bedrockAuthMode, bedrockForceGlobal, bedrockRegion, bedrockSecretAccessKey,
     bedrockSessionToken, codexFingerprintMode, codexPrewarmContinuationEnabled,
     codexCLIOnlyAppServerEnabled, codexCLIOnlyEnabled, codexRequestCompressionEnabled,
+    codexRequestCompressionTouched,
     customErrorCodeInput, form, geminiAIStudioOAuthEnabled, geminiExplicitCacheUpstream,
     geminiExplicitCacheUpstreamMaxTTL, geminiOAuth, geminiOAuthType,
     grokOAuth, grokOAuthBaseUrl, grokOAuthCustomBaseUrlEnabled, headerOverrideEnabled,
@@ -235,20 +237,17 @@ export function useCreateAccountEditorPolicy(context: CreateAccountEditorPolicyC
       if (newPlatform !== 'anthropic' && newPlatform !== 'antigravity') {
         interceptWarmupRequests.value = false
       }
-      if (newPlatform === 'openai') {
-        tlsFingerprintEnabled.value = true
-        codexPrewarmContinuationEnabled.value = true
-        codexFingerprintMode.value = 'full'
-      } else {
+      tlsFingerprintEnabled.value = false
+      codexPrewarmContinuationEnabled.value = false
+      codexFingerprintMode.value = 'off'
+      codexRequestCompressionTouched.value = false
+      if (newPlatform !== 'openai') {
         openaiFlattenNamespacesEnabled.value = false
         openaiPassthroughEnabled.value = false
         openaiPassthroughModelFilterEnabled.value = false
         openAIEndpointCapabilities.value = ['chat_completions', 'embeddings', 'decisions']
         openAIForceImageAPIEnabled.value = false
         resetOpenAIWSModes()
-        tlsFingerprintEnabled.value = false
-        codexPrewarmContinuationEnabled.value = false
-        codexFingerprintMode.value = 'off'
         codexCLIOnlyEnabled.value = false
         codexRequestCompressionEnabled.value = true
         codexCLIOnlyAppServerEnabled.value = false
@@ -292,6 +291,7 @@ export function useCreateAccountEditorPolicy(context: CreateAccountEditorPolicyC
       if (platform === 'openai' && category !== 'oauth-based') {
         codexCLIOnlyEnabled.value = false
         codexRequestCompressionEnabled.value = true
+        codexRequestCompressionTouched.value = false
         codexCLIOnlyAppServerEnabled.value = false
       }
       if (platform !== 'anthropic' || category !== 'apikey') {

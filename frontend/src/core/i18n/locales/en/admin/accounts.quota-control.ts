@@ -44,7 +44,7 @@ export default {
   },
   tlsFingerprint: {
     label: 'TLS Fingerprint Simulation',
-    hint: 'Keep a stable TLS fingerprint per account; OpenAI OAuth defaults to an account-specific variant',
+    hint: 'Keep a stable TLS fingerprint per account; new OpenAI OAuth accounts default to off, while existing accounts keep their saved setting',
     defaultProfile: 'Built-in Default (account variant)',
     randomProfile: 'Stable account assignment'
   },

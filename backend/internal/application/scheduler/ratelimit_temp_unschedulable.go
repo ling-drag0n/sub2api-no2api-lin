@@ -71,9 +71,6 @@ func (s *RateLimitService) HandleTempUnschedulable(ctx context.Context, account 
 	if account == nil {
 		return false
 	}
-	if statusCode == http.StatusTooManyRequests && account.BypassesLocalOpenAI429SchedulingBlocks() {
-		return false
-	}
 	if account.IsPoolMode() && !account.IsCustomErrorCodesEnabled() {
 		return false
 	}
@@ -144,9 +141,6 @@ func (s *RateLimitService) TryTempUnschedulable(ctx context.Context, account *do
 	if account == nil {
 		return false
 	}
-	if statusCode == http.StatusTooManyRequests && account.BypassesLocalOpenAI429SchedulingBlocks() {
-		return false
-	}
 	if !GlobalTempUnschedulableEnabled(ctx, s.settingService) {
 		return false
 	}
@@ -179,6 +173,9 @@ func (s *RateLimitService) TryTempUnschedulable(ctx context.Context, account *do
 	}
 	for _, match := range matches {
 		if s.triggerTempUnschedulable(ctx, account, match, statusCode, headers, responseBody, modelKey) {
+			if statusCode == http.StatusTooManyRequests && account.IsOpenAI() {
+				s.observeOpenAI429(ctx, account, headers, responseBody)
+			}
 			return true
 		}
 	}
@@ -259,7 +256,7 @@ func (match tempUnschedulableRuleMatch) state(account *domain.Account, statusCod
 	until := now.Add(time.Duration(match.Rule.DurationMinutes) * time.Minute)
 	// 规则决定冷却范围，但不能缩短上游明确给出的等待窗口。
 	if statusCode == http.StatusTooManyRequests && account.IsOpenAI() {
-		if reset := gatewayprotocol.OpenAI429ResetTime(headers, responseBody); reset != nil && reset.After(until) {
+		if reset := gatewayprotocol.OpenAI429AccountResetTime(account, headers, responseBody); reset != nil && reset.After(until) {
 			until = *reset
 		}
 	}

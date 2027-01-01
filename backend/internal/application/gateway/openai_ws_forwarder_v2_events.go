@@ -183,8 +183,13 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 	if eventType == "error" {
 		return false, r.handleErrorEvent(message)
 	}
-	if err := r.checkTerminalFailure(message, eventType); err != nil {
-		return false, err
+	if isTerminalEvent {
+		r.upstreamTerminalEvent = openAIWSTerminalEvent(eventType, response, message)
+		if r.upstreamTerminalEvent == "response.failed" {
+			if err := r.checkTerminalFailure(message, eventType); err != nil {
+				return false, err
+			}
+		}
 	}
 	if r.httpWSSession && r.completedResponseID != "" && !r.clientDisconnected {
 		// 客户端看到终态即可发下一轮。先发布账号/连接定位，checkpoint
@@ -193,9 +198,6 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 	}
 	if r.stream {
 		r.sendStreamEvent(message, eventType, startsStreamOutput, isTerminalEvent)
-	}
-	if isTerminalEvent {
-		r.upstreamTerminalEvent = r.service.handleOpenAIWSTerminalTransientFailure(r.ctx, r.account, r.mappedModel, r.lease.HandshakeHeaders(), message)
 	}
 	return isTerminalEvent, nil
 }
@@ -217,7 +219,7 @@ func (r *openAIWSResponseRelay) handleErrorEvent(message []byte) error {
 		errMsg = "Upstream websocket error"
 	}
 	fallbackReason, canFallback := openaiws.ClassifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
-	statusCode := openaiws.OpenAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
+	statusCode := openAIWSFailureHTTPStatus(message, errCodeRaw, errTypeRaw)
 	// Keep deterministic request/input errors on the request that caused them.
 	// The HTTP/SSE path already uses the shared terminal classifier; WS must do
 	// the same or Ops will misattribute a provider 400 as a provider 502. The
@@ -263,8 +265,7 @@ func (r *openAIWSResponseRelay) handleErrorEvent(message []byte) error {
 			return failoverErr
 		}
 	}
-	r.service.handleOpenAIWSErrorEventTransientFailure(r.ctx, r.account, r.mappedModel, r.lease.HandshakeHeaders(), message)
-	r.service.persistOpenAIWSRateLimitSignal(r.ctx, r.account, r.lease.HandshakeHeaders(), message, errCodeRaw, errTypeRaw, errMsgRaw)
+	r.service.handleOpenAIWSFailure(r.ctx, r.account, r.mappedModel, r.lease.HandshakeHeaders(), message)
 	errCode, errType, errMessage := openaiws.SummarizeOpenAIWSErrorEventFieldsFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
 	openaiws.LogOpenAIWSModeInfo(
 		"error_event account_id=%d conn_id=%s idx=%d fallback_reason=%s can_fallback=%v err_code=%s err_type=%s err_message=%s",
@@ -311,7 +312,7 @@ func (r *openAIWSResponseRelay) handleErrorEvent(message []byte) error {
 			r.lease.HandshakeHeaders(), message, errMsg,
 		)
 	}
-	if r.account.BypassesLocalOpenAI429SchedulingBlocks() && !r.wroteDownstream &&
+	if r.account.IsCodexPrewarmContinuationEnabled() && !r.wroteDownstream &&
 		openaiws.IsOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw) {
 		return &domain.UpstreamFailoverError{
 			StatusCode:      http.StatusTooManyRequests,
@@ -322,7 +323,6 @@ func (r *openAIWSResponseRelay) handleErrorEvent(message []byte) error {
 	if !r.wroteDownstream && canFallback {
 		return openaiws.WrapOpenAIWSFallback(fallbackReason, errors.New(errMsg))
 	}
-	statusCode = openaiws.OpenAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
 	if overload {
 		statusCode = http.StatusServiceUnavailable
 	}
@@ -351,17 +351,14 @@ func (r *openAIWSResponseRelay) handleErrorEvent(message []byte) error {
 }
 
 func (r *openAIWSResponseRelay) checkTerminalFailure(message []byte, eventType string) error {
-	if eventType == "response.failed" && !r.account.IsOpenAISIWC() && r.account.IsCodexPrewarmContinuationEnabled() && !r.wroteDownstream && !r.clientDisconnected {
+	beforeOutput := eventType == "response.failed" && !r.wroteDownstream && !r.clientDisconnected
+	if beforeOutput && r.account.IsCodexPrewarmContinuationEnabled() {
 		errCodeRaw, errTypeRaw, _ := openaiws.ParseOpenAIWSErrorEventFields(message)
-		statusCode := openaiws.OpenAIWSPayloadStatusCode(message)
-		if statusCode == 0 {
-			statusCode = openaiws.OpenAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
-		}
 		if failoverErr := r.service.handleOpenAIWSPreOutputFailure(
 			r.ctx,
 			r.account,
 			r.mappedModel,
-			statusCode,
+			openAIWSFailureHTTPStatus(message, errCodeRaw, errTypeRaw),
 			r.lease.HandshakeHeaders(),
 			message,
 			upstreamerror.InternalExtractUpstreamErrorMessage(message),
@@ -371,8 +368,11 @@ func (r *openAIWSResponseRelay) checkTerminalFailure(message []byte, eventType s
 		}
 	}
 
-	if eventType == "response.failed" && !r.wroteDownstream && !r.clientDisconnected && IsOpenAIGenericUpstreamFailureBody(message) {
-		r.service.handleOpenAIWSTerminalTransientFailure(r.ctx, r.account, r.mappedModel, r.lease.HandshakeHeaders(), message)
+	r.service.handleOpenAIWSFailure(r.ctx, r.account, r.mappedModel, r.lease.HandshakeHeaders(), message)
+	if !beforeOutput {
+		return nil
+	}
+	if IsOpenAIGenericUpstreamFailureBody(message) {
 		r.lease.MarkBroken()
 		return gatewayprotocol.NewOpenAIUpstreamFailoverError(
 			http.StatusBadGateway,
@@ -383,24 +383,12 @@ func (r *openAIWSResponseRelay) checkTerminalFailure(message []byte, eventType s
 		)
 	}
 
-	if eventType == "response.failed" && !r.wroteDownstream && !r.clientDisconnected && openaiws.IsOpenAIWSOverloadPayload(message) {
-		r.service.handleOpenAIWSTerminalTransientFailure(r.ctx, r.account, r.mappedModel, r.lease.HandshakeHeaders(), message)
+	if openaiws.IsOpenAIWSOverloadPayload(message) {
 		r.lease.MarkBroken()
 		return openaiws.NewOpenAIWSOverloadFailoverError(
 			r.lease.HandshakeHeaders(), message,
 			strings.TrimSpace(gjson.GetBytes(message, "response.error.message").String()),
 		)
-	}
-
-	if eventType == "response.failed" && r.account.BypassesLocalOpenAI429SchedulingBlocks() &&
-		!r.wroteDownstream && !r.clientDisconnected && openaiws.OpenAIWSPayloadStatusCode(message) == http.StatusTooManyRequests {
-		r.service.handleOpenAIWSTerminalTransientFailure(r.ctx, r.account, r.mappedModel, r.lease.HandshakeHeaders(), message)
-		r.lease.MarkBroken()
-		return &domain.UpstreamFailoverError{
-			StatusCode:      http.StatusTooManyRequests,
-			ResponseBody:    append([]byte(nil), message...),
-			ResponseHeaders: openaiws.CloneHeader(r.lease.HandshakeHeaders()),
-		}
 	}
 
 	return nil

@@ -161,7 +161,8 @@ func normalizeOpenAICodexTurnMetadataHeader(headers http.Header, c *gin.Context,
 		return
 	}
 	deleteOpenAIHeaderEqualFold(headers, openaiws.OpenAIWSTurnMetadataHeader)
-	if projection := resolvedCodexMetadataProjection(c, account, body); projection != nil && projection.turnMetadata != "" {
+	projection := resolvedCodexMetadataProjection(c, account, body)
+	if projection != nil && projection.turnMetadata != "" {
 		if normalized := codexProjectedTurnMetadataHeader(projection.turnMetadata); normalized != "" {
 			headers.Set(openaiws.OpenAIWSTurnMetadataHeader, normalized)
 			restoreCodexTurnCompatibilityHeaders(headers)
@@ -169,14 +170,20 @@ func normalizeOpenAICodexTurnMetadataHeader(headers http.Header, c *gin.Context,
 		return
 	}
 
-	if fingerprintIDs := resolveCodexFingerprintIDsFromGinContext(account, c); fingerprintIDs != nil && fingerprintIDs.mode != domain.CodexFingerprintOff {
+	if fingerprintIDs := resolveCodexFingerprintIDsFromGinContext(account, c); fingerprintIDs.ownsSession() {
 		if normalized := codexProjectedTurnMetadataHeader(rewriteCodexTurnMetadataValue(source, fingerprintIDs)); normalized != "" {
 			headers.Set(openaiws.OpenAIWSTurnMetadataHeader, normalized)
 		}
 		return
 	}
 
-	ids := resolveCodexOutboundSessionIDs(c, account, body, "")
+	// 仅请求头带轮次元数据时，正文里的 session/thread 也可能已经隔离过。
+	var ids *codexOutboundSessionIDs
+	if projection != nil {
+		ids = projection.sessionIDs
+	} else {
+		ids = resolveCodexOutboundSessionIDs(c, account, body, "")
+	}
 	normalized, ok := normalizeUntrustedCodexTurnMetadataValue(source, ids)
 	if ok {
 		if normalized = codexProjectedTurnMetadataHeader(normalized); normalized != "" {

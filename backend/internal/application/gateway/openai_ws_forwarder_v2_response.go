@@ -115,7 +115,7 @@ func (r *openAIWSResponseRelay) sendStreamEvent(message []byte, eventType string
 	// 以便上游早期断连时仍可安全回退到 HTTP，不给下游发送半截流。
 	shouldBuffer := !r.streamOutputStarted && !startsStreamOutput && !isTerminalEvent
 	if shouldBuffer {
-		isRateLimitsPreamble := r.account.BypassesLocalOpenAI429SchedulingBlocks() &&
+		isRateLimitsPreamble := r.account.IsCodexPrewarmContinuationEnabled() &&
 			openaiws.IsOpenAIWSRateLimitsPreamble(eventType)
 		if isRateLimitsPreamble && r.bufferedRateLimitsEventBytes+len(message) > appbilling.OpenAIStreamPreOutputBufferLimit {
 			if r.debug {

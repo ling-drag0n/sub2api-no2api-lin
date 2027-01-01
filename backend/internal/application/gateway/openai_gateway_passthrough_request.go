@@ -103,8 +103,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthroughWithFingerpr
 		}
 	}
 
-	projectSession := fingerprintIDs == nil || fingerprintIDs.mode == domain.CodexFingerprintOff
-	turnStateKey, codexSessionIDs, rewrite := openAIPassthroughSession(c, account, body, projectSession)
+	turnStateKey, codexSessionIDs, rewrite := openAIPassthroughSession(c, account, body, !fingerprintIDs.ownsSession())
 	outboundBody := body
 	if rewrite {
 		var rewriteErr error
@@ -119,7 +118,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestOpenAIPassthroughWithFingerpr
 	if err != nil {
 		return nil, err
 	}
-	req, err := newOpenAIHTTPUpstreamRequest(ctx, c, http.MethodPost, targetURL, account, outboundBody)
+	req, err := s.newOpenAIHTTPUpstreamRequest(ctx, c, http.MethodPost, targetURL, account, outboundBody)
 	if err != nil {
 		return nil, err
 	}

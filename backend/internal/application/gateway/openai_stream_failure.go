@@ -30,6 +30,7 @@ func OpenAIStreamFailedEventSemanticStatus(payload []byte, message string) int {
 		errType = strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "error.type").String()))
 	}
 	combined := strings.TrimSpace(errType + " " + code + " " + strings.ToLower(strings.TrimSpace(message)))
+	structured := strings.TrimSpace(errType + " " + code)
 	// Compatible upstreams use both spellings; a response's textual status
 	// (e.g. "failed") must not be confused with an HTTP status number.
 	for _, path := range [...]string{
@@ -42,7 +43,9 @@ func OpenAIStreamFailedEventSemanticStatus(payload []byte, message string) int {
 		}
 	}
 	switch {
-	case code == "usage_limit_reached", errType == "usage_limit_reached", strings.Contains(combined, "rate_limit"):
+	case openAIStreamQuotaCode(payload) != "":
+		return http.StatusTooManyRequests
+	case strings.Contains(structured, "rate_limit"):
 		return http.StatusTooManyRequests
 	case strings.Contains(errType, "invalid_request"):
 		return http.StatusBadRequest
@@ -55,6 +58,53 @@ func OpenAIStreamFailedEventSemanticStatus(payload []byte, message string) int {
 	default:
 		return http.StatusBadGateway
 	}
+}
+
+// 具体 code 优先；通用 rate_limit_exceeded 仍可由 type 指明额度耗尽。
+func openAIStreamQuotaCode(payload []byte) string {
+	code := gatewayprotocol.OpenAIStreamFailedEventErrorCode(payload)
+	if code == "" || code == "rate_limit_exceeded" {
+		code = strings.ToLower(gatewayprotocol.FirstNonEmptyString(gjson.GetBytes(payload, "response.error.type").Str, gjson.GetBytes(payload, "error.type").Str))
+	}
+	if !gatewayprotocol.IsOpenAIQuotaExhaustionCode(code) || !gjson.ValidBytes(payload) {
+		return ""
+	}
+	root := gjson.ParseBytes(payload)
+	if hasDuplicateJSONObjectKeys(root) || hasDuplicateJSONObjectKeys(root.Get("response")) ||
+		hasDuplicateJSONObjectKeys(root.Get("error")) || hasDuplicateJSONObjectKeys(root.Get("response.error")) {
+		return ""
+	}
+	return code
+}
+
+func isOpenAITerminalQuotaExhaustedResponse(payload []byte) bool {
+	return gjson.GetBytes(payload, "type").Str == "response.failed" && openAIStreamQuotaCode(payload) != ""
+}
+
+// HTTP 200 流里的裸额度提示可以被后续成功终态覆盖。明确的 HTTP 状态仍按原规则处理。
+func openAIStreamBareQuotaErrorEvent(payload []byte) bool {
+	return gjson.GetBytes(payload, "type").Str == "error" &&
+		openAIStreamUpstreamErrorStatus(payload) == 0 && openAIStreamQuotaCode(payload) != ""
+}
+
+func openAIQuotaFailureHasProgress(payload []byte, usage *domain.OpenAIUsage, images int) bool {
+	return OpenAIStreamFailedEventSemanticStatus(payload, "") == http.StatusTooManyRequests &&
+		(openAIResponseHasReportedUsage(usage) || images > 0 || openAIResponseFailureReportsUsage(payload) || openAIJSONFailureHasSemanticOutput(payload))
+}
+
+// 裸额度错误后没有真实终态：断流和 [DONE] 都不是成功，已交付或已计量的请求不重放。
+func (s *OpenAIGatewayService) endOpenAIQuotaStream(c *gin.Context, account *domain.Account, passthrough bool, requestID string, payload []byte, progressed bool) error {
+	if !progressed && !openAIStreamClientOutputStarted(c, false) {
+		failure := s.newOpenAIStreamFailoverError(c, account, passthrough, requestID, payload, extractOpenAISSEErrorMessage(payload))
+		failure.RetryableOnSameAccount = false
+		return failure
+	}
+	code := openAIStreamQuotaCode(payload)
+	const detail = "The usage limit has been reached"
+	ops.MarkOpsStreamFailure(c, "rate_limit_error", code, detail, http.StatusTooManyRequests)
+	ops.MarkResponseCommitted(c)
+	writeOpenAIResponsesFailureEvent(c, code, detail, openAIResponsesStreamPosition{})
+	return fmt.Errorf("upstream response failed: %s", code)
 }
 
 func OpenAIStreamFailureStatus(payload []byte, message string) int {
@@ -196,6 +246,11 @@ func (s *OpenAIGatewayService) handleOpenAIResponseFailedBeforeOutput(
 		}
 		return s.toolResultFailover(ctx, c, account, responseHeaders, payload, canonicalModel), true
 	}
+	if rules != nil && rules.pending.body != nil && gjson.GetBytes(payload, "type").Str == "response.failed" &&
+		!gjson.GetBytes(payload, "response.error").Exists() && !gjson.GetBytes(payload, "error").Exists() && openAIStreamUpstreamErrorStatus(payload) == 0 {
+		payload = rules.pending.body
+		message = extractOpenAISSEErrorMessage(payload)
+	}
 	ruleMatched := rules.apply(s, c, account, payload, canonicalModel)
 	if account != nil && openAIResponseFailureShouldFailover(payload, message) {
 		failover := s.newOpenAIStreamFailoverError(
@@ -268,6 +323,9 @@ func openAIStreamFailedEventShouldFailover(payload []byte, message string) bool 
 		errType = strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "error.type").String()))
 	}
 	combined := strings.ToLower(strings.TrimSpace(message + " " + code + " " + errType))
+	if code == "" && errType == "" && strings.Contains(combined, "rate_limit") {
+		return false
+	}
 	if combined == "" {
 		return true
 	}
@@ -318,7 +376,7 @@ func openAIResponseFailureShouldFailover(payload []byte, message string) bool {
 }
 
 func openAIStreamFailedEventRetryableOnSameAccountWithHeaders(account *domain.Account, headers http.Header, payload []byte, message string) bool {
-	if account == nil {
+	if account == nil || isOpenAITerminalQuotaExhaustedResponse(payload) {
 		return false
 	}
 	if gatewayprotocol.IsOpenAIUpstreamCapacityShedEvent(payload) &&

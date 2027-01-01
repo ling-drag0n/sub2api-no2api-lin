@@ -207,7 +207,7 @@ func newSchedulerTestSubscriptionPriorityConfig() *config.Config {
 	return cfg
 }
 
-func TestCodexPrewarm429FailureLowersWeightWithoutRemovingCandidate(t *testing.T) {
+func TestCodexPrewarmFailureSampleOnlyAffectsWeight(t *testing.T) {
 	cfg := &config.Config{}
 	cfg.Gateway.OpenAIWS.SchedulerScoreWeights.ErrorRate = 1
 	gateway := &OpenAIGatewayService{cfg: cfg}
@@ -241,12 +241,17 @@ func TestCodexPrewarm429FailureLowersWeightWithoutRemovingCandidate(t *testing.T
 		scores[candidate.Account.ID] = candidate.Score
 	}
 	require.Less(t, scores[limited.ID], scores[healthy.ID])
-	require.True(t, limited.IsSchedulable(), "429 failure must not remove the opted account from later scheduling")
+	require.True(t, limited.IsSchedulable(), "a health sample alone does not create a cooldown")
 	errorRate, _, _ := stats.Snapshot(limited.ID)
 	require.Positive(t, errorRate)
 }
 
 func TestOpenAIGatewayService_SelectAccountWithScheduler_PreviousResponseHealthEscape(t *testing.T) {
+	t.Run("health sample only", func(t *testing.T) { testPreviousResponseHealthEscape(t, false) })
+	t.Run("active 429", func(t *testing.T) { testPreviousResponseHealthEscape(t, true) })
+}
+
+func testPreviousResponseHealthEscape(t *testing.T, blocked bool) {
 	scheduler.ResetOpenAIAdvancedSchedulerSettingCacheForTest()
 
 	ctx := context.Background()
@@ -300,12 +305,13 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_PreviousResponseHealthE
 		openaiWSStateStore: store,
 	}
 
-	// The prewarm opt-in deliberately bypasses the local 429 hard block. Its
-	// scheduler EWMA must still be able to release a movable response chain.
-	svc.BlockAccountScheduling(&accounts[0], time.Now().Add(time.Minute), "429")
-	require.False(t, svc.IsOpenAIAccountRuntimeBlocked(&accounts[0]))
-	for range 5 {
-		svc.openaiAccountStats.Report(accounts[0].ID, false, nil)
+	if blocked {
+		svc.BlockAccountScheduling(&accounts[0], time.Now().Add(time.Minute), "429")
+		require.True(t, svc.IsOpenAIAccountRuntimeBlocked(&accounts[0]))
+	} else {
+		for range 5 {
+			svc.openaiAccountStats.Report(accounts[0].ID, false, nil)
+		}
 	}
 	require.NoError(t, store.BindResponseAccount(ctx, groupID, "resp_prev_prewarm_escape", accounts[0].ID, time.Hour))
 
@@ -329,8 +335,13 @@ func TestOpenAIGatewayService_SelectAccountWithScheduler_PreviousResponseHealthE
 	require.Equal(t, int64(21502), selection.Account.ID)
 	require.Equal(t, appsettings.OpenAIAccountScheduleLayerLoadBalance, decision.Layer)
 	require.False(t, decision.StickyPreviousHit)
-	require.Contains(t, releasedIDs, int64(21501), "the acquired unhealthy previous-response slot must be released")
-	require.Equal(t, int64(21501), cache.sessionBindings["openai:previous_response_health_escape"], "health escape must preserve the session binding")
+	if blocked {
+		require.NotContains(t, releasedIDs, accounts[0].ID, "a blocked account must not acquire a slot")
+		require.Equal(t, accounts[1].ID, cache.sessionBindings["openai:previous_response_health_escape"], "hard block must rebind to an eligible account")
+	} else {
+		require.Contains(t, releasedIDs, accounts[0].ID, "the acquired unhealthy previous-response slot must be released")
+		require.Equal(t, accounts[0].ID, cache.sessionBindings["openai:previous_response_health_escape"], "health escape must preserve the session binding")
+	}
 	if selection.ReleaseFunc != nil {
 		selection.ReleaseFunc()
 	}

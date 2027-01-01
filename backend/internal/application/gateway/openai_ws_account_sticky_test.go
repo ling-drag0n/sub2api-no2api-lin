@@ -92,7 +92,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_QuotaAutoPausedM
 	require.Equal(t, account.ID, boundAccountID)
 }
 
-func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_CodexPrewarmContinuationIgnoresQuotaWindow(t *testing.T) {
+func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_CodexPrewarmContinuationHonorsQuotaWindow(t *testing.T) {
 	ctx := context.Background()
 	groupID := int64(23)
 	account := domain.Account{
@@ -126,12 +126,7 @@ func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_CodexPrewarmCont
 
 	selection, err := svc.SelectAccountByPreviousResponseID(ctx, &groupID, "resp_prev_quota_override", "gpt-5.1", nil, false)
 	require.NoError(t, err)
-	require.NotNil(t, selection)
-	require.NotNil(t, selection.Account)
-	require.Equal(t, account.ID, selection.Account.ID)
-	if selection.ReleaseFunc != nil {
-		selection.ReleaseFunc()
-	}
+	require.Nil(t, selection, "prewarm transport must not bypass quota auto-pause")
 }
 
 func TestOpenAIGatewayService_SelectAccountByPreviousResponseID_RateLimitedMiss(t *testing.T) {

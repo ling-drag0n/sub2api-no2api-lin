@@ -3,7 +3,9 @@ package gateway
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
+	"time"
 
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/scheduler"
@@ -40,13 +42,10 @@ func (r *openAIStreamRuleState) apply(s *OpenAIGatewayService, c *gin.Context, a
 		code = strings.ToLower(strings.TrimSpace(gjson.GetBytes(payload, "code").Str))
 	}
 	if status == 0 {
-		if gatewayprotocol.IsOpenAIUsageLimitReachedError(payload) {
-			status = http.StatusTooManyRequests
-		}
-		switch code {
-		case "invalid_api_key", "token_invalidated", "token_revoked", "invalid_token", "authentication_error":
+		switch {
+		case openAIStreamCredentialError(code):
 			status = http.StatusUnauthorized
-		case "rate_limit_exceeded", "usage_limit_reached":
+		case code == "rate_limit_exceeded" || OpenAIStreamFailedEventSemanticStatus(payload, "") == http.StatusTooManyRequests:
 			status = http.StatusTooManyRequests
 		}
 	}
@@ -57,7 +56,7 @@ func (r *openAIStreamRuleState) apply(s *OpenAIGatewayService, c *gin.Context, a
 	// Ordinary permission denials are request-scoped. Only structured account
 	// or credential failures may reach the built-in account policy.
 	builtin := status == http.StatusUnauthorized || status == http.StatusTooManyRequests || status == 529 ||
-		(status == http.StatusForbidden && (isOpenAIUpstreamAccessStateCode(code) || code == "invalid_api_key" || code == "token_revoked"))
+		(status == http.StatusForbidden && openAIStreamAccountForbidden(code))
 	if !builtin && !account.IsTempUnschedulableEnabled() {
 		return false
 	}
@@ -67,7 +66,19 @@ func (r *openAIStreamRuleState) apply(s *OpenAIGatewayService, c *gin.Context, a
 	if !account.ShouldHandleErrorCode(status) {
 		return false
 	}
-	body := openAICapacityShedRuleBody(payload)
+	var headers http.Header
+	if status == http.StatusTooManyRequests && r != nil && r.pending.body != nil {
+		r.pending.add(payload)
+		headers = r.pending.schedulingHeaders(nil)
+		payload = r.pending.body
+		r.pending = openAIQuotaEvidence{}
+	}
+	var body []byte
+	if field := gjson.GetBytes(payload, "error"); status == http.StatusTooManyRequests && field.Exists() {
+		body = append(append([]byte(`{"error":`), field.Raw...), '}')
+	} else {
+		body = openAICapacityShedRuleBody(payload)
+	}
 	if len(body) == 0 {
 		return false
 	}
@@ -78,16 +89,28 @@ func (r *openAIStreamRuleState) apply(s *OpenAIGatewayService, c *gin.Context, a
 	var blocked bool
 	if account.IsTempUnschedulableEnabled() && scheduler.TempUnschedRulesApply(account, status, body, model) {
 		stateCtx, cancel := gatewayprotocol.OpenAIAccountStateContext(ctx)
-		blocked = s.rateLimitService.TryTempUnschedulable(stateCtx, account, status, nil, body, model)
+		blocked = s.rateLimitService.TryTempUnschedulable(stateCtx, account, status, headers, body, model)
 		cancel()
 	}
 	if !blocked && builtin && s.rateLimitService.HasAccountRepository() {
-		blocked = s.handleOpenAIAccountUpstreamError(ctx, account, status, nil, body, model)
+		blocked = s.handleOpenAIAccountUpstreamError(ctx, account, status, headers, body, model)
 	}
 	if r != nil {
 		r.handled, r.blocked = blocked || builtin, blocked
 	}
 	return blocked
+}
+
+func openAIStreamCredentialError(code string) bool {
+	switch code {
+	case "invalid_api_key", "token_invalidated", "token_revoked", "invalid_token", "authentication_error":
+		return true
+	}
+	return false
+}
+
+func openAIStreamAccountForbidden(code string) bool {
+	return isOpenAIUpstreamAccessStateCode(code) || code == "invalid_api_key" || code == "token_revoked"
 }
 
 func openAIStreamUpstreamErrorStatus(payload []byte) int {
@@ -104,4 +127,61 @@ func openAIStreamUpstreamErrorStatus(payload []byte) int {
 type openAIStreamRuleState struct {
 	handled bool
 	blocked bool
+	pending openAIQuotaEvidence
+}
+
+// 只暂存未计量的额度提示，避免把上游随后已恢复的错误发给客户端。
+func (r *openAIStreamRuleState) stageQuota(payload []byte) bool {
+	if !openAIStreamBareQuotaErrorEvent(payload) || openAIResponseFailureReportsUsage(payload) || openAIJSONFailureHasSemanticOutput(payload) {
+		return false
+	}
+	r.pending.add(payload)
+	return true
+}
+
+func (r *openAIStreamRuleState) flushPending(s *OpenAIGatewayService, c *gin.Context, account *domain.Account, model string) {
+	if r.pending.body != nil {
+		r.apply(s, c, account, r.pending.body, model)
+	}
+}
+
+// 一轮只保留一份额度证据。Retry-After 可以延长等待，但不能替代模型窗口的 reset。
+type openAIQuotaEvidence struct {
+	body    []byte
+	resetAt time.Time
+	retryAt time.Time
+}
+
+func (p *openAIQuotaEvidence) add(payload []byte) bool {
+	if delay := gatewayprotocol.OpenAIUpstreamRetryAfterDelay(nil, payload); delay > 0 {
+		if until := time.Now().Add(delay); until.After(p.retryAt) {
+			p.retryAt = until
+		}
+	}
+	reset := gatewayprotocol.OpenAI429QuotaResetTime(nil, payload)
+	if !p.resetAt.IsZero() && (reset == nil || !reset.After(p.resetAt)) {
+		return false
+	}
+	if reset != nil {
+		p.resetAt = *reset
+	}
+	p.body = payload
+	return true
+}
+
+func (p *openAIQuotaEvidence) schedulingHeaders(headers http.Header) http.Header {
+	if delay := time.Until(p.retryAt); delay > 0 && delay > gatewayprotocol.OpenAIUpstreamRetryAfterDelay(headers, p.body) {
+		headers = headers.Clone()
+		if headers == nil {
+			headers = make(http.Header)
+		}
+		headers.Set("Retry-After", strconv.FormatFloat(delay.Seconds(), 'f', -1, 64))
+	}
+	return headers
+}
+
+func (p *openAIQuotaEvidence) discardOnSuccess(terminal string) {
+	if p.body != nil && (terminal == "response.completed" || terminal == "response.done") {
+		*p = openAIQuotaEvidence{}
+	}
 }

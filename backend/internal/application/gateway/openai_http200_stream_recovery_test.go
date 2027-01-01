@@ -38,6 +38,7 @@ func TestOpenAIHTTP200GenericStreamFailureRecovers(t *testing.T) {
 					if stream {
 						body = []byte(strings.Replace(string(body), `"stream":false`, `"stream":true`, 1))
 					}
+					body = compressionTestBody(t, c, body)
 					result, err := svc.Forward(context.Background(), c, account, body)
 					require.NoError(t, err)
 					require.NotNil(t, result)
@@ -103,6 +104,7 @@ func TestOpenAIHTTP200RecoveryKeepsNegotiatedEncoding(t *testing.T) {
 			}}
 			svc, c, _, account, body := newOpenAIPassthroughTransportRetryFixture(t, upstream)
 			account.Extra["openai_passthrough"] = passthrough
+			body = compressionTestBody(t, c, body)
 			result, err := svc.Forward(context.Background(), c, account, body)
 			require.NoError(t, err)
 			require.NotNil(t, result)

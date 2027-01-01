@@ -614,6 +614,22 @@ func TestAccountTestService_OpenAI429BodyOnlyPersistsRateLimitAndClearsStaleErro
 	require.Empty(t, repo.updatedExtra)
 }
 
+func TestAccountTestService_OpenAI429APIKeyKeepsItsOwnState(t *testing.T) {
+	repo := &openAIAccountTestRepo{}
+	svc := &AccountTestService{accountRepo: repo}
+	account := &domain.Account{ID: 82, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey, Status: domain.StatusError}
+	headers := http.Header{}
+	headers.Set("x-codex-primary-used-percent", "100")
+	headers.Set("x-codex-primary-reset-after-seconds", "7200")
+	headers.Set("x-codex-primary-window-minutes", "300")
+	svc.reconcileOpenAI429State(t.Context(), account, headers, []byte(`{"error":{"type":"usage_limit_reached","plan_type":"free"}}`))
+	require.Empty(t, account.GetCredential("plan_type"))
+	require.Nil(t, account.RateLimitResetAt)
+	require.Zero(t, repo.rateLimitedID)
+	require.Zero(t, repo.clearedErrorID)
+	require.Equal(t, domain.StatusError, account.Status)
+}
+
 func TestAccountTestService_OpenAI429RetryAfterAlonePreservesError(t *testing.T) {
 	repo := &openAIAccountTestRepo{}
 	svc := &AccountTestService{accountRepo: repo}

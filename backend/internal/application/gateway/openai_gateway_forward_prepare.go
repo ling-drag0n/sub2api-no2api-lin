@@ -35,7 +35,7 @@ func (s *OpenAIGatewayService) prepareOpenAIForwardOAuthRequest(
 	var ids *codexFingerprintIDs
 	if !opts.IsCompact || s.codexFullSimulationEnabledForAccount(c, account) {
 		ids = resolveCodexFingerprintIDsFromGinContext(account, c)
-		if applyCodexFingerprintClientMetadata(decoded, ids, c) {
+		if ids.ownsSession() && applyCodexFingerprintClientMetadata(decoded, ids, c) {
 			modified = true
 		}
 	}

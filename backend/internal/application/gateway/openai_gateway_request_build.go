@@ -101,7 +101,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestWithFingerprint(ctx context.C
 	if distillation {
 		outboundBody = stripDistillationCacheFields(outboundBody)
 	}
-	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && (fingerprintIDs == nil || fingerprintIDs.mode == domain.CodexFingerprintOff) {
+	if account.IsOpenAIOAuth() && !account.IsOpenAISIWC() && !fingerprintIDs.ownsSession() {
 		if distillation {
 			if sessionID, enabled := s.DistillationSessionID(ctx, c, account); enabled {
 				codexSessionIDs = &codexOutboundSessionIDs{sessionID: sessionID, threadID: sessionID, clientRequestID: sessionID}
@@ -122,7 +122,7 @@ func (s *OpenAIGatewayService) buildUpstreamRequestWithFingerprint(ctx context.C
 	if err != nil {
 		return nil, err
 	}
-	req, err := newOpenAIHTTPUpstreamRequest(ctx, c, http.MethodPost, targetURL, account, outboundBody)
+	req, err := s.newOpenAIHTTPUpstreamRequest(ctx, c, http.MethodPost, targetURL, account, outboundBody)
 	if err != nil {
 		return nil, err
 	}

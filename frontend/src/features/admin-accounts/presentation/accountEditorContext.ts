@@ -238,6 +238,7 @@ export interface CreateAccountAdvancedContext
   codexCLIOnlyAppServerEnabled: Ref<boolean>
   codexCLIOnlyEnabled: Ref<boolean>
   codexRequestCompressionEnabled: Ref<boolean>
+  codexRequestCompressionTouched: Ref<boolean>
   customBaseUrl: Ref<string>
   customBaseUrlEnabled: Ref<boolean>
   apiKeyBaseUrl: Ref<string>

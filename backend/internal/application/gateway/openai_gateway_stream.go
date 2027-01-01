@@ -66,6 +66,7 @@ func (s *OpenAIGatewayService) handleStreamingResponseWithReasoning(ctx context.
 		return nil, err
 	}
 	defer stream.closeFirstOutputStage()
+	defer stream.failureRules.flushPending(s, c, account, mappedModel)
 	defer func() { _ = stream.clientMessageWriter.Finish() }()
 	stream.prepareUsage()
 	return stream.readResponse()

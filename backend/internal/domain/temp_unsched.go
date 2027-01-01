@@ -1,20 +1,5 @@
 package domain
 
-import (
-	"strings"
-
-	"github.com/tidwall/gjson"
-)
-
-func tempUnschedulableReasonHasStatusCode(reason string, statusCode int) bool {
-	reason = strings.TrimSpace(reason)
-	if reason == "" {
-		return false
-	}
-	value := gjson.Get(reason, "status_code")
-	return value.Exists() && value.Type == gjson.Number && int(value.Int()) == statusCode
-}
-
 // TempUnschedState 临时不可调度状态
 type TempUnschedState struct {
 	UntilUnix       int64  `json:"until_unix"`        // 解除时间（Unix 时间戳）

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/testutil"
 	"github.com/gin-gonic/gin"
@@ -17,7 +18,7 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-func forwardResponsesCacheRequest(t *testing.T, c *gin.Context, credential string, body []byte, passthrough bool) *testutil.HttpUpstreamRecorder {
+func forwardResponsesCacheRequest(t *testing.T, c *gin.Context, credential string, body []byte, passthrough bool, mode string) *testutil.HttpUpstreamRecorder {
 	t.Helper()
 	SetOpenAIClientTransport(c, OpenAIClientTransportHTTP)
 	upstream := &testutil.HttpUpstreamRecorder{Resp: &http.Response{
@@ -27,6 +28,10 @@ func forwardResponsesCacheRequest(t *testing.T, c *gin.Context, credential strin
 	}}
 	svc := &OpenAIGatewayService{cfg: &config.Config{}, httpUpstream: upstream, toolCorrector: NewCodexToolCorrector()}
 	account := instructionsEchoOAuthAccount(passthrough)
+	if account.Extra == nil {
+		account.Extra = make(map[string]any)
+	}
+	account.Extra[domain.CodexFingerprintModeExtraKey] = mode
 	account.Credentials = map[string]any{"access_token": "test", "chatgpt_account_id": credential}
 	hash, _ := svc.GenerateResponsesSessionHashForRequest(c, nil, body)
 	defer svc.ReleaseOpenAIContentSessionRequest(c.Request.Context(), nil, hash)
@@ -38,7 +43,10 @@ func forwardResponsesCacheRequest(t *testing.T, c *gin.Context, credential strin
 
 func TestResponsesOutboundAffinityAcrossTurns(t *testing.T) {
 	var direct [2]string
-	for _, pass := range []bool{false, true} {
+	for _, path := range []struct {
+		mode string
+		pass bool
+	}{{"off", false}, {"off", true}, {"device", false}, {"device", true}} {
 		send := func(key int64, requestID, input, extra string, headers ...string) [2]string {
 			t.Helper()
 			c := responsesAffinityContext(key)
@@ -47,10 +55,12 @@ func TestResponsesOutboundAffinityAcrossTurns(t *testing.T) {
 				c.Request.Header.Set(headers[i], headers[i+1])
 			}
 			body := []byte(`{"model":"gpt-6.1-terra","instructions":"test","stream":true,"input":` + input + extra + `}`)
-			up := forwardResponsesCacheRequest(t, c, "acct", body, pass)
+			up := forwardResponsesCacheRequest(t, c, "acct", body, path.pass, path.mode)
 			h := up.LastReq.Header
 			require.NotEmpty(t, h.Get("session-id"))
 			require.NotEmpty(t, h.Get("thread-id"))
+			require.NotEmpty(t, h.Get("session_id"))
+			require.Equal(t, h.Get("thread-id"), h.Get("x-client-request-id"))
 			if len(headers) == 0 && extra == "" {
 				require.False(t, gjson.GetBytes(up.LastBody, "prompt_cache_key").Exists())
 			}
@@ -59,12 +69,11 @@ func TestResponsesOutboundAffinityAcrossTurns(t *testing.T) {
 		const first = `[{"role":"user","content":"hi"}]`
 		const next = `[{"role":"user","content":"hi"},{"role":"assistant","content":"ok"},{"role":"user","content":"next"}]`
 		anon := send(7, "request-1", first, "")
-		if pass {
-			require.Equal(t, direct, anon)
-		} else {
+		if path.mode == "off" && !path.pass {
 			direct = anon
 		}
-		require.Equal(t, anon, send(7, "request-2", next, ""), "passthrough=%v", pass)
+		require.Equal(t, direct, anon, path)
+		require.Equal(t, anon, send(7, "request-2", next, ""), path)
 		require.Equal(t, anon, send(7, "", next, `,"client_metadata":{"turn_id":"turn-2"}`))
 		require.NotEqual(t, anon, send(8, "request-1", first, ""))
 		require.NotEqual(t, anon, send(7, "request-1", `[{"role":"user","content":"other"}]`, ""))
@@ -111,7 +120,7 @@ func TestResponsesNativeToolHistoryPrefix(t *testing.T) {
 		{tail: `,{"role":"user","content":"next"},{"type":"function_call","call_id":"legacy","name":"lookup","arguments":"{}"},{"type":"function_call_output","call_id":"legacy","output":"done"}`},
 	} {
 		body := []byte(`{"model":"gpt-6.1-terra","instructions":"test","stream":true,"input":[{"role":"user","content":"hi"},` + history + tc.tail + `]` + tc.parent + `}`)
-		up := forwardResponsesCacheRequest(t, responsesAffinityContext(7), "acct", body, false)
+		up := forwardResponsesCacheRequest(t, responsesAffinityContext(7), "acct", body, false, "off")
 		items := gjson.GetBytes(up.LastBody, "input").Array()
 		require.GreaterOrEqual(t, len(items), 3)
 		require.JSONEq(t, "["+history+"]", "["+items[1].Raw+","+items[2].Raw+"]")
@@ -129,7 +138,7 @@ func TestResponsesHeaderPromptCacheKey(t *testing.T) {
 		c := responsesAffinityContext(apiKeyID)
 		c.Request.Header.Set(header, session)
 		body := []byte(`{"model":"gpt-6.1-terra","instructions":"test","stream":true,"input":[{"role":"user","content":"hi"}]` + extra + `}`)
-		upstream := forwardResponsesCacheRequest(t, c, credential, body, passthrough)
+		upstream := forwardResponsesCacheRequest(t, c, credential, body, passthrough, "off")
 		return gjson.GetBytes(upstream.LastBody, "prompt_cache_key").String(), upstream.LastReq.Header.Get("session_id")
 	}
 	key, session := forward(7, "acct", "X-Session-Id", "session-a", "", false)

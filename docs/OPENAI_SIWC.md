@@ -142,7 +142,7 @@ Responses 的 HTTP 错误和首次语义输出前的 SSE 错误按结构化错�
 - 输入按原始 `call_id` 核对调用与回执，允许并行调用乱序返回。等价回放按上文规则合并，内容冲突、工具族不匹配或无从解析的引用在出站前报错。`agent_message` 的纯文本片段转为普通 user 消息，合法 `input_image`/`input_file` 按原顺序保留；`encrypted_content` 始终按原生 Codex opaque payload 处理，不解密、不猜测、不透传。存在可见文本或媒体时，在原位置替换为固定说明 marker；只有 opaque 内容的 agent 消息返回 `opaque_history`，避免静默丢失或把密文误当正文。
 - 账号 Extra 的 `openai_siwc_agent_plaintext_compat` 默认关闭。仅当上游明确约定 `agent_message.encrypted_content` 实际是明文时才开启；开启后只改写 `agent_message` 的 nested/top-level 字符串字段为 `input_text`，不影响普通 `message`、`reasoning` 或 `compaction` 的原生 opaque 字段。
 - 普通 HTTP 请求携带完整所需历史，未解析的 `previous_response_id` 返回明确错误，避免删除锚点后丢失上下文。WS→HTTP bridge 先合并本地完整历史，再按独立请求复核；原生 WS 的显式续接 ID 必须等于当前客户端连接成功交付的上一响应 ID，再由原有物理连接租约处理上游续接。仅格式正确的外部 ID 不构成证明。续接身份只校验终态协议对象，长正文或内容块较多不应使已成功交付的 ID 失效；帧大小仍受原有传输配置约束。
-- Codex prewarm continuation 的账号开关和全局 force 不作用于 SIWC，包括 HTTP 转上游 WS 与本地 429 调度豁免；SIWC 仍保留自己的 HTTP、原生 WS 和额度边界。
+- Codex prewarm continuation 的账号开关和全局 force 不作用于 SIWC。预热不改变任何账号的本地 429 调度限制；SIWC 仍保留自己的 HTTP、原生 WS 和额度边界。
 - 账号的 HTTP → WS 模式默认关闭，`first_turn` 仅处理合格流式首轮，`full_session` 支持多轮、工具和非流式请求，客户端仍收到 SSE 或 JSON。HTTP 入站缺少明确会话时，用模型、工具、起始指令和首问计算摘要，结合可选的 `prompt_cache_key` 区分对话。相同账号、调用方 Key 和请求在关闭、首轮、全会话及临时回退时使用相同的出站会话 UUID。选择候选连接后仍须独立校验历史。
 - HTTP 和 WS 发送完整历史时，网关先按原下标校验，再把新生成的静态工具组放在开头连续的 system/developer 指令之后、对话历史之前。提升到顶层的 `configuration_update` 不打断指令。客户端显式工具组保留原位置。仅声明 `tool_search` 或搜到已声明的工具时，生成的工具组仍放在静态前缀中。包含新发现工具的声明组和增量续接中的声明留在当轮。
 - 只有上一轮的真实输出和全部历史严格匹配才自动裁剪。客户端搜索结果须提供配对历史。显式 `previous_response_id` 仅在原 Key、账号和同一认证连接的最新交付点有效；断线后须重发完整历史。允许 HTTP 回退且请求完整时，握手失败可用同一缓存身份回到 HTTP；业务拒绝或已产生用量的失败不按握手故障重放。

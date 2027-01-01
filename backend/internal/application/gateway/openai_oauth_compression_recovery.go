@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -18,13 +19,14 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/logger"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"golang.org/x/net/http/httpguts"
 )
 
 const openAIOAuthCompressionRecoveryKey = "openai_oauth_compression_recovery_tried"
 
 const openAIOAuthIdentityEncodingAccountKey = "openai_oauth_identity_encoding_account"
 
-// Keep compression enabled for every new request. Some relays reject a valid
+// Only explicit 415 encoding rejections affect future requests. Some relays reject a valid
 // zstd frame with only {"detail":"Bad Request"}; on a replay-safe request this
 // permits one encoding-only recovery, without changing account settings or
 // guessing which input field to remove. The Gin flag survives account switches
@@ -40,8 +42,7 @@ func (s *OpenAIGatewayService) doOpenAIResponsesWithCompressionRecovery(
 	budget *openAIPassthroughRetryBudget,
 ) (*http.Response, error) {
 	// An authentication or stream recovery may rebuild this logical request
-	// after zstd was already rejected. Keep its proven encoding for that account;
-	// a new request (or a different account) still starts with zstd.
+	// after zstd was already rejected. Keep its proven encoding for that account.
 	if c != nil && account != nil && account.IsOpenAIOAuth() && req != nil && req.GetBody != nil && strings.EqualFold(req.Header.Get("Content-Encoding"), "zstd") {
 		if identityAccount, _ := c.Get(openAIOAuthIdentityEncodingAccountKey); identityAccount == account.ID {
 			identityReq, _, decodeErr := newOpenAIIdentityEncodingRequest(req)
@@ -54,16 +55,37 @@ func (s *OpenAIGatewayService) doOpenAIResponsesWithCompressionRecovery(
 	resp, err := s.doOpenAIResponsesUpstream(ctx, c, req, proxyURL, account, stream)
 	if err != nil || resp == nil || resp.Body == nil ||
 		(resp.StatusCode != http.StatusBadRequest && resp.StatusCode != http.StatusUnsupportedMediaType) ||
-		!s.openAIOAuthCompressionRecoveryAllowed(ctx, c, req, account) {
+		!isCodexRequestCompressionEnabled(account) || req == nil ||
+		!strings.EqualFold(strings.TrimSpace(req.Header.Get("Content-Encoding")), "zstd") {
 		return resp, err
 	}
+	// 415 描述目标的编码能力，切号前用完本次重试机会也要记住明确拒绝。
+	canRetry := s.openAIOAuthCompressionRecoveryAllowed(ctx, c, req, account)
+	is415 := resp.StatusCode == http.StatusUnsupportedMediaType
+	preferences := resp.Header.Values("Accept-Encoding")
+	if is415 && len(preferences) > 0 && !codexAcceptsPlainInstead(preferences, "zstd") {
+		return resp, nil
+	}
 
-	limit := openAIUpstreamErrorBodyReadLimitForConfig(s.cfg)
-	responseBody, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	_ = resp.Body.Close()
-	resp.Body = io.NopCloser(bytes.NewReader(responseBody))
-	if readErr != nil || int64(len(responseBody)) > limit || !isOpenAIOAuthCompressionRejection(resp.StatusCode, responseBody) ||
-		!openaiws.OpenAIWSHTTPReplaySafeBody(canonicalBody) {
+	// 协商头只影响后续请求；重发必须有明确的正文依据。检查前缀不截断原响应。
+	rejection := false
+	if canRetry || (is415 && len(preferences) == 0) {
+		limit := openAIUpstreamErrorBodyReadLimitForConfig(s.cfg)
+		prefix, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		var tail io.Reader = resp.Body
+		if readErr != nil {
+			tail = &openAIHTTP200PrefixError{err: readErr}
+		}
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(prefix), tail), resp.Body}
+		rejection = readErr == nil && int64(len(prefix)) <= limit && isOpenAIOAuthCompressionRejection(resp.StatusCode, prefix)
+	}
+	if is415 && req.URL != nil && (rejection || len(preferences) > 0) {
+		s.codexCompressionCooldowns.remember(req.URL.String())
+	}
+	if !canRetry || !rejection || !openaiws.OpenAIWSHTTPReplaySafeBody(canonicalBody) {
 		return resp, nil
 	}
 
@@ -148,15 +170,63 @@ func (r *openAICompressionSnapshotReader) Read(p []byte) (int, error) {
 
 func (s *OpenAIGatewayService) openAIOAuthCompressionRecoveryAllowed(ctx context.Context, c *gin.Context, req *http.Request, account *domain.Account) bool {
 	if ctx == nil || ctx.Err() != nil || c == nil || c.Request == nil || c.Request.Context().Err() != nil ||
-		account == nil || !account.IsOpenAIOAuth() || !isCodexRequestCompressionEnabled(account) ||
-		req == nil || req.GetBody == nil || req.Context().Err() != nil ||
-		!strings.EqualFold(strings.TrimSpace(req.Header.Get("Content-Encoding")), "zstd") ||
+		req.GetBody == nil || req.Context().Err() != nil ||
 		s.IsDistillationGroupRequest(c, account) || codexContinuationRecoveryForbidden(c) || codexContinuationRequiresExactConnection(c) ||
 		ops.IsResponseCommitted(c) || OpenAICompactKeepaliveAdjustedWrittenSize(c) >= 0 {
 		return false
 	}
 	tried, _ := c.Get(openAIOAuthCompressionRecoveryKey)
 	return tried != true
+}
+
+// Adapted from ranxi2001/sub2api v2.33.7, upstream_request_compression.go.
+var codexCodingQuality = regexp.MustCompile(`(?i)^q=(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)$`)
+
+// RFC 9110 section 12.5.3: a 415 with Accept-Encoding distinguishes an
+// encoding rejection from an unsupported JSON media type. Fail closed on
+// ambiguous preferences, including duplicate codings.
+func codexAcceptsPlainInstead(values []string, sent string) bool {
+	if len(values) == 0 {
+		return false
+	}
+	allowed := make(map[string]bool)
+	for _, value := range values {
+		for item := range strings.SplitSeq(value, ",") {
+			if strings.TrimSpace(item) == "" {
+				continue
+			}
+			name, weight, weighted := strings.Cut(item, ";")
+			name = strings.ToLower(strings.TrimSpace(name))
+			if !httpguts.ValidHeaderFieldName(name) {
+				return false
+			}
+			if name == "x-gzip" {
+				name = "gzip"
+			}
+			if _, exists := allowed[name]; exists {
+				return false
+			}
+			enabled := true
+			if weighted {
+				weight = strings.TrimSpace(weight)
+				if !codexCodingQuality.MatchString(weight) {
+					return false
+				}
+				enabled = strings.Trim(weight[2:], "0.") != ""
+			}
+			allowed[name] = enabled
+		}
+	}
+	encoded, explicit := allowed[sent]
+	if !explicit {
+		encoded = allowed["*"]
+	}
+	plain, explicit := allowed["identity"]
+	if !explicit {
+		wildcard, exists := allowed["*"]
+		plain = !exists || wildcard
+	}
+	return plain && !encoded
 }
 
 // The unstructured error reported in #8636 contains no field diagnosis. Keep

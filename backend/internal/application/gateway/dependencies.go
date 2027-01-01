@@ -67,8 +67,6 @@ type GatewayRateLimitPolicy interface {
 	HasAccountRepository() bool
 	MaybeAutoDisableOpenAIAccountOnFailure(ctx context.Context, account *domain.Account, statusCode int, headers http.Header, responseBody []byte) bool
 	MaybeHandleOpenAITeamLinkedError(ctx context.Context, account *domain.Account, statusCode int, responseBody []byte)
-	PersistOpenAI429PlanType(ctx context.Context, account *domain.Account, responseBody []byte)
-	PersistOpenAICodexSnapshot(ctx context.Context, account *domain.Account, headers http.Header)
 	ResetOpenAI403Counter(ctx context.Context, accountID int64)
 	ResetOpenAIFailureCounterAfterSuccess(ctx context.Context, accountID int64)
 	SetAccountRuntimeBlocker(blocker scheduler.AccountRuntimeBlocker)

@@ -452,6 +452,73 @@ func TestEmitTurnCompleteCoverage(t *testing.T) {
 	require.Equal(t, "", got.RequestModel)
 }
 
+func TestRelayBareErrorSettlesBeforeNextTurn(t *testing.T) {
+	t.Parallel()
+
+	clientConn := newPassthroughTestFrameConn(nil, false)
+	upstreamConn := newPassthroughTestFrameConn([]passthroughTestFrame{
+		{msgType: coderws.MessageText, payload: []byte(`{"type":"error","usage":{"input_tokens":5,"output_tokens":1}}`)},
+		{msgType: coderws.MessageText, payload: []byte(`{"type":"response.completed","response":{"id":"resp_next","usage":{"input_tokens":3,"output_tokens":2}}}`)},
+	}, true)
+
+	var turns []RelayTurnResult
+	result, relayExit := Relay(context.Background(), clientConn, upstreamConn,
+		[]byte(`{"type":"response.create","model":"gpt-5"}`), RelayOptions{
+			OnTurnComplete: func(turn RelayTurnResult) { turns = append(turns, turn) },
+		})
+
+	require.Nil(t, relayExit)
+	require.Len(t, turns, 2)
+	require.Empty(t, turns[0].RequestID)
+	require.Equal(t, "error", turns[0].TerminalEventType)
+	require.Equal(t, Usage{InputTokens: 5, OutputTokens: 1}, turns[0].Usage)
+	require.Equal(t, "resp_next", turns[1].RequestID)
+	require.Equal(t, Usage{InputTokens: 3, OutputTokens: 2}, turns[1].Usage)
+	require.Equal(t, Usage{InputTokens: 8, OutputTokens: 3}, result.Usage)
+}
+
+func TestRelayBareErrorUsesAuthoritativeTerminalOnce(t *testing.T) {
+	t.Parallel()
+
+	clientConn := newPassthroughTestFrameConn(nil, false)
+	upstreamConn := newPassthroughTestFrameConn([]passthroughTestFrame{
+		{msgType: coderws.MessageText, payload: []byte(`{"type":"response.created","response":{"id":"resp_active"}}`)},
+		{msgType: coderws.MessageText, payload: []byte(`{"type":"error","usage":{"input_tokens":2,"output_tokens":1}}`)},
+		{msgType: coderws.MessageText, payload: []byte(`{"type":"response.failed","response":{"id":"resp_active","usage":{"input_tokens":9,"output_tokens":4}}}`)},
+	}, true)
+
+	var turns []RelayTurnResult
+	result, relayExit := Relay(context.Background(), clientConn, upstreamConn,
+		[]byte(`{"type":"response.create","model":"gpt-5"}`), RelayOptions{
+			OnTurnComplete: func(turn RelayTurnResult) { turns = append(turns, turn) },
+		})
+
+	require.Nil(t, relayExit)
+	require.Len(t, turns, 1)
+	require.Equal(t, "resp_active", turns[0].RequestID)
+	require.Equal(t, "response.failed", turns[0].TerminalEventType)
+	require.Equal(t, Usage{InputTokens: 9, OutputTokens: 4}, turns[0].Usage)
+	require.Equal(t, turns[0].Usage, result.Usage)
+}
+
+func TestObserveTerminalWithoutIDDiscardsActiveTurnTiming(t *testing.T) {
+	t.Parallel()
+
+	state := &relayState{}
+	start := time.Unix(100, 0)
+	observeUpstreamMessage(state,
+		[]byte(`{"type":"response.created","response":{"id":"resp_active"}}`),
+		start, func() time.Time { return start }, nil)
+	observed := observeUpstreamMessage(state,
+		[]byte(`{"type":"response.completed","usage":{"input_tokens":1,"output_tokens":1}}`),
+		start, func() time.Time { return start.Add(time.Second) }, nil)
+
+	require.True(t, observed.terminal)
+	require.Empty(t, observed.responseID)
+	require.Nil(t, state.activeTurn)
+	require.Empty(t, state.turnTimingByID)
+}
+
 func TestIsDisconnectErrorCoverage_CloseStatusesAndMessageBranches(t *testing.T) {
 	t.Parallel()
 

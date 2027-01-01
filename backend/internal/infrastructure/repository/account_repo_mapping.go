@@ -5,7 +5,6 @@ import (
 	"strconv"
 	"time"
 
-	entsql "entgo.io/ent/dialect/sql"
 	dbent "github.com/DR-lin-eng/sub2api-no2api/ent"
 	dbaccount "github.com/DR-lin-eng/sub2api-no2api/ent/account"
 	dbbinding "github.com/DR-lin-eng/sub2api-no2api/ent/accountegressbinding"
@@ -43,7 +42,7 @@ func (r *accountRepository) queryAccountsByGroup(ctx context.Context, groupID in
 		if !opts.ignoreTransientState {
 			now := time.Now()
 			preds = append(preds,
-				schedulableTempUnschedulablePredicate(),
+				tempUnschedulablePredicate(),
 				notExpiredPredicate(now),
 				dbaccount.Or(dbaccount.OverloadUntilIsNil(), dbaccount.OverloadUntilLTE(now)),
 				schedulableRateLimitPredicate(now),
@@ -176,16 +175,6 @@ func (r *accountRepository) loadEgressBindings(ctx context.Context, accountIDs [
 		}
 	}
 	return bindingsByAccount, nil
-}
-
-func tempUnschedulablePredicate() dbpredicate.Account {
-	return dbpredicate.Account(func(s *entsql.Selector) {
-		col := s.C("temp_unschedulable_until")
-		s.Where(entsql.Or(
-			entsql.IsNull(col),
-			entsql.LTE(col, entsql.Expr("NOW()")),
-		))
-	})
 }
 
 func notExpiredPredicate(now time.Time) dbpredicate.Account {

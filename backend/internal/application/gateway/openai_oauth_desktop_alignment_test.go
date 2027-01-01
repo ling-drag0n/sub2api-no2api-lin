@@ -246,6 +246,17 @@ func TestOpenAIOAuthDesktopAlignmentForwardWire(t *testing.T) {
 					require.Equal(t, ua, upstream.LastReq.Header.Get("User-Agent"))
 					require.Contains(t, string(upstream.LastBody), "x-oai-attestation remains user text")
 					require.Equal(t, "keep-me", turn["safe_extra"])
+					if mode == "off" || mode == "device" {
+						h := upstream.LastReq.Header
+						require.NotEmpty(t, h.Get("session_id"))
+						require.NotEmpty(t, h.Get("session-id"))
+						require.NotEmpty(t, h.Get("thread-id"))
+						require.Equal(t, h.Get("thread-id"), h.Get("x-client-request-id"))
+						require.Equal(t, h.Get("session-id"), outer["session_id"])
+						require.Equal(t, h.Get("thread-id"), outer["thread_id"])
+						require.Equal(t, outer["session_id"], turn["session_id"])
+						require.Equal(t, outer["thread_id"], turn["thread_id"])
+					}
 				})
 			}
 		}

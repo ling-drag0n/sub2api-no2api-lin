@@ -268,7 +268,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 					ctx,
 					account,
 					prewarmModel,
-					openaiws.OpenAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw),
+					openAIWSFailureHTTPStatus(message, errCodeRaw, errTypeRaw),
 					lease.HandshakeHeaders(),
 					message,
 					errMsg,
@@ -277,7 +277,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 					return failoverErr
 				}
 			}
-			s.persistOpenAIWSRateLimitSignal(ctx, account, lease.HandshakeHeaders(), message, errCodeRaw, errTypeRaw, errMsgRaw, prewarmModel)
+			s.handleOpenAIWSFailure(ctx, account, prewarmModel, lease.HandshakeHeaders(), message)
 			errCode, errType, errMessage := openaiws.SummarizeOpenAIWSErrorEventFieldsFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
 			openaiws.LogOpenAIWSModeInfo(
 				"prewarm_error_event account_id=%d conn_id=%s idx=%d fallback_reason=%s can_fallback=%v err_code=%s err_type=%s err_message=%s",
@@ -300,15 +300,11 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 		if openaiws.IsOpenAIWSTerminalEvent(eventType) {
 			if openaiws.NormalizeOpenAIWSTerminalEvent(eventType) == "response.failed" {
 				errCodeRaw, errTypeRaw, _ := openaiws.ParseOpenAIWSErrorEventFields(message)
-				statusCode := openaiws.OpenAIWSPayloadStatusCode(message)
-				if statusCode == 0 {
-					statusCode = openaiws.OpenAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
-				}
 				if failoverErr := s.handleOpenAIWSPreOutputFailure(
 					ctx,
 					account,
 					prewarmModel,
-					statusCode,
+					openAIWSFailureHTTPStatus(message, errCodeRaw, errTypeRaw),
 					lease.HandshakeHeaders(),
 					message,
 					upstreamerror.InternalExtractUpstreamErrorMessage(message),
@@ -316,6 +312,7 @@ func (s *OpenAIGatewayService) performOpenAIWSGeneratePrewarm(
 					lease.MarkBroken()
 					return failoverErr
 				}
+				s.handleOpenAIWSFailure(ctx, account, prewarmModel, lease.HandshakeHeaders(), message)
 			}
 			if account.IsOpenAIOAuth() {
 				prewarmResponseID = openAIWSCompletedParentID(eventType, response)
@@ -387,37 +384,121 @@ func (s *OpenAIGatewayService) handleOpenAIWSPreOutputFailure(
 	if !openaiws.ShouldFailoverOpenAIWSPreOutputFailure(statusCode, payload) {
 		return nil
 	}
+	if statusCode == http.StatusTooManyRequests {
+		headers = openAIWSSemantic429Headers(account, canonicalModel, headers)
+	}
 	s.handleOpenAIAccountUpstreamError(ctx, account, statusCode, headers, payload, canonicalModel)
 	return openaiws.NewOpenAIWSPreOutputFailoverError(statusCode, headers, payload, message)
 }
 
-func (s *OpenAIGatewayService) handleOpenAIWSTerminalTransientFailure(ctx context.Context, account *domain.Account, canonicalModel string, headers http.Header, payload []byte) string {
-	eventType, _, response := openaiws.ParseOpenAIWSEventEnvelope(payload)
+func openAIWSFailureHTTPStatus(payload []byte, code, kind string) int {
+	if gjson.GetBytes(payload, "type").Str == "response.failed" {
+		if status := openaiws.OpenAIWSPayloadStatusCode(payload); status != 0 {
+			return status
+		}
+	}
+	if OpenAIStreamFailedEventSemanticStatus(payload, "") == http.StatusTooManyRequests {
+		return http.StatusTooManyRequests
+	}
+	return openaiws.OpenAIWSErrorHTTPStatusFromRaw(code, kind)
+}
+
+func openAIWSTerminalEvent(eventType string, response gjson.Result, payload []byte) string {
 	terminalEvent := openaiws.NormalizeOpenAIWSTerminalEvent(eventType)
 	// 事件名只表示传输已结束，实际失败由终态内容决定。保留原始 SSE。
 	if (terminalEvent == "response.completed" || terminalEvent == "response.done") &&
 		(response.Get("status").String() == "failed" || response.Get("error").Type != gjson.Null || gjson.GetBytes(payload, "error").Type != gjson.Null) {
 		terminalEvent = "response.failed"
 	}
-	if terminalEvent != "response.failed" {
-		return terminalEvent
-	}
-	status := openaiws.OpenAIWSPayloadTransientStatus(payload)
-	if status != 0 {
-		s.handleOpenAIAccountUpstreamError(ctx, account, status, headers, payload, canonicalModel)
-	}
 	return terminalEvent
 }
 
-func (s *OpenAIGatewayService) handleOpenAIWSErrorEventTransientFailure(ctx context.Context, account *domain.Account, canonicalModel string, headers http.Header, payload []byte) {
-	eventType, _, _ := openaiws.ParseOpenAIWSEventEnvelope(payload)
-	if eventType != "error" {
+// 成功握手的额度快照不代表当前轮次。只有 OAuth Spark 使用专属窗口头。
+func openAIWSSemantic429Headers(account *domain.Account, model string, headers http.Header) http.Header {
+	if gatewayprotocol.IsOpenAIOAuthAccount(account) && isCodexSparkModel(model) {
+		return headers
+	}
+	return nil
+}
+
+func isOpenAIWSQuotaEvent(payload []byte) bool {
+	if status := openAIStreamUpstreamErrorStatus(payload); status != 0 {
+		return status == http.StatusTooManyRequests
+	}
+	if OpenAIStreamFailedEventSemanticStatus(payload, "") == http.StatusTooManyRequests {
+		return true
+	}
+	return gjson.GetBytes(payload, "type").Str == "error" &&
+		openaiws.IsOpenAIWSRateLimitError(openaiws.ParseOpenAIWSErrorEventFields(payload))
+}
+
+func openAIWSQuotaCanFailover(payload []byte) bool {
+	return isOpenAIWSQuotaEvent(payload) && !openAIResponseFailureReportsUsage(payload) && !openAIJSONFailureHasSemanticOutput(payload)
+}
+
+type openAIWSPendingLimit struct {
+	openAIQuotaEvidence
+	model   string
+	headers http.Header
+}
+
+func (p *openAIWSPendingLimit) add(model string, headers http.Header, payload []byte) {
+	if p.openAIQuotaEvidence.add(payload) {
+		p.model, p.headers = model, headers
+	}
+}
+
+func (p *openAIWSPendingLimit) flush(ctx context.Context, s *OpenAIGatewayService, account *domain.Account) {
+	if p.body == nil {
 		return
 	}
-	status := openaiws.OpenAIWSPayloadTransientStatus(payload)
-	if status != 0 {
-		s.handleOpenAIAccountUpstreamError(ctx, account, status, headers, payload, canonicalModel)
+	headers := openAIWSSemantic429Headers(account, p.model, p.headers)
+	s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusTooManyRequests, p.schedulingHeaders(headers), p.body, p.model)
+	*p = openAIWSPendingLimit{}
+}
+
+func (p *openAIWSPendingLimit) observe(ctx context.Context, s *OpenAIGatewayService, account *domain.Account, model string, headers http.Header, payload []byte) {
+	if account != nil && account.IsOpenAI() && isOpenAIWSQuotaEvent(payload) {
+		if gjson.GetBytes(payload, "type").Str == "error" {
+			// API Key 的裸错沿用账号级冷却。
+			if account.Type == domain.AccountTypeAPIKey {
+				model = ""
+			}
+			p.add(model, headers, payload)
+			return
+		}
+		if p.body == nil {
+			s.handleOpenAIAccountUpstreamError(ctx, account, http.StatusTooManyRequests, openAIWSSemantic429Headers(account, model, headers), payload, model)
+			return
+		}
+		p.add(model, headers, payload)
+		p.flush(ctx, s, account)
+		return
 	}
+	if gjson.GetBytes(payload, "type").Str == "response.failed" {
+		p.flush(ctx, s, account)
+		// 仅处理明确的终态信号。裸 401 仍由原有刷新流程处理，普通权限拒绝不改变账号。
+		if account != nil && account.IsOpenAI() && !account.IsOpenAIAgentIdentity() {
+			status := openAIStreamUpstreamErrorStatus(payload)
+			code := gatewayprotocol.OpenAIStreamFailedEventErrorCode(payload)
+			accountFailure := status == 529 || status == http.StatusUnauthorized && openAIStreamCredentialError(code) ||
+				status == http.StatusForbidden && openAIStreamAccountForbidden(code)
+			if accountFailure && account.ShouldHandleErrorCode(status) {
+				s.handleOpenAIAccountUpstreamError(ctx, account, status, nil, openAICapacityShedRuleBody(payload), model)
+				return
+			}
+		}
+	}
+	if status := openaiws.OpenAIWSPayloadTransientStatus(payload); status != 0 {
+		s.handleOpenAIAccountUpstreamError(ctx, account, status, headers, payload, model)
+	}
+}
+
+// 上游在该帧即结束的路径无需等待另一个终态。
+func (s *OpenAIGatewayService) handleOpenAIWSFailure(ctx context.Context, account *domain.Account, model string, headers http.Header, payload []byte) {
+	var limit openAIWSPendingLimit
+	limit.observe(ctx, s, account, model, headers, payload)
+	limit.flush(ctx, s, account)
 }
 
 func (s *OpenAIGatewayService) handleOpenAIWSDialTransientFailure(ctx context.Context, account *domain.Account, canonicalModel string, err error) {

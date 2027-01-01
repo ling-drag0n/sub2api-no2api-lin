@@ -147,9 +147,6 @@ func EvaluateOpenAIQuotaWindows(account *domain.Account, settings domain.OpsOpen
 	if account.Extra[domain.OpenAIAutoResetCreditEnabledExtraKey] == true {
 		card = domain.ResolveOpenAIAutoResetCreditConfig(account)
 	}
-	if !card.Enabled && account.IsCodexPrewarmContinuationEnabled() {
-		return OpenAIQuotaAutoPauseDecision{}, OpenAIQuotaAutoPauseDecision{}
-	}
 	p5, p7 := openAIQuotaThresholds(settings, account, samples)
 	window := func(name string, threshold, cardThreshold float64, cardDisabled bool) OpenAIQuotaAutoPauseDecision {
 		if ResolveAccountExtraBool(account.Extra, "auto_pause_"+name+"_disabled") {

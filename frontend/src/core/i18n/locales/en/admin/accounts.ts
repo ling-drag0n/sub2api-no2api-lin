@@ -619,7 +619,7 @@ export default {
           "Manually correct this account's ChatGPT plan tier (Plus / Pro / Free). Note: a token refresh near expiry or a 429 rate-limit response will auto-overwrite this with the real tier.",
         planTypeClear: 'Clear (auto-detect)',
         codexRequestCompression: 'Compress upstream requests',
-        codexRequestCompressionDesc: 'Use Zstandard to reduce data sent to ChatGPT Codex. Enabled by default; disable for compatibility.',
+        codexRequestCompressionDesc: 'Applies to HTTP Codex Responses and automatic HTTP passthrough requests: only raw bodies from 2KiB–32MiB are considered, and compression is used only when the result is actually smaller; includes /compact, but excludes SIWC and native WebSocket. Enabled by default; disable for compatibility.',
         codexCLIOnly: 'Codex official clients only',
         codexCLIOnlyDesc:
           'Only applies to OpenAI OAuth. When enabled, only Codex official client families are allowed; when disabled, the gateway bypasses this restriction and keeps existing behavior.',

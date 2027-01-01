@@ -257,11 +257,19 @@ func (f *openAIResponsesStream) resultWithUsage() *openaiStreamingResult {
 	}
 }
 
+func (f *openAIResponsesStream) endPendingQuota() error {
+	progress := f.clientOutputStarted || f.sawOutputProgressEvent || openAIResponseHasReportedUsage(f.usage) || f.imageCounter.BillableCount() > 0
+	return f.service.endOpenAIQuotaStream(f.c, f.account, false, f.upstreamRequestID, f.failureRules.pending.body, progress)
+}
+
 func (f *openAIResponsesStream) finalize() (*openaiStreamingResult, error) {
 	f.finishingOutput = true
 	if f.stageFirstOutput && f.event.inProgress {
 		// EOF dispatches the final SSE event even without a trailing blank line.
 		f.completeGuardedEvent(true)
+	}
+	if !f.sawTerminalEvent && f.failureRules.pending.body != nil && !f.clientDisconnected {
+		return f.resultWithUsage(), f.endPendingQuota()
 	}
 	if f.sawTerminalEvent && !f.sawFailedEvent {
 		f.service.clearOpenAIProxyStreamDisconnect(f.account, f.startTime)

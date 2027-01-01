@@ -16,9 +16,8 @@ const OpenAILongContextBillingEnabledKey = "openai_long_context_billing_enabled"
 const OpenAIIgnoreDefaultServiceTierDowngradeExtraKey = "openai_ignore_default_service_tier_downgrade"
 
 // CodexPrewarmContinuationExtraKey enables the account-level Codex WSv2
-// empty-prewarm + developer-role continuation flow. It also opts the account
-// out of this service's local Codex 5h/7d usage-window auto-pause gate so the
-// continuation request is still forwarded upstream.
+// empty-prewarm + developer-role continuation flow. Scheduling and quota
+// policies apply independently of prewarm.
 const CodexPrewarmContinuationExtraKey = "codex_prewarm_continuation_enabled"
 
 // OpenAIWSSSEAccelerationExtraKey enables HTTP Responses streaming requests
@@ -225,18 +224,6 @@ func (a *Account) IsCodexThinkingTagNormalizationEnabled() bool {
 	}
 	enabled, ok := a.Extra[CodexThinkingTagNormalizationExtraKey].(bool)
 	return ok && enabled
-}
-
-// BypassesLocalOpenAI429SchedulingBlocks reports whether this account keeps
-// participating in local scheduling after an upstream 429. The failure still
-// feeds scheduler health statistics; this only prevents hard local exclusion.
-func (a *Account) BypassesLocalOpenAI429SchedulingBlocks() bool {
-	return a.IsCodexPrewarmContinuationEnabled()
-}
-
-func (a *Account) BypassesLocalOpenAI429TempUnschedulable() bool {
-	return a.BypassesLocalOpenAI429SchedulingBlocks() &&
-		tempUnschedulableReasonHasStatusCode(a.TempUnschedulableReason, 429)
 }
 
 func (a *Account) IsOpenAIChatGPTSubscription() bool {

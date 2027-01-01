@@ -49,8 +49,8 @@ OAuth 出站统一使用 JSON 请求、Responses SSE/Compact JSON；token 中存
 原生 HTTP Responses 优先复用入站时按 Key 隔离的 Claude 元数据或首问摘要，其余情况回退到账号稳定派生值。
 账号没有持久化 `openai_device_id` 时，installation/device 标识也按同一
 账号 key 稳定派生；客户端传入的 installation、session、thread、turn、window、approval 值不具备权威性。
-普通 HTTP body 可安全重建时，`client_metadata` 的 session/thread/installation 投影同步改写；账号指纹计划
-仍是最终覆盖者。旧的 `session_id` / `conversation_id` 只作为网关内部兼容投影保留，不得把下游原值直接
+普通 HTTP body 可安全重建时，`client_metadata` 的 session/thread/installation 投影同步改写。
+`device` 沿用普通会话隔离，仅 `session` / `full` 计划接管会话。旧的 `session_id` / `conversation_id` 只作为网关内部兼容投影保留，不得把下游原值直接
 带到另一个上游账号。
 
 出站 UA 按账号 `credentials.user_agent`、全局 `openai_codex_user_agent`、默认 CLI 身份的顺序解析；
@@ -283,6 +283,7 @@ YAML。点击“强制恢复原版行为”会调用无请求体的 `POST .../co
 只公开 `identity_secret_configured`，不会返回密钥内容。
 系统级 `codex_prewarm_continuation_force_enabled` 开启后会覆盖账号级关闭值，并让后续创建或导入的
 OpenAI OAuth 账号自动保存 `codex_prewarm_continuation_enabled=true`。
+账号预热与系统强制预热均不改变 429 冷却、模型限流、临时停调或配额自动暂停判定。
 新配置默认使用 `codex_prewarm_role_rewrite_disabled=true`，预热续接保留调用方原始角色。
 旧记录省略该字段时仍按 `false` 读取，显式开启兼容改写会将纯文本 `user` 消息提升为 `developer`。
 详见[桌面端对照与升级说明](desktop-request-alignment.md)。

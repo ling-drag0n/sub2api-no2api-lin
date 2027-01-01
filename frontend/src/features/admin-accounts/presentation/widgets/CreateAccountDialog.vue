@@ -447,11 +447,12 @@ const openAICompactMode = ref<OpenAICompactMode>('auto')
 const openAIResponsesMode = ref<OpenAIResponsesMode>('auto')
 const openAIEndpointCapabilities = ref<OpenAIEndpointCapability[]>(['chat_completions', 'embeddings', 'decisions'])
 const openAIForceImageAPIEnabled = ref(false)
-const codexFingerprintMode = ref<CodexFingerprintMode>(props.platform === 'openai' ? 'full' : 'off')
-const codexPrewarmContinuationEnabled = ref(props.platform === 'openai')
+const codexFingerprintMode = ref<CodexFingerprintMode>('off')
+const codexPrewarmContinuationEnabled = ref(false)
 const codexThinkingTagNormalizationEnabled = ref(false)
 const codexCLIOnlyEnabled = ref(false)
 const codexRequestCompressionEnabled = ref(true)
+const codexRequestCompressionTouched = ref(false)
 const codexCLIOnlyAppServerEnabled = ref(false)
 type AnthropicAPIKeyAuthScheme = 'x_api_key' | 'authorization_bearer'
 const anthropicPassthroughEnabled = ref(false)
@@ -613,7 +614,7 @@ const umqModeOptions = computed(() => [
   { value: 'throttle', label: t('admin.accounts.quotaControl.rpmLimit.umqModeThrottle') },
   { value: 'serialize', label: t('admin.accounts.quotaControl.rpmLimit.umqModeSerialize') },
 ])
-const tlsFingerprintEnabled = ref(props.platform === 'openai')
+const tlsFingerprintEnabled = ref(false)
 const tlsFingerprintProfileId = ref<number | null>(null)
 const tlsFingerprintProfiles = ref<{ id: number; name: string }[]>([])
 const sessionIdMaskingEnabled = ref(false)
@@ -807,6 +808,7 @@ const {
   bedrockAuthMode, bedrockForceGlobal, bedrockRegion, bedrockSecretAccessKey,
   bedrockSessionToken, codexFingerprintMode, codexPrewarmContinuationEnabled,
   codexThinkingTagNormalizationEnabled, codexCLIOnlyAppServerEnabled, codexCLIOnlyEnabled, codexRequestCompressionEnabled,
+  codexRequestCompressionTouched,
   customErrorCodeInput, form, geminiAIStudioOAuthEnabled, geminiExplicitCacheUpstream,
   geminiExplicitCacheUpstreamMaxTTL, geminiOAuth, geminiOAuthType,
   grokOAuth, grokOAuthBaseUrl, grokOAuthCustomBaseUrlEnabled, headerOverrideEnabled,
@@ -978,6 +980,12 @@ const buildOpenAICodexImportExtra = (): Record<string, unknown> | undefined => {
   if (extra) {
     // Session imports can contain PAT or Agent Identity accounts. These use their own capabilities.
     delete extra.excel_bps_enabled
+    // The backend defaults new OAuth accounts to compression enabled. Keep an
+    // untouched create-form default out of repeat imports so an existing
+    // account's explicit compression setting remains unchanged.
+    if (!codexRequestCompressionTouched.value) {
+      delete extra.codex_request_compression_enabled
+    }
     wsModes.keepExplicitOverrides(extra)
     if (!openAILongContextBillingTouched.value) {
       delete extra.openai_long_context_billing_enabled
@@ -1398,7 +1406,7 @@ const createAccountAdvancedContext = {
   anthropicAPIKeyAuthScheme, anthropicPassthroughEnabled, isSimpleMode, autoPauseOnExpired, baseRpm,
     cacheTTLOverrideEnabled, cacheTTLOverrideTarget, codexFingerprintMode,
     codexFingerprintModeOptions, codexPrewarmContinuationEnabled, codexThinkingTagNormalizationEnabled,
-    codexCLIOnlyAppServerEnabled, codexCLIOnlyEnabled, codexRequestCompressionEnabled,
+    codexCLIOnlyAppServerEnabled, codexCLIOnlyEnabled, codexRequestCompressionEnabled, codexRequestCompressionTouched,
   apiKeyBaseUrl, customBaseUrl, customBaseUrlEnabled, openAIIgnoreDefaultServiceTierDowngradeEnabled, expiresAtInput, form, getOpenAICompactModelMappingKey,
   getTempUnschedRuleKey, groups: availableGroups, interceptWarmupRequests, maxSessions,
   mixedScheduling, moveTempUnschedRule, openAICompactMode, openAICompactModeOptions,

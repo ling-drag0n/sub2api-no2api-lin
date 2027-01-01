@@ -25,7 +25,7 @@ func (r *prewarmQuotaRepo) SaveOpenAIUsageSnapshot(ctx context.Context, target g
 	return true, r.UpdateExtra(ctx, target.AccountID, updates)
 }
 
-func TestCodexPrewarmContinuation429KeepsObservationWithoutSchedulingBlocks(t *testing.T) {
+func TestCodexPrewarmContinuation429UsesNormalSchedulingPolicy(t *testing.T) {
 	repo := &prewarmQuotaRepo{}
 	rateSvc := appscheduler.NewRateLimitService(repo, nil, nil, nil, nil)
 	gateway := &OpenAIGatewayService{rateLimitService: nilcontract.Normalize[GatewayRateLimitPolicy](rateSvc)}
@@ -58,9 +58,10 @@ func TestCodexPrewarmContinuation429KeepsObservationWithoutSchedulingBlocks(t *t
 		context.Background(), account, http.StatusTooManyRequests, headers, body, "gpt-5.5",
 	)
 
-	require.False(t, shouldDisable)
+	require.True(t, shouldDisable)
 	require.Zero(t, repo.RateLimitedCalls)
-	require.Zero(t, repo.ModelRateLimitCalls)
+	require.Equal(t, 1, repo.ModelRateLimitCalls)
+	require.Equal(t, "gpt-5.5", repo.LastModelRateScope)
 	require.Zero(t, repo.TempCalls)
 	require.Zero(t, repo.SetErrorCalls)
 	require.False(t, gateway.IsOpenAIAccountRuntimeBlocked(account))

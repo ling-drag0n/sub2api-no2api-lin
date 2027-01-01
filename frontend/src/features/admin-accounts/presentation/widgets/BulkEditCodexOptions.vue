@@ -54,6 +54,9 @@
       class="flex items-center justify-between gap-4"
       :class="!enablePrewarm && 'pointer-events-none opacity-50'"
     >
+      <p class="max-w-xl text-xs text-gray-500 dark:text-gray-400">
+        {{ t('admin.accounts.openai.codexPrewarmContinuationDesc') }}
+      </p>
       <Toggle
         v-model="prewarmEnabled"
         data-testid="bulk-edit-codex-prewarm-continuation-toggle"

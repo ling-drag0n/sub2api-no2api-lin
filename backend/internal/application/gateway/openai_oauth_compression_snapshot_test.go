@@ -13,7 +13,7 @@ import (
 )
 
 func TestOpenAIIdentityEncodingRequestSnapshot(t *testing.T) {
-	plain := []byte(`{"model":"gpt-6.1-sol","input":"Unicode 漢字 🌈","metadata":{"counter":9007199254740993}}`)
+	plain := []byte(`{"model":"gpt-6.1-sol","input":"` + strings.Repeat("Unicode 漢字 🌈 ", 512) + `","metadata":{"counter":9007199254740993}}`)
 	account := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth}
 	compress := func(body []byte) []byte {
 		encoded, compressed, err := compressOpenAIOAuthCodexRequestBody(account, body)
@@ -44,13 +44,18 @@ func TestOpenAIIdentityEncodingRequestSnapshot(t *testing.T) {
 			case "trailing_garbage":
 				wire = append(bytes.Clone(valid), []byte("garbage")...)
 			case "double_encoded":
-				wire = compress(valid)
+				encoder, encodeErr := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(3)))
+				require.NoError(t, encodeErr)
+				wire = encoder.EncodeAll(valid, nil)
+				require.NoError(t, encoder.Close())
 			case "plain_with_zstd_header":
 				wire = plain
 			case "concatenated_json":
 				wire = append(bytes.Clone(valid), valid...)
 			case "invalid_utf8":
-				wire = compress(append([]byte(`{"input":"`), 0xff, '"', '}'))
+				invalid := append([]byte(`{"input":"`), bytes.Repeat([]byte("x"), openAIOAuthCodexMinBodySize)...)
+				invalid = append(invalid, 0xff, '"', '}')
+				wire = compress(invalid)
 			}
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://example.invalid/responses", bytes.NewReader(wire))
 			require.NoError(t, err)
@@ -100,7 +105,7 @@ func TestOpenAIHTTPCompressionFramesAreIndependent(t *testing.T) {
 	for i := range 16 {
 		t.Run(strings.Repeat("x", i+1), func(t *testing.T) {
 			t.Parallel()
-			plain := []byte(`{"input":"` + strings.Repeat("unshared 漢字 ", i+1) + `"}`)
+			plain := []byte(`{"input":"` + strings.Repeat("unshared 漢字 ", 256+i) + `"}`)
 			encoded, compressed, err := compressOpenAIOAuthCodexRequestBody(account, plain)
 			require.NoError(t, err)
 			require.True(t, compressed)

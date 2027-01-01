@@ -44,7 +44,7 @@ export default {
   },
   tlsFingerprint: {
     label: 'TLS 指纹模拟',
-    hint: '为账号固定稳定的 TLS 指纹；OpenAI OAuth 默认使用账号独立变体',
+    hint: '为账号固定稳定的 TLS 指纹；新建 OpenAI OAuth 默认关闭，存量账号保持原配置',
     defaultProfile: '内置默认（账号独立变体）',
     randomProfile: '按账号稳定分配'
   },

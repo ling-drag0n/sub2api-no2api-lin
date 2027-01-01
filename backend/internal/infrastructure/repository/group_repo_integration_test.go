@@ -898,7 +898,7 @@ func (s *GroupRepoSuite) TestListWithFilters_RateLimitedAccountCount() {
 	s.Assert().Equal(found.RateLimitedAccountCount, detail.RateLimitedAccountCount, "GetByID RateLimitedAccountCount must match ListWithFilters")
 }
 
-func (s *GroupRepoSuite) TestCodexPrewarm429SoftBlocksMatchGroupCapacityCounts() {
+func (s *GroupRepoSuite) TestCodexPrewarm429CooldownsMatchGroupCapacityCounts() {
 	g := &service.Group{
 		Name:             "g-codex-429-soft-counts",
 		Platform:         service.PlatformOpenAI,
@@ -941,7 +941,7 @@ func (s *GroupRepoSuite) TestCodexPrewarm429SoftBlocksMatchGroupCapacityCounts()
 	total, active, err := s.repo.GetAccountCount(s.ctx, g.ID)
 	s.Require().NoError(err)
 	s.Equal(int64(4), total)
-	s.Equal(int64(2), active)
+	s.Zero(active)
 
 	groups, _, err := s.repo.ListWithFilters(
 		s.ctx,
@@ -954,17 +954,13 @@ func (s *GroupRepoSuite) TestCodexPrewarm429SoftBlocksMatchGroupCapacityCounts()
 	s.Require().NoError(err)
 	s.Require().Len(groups, 1)
 	s.Equal(int64(4), groups[0].AccountCount)
-	s.Equal(int64(2), groups[0].ActiveAccountCount)
-	s.Equal(int64(2), groups[0].RateLimitedAccountCount)
+	s.Zero(groups[0].ActiveAccountCount)
+	s.Equal(int64(4), groups[0].RateLimitedAccountCount)
 
 	accountRepo := newAccountRepositoryWithSQL(client, s.tx, nil)
 	capacity, err := accountRepo.ListSchedulableCapacityByGroupIDs(s.ctx, []int64{g.ID})
 	s.Require().NoError(err)
-	capacityIDs := make([]int64, 0, len(capacity))
-	for _, row := range capacity {
-		capacityIDs = append(capacityIDs, row.AccountID)
-	}
-	s.ElementsMatch([]int64{softRate.ID, softTemp429.ID}, capacityIDs)
+	s.Empty(capacity)
 }
 
 // --- DeleteAccountGroupsByGroupID ---

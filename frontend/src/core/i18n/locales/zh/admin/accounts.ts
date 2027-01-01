@@ -688,7 +688,7 @@ export default {
         planTypeDesc: '手动纠正本账号的 ChatGPT 订阅档位（Plus / Pro / Free）。注意：令牌临期刷新或命中 429 限流时，会用真实档位自动覆盖此处设置。',
         planTypeClear: '清空（自动识别）',
         codexRequestCompression: '压缩上游请求体',
-        codexRequestCompressionDesc: '使用 Zstandard 减少发送到 ChatGPT Codex 的数据量，默认开启；有兼容问题时可关闭。',
+        codexRequestCompressionDesc: '适用于 HTTP Codex Responses 与自动透传 HTTP 请求：原始请求体需在 2KiB–32MiB 范围内，且仅当压缩后确实更小时才使用；包括 /compact，不适用于 SIWC 与原生 WebSocket。默认开启；有兼容问题时可关闭。',
         codexCLIOnly: '仅允许 Codex 官方客户端',
         codexCLIOnlyDesc: '仅对 OpenAI OAuth 生效。开启后仅允许 Codex 官方客户端家族访问；关闭后完全绕过并保持原逻辑。',
         codexCLIOnlyAppServer: '允许 Codex app-server 客户端',

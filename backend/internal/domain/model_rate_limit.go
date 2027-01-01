@@ -2,7 +2,6 @@ package domain
 
 import (
 	"context"
-	"slices"
 	"strings"
 	"time"
 
@@ -21,8 +20,8 @@ const (
 )
 
 func (a *Account) activeRateLimitUntil(key string, now time.Time) time.Time {
-	resetAt, reason := a.modelRateLimitState(key)
-	if resetAt == nil || !resetAt.After(now) || a.bypassesLocalOpenAI429ModelRateLimit(reason) {
+	resetAt, _ := a.modelRateLimitState(key)
+	if resetAt == nil || !resetAt.After(now) {
 		return time.Time{}
 	}
 	return *resetAt
@@ -249,31 +248,6 @@ func (a *Account) modelRateLimitState(scope string) (*time.Time, string) {
 		return nil, reason
 	}
 	return &resetAt, reason
-}
-
-// IgnoredModelRateLimits 只返回策略忽略的模型键，保留原始诊断记录。稳定顺序避免列表 ETag 抖动。
-func (a *Account) IgnoredModelRateLimits() []string {
-	limits, _ := a.Extra[ModelRateLimitsKey].(map[string]any)
-	var ignored []string
-	for scope, raw := range limits {
-		entry, _ := raw.(map[string]any)
-		reason, _ := entry["reason"].(string)
-		if a.bypassesLocalOpenAI429ModelRateLimit(reason) {
-			ignored = append(ignored, scope)
-		}
-	}
-	slices.Sort(ignored)
-	return ignored
-}
-
-func (a *Account) bypassesLocalOpenAI429ModelRateLimit(reason string) bool {
-	if !a.BypassesLocalOpenAI429SchedulingBlocks() {
-		return false
-	}
-	reason = strings.TrimSpace(reason)
-	return IsOpenAIQuotaModelRateLimitReason(reason) ||
-		reason == OpenAIImageRateLimitReason ||
-		tempUnschedulableReasonHasStatusCode(reason, 429)
 }
 
 func isAntigravityGeminiTextModel(model string) bool {

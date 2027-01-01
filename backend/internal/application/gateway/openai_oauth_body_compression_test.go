@@ -3,21 +3,25 @@ package gateway
 import (
 	"bytes"
 	"context"
+	cryptorand "crypto/rand"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/sjson"
 )
 
 func TestCompressOpenAIOAuthCodexRequestBodyScope(t *testing.T) {
-	body := []byte(`{"model":"gpt-5.6-codex","input":"compress me"}`)
+	body := []byte(`{"model":"gpt-5.6-codex","input":"` + strings.Repeat("compress me ", 512) + `"}`)
 
 	for _, account := range []*domain.Account{
 		nil,
@@ -57,7 +61,7 @@ func TestCompressOpenAIOAuthCodexRequestBodyScope(t *testing.T) {
 
 func TestOpenAIHTTPBuildersCompressOnlyOAuthBodies(t *testing.T) {
 
-	body := []byte(`{"model":"gpt-5.6-codex","input":"` + strings.Repeat("compressible prompt ", 64) + `"}`)
+	body := []byte(`{"model":"gpt-5.6-codex","input":"` + strings.Repeat("compressible prompt ", 256) + `"}`)
 	svc := &OpenAIGatewayService{cfg: &config.Config{
 		Security: config.SecurityConfig{
 			URLAllowlist: config.URLAllowlistConfig{Enabled: false},
@@ -134,6 +138,97 @@ func TestOpenAIHTTPBuildersCompressOnlyOAuthBodies(t *testing.T) {
 			require.Equal(t, body, decodeZstdBody(t, wireBody))
 		})
 	}
+}
+
+func TestCompressOpenAIOAuthCodexRequestBodySizeAndGain(t *testing.T) {
+	account := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth}
+
+	small := bytes.Repeat([]byte("x"), openAIOAuthCodexMinBodySize-1)
+	encoded, compressed, err := compressOpenAIOAuthCodexRequestBody(account, small)
+	require.NoError(t, err)
+	require.False(t, compressed)
+	require.Equal(t, small, encoded)
+
+	randomBody := make([]byte, openAIOAuthCodexMinBodySize+1024)
+	_, err = cryptorand.Read(randomBody)
+	require.NoError(t, err)
+	encoded, compressed, err = compressOpenAIOAuthCodexRequestBody(account, randomBody)
+	require.NoError(t, err)
+	require.False(t, compressed)
+	require.Equal(t, randomBody, encoded, "incompressible data must remain identity encoded")
+
+	large := bytes.Repeat([]byte("x"), openAIOAuthCodexMaxBodySize+1)
+	encoded, compressed, err = compressOpenAIOAuthCodexRequestBody(account, large)
+	require.NoError(t, err)
+	require.False(t, compressed)
+	require.Equal(t, large, encoded)
+
+	for _, size := range []int{openAIOAuthCodexMinBodySize, openAIOAuthCodexMaxBodySize} {
+		_, compressed, err := compressOpenAIOAuthCodexRequestBody(account, large[:size])
+		require.NoError(t, err)
+		require.True(t, compressed, "inclusive size boundary: %d", size)
+	}
+}
+
+func compressionTestBody(t *testing.T, c *gin.Context, body []byte) []byte {
+	t.Helper()
+	body, err := sjson.SetBytes(body, "instructions", strings.Repeat("test ", 512))
+	require.NoError(t, err)
+	c.Request.Body = io.NopCloser(bytes.NewReader(body))
+	c.Request.ContentLength = int64(len(body))
+	return body
+}
+
+func TestOpenAIOAuthCodexCompressionCooldownIsolationAndExpiry(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	account := &domain.Account{Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth}
+	body := []byte(`{"model":"gpt-5.6-codex","input":"` + strings.Repeat("compressible prompt ", 256) + `"}`)
+	target := "https://chatgpt.com/backend-api/codex/responses"
+
+	svc.codexCompressionCooldowns.remember(target)
+	ctx := context.Background()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	request, err := svc.newOpenAIHTTPUpstreamRequest(ctx, c, http.MethodPost, target, account, body)
+	require.NoError(t, err)
+	require.Empty(t, request.Header.Get("Content-Encoding"))
+	wireBody, err := io.ReadAll(request.Body)
+	require.NoError(t, err)
+	require.Equal(t, body, wireBody)
+	require.NoError(t, request.Body.Close())
+
+	request, err = svc.newOpenAIHTTPUpstreamRequest(ctx, c, http.MethodPost, target+"/compact", account, body)
+	require.NoError(t, err)
+	require.Equal(t, "zstd", request.Header.Get("Content-Encoding"), "cooldown must be isolated by path")
+	wireBody, err = io.ReadAll(request.Body)
+	require.NoError(t, err)
+	require.Equal(t, body, decodeZstdBody(t, wireBody))
+	require.NoError(t, request.Body.Close())
+
+	request, err = svc.newOpenAIHTTPUpstreamRequest(ctx, c, http.MethodPost, "https://relay.example/backend-api/codex/responses", account, body)
+	require.NoError(t, err)
+	require.Equal(t, "zstd", request.Header.Get("Content-Encoding"), "cooldown must be isolated by origin")
+	require.NoError(t, request.Body.Close())
+
+	key, ok := openAIOAuthCodexCompressionCooldownKey(target)
+	require.True(t, ok)
+	svc.codexCompressionCooldowns.mu.Lock()
+	svc.codexCompressionCooldowns.entries[key] = time.Now().Add(-time.Second)
+	svc.codexCompressionCooldowns.mu.Unlock()
+	request, err = svc.newOpenAIHTTPUpstreamRequest(ctx, c, http.MethodPost, target, account, body)
+	require.NoError(t, err)
+	require.Equal(t, "zstd", request.Header.Get("Content-Encoding"), "expired cooldown must no longer suppress compression")
+	require.NoError(t, request.Body.Close())
+}
+
+func TestOpenAIOAuthCodexCompressionCooldownsStayBounded(t *testing.T) {
+	cooldowns := &codexCompressionCooldowns{}
+	for i := 0; i < openAIOAuthCodexCompressionCooldownMaxEntries+32; i++ {
+		cooldowns.remember(fmt.Sprintf("https://relay-%d.example/responses", i))
+	}
+	cooldowns.mu.Lock()
+	defer cooldowns.mu.Unlock()
+	require.LessOrEqual(t, len(cooldowns.entries), openAIOAuthCodexCompressionCooldownMaxEntries)
 }
 
 func decodeZstdBody(t testing.TB, body []byte) []byte {

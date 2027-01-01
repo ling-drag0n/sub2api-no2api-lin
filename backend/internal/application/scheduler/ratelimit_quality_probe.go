@@ -48,9 +48,6 @@ func (h *QualityProbeHealth) HandleQualityProbeError(ctx context.Context, accoun
 		!account.ShouldHandleErrorCode(status) || protocol.IsOpenAIWorkspaceIPDenied(account, status, body) {
 		return time.Time{}
 	}
-	if status == http.StatusTooManyRequests && account.BypassesLocalOpenAI429SchedulingBlocks() {
-		return time.Time{}
-	}
 	ctx, cancel := protocol.OpenAIAccountStateContext(ctx)
 	defer cancel()
 	s := h.limits
@@ -145,7 +142,7 @@ func (s *RateLimitService) probeCooldown(ctx context.Context, account *domain.Ac
 	case http.StatusTooManyRequests:
 		var until time.Time
 		if account.IsOpenAI() {
-			if reset := protocol.OpenAI429ResetTime(failure.Headers, body); reset != nil {
+			if reset := protocol.OpenAI429AccountResetTime(account, failure.Headers, body); reset != nil {
 				until = *reset
 			}
 		} else if account.IsGemini() || account.Platform == domain.PlatformAntigravity {

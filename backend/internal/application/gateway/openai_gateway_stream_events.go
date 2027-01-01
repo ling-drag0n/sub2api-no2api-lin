@@ -161,6 +161,10 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 		eventTypeRaw = gjson.GetBytes(dataBytes, "type").String()
 		captureOpenAICodexTurnStateMetadata(f.upstreamHeaders, dataBytes)
 	}
+	if f.failureRules.pending.body != nil && trimmedData == "[DONE]" && !f.clientDisconnected {
+		f.earlyErr = f.endPendingQuota()
+		return
+	}
 	eventType := strings.TrimSpace(eventTypeRaw)
 	markOpenAITerminalSafety(f.c, eventType, dataBytes, f.upstreamHeaders.Get("x-request-id"))
 	siwcRejection := f.service.siwcEventRejection(f.c, f.account, eventType, dataBytes)
@@ -215,6 +219,10 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 		line = "data: " + data
 		failureEnvelopeMessage, isFailureEnvelope = rejection.message, true
 	} else if eventType == "error" {
+		if f.failureRules.stageQuota(dataBytes) {
+			f.pendingErrorEvent = false
+			return
+		}
 		failureEnvelopeMessage = extractOpenAISSEErrorMessage(dataBytes)
 		isFailureEnvelope = openAIStreamErrorEventShouldFailover(dataBytes, failureEnvelopeMessage) || isOpenAIStreamDeterministicClientError(dataBytes, failureEnvelopeMessage)
 		if !isFailureEnvelope {
@@ -379,6 +387,7 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 	if terminalEvent && !isFailureEnvelope &&
 		(eventType == "response.completed" || eventType == "response.done" || trimmedData == "[DONE]") {
 		f.successfulTerminalEvent = true
+		f.failureRules.pending.discardOnSuccess(eventType)
 		if !f.sawFailedEvent && !f.clientDisconnected && trimmedData != "[DONE]" {
 			captureHTTPToolResponse(f.c, dataBytes, true, reconstructedOutput)
 		}
@@ -465,7 +474,8 @@ func (f *openAIResponsesStream) handleFailureEnvelope(dataBytes []byte, eventTyp
 			ReasoningTokens: f.usage.ReasoningTokens,
 		})
 	}
-	clientHadSemanticOutput := openAIStreamClientOutputStarted(f.c, f.clientOutputStarted)
+	clientHadSemanticOutput := openAIStreamClientOutputStarted(f.c, f.clientOutputStarted) ||
+		openAIQuotaFailureHasProgress(dataBytes, f.usage, f.imageCounter.BillableCount())
 	// 裸 error 后仍可能有带用量的终态，只在明确失败且无执行迹象时重发。
 	if f.repairEncrypted != nil && eventType == "response.failed" && !clientHadSemanticOutput &&
 		!f.clientDisconnected && !f.sawFailedEvent &&

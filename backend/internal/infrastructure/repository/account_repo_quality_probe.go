@@ -187,9 +187,7 @@ func (r *accountRepository) SaveQualityProbeResult(ctx context.Context, target *
 				'checked', a.extra -> '`+domain.AccountQualityLastCheckedExtraKey+`'
 			) = $7::jsonb -> 'quality'
 			AND ($10::boolean OR (
-				(a.overload_until IS NULL OR a.overload_until <= NOW())
-				AND `+accountSchedulableRateLimitSQL()+`
-				AND `+accountSchedulableTempUnschedulableSQL()+`
+				`+accountOutsideCooldownSQL+`
 				AND NOT EXISTS (
 					SELECT 1 FROM jsonb_each($7::jsonb -> 'limits') AS scope
 					WHERE COALESCE(a.extra -> 'model_rate_limits' -> scope.key, 'null'::jsonb) <> scope.value

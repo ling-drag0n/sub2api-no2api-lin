@@ -211,6 +211,11 @@ type codexFingerprintIDs struct {
 	directInstallationHeader bool
 }
 
+// 仅设备模式不接管会话，头和正文都沿用普通 OAuth 的隔离结果。
+func (ids *codexFingerprintIDs) ownsSession() bool {
+	return ids != nil && (ids.mode == domain.CodexFingerprintSession || ids.mode == domain.CodexFingerprintFull)
+}
+
 func resolveCodexFingerprintIDs(account *domain.Account, clientSessionID string, mode domain.CodexFingerprintMode) *codexFingerprintIDs {
 	if account == nil || mode == domain.CodexFingerprintOff {
 		return nil

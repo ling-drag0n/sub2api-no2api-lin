@@ -78,14 +78,6 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	if statusCode != http.StatusUnauthorized && s.autoDisableOnUpstreamInsufficientBalance(stateCtx, account, statusCode, responseBody) {
 		return true
 	}
-	if statusCode == http.StatusTooManyRequests && account.BypassesLocalOpenAI429SchedulingBlocks() {
-		if s != nil && s.rateLimitService != nil {
-			s.rateLimitService.PersistOpenAI429PlanType(stateCtx, account, responseBody)
-			gatewayOptionalRateLimitService(s.rateLimitService).PersistOpenAICodexSnapshot(stateCtx, account, headers)
-		}
-		return false
-	}
-
 	if account != nil && account.Platform == domain.PlatformOpenAI && gatewayprotocol.IsOpenAIContextWindowError("", responseBody) {
 		return false
 	}
@@ -172,7 +164,7 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 }
 
 func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context, account *domain.Account, headers http.Header, responseBody []byte) {
-	if s == nil || !gatewayprotocol.IsOpenAIOAuthAccount(account) || account.BypassesLocalOpenAI429SchedulingBlocks() {
+	if s == nil || !gatewayprotocol.IsOpenAIOAuthAccount(account) {
 		return
 	}
 	// Spark 影子：不按 /responses 429 的 global x-codex-* 信号做内存运行时熔断(同 handle429,外审第8轮 P1)。
@@ -198,9 +190,6 @@ func (s *OpenAIGatewayService) markOpenAIOAuth429RateLimited(ctx context.Context
 
 func (s *OpenAIGatewayService) BlockAccountScheduling(account *domain.Account, until time.Time, reason string) {
 	if s == nil || !isOpenAIAccount(account) {
-		return
-	}
-	if account.BypassesLocalOpenAI429SchedulingBlocks() && isOpenAI429RuntimeBlockReason(reason) {
 		return
 	}
 	mu := s.openAIAccountRuntimeBlockLock(account.ID)
@@ -388,15 +377,6 @@ func (s *OpenAIGatewayService) IsOpenAIAccountRuntimeBlocked(account *domain.Acc
 	mu := s.openAIAccountRuntimeBlockLock(account.ID)
 	mu.Lock()
 	defer mu.Unlock()
-	if account.BypassesLocalOpenAI429SchedulingBlocks() {
-		reasonValue, _ := s.openaiAccountRuntimeBlockReason.Load(account.ID)
-		reason, _ := reasonValue.(string)
-		if isOpenAI429RuntimeBlockReason(reason) ||
-			(isTempUnschedulableRuntimeBlockReason(reason) && account.BypassesLocalOpenAI429TempUnschedulable()) {
-			s.clearOpenAIAccountRuntimeBlockLocked(account.ID)
-			return false
-		}
-	}
 	if _, isTempUnsched := s.openaiAccountRuntimeTempUnsched.Load(account.ID); isTempUnsched &&
 		!appscheduler.GlobalTempUnschedulableEnabled(context.Background(), s.settingService) {
 		s.clearOpenAIAccountRuntimeBlockLocked(account.ID)
@@ -463,15 +443,6 @@ func isOpenAIAuthorizationRuntimeBlockReason(reason string) bool {
 	switch strings.TrimSpace(reason) {
 	case "authorization_guard", "oauth_401", "missing_refresh_token",
 		"token_refresh_retry_exhausted", "token_refresh_non_retryable":
-		return true
-	default:
-		return false
-	}
-}
-
-func isOpenAI429RuntimeBlockReason(reason string) bool {
-	switch strings.TrimSpace(reason) {
-	case "429", "429_fallback":
 		return true
 	default:
 		return false
@@ -626,9 +597,6 @@ func (s *OpenAIGatewayService) ShouldStopOpenAIOAuth429Failover(account *domain.
 		return false
 	}
 	if statusCode != http.StatusTooManyRequests || !gatewayprotocol.IsOpenAIOAuthAccount(account) {
-		return false
-	}
-	if account.BypassesLocalOpenAI429SchedulingBlocks() {
 		return false
 	}
 	if failoverErr.StreamUsageLimitReached {

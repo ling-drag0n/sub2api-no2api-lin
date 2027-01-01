@@ -93,6 +93,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 	sawDone := false
 	sawTerminalEvent := false
 	var failureRules openAIStreamRuleState
+	defer failureRules.flushPending(s, c, account, mappedModel)
 	sawFailedEvent := false
 	successfulTerminalEvent := false
 	sawResponseFailedEvent := false
@@ -362,6 +363,9 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				line = "data: " + data
 			}
 			trimmedData := strings.TrimSpace(data)
+			if failureRules.pending.body != nil && trimmedData == "[DONE]" {
+				break
+			}
 			MarkOpenAIVerificationRecommendation(c, dataBytes, http.StatusOK)
 			rawEventType := strings.TrimSpace(gjson.GetBytes(dataBytes, "type").String())
 			markOpenAITerminalSafety(c, rawEventType, dataBytes, upstreamRequestID)
@@ -431,6 +435,10 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				line = "data: " + trimmedData
 				failureEnvelopeMessage, isFailureEnvelope = rejection.message, true
 			} else if eventType == "error" {
+				if failureRules.stageQuota(dataBytes) {
+					pendingErrorEvent = false
+					continue
+				}
 				failureEnvelopeMessage = extractOpenAISSEErrorMessage(dataBytes)
 				isFailureEnvelope = openAIStreamErrorEventShouldFailover(dataBytes, failureEnvelopeMessage) || isOpenAIStreamDeterministicClientError(dataBytes, failureEnvelopeMessage)
 				if !isFailureEnvelope {
@@ -462,7 +470,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 						ReasoningTokens: usage.ReasoningTokens,
 					})
 				}
-				clientHadSemanticOutput := openAIStreamClientOutputStarted(c, clientOutputStarted)
+				clientHadSemanticOutput := openAIStreamClientOutputStarted(c, clientOutputStarted) ||
+					openAIQuotaFailureHasProgress(dataBytes, usage, imageCounter.BillableCount())
 				if !clientHadSemanticOutput {
 					if handledErr, handled := s.handleOpenAIResponseFailedBeforeOutput(
 						c, account, true, upstreamRequestID, dataBytes, failedMessage, resp.Header, mappedModel, &failureRules,
@@ -508,6 +517,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 				sawTerminalEvent = true
 				if !isFailureEnvelope && (eventType == "response.completed" || eventType == "response.done" || trimmedData == "[DONE]") {
 					successfulTerminalEvent = true
+					failureRules.pending.discardOnSuccess(eventType)
 					if !sawFailedEvent && !clientDisconnected && trimmedData != "[DONE]" {
 						captureHTTPToolResponse(c, dataBytes, true, false)
 					}
@@ -699,6 +709,10 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			pump.Stop()
 			streamEnded = true
 		}
+	}
+	if failureRules.pending.body != nil && !sawTerminalEvent && !clientDisconnected && ctx.Err() == nil {
+		progress := clientOutputStarted || sawOutputProgressEvent || openAIResponseHasReportedUsage(usage) || imageCounter.BillableCount() > 0
+		return resultWithUsage(), s.endOpenAIQuotaStream(c, account, true, upstreamRequestID, failureRules.pending.body, progress)
 	}
 	if scanErr != nil {
 		err := scanErr

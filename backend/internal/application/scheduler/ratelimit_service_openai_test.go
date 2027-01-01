@@ -250,6 +250,26 @@ func TestHandle429_OpenAIPersistsCodexSnapshotImmediately(t *testing.T) {
 	}
 }
 
+func TestOpenAI429APIKeyDoesNotInheritCodexQuota(t *testing.T) {
+	repo := &openAI429SnapshotRepo{}
+	svc := NewRateLimitService(repo, nil, nil, nil, nil)
+	account := &domain.Account{ID: 124, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey}
+	body := []byte(`{"error":{"type":"usage_limit_reached","plan_type":"free"}}`)
+	headers := http.Header{}
+	headers.Set("x-codex-primary-used-percent", "100")
+	headers.Set("x-codex-primary-reset-after-seconds", "7200")
+	headers.Set("x-codex-primary-window-minutes", "300")
+
+	svc.Handle429(t.Context(), account, headers, body, "")
+	require.Empty(t, repo.bulkUpdatedIDs)
+	require.Empty(t, account.GetCredential("plan_type"))
+	require.Empty(t, repo.updatedExtra)
+	require.Equal(t, account.ID, repo.rateLimitedID)
+	probe := svc.probeCooldown(t.Context(), account, "gpt-5", gatewayprotocol.NewProbeUpstreamError(429, headers, body))
+	require.Equal(t, "gpt-5", probe.Model)
+	require.WithinDuration(t, time.Now().Add(DefaultRateLimit429CooldownSeconds*time.Second), probe.Until, time.Second)
+}
+
 func TestHandle429_OpenAISyncsObservedPlanType(t *testing.T) {
 	repo := &openAI429SnapshotRepo{}
 	svc := NewRateLimitService(repo, nil, nil, nil, nil)
@@ -416,7 +436,7 @@ func TestOpenAI429TempRuleKeepsScopeAndLaterDeadline(t *testing.T) {
 	}
 }
 
-func TestRateLimitService_CodexPrewarmContinuationDefensivelySkips429Writers(t *testing.T) {
+func TestRateLimitService_CodexPrewarmRespectsImageAndAccount429Scopes(t *testing.T) {
 	repo := &testutil.RateLimitAccountRepoStub{}
 	svc := NewRateLimitService(repo, nil, nil, nil, nil)
 	account := &domain.Account{
@@ -429,13 +449,13 @@ func TestRateLimitService_CodexPrewarmContinuationDefensivelySkips429Writers(t *
 	}
 	body := []byte(`{"error":{"type":"rate_limit_exceeded","message":"Rate limit reached for gpt-image-2-codex (for limit gpt-image)"}}`)
 
-	svc.Handle429(context.Background(), account, http.Header{}, body, "gpt-image-2-codex")
-	require.False(t, svc.HandleOpenAIImageRateLimit(context.Background(), account, http.StatusTooManyRequests, http.Header{}, body))
-	require.False(t, svc.HandleTempUnschedulable(context.Background(), account, http.StatusTooManyRequests, nil, body, "gpt-image-2-codex"))
-	require.False(t, svc.HandleUpstreamError(context.Background(), account, http.StatusTooManyRequests, http.Header{}, body, "gpt-image-2-codex"))
-
+	require.True(t, svc.HandleOpenAIImageRateLimit(t.Context(), account, http.StatusTooManyRequests, http.Header{}, body))
 	require.Zero(t, repo.RateLimitedCalls)
-	require.Zero(t, repo.ModelRateLimitCalls)
+	require.Equal(t, 1, repo.ModelRateLimitCalls)
+	require.Equal(t, domain.OpenAIImageGenerationRateLimitKey, repo.LastModelRateScope)
+
+	require.False(t, svc.HandleUpstreamError(t.Context(), account, http.StatusTooManyRequests, http.Header{"Retry-After": {"60"}}, nil))
+	require.Equal(t, 1, repo.RateLimitedCalls)
 	require.Zero(t, repo.TempCalls)
 	require.Zero(t, repo.SetErrorCalls)
 }

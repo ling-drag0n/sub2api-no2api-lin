@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 )
 
 var openCodeGoUsageLimitResetPattern = regexp.MustCompile(`(?i)\bresets\s+in\s+`)
@@ -45,6 +47,15 @@ func OpenAI429ResetTime(headers http.Header, body []byte) *time.Time {
 	return openAIResetWithRetryAfter(OpenAI429QuotaResetTime(headers, body), headers, body)
 }
 
+// OpenAI429AccountResetTime 不把中转返回的 Codex 窗口归给 API Key。
+// Lin 的兼容供应商仍可用错误体或 Retry-After 声明自己的等待时间。
+func OpenAI429AccountResetTime(account *domain.Account, headers http.Header, body []byte) *time.Time {
+	if account != nil && account.IsOpenAIApiKey() {
+		return openAIResetWithRetryAfter(parseOpenAIRateLimitResetAt(body), headers, body)
+	}
+	return OpenAI429ResetTime(headers, body)
+}
+
 func openAIResetWithRetryAfter(reset *time.Time, headers http.Header, body []byte) *time.Time {
 	if delay := OpenAIUpstreamRetryAfterDelay(headers, body); delay > 0 {
 		retryAt := time.Now().Add(delay)
@@ -75,6 +86,16 @@ func ParseOpenAIRateLimitResetTime(body []byte) *int64 {
 	return &unix
 }
 
+// IsOpenAIQuotaExhaustionCode 只识别明确的额度耗尽标识，不根据错误描述推断。
+func IsOpenAIQuotaExhaustionCode(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "usage_limit_reached", "insufficient_quota", "quota_exceeded":
+		return true
+	default:
+		return false
+	}
+}
+
 func parseOpenAIRateLimitResetAt(body []byte) *time.Time {
 	if len(body) == 0 {
 		return nil
@@ -84,18 +105,29 @@ func parseOpenAIRateLimitResetAt(body []byte) *time.Time {
 		return nil
 	}
 
-	errObj, ok := parsed["error"].(map[string]any)
+	// Responses 失败事件把额度信息放在 response.error；显式顶层 error（含 null）始终优先。
+	errorValue, present := parsed["error"]
+	if !present && parsed["type"] == "response.failed" {
+		if response, ok := parsed["response"].(map[string]any); ok {
+			errorValue = response["error"]
+		}
+	}
+	errObj, ok := errorValue.(map[string]any)
 	if !ok {
 		return nil
 	}
 
 	// 检查是否为已知的账号用量限制类型。
 	errType, _ := errObj["type"].(string)
-	if errType == "" || errType == "error" {
-		// Responses 流的 error 事件将限流类型放在 code，type 仅为事件名。
+	if errType == "" || errType == "error" || errType == "rate_limit_error" || errType == "server_error" {
+		// 兼容上游会把具体的限流原因放在 code，type 仅说明错误类别。
 		errType, _ = errObj["code"].(string)
 	}
-	if errType != "usage_limit_reached" && errType != "rate_limit_exceeded" && errType != "GoUsageLimitError" {
+	if code, _ := errObj["code"].(string); IsOpenAIQuotaExhaustionCode(errType) && strings.TrimSpace(code) != "" &&
+		!IsOpenAIQuotaExhaustionCode(code) && code != "rate_limit_exceeded" {
+		return nil
+	}
+	if !IsOpenAIQuotaExhaustionCode(errType) && errType != "rate_limit_exceeded" && errType != "GoUsageLimitError" {
 		return nil
 	}
 

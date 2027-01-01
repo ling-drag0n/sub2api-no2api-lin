@@ -54,6 +54,10 @@ func parseUsageAndAccumulate(
 		return Usage{}
 	}
 	// 终态非零时整份替换，包括明确为零的缓存和输出。
+	return state.settleTurnUsage(parsedUsage)
+}
+
+func (state *relayState) settleTurnUsage(parsedUsage Usage) Usage {
 	state.turnUsage = relayUsageSnapshot{}
 	state.usage.InputTokens += parsedUsage.InputTokens
 	state.usage.ImageInputTokens += parsedUsage.ImageInputTokens

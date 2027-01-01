@@ -32,7 +32,7 @@ func (s *AccountTestService) reconcileOpenAI429State(ctx context.Context, accoun
 
 	appscheduler.PersistOpenAI429PlanType(ctx, s.accountRepo, account, body)
 
-	resetAt := gatewayprotocol.OpenAI429ResetTime(headers, body)
+	resetAt := gatewayprotocol.OpenAI429AccountResetTime(account, headers, body)
 	if resetAt == nil {
 		return
 	}
@@ -46,7 +46,7 @@ func (s *AccountTestService) reconcileOpenAI429State(ctx context.Context, accoun
 	account.RateLimitResetAt = resetAt
 
 	// 仅有 Retry-After 时先冷却，不据此认定旧的鉴权错误已经恢复。
-	if account.Status == domain.StatusError && gatewayprotocol.OpenAI429QuotaResetTime(headers, body) != nil {
+	if account.IsOpenAIOAuth() && account.Status == domain.StatusError && gatewayprotocol.OpenAI429QuotaResetTime(headers, body) != nil {
 		if err := s.accountRepo.ClearError(ctx, account.ID); err != nil {
 			return
 		}

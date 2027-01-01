@@ -129,6 +129,12 @@ func TestCodexPromptCacheWSFullInputPrewarm(t *testing.T) {
 }
 
 func TestCodexPromptCacheWSPassthroughOutboundFrames(t *testing.T) {
+	for _, mode := range []string{"off", "device"} {
+		t.Run(mode, func(t *testing.T) { testCodexPromptCacheWSPassthrough(t, mode) })
+	}
+}
+
+func testCodexPromptCacheWSPassthrough(t *testing.T, mode string) {
 	cfg := passthroughLifecycleConfig()
 	cfg.Gateway.OpenAIWS.OAuthEnabled = true
 	upstream := newStagedPassthroughConn()
@@ -136,13 +142,19 @@ func TestCodexPromptCacheWSPassthroughOutboundFrames(t *testing.T) {
 	account := passthroughLifecycleAccount()
 	account.Type = domain.AccountTypeOAuth
 	account.Credentials = map[string]any{"access_token": "fixture-token"}
-	account.Extra = map[string]any{"openai_oauth_responses_websockets_v2_mode": domain.OpenAIWSIngressModePassthrough}
+	account.Extra = map[string]any{
+		"openai_oauth_responses_websockets_v2_mode": domain.OpenAIWSIngressModePassthrough,
+		domain.CodexFingerprintModeExtraKey:         mode,
+	}
+	withSession := func(frame string) []byte {
+		return []byte(`{"client_metadata":{"session_id":"room","thread_id":"thread"},` + frame[1:])
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	server, serverErr := startPassthroughLifecycleServer(t, ctx, svc, account)
 	defer server.Close()
-	client := dialPassthroughLifecycleClientWithPayload(t, server, []byte(codexPromptCacheWSFirstFrame))
+	client := dialPassthroughLifecycleClientWithPayload(t, server, withSession(codexPromptCacheWSFirstFrame))
 	defer func() { _ = client.CloseNow() }()
 
 	firstWrite := requirePassthroughUpstreamWrite(t, upstream, 3*time.Second)
@@ -154,9 +166,15 @@ func TestCodexPromptCacheWSPassthroughOutboundFrames(t *testing.T) {
 	writeWSFrame(t, client, []byte(control))
 	require.JSONEq(t, control, string(requirePassthroughUpstreamWrite(t, upstream, 3*time.Second)))
 
-	writeWSFrame(t, client, []byte(codexPromptCacheWSFollowUpFrame))
+	writeWSFrame(t, client, withSession(codexPromptCacheWSFollowUpFrame))
 	secondWrite := requirePassthroughUpstreamWrite(t, upstream, 3*time.Second)
 	assertCodexPromptCacheWSFrame(t, secondWrite)
+	for field, raw := range map[string]string{"session_id": "room", "thread_id": "thread"} {
+		id := gjson.GetBytes(firstWrite, "client_metadata."+field).Str
+		require.NotEmpty(t, id, field)
+		require.NotEqual(t, raw, id, field)
+		require.Equal(t, id, gjson.GetBytes(secondWrite, "client_metadata."+field).Str, field)
+	}
 	upstream.Send(`{"type":"response.completed","response":{"id":"resp_prompt_cache_2","model":"gpt-5.5","usage":{"input_tokens":1,"output_tokens":1}}}`)
 	require.Equal(t, "resp_prompt_cache_2", gjson.GetBytes(mustReadPassthroughFrame(t, client, ctx), "response.id").String())
 

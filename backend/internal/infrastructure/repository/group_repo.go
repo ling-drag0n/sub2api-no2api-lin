@@ -961,9 +961,7 @@ func groupAccountAvailableSQL() string {
 				AND a.status = 'active'
 				AND a.schedulable = true
 				AND (a.expires_at IS NULL OR a.expires_at > NOW() OR a.auto_pause_on_expired = FALSE)
-				AND ` + accountSchedulableRateLimitSQL() + `
-				AND (a.overload_until IS NULL OR a.overload_until <= NOW())
-				AND ` + accountSchedulableTempUnschedulableSQL()
+				AND ` + accountOutsideCooldownSQL
 }
 
 // 这里沿用历史字段名 RateLimitedAccountCount，但统计的是会让账号暂时退出调度的时间窗口。
@@ -972,14 +970,7 @@ func groupAccountTemporarilyLimitedSQL() string {
 				AND a.status = 'active'
 				AND a.schedulable = true
 				AND (a.expires_at IS NULL OR a.expires_at > NOW() OR a.auto_pause_on_expired = FALSE)
-				AND (
-					(a.rate_limit_reset_at > NOW() AND NOT ` + codexPrewarmContinuationEnabledAccountSQL() + `) OR
-					a.overload_until > NOW() OR
-					(a.temp_unschedulable_until > NOW() AND NOT (
-						` + codexPrewarmContinuationEnabledAccountSQL() + ` AND
-						` + codexPrewarmContinuation429TempReasonSQL + `
-					))
-				)`
+				AND NOT (` + accountOutsideCooldownSQL + `)`
 }
 
 func (r *groupRepository) loadAccountCounts(ctx context.Context, groupIDs []int64) (counts map[int64]groupAccountCounts, err error) {

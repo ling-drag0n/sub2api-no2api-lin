@@ -296,10 +296,14 @@ func TestHTTPWSSessionStreamQuotaRejection(t *testing.T) {
 		retry                      bool
 	}{
 		{"clear refusal", "", quota, "", true},
+		{"explicit quota under rate limit", "", `{"type":"response.failed","response":{"error":{"type":"usage_limit_reached","code":"rate_limit_exceeded"}}}`, "", true},
 		{"control only", `{"type":"codex.rate_limits"}`, failed, "", true},
+		{"top-level null conflicts with nested quota", "", `{"type":"response.failed","error":null,"response":{"status":"failed","error":{"type":"usage_limit_reached","resets_in_seconds":7200}}}`, "", false},
+		{"top-level scalar conflicts with nested quota", "", `{"type":"response.failed","error":"legacy","response":{"status":"failed","error":{"type":"usage_limit_reached","resets_in_seconds":7200}}}`, "", false},
 		{"generic limit", "", `{"type":"error","status":429,"error":{"code":"rate_limit_exceeded","message":"usage_limit_reached"}}`, "", false},
 		{"status conflict", "", `{"type":"error","status":403,"error":{"status":429,"type":"usage_limit_reached"}}`, "", false},
 		{"duplicate code", "", `{"type":"error","error":{"code":"usage_limit_reached","code":"unrelated"}}`, "", false},
+		{"unrelated explicit code", "", `{"type":"error","error":{"code":"invalid_request","type":"usage_limit_reached"}}`, "", false},
 		{"prior usage", `{"type":"codex.response.metadata","usage":{"total_tokens":2}}`, quota, "", false},
 		{"metered", "", `{"type":"response.failed","response":{"usage":{"input_tokens":4},"error":{"code":"usage_limit_reached"}}}`, "", false},
 		{"tool output", "", `{"type":"response.failed","response":{"output":[{"type":"function_call","name":"f"}],"error":{"code":"usage_limit_reached"}}}`, "", false},

@@ -181,7 +181,7 @@ func TestCodexPromptCacheCompressionRetry(t *testing.T) {
 		openAIPassthroughTransportRetrySuccessResponse(),
 	}}
 	svc, c, _, account, _ := newOpenAIPassthroughTransportRetryFixture(t, upstream)
-	body := []byte(`{"model":"gpt-5.5","instructions":"test","stream":false,"input":"hi","prompt_cache_breakpoint":{}}`)
+	body := compressionTestBody(t, c, []byte(`{"model":"gpt-5.5","stream":false,"input":"hi","prompt_cache_breakpoint":{}}`))
 	result, err := svc.Forward(context.Background(), c, account, body)
 	require.NoError(t, err)
 	require.NotNil(t, result)

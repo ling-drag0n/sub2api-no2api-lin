@@ -271,6 +271,7 @@ type OpenAIGatewayService struct {
 	openaiWSStateStore             ports.OpenAIWSStateStore
 	invalidEncryptedLineage        atomic.Pointer[openaiws.InvalidEncryptedLineage]
 	codexSimulationStateStore      *codexSimulationStateStore
+	codexCompressionCooldowns      codexCompressionCooldowns
 	openaiScheduler                scheduler.OpenAIAccountScheduler
 	openaiWSPassthroughDialer      openaiws.OpenAIWSClientDialer
 	openaiAccountStats             *scheduler.OpenAIAccountRuntimeStats

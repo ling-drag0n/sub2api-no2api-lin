@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/testutil"
@@ -41,6 +42,7 @@ func TestOpenAIOAuthCompressionRecoveryForward(t *testing.T) {
 						recordOpenAIStreamKeepaliveBytes(c, n)
 						c.Writer.Flush()
 					}
+					body = compressionTestBody(t, c, body)
 					if compact {
 						c.Request.URL.Path = "/v1/responses/compact"
 						upstream.Responses[1] = newOpenAIRejectedFieldTestResponse(200, `{"id":"resp_transport_retry","status":"completed","output":[],"usage":{"input_tokens":1,"output_tokens":1}}`)
@@ -129,6 +131,7 @@ func TestOpenAIOAuthCompressionRecoveryBoundaries(t *testing.T) {
 				case "budget-exhausted":
 					openAIPassthroughBudgetForContext(c).maxAttempts = 1
 				}
+				body = compressionTestBody(t, c, body)
 				_, err := svc.Forward(ctx, c, account, body)
 				require.Error(t, err)
 				require.Len(t, upstream.Requests, 1)
@@ -145,6 +148,7 @@ func TestOpenAIOAuthCompressionRecoveryIsRequestScoped(t *testing.T) {
 				newOpenAIRejectedFieldTestResponse(400, `{"detail":"Bad Request"}`),
 			}}
 			svc, c, _, account, body := newOpenAIPassthroughTransportRetryFixture(t, upstream)
+			body = compressionTestBody(t, c, body)
 			account.Extra["openai_passthrough"] = passthrough
 			_, err := svc.Forward(context.Background(), c, account, body)
 			require.Error(t, err)
@@ -188,7 +192,7 @@ func TestOpenAIOAuthCompressionRejectionIsNarrow(t *testing.T) {
 }
 
 func TestOpenAIOAuthCompressionRecoveryTransportBoundaries(t *testing.T) {
-	for _, scenario := range []string{"no-replay-body", "broken-replay-body", "broken-zstd", "response-read-error", "415", "transport-error", "budget", "request-canceled", "paired-tool-history"} {
+	for _, scenario := range []string{"no-replay-body", "broken-replay-body", "broken-zstd", "response-read-error", "415", "415-header", "415-plain-request", "415-no-identity", "415-media-type", "415-large", "415-read-error", "transport-error", "budget", "request-canceled", "paired-tool-history"} {
 		t.Run(scenario, func(t *testing.T) {
 			upstream := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{
 				newOpenAIRejectedFieldTestResponse(400, `{"detail":"Bad Request"}`),
@@ -199,6 +203,7 @@ func TestOpenAIOAuthCompressionRecoveryTransportBoundaries(t *testing.T) {
 			if scenario == "paired-tool-history" {
 				body = []byte(`{"model":"gpt-6.1-sol","store":false,"input":[{"type":"function_call","name":"shell","call_id":"paired","arguments":"{}"},{"type":"function_call_output","call_id":"paired","output":"historical result"}],"tools":[{"type":"function","name":"shell","parameters":{"type":"object"}}],"metadata":{"counter":9007199254740993}}`)
 			}
+			body = compressionTestBody(t, c, body)
 			req, err := svc.buildUpstreamRequest(ctx, c, account, body, "synthetic", false, "session", true)
 			require.NoError(t, err)
 			var budget *openAIPassthroughRetryBudget
@@ -215,6 +220,29 @@ func TestOpenAIOAuthCompressionRecoveryTransportBoundaries(t *testing.T) {
 			case "415":
 				upstream.Responses[0] = newOpenAIRejectedFieldTestResponse(415, `{"detail":"Unsupported Content-Encoding: zstd"}`)
 				wantCalls, wantStatus = 2, 200
+			case "415-header", "415-plain-request":
+				if scenario == "415-plain-request" {
+					c.Set(openAIOAuthIdentityEncodingAccountKey, account.ID)
+				}
+				upstream.Responses[0] = newOpenAIRejectedFieldTestResponse(415, "")
+				upstream.Responses[0].Header.Set("Accept-Encoding", "identity")
+				wantStatus = 415
+			case "415-no-identity":
+				upstream.Responses[0] = newOpenAIRejectedFieldTestResponse(415, `{"detail":"Unsupported Content-Encoding: zstd"}`)
+				upstream.Responses[0].Header.Set("Accept-Encoding", "identity;q=0")
+				wantStatus = 415
+			case "415-media-type":
+				upstream.Responses[0] = newOpenAIRejectedFieldTestResponse(415, `{"detail":"Unsupported media type application/xml"}`)
+				wantStatus = 415
+			case "415-large":
+				req.GetBody = nil
+				upstream.Responses[0] = newOpenAIRejectedFieldTestResponse(415, strings.Repeat("x", int(openAIUpstreamErrorBodyReadLimitForConfig(svc.cfg))+2))
+				wantStatus = 415
+			case "415-read-error":
+				req.GetBody = nil
+				upstream.Responses[0] = newOpenAIRejectedFieldTestResponse(415, "")
+				upstream.Responses[0].Body = io.NopCloser(iotest.TimeoutReader(strings.NewReader(`{"detail":"Unsupported Content-Encoding: zstd"}`)))
+				wantStatus = 415
 			case "transport-error":
 				upstream.Err = errors.New("fixture TLS EOF")
 			case "budget":
@@ -232,13 +260,106 @@ func TestOpenAIOAuthCompressionRecoveryTransportBoundaries(t *testing.T) {
 			} else {
 				require.NoError(t, err)
 				require.Equal(t, wantStatus, resp.StatusCode)
+				if scenario == "415-large" {
+					n, err := io.Copy(io.Discard, resp.Body)
+					require.NoError(t, err)
+					require.Equal(t, openAIUpstreamErrorBodyReadLimitForConfig(svc.cfg)+2, n)
+				}
+				if scenario == "415-read-error" {
+					prefix, err := io.ReadAll(resp.Body)
+					require.ErrorIs(t, err, iotest.ErrTimeout)
+					require.Equal(t, `{"detail":"Unsupported Content-Encoding: zstd"}`, string(prefix))
+				}
 				require.NoError(t, resp.Body.Close())
 			}
 			require.Len(t, upstream.Requests, wantCalls)
+			require.Equal(t, scenario == "415" || scenario == "415-header", svc.codexCompressionCooldowns.active(req.URL.String()))
 			if wantCalls == 2 {
 				require.Equal(t, upstream.Bodies[0], upstream.Bodies[1])
 				require.Equal(t, "fixture-proxy", upstream.LastProxyURL)
 			}
 		})
 	}
+}
+
+func TestOpenAIOAuthCompression415AfterAccountSwitch(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, tc := range []struct{ name, detail, accept, nextEncoding string }{
+			{"header", "", "identity", ""},
+			{"body", `{"detail":"Unsupported Content-Encoding: zstd"}`, "", ""},
+			{"media-type", `{"detail":"Unsupported media type"}`, "", "zstd"},
+		} {
+			t.Run(fmt.Sprintf("passthrough=%v/%s", passthrough, tc.name), func(t *testing.T) {
+				rejection := newOpenAIRejectedFieldTestResponse(415, tc.detail)
+				if tc.accept != "" {
+					rejection.Header.Set("Accept-Encoding", tc.accept)
+				}
+				upstream := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{
+					newOpenAIRejectedFieldTestResponse(400, `{"detail":"Bad Request"}`),
+					newOpenAIRejectedFieldTestResponse(429, `{"error":{"code":"rate_limit_exceeded"}}`),
+					rejection, openAIPassthroughTransportRetrySuccessResponse(),
+				}}
+				svc, c, _, first, body := newOpenAIPassthroughTransportRetryFixture(t, upstream)
+				first.Extra["openai_passthrough"] = passthrough
+				body = compressionTestBody(t, c, body)
+				_, err := svc.Forward(t.Context(), c, first, body)
+				var failover *domain.UpstreamFailoverError
+				require.ErrorAs(t, err, &failover)
+
+				second := *first
+				second.ID++
+				_, err = svc.Forward(t.Context(), c, &second, body)
+				require.Error(t, err)
+				require.Equal(t, []int64{first.ID, first.ID, second.ID}, upstream.AccountIDs, "切号不能补充重发次数")
+				require.Equal(t, "zstd", upstream.Requests[2].Header.Get("Content-Encoding"))
+
+				next, _ := gin.CreateTestContext(httptest.NewRecorder())
+				next.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+				_, err = svc.Forward(t.Context(), next, &second, body)
+				require.NoError(t, err)
+				require.Len(t, upstream.Requests, 4)
+				require.Equal(t, tc.nextEncoding, upstream.Requests[3].Header.Get("Content-Encoding"))
+			})
+		}
+	}
+}
+
+func TestOpenAIOAuthCompressionNegotiation(t *testing.T) {
+	for _, tc := range []struct {
+		values []string
+		want   bool
+	}{
+		{nil, false}, {[]string{""}, true}, {[]string{"identity"}, true},
+		{[]string{"gzip, zstd;q=0"}, true}, {[]string{"identity;q=0"}, false},
+		{[]string{"*", "identity"}, false}, {[]string{"*;q=0"}, false},
+		{[]string{"*;q=0", "identity;q=0.5"}, true}, {[]string{"zstd;q=1"}, false},
+		{[]string{"zstd;q=0.01"}, false}, {[]string{"gzip;q=bogus"}, false},
+		{[]string{"identity;q=0", "IDENTITY"}, false},
+	} {
+		require.Equal(t, tc.want, codexAcceptsPlainInstead(tc.values, "zstd"), "%q", tc.values)
+	}
+}
+
+func TestOpenAIOAuthCompression415CooldownSuppressesOnlyMatchingNextRequest(t *testing.T) {
+	upstream := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{
+		newOpenAIRejectedFieldTestResponse(415, `{"detail":"Unsupported Content-Encoding: zstd"}`),
+		openAIPassthroughTransportRetrySuccessResponse(),
+	}}
+	svc, c, _, account, body := newOpenAIPassthroughTransportRetryFixture(t, upstream)
+	body = compressionTestBody(t, c, body)
+	result, err := svc.Forward(context.Background(), c, account, body)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, upstream.Requests, 2)
+	require.Equal(t, "zstd", upstream.Requests[0].Header.Get("Content-Encoding"))
+	require.Empty(t, upstream.Requests[1].Header.Get("Content-Encoding"))
+
+	next, _ := gin.CreateTestContext(httptest.NewRecorder())
+	next.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(body))
+	upstream.Responses = []*http.Response{openAIPassthroughTransportRetrySuccessResponse()}
+	result, err = svc.Forward(context.Background(), next, account, body)
+	require.NoError(t, err)
+	require.NotNil(t, result)
+	require.Len(t, upstream.Requests, 3)
+	require.Empty(t, upstream.Requests[2].Header.Get("Content-Encoding"), "415 must cool down the matching origin/path")
 }

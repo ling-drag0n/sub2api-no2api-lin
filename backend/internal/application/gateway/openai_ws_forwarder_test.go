@@ -81,10 +81,11 @@ func TestOpenAIWSTerminalEvent_ResponseFailedRecordsModelTransient(t *testing.T)
 	svc.rateLimitService = nilcontract.Normalize[GatewayRateLimitPolicy](appscheduler.NewRateLimitService(transientCooldownAccountRepo{}, nil, &config.Config{}, nil, nil))
 	account := &domain.Account{ID: 5201, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey}
 	payload := []byte(`{"type":"response.failed","response":{"error":{"code":"server_error","message":"Internal error"}}}`)
+	eventType, _, response := openaiws.ParseOpenAIWSEventEnvelope(payload)
+	require.Equal(t, "response.failed", openAIWSTerminalEvent(eventType, response, payload))
 
 	for range 2 {
-		terminalEvent := svc.handleOpenAIWSTerminalTransientFailure(context.Background(), account, "gpt-5.5", http.Header{}, payload)
-		require.Equal(t, "response.failed", terminalEvent)
+		svc.handleOpenAIWSFailure(context.Background(), account, "gpt-5.5", http.Header{}, payload)
 	}
 
 	require.True(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "gpt-5.5"))
@@ -97,7 +98,7 @@ func TestOpenAIWSErrorEvent_ServerErrorRecordsModelTransient(t *testing.T) {
 	payload := []byte(`{"type":"error","error":{"code":"server_error","type":"server_error","message":"Internal error"}}`)
 
 	for range 2 {
-		svc.handleOpenAIWSErrorEventTransientFailure(context.Background(), account, "gpt-5.5", http.Header{}, payload)
+		svc.handleOpenAIWSFailure(context.Background(), account, "gpt-5.5", http.Header{}, payload)
 	}
 
 	require.True(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "gpt-5.5"))

@@ -10,7 +10,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/pagination"
 )
 
-func (s *AccountRepoSuite) TestCodexPrewarm429SchedulingExcludesSIWCFromAllQueries() {
+func (s *AccountRepoSuite) TestCodexPrewarm429SchedulingExcludesAllLimitedAccounts() {
 	previousGlobal := codexsimulation.PrewarmContinuationEnabled()
 	codexsimulation.SetPrewarmContinuationEnabled(false)
 	s.T().Cleanup(func() { codexsimulation.SetPrewarmContinuationEnabled(previousGlobal) })
@@ -60,7 +60,6 @@ func (s *AccountRepoSuite) TestCodexPrewarm429SchedulingExcludesSIWCFromAllQueri
 		},
 	}
 
-	expected := make(map[int64]bool, len(fixtures))
 	accounts := make([]*service.Account, 0, len(fixtures))
 	for _, tc := range fixtures {
 		account := mustCreateAccount(s.T(), s.client, &service.Account{
@@ -75,9 +74,6 @@ func (s *AccountRepoSuite) TestCodexPrewarm429SchedulingExcludesSIWCFromAllQueri
 			SetRateLimitResetAt(future).
 			Exec(s.ctx))
 
-		loaded, err := s.repo.GetByID(s.ctx, account.ID)
-		s.Require().NoError(err, tc.name)
-		expected[account.ID] = loaded.IsCodexPrewarmContinuationEnabled()
 		accounts = append(accounts, account)
 	}
 
@@ -85,11 +81,7 @@ func (s *AccountRepoSuite) TestCodexPrewarm429SchedulingExcludesSIWCFromAllQueri
 		s.T().Helper()
 		gotIDs := idsOfAccounts(got)
 		for _, account := range accounts {
-			if expected[account.ID] {
-				s.Contains(gotIDs, account.ID, "%s: enabled account %s must remain schedulable", label, account.Name)
-			} else {
-				s.NotContains(gotIDs, account.ID, "%s: disabled account %s must remain blocked", label, account.Name)
-			}
+			s.NotContains(gotIDs, account.ID, "%s: limited account %s must remain blocked", label, account.Name)
 		}
 	}
 
@@ -108,20 +100,10 @@ func (s *AccountRepoSuite) TestCodexPrewarm429SchedulingExcludesSIWCFromAllQueri
 
 	capacity, err := s.repo.ListSchedulableCapacityByGroupIDs(s.ctx, []int64{group.ID})
 	s.Require().NoError(err)
-	capacityIDs := make([]int64, 0, len(capacity))
-	for _, row := range capacity {
-		capacityIDs = append(capacityIDs, row.AccountID)
-	}
-	for _, account := range accounts {
-		if expected[account.ID] {
-			s.Contains(capacityIDs, account.ID, "capacity must include enabled account %s", account.Name)
-		} else {
-			s.NotContains(capacityIDs, account.ID, "capacity must exclude SIWC/APIKey account %s", account.Name)
-		}
-	}
+	s.Empty(capacity)
 }
 
-func (s *AccountRepoSuite) TestCodexPrewarm429GlobalForceStillExcludesSIWC() {
+func (s *AccountRepoSuite) TestCodexPrewarm429GlobalForceRespectsAccountCooldowns() {
 	previousGlobal := codexsimulation.PrewarmContinuationEnabled()
 	codexsimulation.SetPrewarmContinuationEnabled(true)
 	s.T().Cleanup(func() { codexsimulation.SetPrewarmContinuationEnabled(previousGlobal) })
@@ -153,11 +135,11 @@ func (s *AccountRepoSuite) TestCodexPrewarm429GlobalForceStillExcludesSIWC() {
 	s.Require().NoError(err)
 	gotIDs := idsOfAccounts(got)
 	s.NotContains(gotIDs, siwc.ID, "global force must not make SIWC schedulable")
-	s.Contains(gotIDs, oauth.ID, "global force must keep ordinary OAuth schedulable")
+	s.NotContains(gotIDs, oauth.ID, "global force must not make limited OAuth schedulable")
 	s.NotContains(gotIDs, apiKey.ID, "global force must not make APIKey schedulable")
 }
 
-func (s *GroupRepoSuite) TestCodexPrewarm429SIWCRemainsHardBlockedInGroupCounts() {
+func (s *GroupRepoSuite) TestCodexPrewarm429ExcludesSIWCAndOAuthFromGroupCapacity() {
 	previousGlobal := codexsimulation.PrewarmContinuationEnabled()
 	codexsimulation.SetPrewarmContinuationEnabled(true)
 	s.T().Cleanup(func() { codexsimulation.SetPrewarmContinuationEnabled(previousGlobal) })
@@ -190,12 +172,12 @@ func (s *GroupRepoSuite) TestCodexPrewarm429SIWCRemainsHardBlockedInGroupCounts(
 	}
 
 	siwc := create("siwc-hard-429", map[string]any{"auth_mode": " SIWC "})
-	oauth := create("oauth-soft-429", map[string]any{"auth_mode": "oauth"})
+	oauth := create("oauth-limited-429", map[string]any{"auth_mode": "oauth"})
 
 	total, active, err := s.repo.GetAccountCount(s.ctx, g.ID)
 	s.Require().NoError(err)
 	s.Equal(int64(2), total)
-	s.Equal(int64(1), active, "SIWC 429 must not enter active group capacity")
+	s.Zero(active)
 
 	groups, _, err := s.repo.ListWithFilters(
 		s.ctx,
@@ -207,8 +189,8 @@ func (s *GroupRepoSuite) TestCodexPrewarm429SIWCRemainsHardBlockedInGroupCounts(
 	)
 	s.Require().NoError(err)
 	s.Require().Len(groups, 1)
-	s.Equal(int64(1), groups[0].ActiveAccountCount)
-	s.Equal(int64(1), groups[0].RateLimitedAccountCount)
+	s.Zero(groups[0].ActiveAccountCount)
+	s.Equal(int64(2), groups[0].RateLimitedAccountCount)
 
 	accountRepo := newAccountRepositoryWithSQL(client, s.tx, nil)
 	tempBlocked, _, err := accountRepo.ListWithFilters(
@@ -222,12 +204,9 @@ func (s *GroupRepoSuite) TestCodexPrewarm429SIWCRemainsHardBlockedInGroupCounts(
 		"",
 	)
 	s.Require().NoError(err)
-	s.Require().Len(tempBlocked, 1)
-	s.Equal(siwc.ID, tempBlocked[0].ID, "SIWC 429 must remain in the hard temp-unschedulable bucket")
+	s.ElementsMatch([]int64{siwc.ID, oauth.ID}, idsOfAccounts(tempBlocked))
 
 	capacity, err := accountRepo.ListSchedulableCapacityByGroupIDs(s.ctx, []int64{g.ID})
 	s.Require().NoError(err)
-	s.Require().Len(capacity, 1)
-	s.Equal(oauth.ID, capacity[0].AccountID)
-	s.NotEqual(siwc.ID, capacity[0].AccountID)
+	s.Empty(capacity)
 }

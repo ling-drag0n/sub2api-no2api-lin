@@ -236,10 +236,10 @@ func (a *Account) SchedulingCooldownUntil(now time.Time) time.Time {
 	if t := a.OverloadUntil; t != nil && t.After(now) {
 		until = *t
 	}
-	if t := a.RateLimitResetAt; t != nil && t.After(now) && t.After(until) && !a.BypassesLocalOpenAI429SchedulingBlocks() {
+	if t := a.RateLimitResetAt; t != nil && t.After(now) && t.After(until) {
 		until = *t
 	}
-	if t := a.TempUnschedulableUntil; t != nil && t.After(now) && t.After(until) && !a.BypassesLocalOpenAI429TempUnschedulable() {
+	if t := a.TempUnschedulableUntil; t != nil && t.After(now) && t.After(until) {
 		until = *t
 	}
 	return until
@@ -265,7 +265,7 @@ func (a *Account) IsCredentialUsableForShadow() bool {
 	if a.AutoPauseOnExpired && a.ExpiresAt != nil && !now.Before(*a.ExpiresAt) {
 		return false
 	}
-	if a.TempUnschedulableUntil != nil && now.Before(*a.TempUnschedulableUntil) && !a.BypassesLocalOpenAI429TempUnschedulable() {
+	if a.TempUnschedulableUntil != nil && now.Before(*a.TempUnschedulableUntil) {
 		return false
 	}
 	return true

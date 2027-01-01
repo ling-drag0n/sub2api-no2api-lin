@@ -46,7 +46,7 @@ func TestSchedulerCacheAccountSchedulingStateUsesMetadataProjection(t *testing.T
 	state, found, err = cache.GetCachedAccountSchedulingState(ctx, active.ID)
 	require.NoError(t, err)
 	require.True(t, found)
-	require.True(t, state.Schedulable, "opted OpenAI OAuth accounts bypass cached account-level 429 windows")
+	require.False(t, state.Schedulable, "prewarm must respect cached account-level 429 windows")
 
 	active.RateLimitResetAt = nil
 	active.TempUnschedulableUntil = &future
@@ -55,7 +55,7 @@ func TestSchedulerCacheAccountSchedulingStateUsesMetadataProjection(t *testing.T
 	state, found, err = cache.GetCachedAccountSchedulingState(ctx, active.ID)
 	require.NoError(t, err)
 	require.True(t, found)
-	require.True(t, state.Schedulable, "cached 429 reason must remain available to the scheduler projection")
+	require.False(t, state.Schedulable, "prewarm must respect cached 429 temporary blocks")
 
 	active.TempUnschedulableReason = `{"status_code":401,"error_message":"unauthorized"}`
 	require.NoError(t, cache.SetAccount(ctx, &active))

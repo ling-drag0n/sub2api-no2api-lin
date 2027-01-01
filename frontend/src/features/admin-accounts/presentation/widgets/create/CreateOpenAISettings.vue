@@ -5,7 +5,7 @@
     :title="t('admin.accounts.providerSetup.openaiConnectionGroup')"
     :subtitle="t('admin.accounts.providerSetup.openaiConnectionGroupDesc')"
   >
-    <!-- OpenAI/Codex OAuth TLS Fingerprint (default ON) -->
+    <!-- OpenAI/Codex OAuth TLS Fingerprint (default OFF) -->
     <div
       v-if="form.platform === 'openai' && accountCategory === 'oauth-based'"
       class="rounded-lg border border-gray-200 bg-gray-50/50 p-3.5 dark:border-dark-600 dark:bg-dark-900/30"
@@ -32,13 +32,16 @@
       </div>
     </div>
 
-    <!-- Codex Prewarm Continuation (OAuth only, default ON) -->
+    <!-- Codex Prewarm Continuation (OAuth only, default OFF) -->
     <div
       v-if="form.platform === 'openai' && form.type === 'oauth'"
       class="flex items-center justify-between gap-4 border-t border-gray-100 pt-4 dark:border-dark-700"
     >
       <div class="min-w-0">
         <label class="input-label mb-0">{{ t('admin.accounts.openai.codexPrewarmContinuation') }}</label>
+        <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+          {{ t('admin.accounts.openai.codexPrewarmContinuationDesc') }}
+        </p>
       </div>
       <Toggle
         v-model="codexPrewarmContinuationEnabled"
@@ -47,7 +50,7 @@
       />
     </div>
 
-    <!-- Codex Fingerprint Convergence (OAuth only, default 'full') -->
+    <!-- Codex Fingerprint Convergence (OAuth only, default 'off') -->
     <div
       v-if="form.platform === 'openai' && form.type === 'oauth'"
       class="flex flex-col gap-3 border-t border-gray-100 pt-4 dark:border-dark-700 sm:flex-row sm:items-center sm:justify-between"
@@ -369,7 +372,12 @@
         <label class="input-label mb-0">{{ t('admin.accounts.openai.codexRequestCompression') }}</label>
         <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">{{ t('admin.accounts.openai.codexRequestCompressionDesc') }}</p>
       </div>
-      <Toggle v-model="codexRequestCompressionEnabled" :aria-label="t('admin.accounts.openai.codexRequestCompression')" />
+      <Toggle
+        :model-value="codexRequestCompressionEnabled"
+        data-testid="create-codex-request-compression-toggle"
+        :aria-label="t('admin.accounts.openai.codexRequestCompression')"
+        @update:model-value="(value) => { codexRequestCompressionTouched = true; codexRequestCompressionEnabled = value }"
+      />
     </div>
 
     <div
@@ -423,7 +431,7 @@ const props = defineProps<{ context: CreateAccountAdvancedContext }>()
 const {
   accountCategory, addOpenAICompactModelMapping, apiKeyBaseUrl, openAIIgnoreDefaultServiceTierDowngradeEnabled, codexFingerprintMode, codexFingerprintModeOptions,
   codexPrewarmContinuationEnabled, codexThinkingTagNormalizationEnabled,
-  codexCLIOnlyAppServerEnabled, codexCLIOnlyEnabled, codexRequestCompressionEnabled, customBaseUrl, customBaseUrlEnabled, form,
+  codexCLIOnlyAppServerEnabled, codexCLIOnlyEnabled, codexRequestCompressionEnabled, codexRequestCompressionTouched, customBaseUrl, customBaseUrlEnabled, form,
   getOpenAICompactModelMappingKey, openAICompactMode, openAICompactModeOptions,
   openAICompactModelMappings, openAIEndpointCapabilities, openAIEndpointCapabilityOptions,
   openAIForceImageAPIEnabled, openAILongContextBillingEnabled, openAIResponsesMode,

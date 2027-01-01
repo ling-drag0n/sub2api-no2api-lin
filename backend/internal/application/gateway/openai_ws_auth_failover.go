@@ -112,13 +112,12 @@ func (s *OpenAIGatewayService) newOpenAIWSUsageLimitFailover(ctx context.Context
 
 // response.status 是 Responses 生命周期，其余显式 HTTP 状态必须一致。
 func explicitHTTPWSQuotaRejection(message []byte) bool {
-	if !gatewayprotocol.IsOpenAIUsageLimitReachedError(message) {
+	if openAIStreamQuotaCode(message) != "usage_limit_reached" {
 		return false
 	}
 	root := gjson.ParseBytes(message)
-	if hasDuplicateJSONObjectKeys(root) || hasDuplicateJSONObjectKeys(root.Get("response")) ||
-		hasDuplicateJSONObjectKeys(root.Get("error")) || hasDuplicateJSONObjectKeys(root.Get("response.error")) ||
-		(root.Get("error").IsObject() && root.Get("response.error").IsObject()) {
+	// 顶层 error 即使为 null 或标量，也不能用嵌套错误证明可安全重放。
+	if root.Get("error").Exists() && root.Get("response.error").Exists() {
 		return false
 	}
 	for _, key := range []string{"status", "status_code", "error.status", "error.status_code", "response.status_code", "response.error.status", "response.error.status_code"} {

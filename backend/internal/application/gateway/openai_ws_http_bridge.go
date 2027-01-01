@@ -706,6 +706,8 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 		return nil
 	}
 
+	var pendingLimit openAIWSPendingLimit
+	defer pendingLimit.flush(ctx, s, account)
 	var bareError []byte
 	var bareErrorMessage, sseEventType string
 	var bareErrorStatus int
@@ -766,14 +768,20 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			}
 			imageCounter.AddSSEData(upstreamMessage)
 		}
+		if account.IsOpenAI() && eventType == "" && openAIResponsesCapacityFailure(upstreamMessage) {
+			upstreamMessage, _ = normalizeOpenAIResponsesErrorEvent(upstreamMessage)
+			eventType, eventResponseID, response = openaiws.ParseOpenAIWSEventEnvelope(upstreamMessage)
+		}
+		terminal := openAIWSTerminalEvent(eventType, response, upstreamMessage)
 		if bareError != nil {
-			switch eventType {
-			case "response.completed", "response.done":
+			switch {
+			case terminal == "response.completed" || terminal == "response.done":
+				pendingLimit.discardOnSuccess(terminal)
 				bareError = nil
-			case "response.failed":
+			case terminal == "response.failed":
 				lineage.observe(bareError)
 				bareError = nil
-			case "error":
+			case eventType == "error":
 			default:
 				// 等真实终态，后续中间帧既不发给客户端，也不进入工具重放历史。
 				continue
@@ -792,10 +800,6 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			if eventType == openAIStreamKeepaliveEventType && !wroteDownstream {
 				// WebSocket pings already keep the client alive.
 				continue
-			}
-			if eventType == "" && openAIResponsesCapacityFailure(upstreamMessage) {
-				upstreamMessage, _ = normalizeOpenAIResponsesErrorEvent(upstreamMessage)
-				eventType, eventResponseID, response = openaiws.ParseOpenAIWSEventEnvelope(upstreamMessage)
 			}
 		}
 		createdAtStamper.Observe(upstreamMessage, eventType)
@@ -856,6 +860,7 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			markOpenAICyberPolicyEvent(c, upstreamMessage, http.StatusOK, &usage)
 		}
 
+		failurePayload := upstreamMessage
 		if needModelReplace && len(mappedModelBytes) > 0 && openaiws.OpenAIWSEventMayContainModel(eventType) && strings.Contains(trimmedData, mappedModel) {
 			upstreamMessage = openaiws.ReplaceOpenAIWSMessageModel(upstreamMessage, mappedModel, originalModel)
 		}
@@ -871,6 +876,10 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			replayCollector.AddEvent(eventType, upstreamMessage)
 		}
 
+		// 终态已收到；切号或下写失败都不能丢失额度信号。
+		if terminal == "response.failed" {
+			pendingLimit.observe(ctx, s, account, canonicalOpenAIAccountSchedulingModel(account, originalModel), resp.Header, failurePayload)
+		}
 		var upstreamEventErr error
 		if eventType == "error" || eventType == "response.failed" {
 			errMessage := extractOpenAISSEErrorMessage(upstreamMessage)
@@ -881,7 +890,12 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			shouldFailover := openAIResponseFailureShouldFailover(upstreamMessage, errMessage)
 			if eventType == "error" {
 				errCodeRaw, errTypeRaw, _ := openaiws.ParseOpenAIWSErrorEventFields(upstreamMessage)
-				statusCode = openaiws.OpenAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
+				if account.IsOpenAI() {
+					statusCode = openAIWSFailureHTTPStatus(upstreamMessage, errCodeRaw, errTypeRaw)
+					shouldFailover = shouldFailover && !openAIStreamBareQuotaErrorEvent(upstreamMessage)
+				} else {
+					statusCode = openaiws.OpenAIWSErrorHTTPStatusFromRaw(errCodeRaw, errTypeRaw)
+				}
 			}
 			requestScopedCapacity := gatewayprotocol.IsOpenAIUpstreamCapacityShedEvent(upstreamMessage)
 			if account.Platform == domain.PlatformGrok && eventType == "error" {
@@ -906,7 +920,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			if eventType == "error" && account.IsOpenAI() {
 				// 裸错不代表本轮已结束。未切号时，等上游终态再决定是否记账号异常。
 				bareError, bareErrorMessage, bareErrorStatus = upstreamMessage, errMessage, 0
-				if shouldFailover && !requestScopedCapacity {
+				if statusCode == http.StatusTooManyRequests && !requestScopedCapacity {
+					pendingLimit.add(canonicalOpenAIAccountSchedulingModel(account, originalModel), resp.Header, failurePayload)
+				} else if shouldFailover && !requestScopedCapacity {
 					bareErrorStatus = statusCode
 					if transient := openaiws.OpenAIWSPayloadTransientStatus(upstreamMessage); transient != 0 {
 						bareErrorStatus = transient
@@ -967,8 +983,8 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 		if upstreamEventErr != nil {
 			return resultWithUsage(), upstreamEventErr
 		}
-		if openaiws.IsOpenAIWSTerminalEvent(eventType) {
-			upstreamTerminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, account, canonicalOpenAIAccountSchedulingModel(account, originalModel), resp.Header, upstreamMessage)
+		if terminal != "" {
+			upstreamTerminalEvent = terminal
 			terminalEventCount++
 			firstTokenMsValue := -1
 			if firstTokenMs != nil {

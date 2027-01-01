@@ -47,9 +47,9 @@ func TestAccountFromService_Effective429Cooldowns(t *testing.T) {
 	require.NotContains(t, serialized(), "ignored_model_rate_limits")
 	src.Extra[domain.CodexPrewarmContinuationExtraKey] = true
 	enabled := serialized()
-	require.Equal(t, true, enabled["rate_limit_ignored"])
-	require.Equal(t, true, enabled["temp_unschedulable_ignored"])
-	require.Equal(t, []any{"quota", "rule"}, enabled["ignored_model_rate_limits"])
+	require.NotContains(t, enabled, "rate_limit_ignored")
+	require.NotContains(t, enabled, "temp_unschedulable_ignored")
+	require.NotContains(t, enabled, "ignored_model_rate_limits")
 	extra, ok := enabled["extra"].(map[string]any)
 	require.True(t, ok)
 	require.Equal(t, models, extra[domain.ModelRateLimitsKey])
@@ -58,8 +58,8 @@ func TestAccountFromService_Effective429Cooldowns(t *testing.T) {
 	codexsimulation.SetPrewarmContinuationEnabled(true)
 	src.TempUnschedulableReason = `{"status_code":401}`
 	forced := serialized()
-	require.Equal(t, true, forced["rate_limit_ignored"])
-	require.Equal(t, []any{"quota", "rule"}, forced["ignored_model_rate_limits"])
+	require.NotContains(t, forced, "rate_limit_ignored")
+	require.NotContains(t, forced, "ignored_model_rate_limits")
 	require.NotContains(t, forced, "temp_unschedulable_ignored")
 	src.Type = domain.AccountTypeAPIKey
 	require.NotContains(t, serialized(), "rate_limit_ignored")

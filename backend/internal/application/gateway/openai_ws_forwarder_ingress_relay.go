@@ -58,6 +58,7 @@ type openAIWSIngressRelay struct {
 
 	wroteDownstream         bool
 	clientDisconnected      bool
+	pendingLimit            openAIWSPendingLimit
 	rateLimitsPreambleOpen  bool
 	rateLimitsPreamble      [][]byte
 	rateLimitsPreambleBytes int
@@ -141,7 +142,8 @@ func (r *openAIWSIngressRelay) prepareResponse() {
 	r.storeDisabled = r.service.isOpenAIWSStoreDisabledInRequestRaw(r.payload.payloadRaw, r.account)
 	r.hasFunctionCallOutput = openaiws.OpenAIWSRawPayloadHasToolCallOutput(r.payload.payloadRaw)
 
-	r.rateLimitsPreambleOpen = r.account.BypassesLocalOpenAI429SchedulingBlocks()
+	// 只缓冲预热前导帧，不改变调度规则。
+	r.rateLimitsPreambleOpen = r.account.IsCodexPrewarmContinuationEnabled()
 	r.rateLimitsPreamble = make([][]byte, 0, 2)
 	// The attempt keeps Codex control frames private until the first semantic output or terminal event.
 	r.bufferSemanticPreamble = r.account.IsOpenAIOAuth() || (r.hasFunctionCallOutput && r.account.IsOpenAI() && openAIToolResultTurn(r.payload.payloadRaw))
@@ -160,6 +162,7 @@ func (r *openAIWSIngressRelay) prepareResponse() {
 
 func (r *openAIWSIngressRelay) readResponse() (*domain.OpenAIForwardResult, error) {
 	defer r.lineage.flush()
+	defer r.pendingLimit.flush(r.ctx, r.service, r.account)
 	for {
 		upstreamMessage, readErr := r.lease.ReadMessageWithContextTimeout(r.ctx, r.service.openAIWSReadTimeout())
 		if readErr != nil {
@@ -183,7 +186,7 @@ func (r *openAIWSIngressRelay) relayEvent(upstreamMessage []byte) (*domain.OpenA
 		upstreamMessage = normalized
 	}
 
-	eventType, eventResponseID, _ := openaiws.ParseOpenAIWSEventEnvelope(upstreamMessage)
+	eventType, eventResponseID, response := openaiws.ParseOpenAIWSEventEnvelope(upstreamMessage)
 	rejection := r.service.siwcEventRejection(r.c, r.account, eventType, upstreamMessage)
 	if rejection != nil {
 		learnSIWCCapabilityEvidence(r.c, r.account, rejection.evidence)
@@ -201,7 +204,7 @@ func (r *openAIWSIngressRelay) relayEvent(upstreamMessage []byte) (*domain.OpenA
 	}
 	if eventType == "" && openAIResponsesCapacityFailure(upstreamMessage) {
 		upstreamMessage, _ = normalizeOpenAIResponsesErrorEvent(upstreamMessage)
-		eventType, eventResponseID, _ = openaiws.ParseOpenAIWSEventEnvelope(upstreamMessage)
+		eventType, eventResponseID, response = openaiws.ParseOpenAIWSEventEnvelope(upstreamMessage)
 	}
 	r.service.observeCodexEncryptedContentPayload(r.ctx, r.c, r.account, r.mappedModel, upstreamMessage, "ws_ingress")
 	MarkOpenAIVerificationRecommendation(r.c, upstreamMessage, http.StatusOK)
@@ -245,7 +248,9 @@ func (r *openAIWSIngressRelay) relayEvent(upstreamMessage []byte) (*domain.OpenA
 		}
 		return nil, nil
 	}
-	isTerminalEvent := openaiws.IsOpenAIWSTerminalEvent(eventType)
+	terminalEvent := openAIWSTerminalEvent(eventType, response, upstreamMessage)
+	isTerminalEvent := terminalEvent != ""
+	r.pendingLimit.discardOnSuccess(terminalEvent)
 	if r.bufferSemanticPreamble && !r.wroteDownstream && eventType != "error" && !isTerminalEvent &&
 		!openAIStreamDataStartsClientOutput(string(upstreamMessage), eventType) {
 		if r.semanticPreambleBytes+len(upstreamMessage) <= appbilling.OpenAIStreamPreOutputBufferLimit {
@@ -282,7 +287,9 @@ func (r *openAIWSIngressRelay) relayEvent(upstreamMessage []byte) (*domain.OpenA
 		markOpenAICyberPolicyEvent(r.c, upstreamMessage, http.StatusOK, &r.usage)
 	}
 
-	if rejection == nil {
+	if rejection == nil && (eventType == "error" || terminalEvent == "response.failed") {
+		model := canonicalOpenAIAccountSchedulingModel(r.account, r.payload.originalModel)
+		r.pendingLimit.observe(r.ctx, r.service, r.account, model, r.lease.HandshakeHeaders(), upstreamMessage)
 		if err := r.handleUpstreamErrorEvent(eventType, upstreamMessage); err != nil {
 			return nil, err
 		}
@@ -340,17 +347,14 @@ func (r *openAIWSIngressRelay) relayEvent(upstreamMessage []byte) (*domain.OpenA
 	}
 
 	if isTerminalEvent || r.terminateOnRelayedError {
-		return r.completeResponse(upstreamMessage), nil
+		return r.completeResponse(terminalEvent, upstreamMessage), nil
 	}
 	return nil, nil
 }
 
 func (r *openAIWSIngressRelay) handleUpstreamErrorEvent(eventType string, upstreamMessage []byte) error {
 	if eventType == "error" {
-		canonicalModel := canonicalOpenAIAccountSchedulingModel(r.account, r.payload.originalModel)
-		r.service.handleOpenAIWSErrorEventTransientFailure(r.ctx, r.account, canonicalModel, r.lease.HandshakeHeaders(), upstreamMessage)
 		errCodeRaw, errTypeRaw, errMsgRaw := openaiws.ParseOpenAIWSErrorEventFields(upstreamMessage)
-		r.service.persistOpenAIWSRateLimitSignal(r.ctx, r.account, r.lease.HandshakeHeaders(), upstreamMessage, errCodeRaw, errTypeRaw, errMsgRaw)
 		fallbackReason, _ := openaiws.ClassifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
 		if fallbackReason == "invalid_encrypted_content" {
 			r.service.markCodexContinuationExternalOnInvalidEncryptedContent(r.ctx, r.c)
@@ -424,7 +428,7 @@ func (r *openAIWSIngressRelay) handleUpstreamErrorEvent(eventType string, upstre
 				r.lease.HandshakeHeaders(), upstreamMessage, errMsgRaw,
 			)
 		}
-		if !r.wroteDownstream && openaiws.IsOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw) {
+		if !r.wroteDownstream && openAIWSQuotaCanFailover(upstreamMessage) {
 			r.discardRateLimitsPreamble("429_error")
 			r.lease.MarkBroken()
 			return &domain.UpstreamFailoverError{
@@ -435,8 +439,6 @@ func (r *openAIWSIngressRelay) handleUpstreamErrorEvent(eventType string, upstre
 		}
 	}
 	if eventType == "response.failed" && !r.wroteDownstream && openaiws.IsOpenAIWSOverloadPayload(upstreamMessage) {
-		canonicalModel := canonicalOpenAIAccountSchedulingModel(r.account, r.payload.originalModel)
-		r.service.handleOpenAIWSTerminalTransientFailure(r.ctx, r.account, canonicalModel, r.lease.HandshakeHeaders(), upstreamMessage)
 		r.discardRateLimitsPreamble("503_overload_response_failed")
 		r.discardSemanticPreamble("503_overload_response_failed")
 		r.lease.MarkBroken()
@@ -446,10 +448,8 @@ func (r *openAIWSIngressRelay) handleUpstreamErrorEvent(eventType string, upstre
 		)
 	}
 
-	if eventType == "response.failed" && r.account.BypassesLocalOpenAI429SchedulingBlocks() &&
+	if eventType == "response.failed" && r.account.IsCodexPrewarmContinuationEnabled() &&
 		!r.wroteDownstream && openaiws.OpenAIWSPayloadStatusCode(upstreamMessage) == http.StatusTooManyRequests {
-		canonicalModel := canonicalOpenAIAccountSchedulingModel(r.account, r.payload.originalModel)
-		r.service.handleOpenAIWSTerminalTransientFailure(r.ctx, r.account, canonicalModel, r.lease.HandshakeHeaders(), upstreamMessage)
 		r.discardRateLimitsPreamble("429_response_failed")
 		r.lease.MarkBroken()
 		return &domain.UpstreamFailoverError{
@@ -462,11 +462,9 @@ func (r *openAIWSIngressRelay) handleUpstreamErrorEvent(eventType string, upstre
 	return nil
 }
 
-func (r *openAIWSIngressRelay) completeResponse(upstreamMessage []byte) *domain.OpenAIForwardResult {
-	canonicalModel := canonicalOpenAIAccountSchedulingModel(r.account, r.payload.originalModel)
-	terminalEvent := "error"
-	if !r.terminateOnRelayedError {
-		terminalEvent = r.service.handleOpenAIWSTerminalTransientFailure(r.ctx, r.account, canonicalModel, r.lease.HandshakeHeaders(), upstreamMessage)
+func (r *openAIWSIngressRelay) completeResponse(terminalEvent string, upstreamMessage []byte) *domain.OpenAIForwardResult {
+	if r.terminateOnRelayedError {
+		terminalEvent = "error"
 	}
 	if r.localFirstEventTTFTMs != nil &&
 		(terminalEvent == "response.completed" || terminalEvent == "response.done") {
