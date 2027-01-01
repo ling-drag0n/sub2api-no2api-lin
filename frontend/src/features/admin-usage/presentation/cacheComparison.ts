@@ -4,7 +4,7 @@ import { cacheHitRate } from './cacheMetrics'
 
 export type ObservedUsage = AdminUsageLog & { cache_diagnostic: CacheDiagnostic }
 
-const transportLabels: Record<CacheTransport, string> = {
+export const transportLabels: Record<CacheTransport, string> = {
   http_http: 'HTTP → HTTP',
   http_ws: 'HTTP → WS',
   ws_http: 'WS → HTTP',

@@ -304,7 +304,7 @@ import { COMMON_ERROR_STATUS_CODES } from '@/core/utils/errorBadges'
 import type { CacheFilters, SimpleApiKey, SimpleUser } from '@/features/admin-usage/data/datasources/adminUsageDatasource'
 import { usageErrorCategoryLabel } from '@/core/utils/usageLocale'
 import { cacheRouteLabels, hasCacheFilters } from '../cacheMetrics'
-import { transportLabel } from '../cacheComparison'
+import { transportLabels } from '../cacheComparison'
 
 type ModelValue = Record<string, any>
 
@@ -344,22 +344,37 @@ const showUsageFilters = computed(() => props.mode === 'usage' || props.mode ===
 const cacheScoped = computed(() => hasCacheFilters(filters.value))
 const showCacheFilters = computed(() => props.mode === 'cache' || (props.mode === 'usage' && cacheScoped.value))
 const cacheFields = computed(() => {
-  const all = { value: null, label: t('common.all') }
-  const options = (path: string, values: string[]) => [all, ...values.map(value => ({
-    value, label: t(`usage.analysis.${path}.${value}`),
-  }))]
+  const options = (labels: Record<string, string>, first: SelectOption = { value: null, label: t('common.all') }) => [
+    first, ...Object.entries(labels).map(([value, label]) => ({ value, label })),
+  ]
   return [
-    { key: 'cache_route', label: t('usage.analysis.route'), options: [
-      { value: 'all', label: t('usage.analysis.allRoutes') },
-      ...Object.entries(cacheRouteLabels(t)).map(([value, label]) => ({ value, label })),
-    ] },
-    { key: 'cache_input', label: t('usage.analysis.inputLength'), options: options('lengths', ['lt8k', '8k_32k', '32k_100k', 'gte100k']) },
-    { key: 'cache_transport', label: t('usage.cacheDiagnostic.transport'), options: [
-      all, ...(['http_http', 'http_ws', 'ws_http', 'ws_ws'] as const).map(value => ({ value, label: transportLabel(value)! })),
-    ] },
-    { key: 'cache_key_source', label: t('usage.analysis.keySource'), options: options('keySources', ['client', 'derived', 'none', 'empty', 'unknown']) },
-    { key: 'cache_conversation', label: t('usage.analysis.conversation'), options: options('conversations', ['identified', 'unidentified']) },
-    { key: 'cache_mode', label: t('usage.analysis.mode'), options: options('modes', ['full', 'delta', 'explicit', 'prewarm']) },
+    { key: 'cache_route', label: t('usage.analysis.route'), options: options(cacheRouteLabels(t), {
+      value: 'all', label: t('usage.analysis.allRoutes'),
+    }) },
+    { key: 'cache_input', label: t('usage.analysis.inputLength'), options: options({
+      lt8k: t('usage.analysis.lengths.lt8k'),
+      '8k_32k': t('usage.analysis.lengths.8k_32k'),
+      '32k_100k': t('usage.analysis.lengths.32k_100k'),
+      gte100k: t('usage.analysis.lengths.gte100k'),
+    }) },
+    { key: 'cache_transport', label: t('usage.cacheDiagnostic.transport'), options: options(transportLabels) },
+    { key: 'cache_key_source', label: t('usage.analysis.keySource'), options: options({
+      client: t('usage.analysis.keySources.client'),
+      derived: t('usage.analysis.keySources.derived'),
+      none: t('usage.analysis.keySources.none'),
+      empty: t('usage.analysis.keySources.empty'),
+      unknown: t('usage.analysis.keySources.unknown'),
+    }) },
+    { key: 'cache_conversation', label: t('usage.analysis.conversation'), options: options({
+      identified: t('usage.analysis.conversations.identified'),
+      unidentified: t('usage.analysis.conversations.unidentified'),
+    }) },
+    { key: 'cache_mode', label: t('usage.analysis.mode'), options: options({
+      full: t('usage.analysis.modes.full'),
+      delta: t('usage.analysis.modes.delta'),
+      explicit: t('usage.analysis.modes.explicit'),
+      prewarm: t('usage.analysis.modes.prewarm'),
+    }) },
   ] satisfies { key: keyof CacheFilters; label: string; options: SelectOption[] }[]
 })
 

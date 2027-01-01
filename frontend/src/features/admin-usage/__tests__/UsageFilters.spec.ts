@@ -124,8 +124,8 @@ it('keeps cache scope visible on drill-down without offering a broader cleanup',
   const wrapper = mountFilters()
   await wrapper.setProps({ mode: 'cache', showActions: true })
   expect(wrapper.find('[aria-label="usage.analysis.route"]').exists()).toBe(true)
-  expect(wrapper.find('[aria-label="usage.analysis.inputLength"]').exists()).toBe(true)
   for (const [label, values] of Object.entries({
+    'usage.analysis.inputLength': ['lt8k', '8k_32k', '32k_100k', 'gte100k'],
     'usage.cacheDiagnostic.transport': ['http_http', 'http_ws', 'ws_http', 'ws_ws'],
     'usage.analysis.keySource': ['client', 'derived', 'none', 'empty', 'unknown'],
     'usage.analysis.conversation': ['identified', 'unidentified'],
