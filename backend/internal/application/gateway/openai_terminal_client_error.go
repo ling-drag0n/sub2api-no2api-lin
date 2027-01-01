@@ -167,12 +167,16 @@ func isOpenAIStreamDeterministicClientError(payload []byte, message string) bool
 	if hasOpenAIStreamTransientRetryMarker(lower) {
 		return false
 	}
+	return isOpenAIStreamRequestErrorCode(code) || strings.Contains(typ, "invalid_request") || typ == "bad_request_error" || typ == "content_policy_violation" || (status == 400 && typ == "" && code == "")
+}
+
+func isOpenAIStreamRequestErrorCode(code string) bool {
 	switch code {
 	case "invalid_request", "invalid_request_error", "bad_request_error",
 		"previous_response_not_found", "thinking_signature_invalid", "cyber_policy", "content_policy_violation":
 		return true
 	}
-	return strings.Contains(typ, "invalid_request") || typ == "bad_request_error" || typ == "content_policy_violation" || (status == 400 && typ == "" && code == "")
+	return false
 }
 
 func terminalErrorFields(payload []byte) (string, string, string) {

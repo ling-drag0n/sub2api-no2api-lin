@@ -74,6 +74,9 @@ func GroupModelAllowlist() gin.HandlerFunc {
 			if c.FullPath() == "/v1beta/interactions" {
 				candidate = strings.TrimPrefix(strings.TrimSpace(candidate), "models/")
 			}
+			if apiKey.Group != nil && apiKey.Group.Platform == domain.PlatformOpenAI && (c.FullPath() == "/v1/messages" || c.FullPath() == "/messages") {
+				candidate = domain.NormalizeClaudeCodeLongContextModel(candidate)
+			}
 			candidate = strings.TrimSpace(candidate)
 			if candidate != "" {
 				normalizedModels = append(normalizedModels, candidate)

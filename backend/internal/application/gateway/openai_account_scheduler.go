@@ -3,7 +3,6 @@ package gateway
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"strings"
 	"time"
@@ -184,7 +183,11 @@ func SelectOpenAIAccountByGroup(
 			return selection, decision, nil
 		}
 		if err != nil {
-			lastErr = err
+			// A usable fallback group may be temporarily busy. Only report a
+			// channel denial if every attempted group had that same outcome.
+			if i == 0 || !errors.Is(err, domain.ErrChannelModelRestricted) {
+				lastErr = err
+			}
 			if !errors.Is(err, domain.ErrNoAvailableAccounts) && !errors.Is(err, appscheduler.ErrNoAvailableCompactAccounts) {
 				return selection, decision, err
 			}
@@ -326,7 +329,7 @@ func (s *OpenAIGatewayService) selectLegacyAccountByPreviousResponse(
 		return nil, false, nil
 	}
 	if s.checkChannelPricingRestriction(ctx, groupID, requestedModel) {
-		return nil, false, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", domain.ErrNoAvailableAccounts, requestedModel)
+		return nil, false, domain.ChannelModelRestrictedError(requestedModel)
 	}
 	accountID, account, responseID, store := s.resolveAccountByPreviousResponseIDForCapability(ctx, groupID, previousResponseID, requestedModel, excludedIDs, requiredCapability, requireCompact)
 	if accountID <= 0 || account == nil || store == nil {
@@ -491,7 +494,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 		slog.Warn("channel pricing restriction blocked request",
 			"group_id", gatewayprotocol.DerefGroupID(groupID),
 			"model", requestedModel)
-		return nil, decision, fmt.Errorf("%w supporting model: %s (channel pricing restriction)", domain.ErrNoAvailableAccounts, requestedModel)
+		return nil, decision, domain.ChannelModelRestrictedError(requestedModel)
 	}
 
 	var stickyAccountID int64
@@ -509,7 +512,7 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 		stickyPreviousAccountID = s.ResolveAccountIDByPreviousResponseIDForScheduler(ctx, groupID, previousResponseID, requestedModel, excludedIDs, requiredCapability, requireCompact)
 	}
 
-	return scheduler.Select(ctx, domain.OpenAIAccountScheduleRequest{
+	selection, decision, err := scheduler.Select(ctx, domain.OpenAIAccountScheduleRequest{
 		GroupID:                  groupID,
 		Platform:                 platform,
 		SessionHash:              sessionHash,
@@ -530,6 +533,10 @@ func (s *OpenAIGatewayService) selectAccountWithSchedulerOnce(
 		IsStreaming:              accounttransport.IsOpenAIStreamScheduling(ctx),
 		ExcludedIDs:              excludedIDs,
 	})
+	if errors.Is(err, domain.ErrNoAvailableAccounts) {
+		err = s.channelSelectionError(ctx, groupID, requestedModel, platform, requireCompact, requiredCapability, requiredImageCapability, requiredTransport, err)
+	}
+	return selection, decision, err
 }
 
 func (s *OpenAIGatewayService) IsOpenAIAccountTransportCompatible(account *domain.Account, requiredTransport domain.OpenAIUpstreamTransport) bool {
@@ -549,6 +556,9 @@ func (s *OpenAIGatewayService) IsOpenAIAccountTransportCompatible(account *domai
 		return (account.IsOpenAIOAuth() || account.IsOpenAIApiKey()) && !account.IsOpenAISIWC() &&
 			!account.IsExcelBPSEnabled() && account.SupportsOpenAIEndpointCapability(domain.OpenAIEndpointCapabilityResponses)
 	case domain.OpenAIUpstreamTransportResponsesWebsocketV2Ingress:
+		if account.Platform == domain.PlatformGrok {
+			return true
+		}
 		if openAIWSCooling(&s.openaiWSIngressHandshakeUntil, account.ID) || account.IsExcelBPSEnabled() || domain.ShouldForwardOpenAIResponsesViaRawChatCompletions(account) {
 			return false
 		}

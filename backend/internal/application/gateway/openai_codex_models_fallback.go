@@ -275,6 +275,7 @@ func buildLocalCodexModelsManifestBody(ids []string, accounts []domain.Account, 
 		}
 		entry["slug"], _ = json.Marshal(id)
 		normalizeCodexReasoningLevels(entry)
+		completeCodexInstructions(entry, id, true, len(ids))
 		models = append(models, entry)
 	}
 	if len(models) == 0 {

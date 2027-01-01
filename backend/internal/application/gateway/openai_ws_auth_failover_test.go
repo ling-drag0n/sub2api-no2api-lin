@@ -119,25 +119,32 @@ func TestForwardWSDial401SilentlyFallsBackToHTTP(t *testing.T) {
 }
 
 func TestIngressWSHandshakeFallbackScope(t *testing.T) {
-	svc := &OpenAIGatewayService{cfg: newSchedulerTestOpenAIWSV2Config()}
+	svc := &OpenAIGatewayService{cfg: newSchedulerTestOpenAIWSV2Config(), httpUpstream: &testutil.HttpUpstreamRecorder{}}
 	account := &domain.Account{ID: 805, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Concurrency: 1}
-	u := &openAIWSIngressSession{ctx: t.Context(), service: svc, account: account}
+	ctx := t.Context()
+	bridges := func(err error, canSwitch bool) bool {
+		c, _ := newOpenAIUpstreamErrorTestContext(t)
+		mapped, handled := svc.handleOpenAIWSIngressDialFailure(ctx, c, account, "m", err, canSwitch, false)
+		return handled && errors.Is(mapped, errOpenAIWSIngressHTTPBridge)
+	}
 	dial := &openaiws.OpenAIWSDialError{StatusCode: http.StatusUpgradeRequired}
-	require.False(t, u.fallbackOnHandshake(dial, "", "ctx_pool"))
+	require.False(t, bridges(dial, true))
 	svc.settingService = appsettings.NewSettingService(&gatewayTTLSettingRepo{data: map[string]string{
 		appsettings.SettingKeyOpenAIWebSocketIngressMode: appsettings.OpenAIWebSocketIngressModeEnabled,
 	}}, svc.cfg)
-	require.False(t, u.fallbackOnHandshake(dial, "", "ctx_pool"))
+	require.False(t, bridges(dial, true))
 	// 入口已经以 auto 模式升级时，该连接不受后续全局模式变更影响。
-	u.ctx = appsettings.WithOpenAIWSAdaptiveIngress(u.ctx)
+	ctx = appsettings.WithOpenAIWSAdaptiveIngress(ctx)
 	for _, status := range []int{401, 402, 429, 500} {
-		require.False(t, u.fallbackOnHandshake(&openaiws.OpenAIWSDialError{StatusCode: status}, "", "ctx_pool"))
+		require.False(t, bridges(&openaiws.OpenAIWSDialError{StatusCode: status}, true))
 	}
-	require.False(t, u.fallbackOnHandshake(errors.New("read event"), "", "ctx_pool"))
-	require.False(t, u.fallbackOnHandshake(&openaiws.OpenAIWSDialError{StatusCode: 426}, "resp_prev", "ctx_pool"))
+	require.False(t, bridges(errors.New("read event"), true))
+	require.False(t, bridges(dial, false))
+	require.False(t, bridges(&openaiws.OpenAIWSDialError{StatusCode: 403, ResponseBody: []byte(`{"error":{"message":"access denied"}}`)}, true))
+	require.False(t, bridges(&openaiws.OpenAIWSDialError{StatusCode: 404, Err: context.Canceled}, true))
 	require.False(t, openAIWSCooling(&svc.openaiWSIngressHandshakeUntil, account.ID))
 	for _, status := range []int{0, 400, 403, 404, 405, 426, 501, 502, 503, 504} {
-		require.True(t, u.fallbackOnHandshake(&openaiws.OpenAIWSDialError{StatusCode: status}, "", "ctx_pool"))
+		require.True(t, bridges(&openaiws.OpenAIWSDialError{StatusCode: status}, true), "status=%d", status)
 	}
 	require.False(t, svc.IsOpenAIAccountTransportCompatible(account, domain.OpenAIUpstreamTransportResponsesWebsocketV2Ingress))
 	require.True(t, svc.IsOpenAIAccountTransportCompatible(account, domain.OpenAIUpstreamTransportResponsesWebsocketV2HTTPBridgeFallback))
@@ -238,5 +245,42 @@ func TestIngressWSDial404FallsBackToHTTPBridge(t *testing.T) {
 			require.Equal(t, int32(1), rejectDialer.dialCount.Load())
 			require.NotNil(t, upstream.LastReq)
 		})
+	}
+}
+
+func TestIngressDialFailureMatrix(t *testing.T) {
+	for _, passthrough := range []bool{false, true} {
+		for _, status := range []int{0, 400, 401, 403, 404, 405, 426, 429, 501, 502, 503, 522, 529} {
+			for _, first := range []bool{true, false} {
+				svc := &OpenAIGatewayService{cfg: &config.Config{}}
+				c, _ := newOpenAIUpstreamErrorTestContext(t)
+				account := &domain.Account{ID: 3, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey}
+				dial := &openaiws.OpenAIWSDialError{StatusCode: status, ResponseBody: []byte(`{"error":{"message":"test"}}`), ResponseHeaders: http.Header{"Retry-After": {"120"}}, Err: errors.New("dial error")}
+				mapped, _ := svc.handleOpenAIWSIngressDialFailure(t.Context(), c, account, "m", dial, first, passthrough)
+				var fail *domain.UpstreamFailoverError
+				require.Equal(t, first && status != 400, errors.As(mapped, &fail), "status=%d first=%v", status, first)
+				if fail != nil && status != 0 {
+					require.Equal(t, status, fail.StatusCode)
+					require.Equal(t, "120", fail.ResponseHeaders.Get("Retry-After"))
+					if status == 501 {
+						require.False(t, fail.ShouldReportAccountScheduleFailure())
+					}
+					if status == 429 {
+						require.Equal(t, dial.ResponseBody, fail.ResponseBody)
+					}
+				}
+			}
+		}
+	}
+}
+func TestIngressDialCancellationAndLocalQueueNeverSwitch(t *testing.T) {
+	svc := &OpenAIGatewayService{}
+	account := &domain.Account{ID: 11, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey}
+	for _, err := range []error{context.DeadlineExceeded, context.Canceled, openaiws.ErrOpenAIWSConnQueueFull, openaiws.ErrOpenAIWSPreferredConnUnavailable, errors.New("prepare headers")} {
+		c, _ := newOpenAIUpstreamErrorTestContext(t)
+		mapped, _ := svc.handleOpenAIWSIngressDialFailure(t.Context(), c, account, "m", err, true, false)
+		var fail *domain.UpstreamFailoverError
+		require.False(t, errors.As(mapped, &fail))
+		require.ErrorIs(t, mapped, err)
 	}
 }

@@ -6,6 +6,10 @@
 
 拥有账号生命周期、凭据持久化、手动测试、用量与额度查询、质量巡检、定时测试和上游计费探测。`account_test*`、`account_usage*`、`account_quality*`、`scheduled_test*` 和 `upstream_*` 按各自运行状态维护实现。
 
+`account_video_test_*.go` 负责[管理员视频生成测试](../../../../docs/CUSTOM_MODELS_AND_MEDIA.md#管理员视频生成测试)。仅单独的手动提交接口创建供应商任务。连接测试和定时任务保持只读。幂等记录绑定管理员、账号和测试编号，查询和下载复用同一任务。
+
+`account_test_models.go` 根据 OpenAI 账号配置提供本地测试目录。普通映射探测使用目标模型，自动透传探测保留请求模型。手动同步上游模型继续使用 `upstream_model_catalog.go`。
+
 `account_proxy_intent.go` 让账号编辑、状态变更和 CRS 同步区分「未编辑代理」和「主动更换或清除代理」。部分更新交由仓储按锁定行合并，避免用旧账号对象撤销并发均分。
 
 质量巡检由 `account_quality_monitoring.go` 编排；`account_quality_capability.go` 筛选可答题的通道，`account_quality_probe.go` 管理预置题、独立判题和自动停调/恢复。`account_quality_monitor.go` 保留综合判定与分组切换；账号列表只用答题结果判色。连续次数和跨轮判定以账号已保存的状态为准，运行报告只用于展示。详见[质量巡检链路](../../../../docs/REQUEST_LIFECYCLES.md#账号级质量监控与降智分组切换)。

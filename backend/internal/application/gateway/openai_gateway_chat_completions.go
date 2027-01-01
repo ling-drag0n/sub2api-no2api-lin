@@ -303,6 +303,14 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 		responsesReq.Input = nil
 	}
 
+	responsesLite := account.IsOpenAI() && c != nil && c.Request != nil && isOpenAIResponsesLiteHeader(c.GetHeader(gatewayprotocol.ResponsesLiteHeader))
+	if responsesLite {
+		responsesBody, err = normalizeOpenAIForwardLiteRequest(c, account, responsesBody)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	if account.IsOpenAISIWC() {
 		prepared, planErr := prepareSIWCHTTPRequest(c, account, responsesBody, siwcTransportHTTP)
 		if planErr != nil {
@@ -320,6 +328,7 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 		codexResult := applyCodexOAuthTransformWithOptions(reqBody, codexOAuthTransformOptions{
 			SkipDefaultInstructions:             !isResponsesShape,
 			OmitPromotedSystemMessagesFromInput: !isResponsesShape && !isJSONObjectFormat,
+			ResponsesLite:                       responsesLite,
 		})
 		if !isResponsesShape {
 			ensureCodexOAuthInstructionsField(reqBody)

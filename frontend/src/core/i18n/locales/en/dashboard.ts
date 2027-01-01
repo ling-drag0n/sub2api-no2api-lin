@@ -909,7 +909,7 @@ export default {
       filters: 'Filters',
       filterTitle: 'Filter Options',
       resetFilters: 'Reset',
-      billingModeLabel: 'Billing Mode',
+      billingModeLabel: 'Model Type & Billing',
       onlyExclusive: 'Exclusive only',
       onlySubscription: 'Subscription only',
       onlyHealthy: 'Healthy only',
@@ -990,6 +990,8 @@ export default {
       loginToCreateKey: 'Sign in to Create Key',
       createKeyHint: 'Redirects to API Keys with this group automatically pre-selected.',
       stepSnippet: 'Client Code Snippet',
+      videoPrompt: 'A slow camera move towards a lighthouse at sunset',
+      videoHint: 'Adjust duration, resolution and references to match the model. Running this example submits a video generation task and may incur charges.',
       shortAction: 'Connect',
       healthAlertTitle: 'This group is currently degraded or unhealthy',
       healthAlertDesc: 'Consider switching to a healthy alternative group offering the same model.',
@@ -1030,6 +1032,7 @@ export default {
     },
     detail: {
       noModels: 'No models configured for this group',
+      noQuote: 'Price unavailable',
       noPricing: 'Pricing not configured',
       peakNote: 'Peak hours {window}: billing rate ×{multiplier}'
     },

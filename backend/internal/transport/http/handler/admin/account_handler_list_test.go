@@ -300,7 +300,7 @@ func TestAccountHandlerListPerformanceOptIn(t *testing.T) {
 		ID: 81, Name: "performance", Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
 		Status: service.StatusActive, CreatedAt: now, UpdatedAt: now,
 		Extra: map[string]any{"account_quality_history": []any{
-			map[string]any{"checked_at": now.Format(time.RFC3339Nano), "answer_outcome": "wrong"},
+			map[string]any{"checked_at": now.Add(-time.Minute).Format(time.RFC3339Nano), "answer_outcome": "wrong"},
 		}},
 	}}
 	repo := &accountListPerformanceRepo{}

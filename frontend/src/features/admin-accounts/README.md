@@ -30,6 +30,9 @@ OpenAI 普通 OAuth 账号在「重新授权」中复用授权守护的外部授
 `AccountProxyBalanceDialog.vue` 与 `useAccountProxyBalance.ts` 展示服务端筛选的候选代理，负责搜索、选择和确认。默认保留明确出口与回退，重新均衡会提示将覆盖的出口和清除的回退。预览按 ID 核对节点和负载行，分配计算由服务端负责。选择变化作废旧预览，刷新代理只保留原选择与可用池的交集。结果未知、仍在执行或退避时用同一幂等键重试。成功后刷新列表，仅在勾选仍与提交一致时清空，取消时保留。详见[勾选账号批量操作](../../../../docs/REQUEST_LIFECYCLES.md#勾选账号复制邮箱和代理均分)。
 
 编辑弹窗打开后保留账号初始快照，后台刷新不覆盖草稿。`accountEditUpdatePayload.ts` 只在明确改绑时发送 `proxy_id`，清除发送 `0`，影子账号不单独编辑代理。
+
+[管理员视频生成测试](../../../../docs/CUSTOM_MODELS_AND_MEDIA.md#管理员视频生成测试)由 `AccountVideoTestPanel.vue` 和 `useAccountVideoTest.ts` 管理。账号和渠道入口共用 `accountVideoTestDatasource.ts`。只有确认费用后才创建任务，暂停、重开和下载均复用已有回执。
+
 多模态账号在创建和编辑时复用 `MultimodalProviderFields.vue`。选择[第三方视频供应商](../../../../docs/CUSTOM_MODELS_AND_MEDIA.md#第三方视频供应商)后，通过 `/v1/models` 获取模型，连接测试只核对目录。切换新建账号的来源时清理未修改的内置中转模型，保留手动映射。
 
 `AccountsPage.vue` 通过 `useAccountUsageCache.ts` 为列表和检查面板共享用量数据。同一版本和来源复用查询，手动刷新令牌变化时重新获取。缓存和进行中的请求索引各最多 512 项，数据有效期 5 分钟，管理员切换或页面销毁时清理。
@@ -128,6 +131,8 @@ OpenAI 与 Anthropic API-key 的 WebSearch 模拟共用已有三态字段和全�
 `presentation/accountCreateOpenAIExtra.ts` 构造创建账号的 OpenAI extra；`openaiImageSizeTiers.ts` 与 `OpenAIImageSizeTiersField.vue` 统一创建、编辑和批量更新的图片档位。缺省/全选不限，批量 null 不修改、显式空数组清除限制；启用前须完成全部节点升级，见 [同步审查](../../../../docs/UPSTREAM_SYNC_20261104.md)。
 
 `AdminAccountTestDialog.vue` 与 `AccountTestDialog.vue` 为原生 GPT Image 2.6 提供 SVG/GIF 输出测试，使用共享 `GPTImageOutputFields.vue`，结果按实际格式预览和下载。后端校验文件而非只看格式标签；ChatGPT App 账号的 GIF 测试走 conversation animation intent，SVG 测试自动回退到 Codex legacy Images 链路。
+
+两个连接测试入口均支持按模型 ID 搜索或手输。图片提示词和格式选项按实际映射目标展示，发起探测时提交公开模型 ID，由后端读取当前账号配置。
 
 `CNProviderUsageCell.vue` 保留手动探测结果直到供应商快照实际变化；账号/模式切换与卸载使旧响应失效，
 普通列表刷新不新增探测。Gemini refetch 有旧结果时继续展示进度条。Command Code/Cline 仅官方主机显示余额查询；

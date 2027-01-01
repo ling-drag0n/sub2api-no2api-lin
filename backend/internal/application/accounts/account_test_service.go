@@ -57,11 +57,6 @@ const (
 	defaultAntigravityTestModel = "claude-sonnet-4-6"
 )
 
-// isOpenAIImageModel checks if the model is an OpenAI image generation model (e.g. gpt-image-2).
-func isOpenAIImageModel(model string) bool {
-	return strings.HasPrefix(strings.ToLower(model), "gpt-image-")
-}
-
 // AccountTestService handles account testing operations
 type AccountTestService struct {
 	accountRepo               ports.AccountRepository
@@ -80,6 +75,7 @@ type AccountTestService struct {
 	oauthGatewayLimiter       AccountOAuthGatewayLimiter
 	settingService            AccountTestSettingsReader
 	probeHealth               QualityProbeHealth
+	videoTestGateway          AccountVideoTestGateway
 }
 
 // SetSettingService wires the persisted gateway settings used by OpenAI OAuth
@@ -592,7 +588,7 @@ func (s *AccountTestService) testBedrockAccountConnection(c *gin.Context, ctx co
 	return nil
 }
 
-// testOpenAIAccountConnection tests an OpenAI account's connection
+// TestOpenAIAccountConnection tests an OpenAI account's connection.
 func (s *AccountTestService) TestOpenAIAccountConnection(c *gin.Context, account *domain.Account, modelID string, prompt string, mode string) error {
 	ctx := c.Request.Context()
 	quality := isQualityProbeRequest(ctx)
@@ -602,7 +598,14 @@ func (s *AccountTestService) TestOpenAIAccountConnection(c *gin.Context, account
 	// the ordinary /responses endpoint, so legacy compact-only model mappings do
 	// not apply to this probe.
 	requestedModel := openAIConnectionTestModel(account, modelID)
-	testModelID := account.GetMappedModel(requestedModel)
+	testModelID := strings.TrimSpace(requestedModel)
+	// Passthrough mapping keys can filter eligibility but do not rewrite the
+	// probe's model. Native compaction uses the normal Responses model, too.
+	if !account.IsOpenAIPassthroughEnabled() {
+		if mapped := strings.TrimSpace(account.GetMappedModel(testModelID)); mapped != "" {
+			testModelID = mapped
+		}
+	}
 	if account.IsOllamaCloud() && isOllamaClefModel(testModelID) {
 		if quality {
 			return s.sendErrorAndEnd(c, "Quality probe requires a text model")
@@ -619,7 +622,7 @@ func (s *AccountTestService) TestOpenAIAccountConnection(c *gin.Context, account
 		return s.testOpenAICompactConnection(c, account, testModelID)
 	}
 
-	isImageModel := isOpenAIImageModel(testModelID)
+	isImageModel := domain.IsGPTImageGenerationModel(testModelID)
 	if !isImageModel && s.customModelCapabilities != nil {
 		configured, err := s.customModelCapabilities.HasCapability(ctx, testModelID, "image")
 		if err != nil {
@@ -2004,6 +2007,7 @@ func (s *AccountTestService) ConfigureGatewayRuntime(gateway AccountTestGateway,
 	s.openAIModelsManifest = gateway
 	s.customModelCapabilities = capabilities
 	s.probeHealth = nilcontract.Normalize(health)
+	s.videoTestGateway, _ = gateway.(AccountVideoTestGateway)
 }
 
 // SetUpstreamModelsCacheInvalidator connects the shared model cache after wiring.

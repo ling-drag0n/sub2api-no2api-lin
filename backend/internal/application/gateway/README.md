@@ -17,7 +17,8 @@
 | HTTP/SSE 单次尝试 | `openai_gateway_forward_http.go`、`openai_gateway_stream*.go` |
 | 可选 HTTP 工具调用兼容 | `openai_http_tool_turn.go` 串联按 Key 选取的策略；`_input.go` 配对，`_wire.go` 复核出站，`_history.go` 和 `_sse.go` 仅在显式允许时留存一轮完整原件。默认关闭，见[请求生命周期](../../../../docs/REQUEST_LIFECYCLES.md)。 |
 | Chat Completions 回程 | `openai_gateway_chat_completions.go` 处理流式事件，`openai_gateway_chat_completions_buffered.go` 聚合非流式 JSON，`openai_stream_rule.go` 按本次尝试的原始错误帧执行停调策略 |
-| WS 入口与逐轮编排 | `openai_ws_forwarder_ingress*.go`、`openai_ws_forwarder_v2*.go`；`openai_ws_bridge_dispatch.go` 判断 API Key 桥接的未发送帧是否可移交重调度 |
+| Grok 原生网页和 X 搜索、语音 | `openai_x_search.go`、`grok_voice.go` 负责上游请求、语音归属与计量 |
+| WS 入口与逐轮编排 | `openai_ws_ingress_dial.go`、`openai_ws_forwarder_ingress*.go`、`openai_ws_forwarder_v2*.go`；`openai_ws_bridge_dispatch.go` 判断 API Key 桥接的未发送帧是否可移交重调度 |
 | App / 原生 Images | `openai_images*.go` |
 | OpenAI 推理能力 | `openai_reasoning_capability.go` 根据实际出站模型适配档位。`openai_codex_group_capabilities.go` 汇总分组内可用账号的推理档位和上下文窗口，保留来源清单的输入模态 |
 | Seedance 视频任务、计价与归属 | `multimodal_media*.go`、`multimodal_seedance.go`、`multimodal_ark*.go`、`multimodal_video_token_billing.go`、`video_balance_hold*.go` |

@@ -101,3 +101,5 @@ API Key 列表排序由 `api_key_repo_sort.go` 定义，在 SQL 分页前按第�
 人工、质量检测和 SIWC 额度造成的暂停继续生效，独立冷却和质量历史保留。
 
 `account_repo_scheduling.go` 的 `SetModelRateLimitIfLater` 用单条条件 UPDATE 延长模型冷却，供猜测性的 429 兜底使用；显式重置和恢复继续使用原写入方法。无需先读取账号，也不新增迁移。
+
+`grok_voice_owners.go` 负责自定义声音的持久归属和分页元数据。查询范围由用户、API Key、分组和创建账号决定。迁移 395 不复制音频。

@@ -248,7 +248,7 @@ func TestAdminKeyResourceCatalogCoversAccountAndGroupRoutes(t *testing.T) {
 }
 
 // Cross-account aggregates, provider-wide settings, imports, exports, OAuth
-// bootstrap and group configuration writes are outside resource policies.
+// bootstrap, paid video tests and group configuration writes are outside resource policies.
 const adminKeyResourceDeniedRoutes = `
 POST /accounts/emails/batch
 POST /accounts/proxy-balance/preview
@@ -260,6 +260,10 @@ POST /accounts/upstream-billing-probe/group-preview
 GET /accounts/ollama-cloud-usage/settings
 PUT /accounts/ollama-cloud-usage/settings
 POST /accounts/:id/duplicate
+GET /accounts/:id/video-test/options
+POST /accounts/:id/video-test
+GET /accounts/:id/video-test/:test_id
+GET /accounts/:id/video-test/:test_id/content
 POST /accounts/check-mixed-channel
 POST /accounts/import/codex-session
 POST /accounts/sync/crs
