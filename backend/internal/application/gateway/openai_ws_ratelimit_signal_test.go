@@ -530,6 +530,7 @@ func TestOpenAIGatewayService_ProxyResponsesWebSocketFromClient_ErrorEventUsageL
 		var failoverErr *domain.UpstreamFailoverError
 		require.ErrorAs(t, serverErr, &failoverErr)
 		require.Equal(t, http.StatusTooManyRequests, failoverErr.StatusCode)
+		require.True(t, failoverErr.StreamUsageLimitReached)
 		require.Len(t, repo.rateLimitCalls, 1)
 		require.WithinDuration(t, time.Unix(resetAt, 0), repo.rateLimitCalls[0], 2*time.Second)
 	case <-time.After(5 * time.Second):
@@ -712,6 +713,10 @@ func TestWSIngress429RecordsOnceWithoutChangingDelivery(t *testing.T) {
 	}{
 		{"no prewarm", false, [][]byte{failed}, false, false},
 		{"semantic code", true, [][]byte{codeOnly}, false, false},
+		{"usage before failure", true, [][]byte{[]byte(`{"type":"codex.response.metadata","usage":{"total_tokens":2}}`), failed}, false, false},
+		{"tool before failure", true, [][]byte{[]byte(`{"type":"codex.rate_limits","response":{"output":[{"type":"function_call","name":"f"}]}}`), failed}, false, false},
+		{"metered quota", true, [][]byte{[]byte(`{"type":"response.failed","response":{"id":"resp_limit","usage":{"input_tokens":4},"error":{"status_code":429,"code":"quota_exceeded"}}}`)}, false, false},
+		{"tool already emitted", true, [][]byte{[]byte(`{"type":"response.failed","response":{"id":"resp_limit","output":[{"type":"function_call","name":"f"}],"error":{"status_code":429,"code":"insufficient_quota"}}}`)}, false, false},
 		{"after output", true, [][]byte{delta, failed}, false, false},
 		{"paired errors", false, [][]byte{delta, bare, failed}, false, false},
 		{"reset in terminal only", false, [][]byte{delta, bare, withReset}, true, false},
@@ -762,6 +767,7 @@ func TestWSIngress429KeepsModelResetBeforeFailover(t *testing.T) {
 		var failure *domain.UpstreamFailoverError
 		require.ErrorAs(t, err, &failure)
 		require.Equal(t, http.StatusTooManyRequests, failure.StatusCode)
+		require.True(t, failure.StreamUsageLimitReached)
 	case <-time.After(5 * time.Second):
 		t.Fatal("waiting for ingress 429 failover timed out")
 	}
@@ -778,6 +784,7 @@ func TestWSIngressBareStatus429BeforeOutputFailsOverOnce(t *testing.T) {
 		var failure *domain.UpstreamFailoverError
 		require.ErrorAs(t, err, &failure)
 		require.Equal(t, http.StatusTooManyRequests, failure.StatusCode)
+		require.False(t, failure.StreamUsageLimitReached)
 	case <-time.After(5 * time.Second):
 		t.Fatal("waiting for bare 429 failover timed out")
 	}

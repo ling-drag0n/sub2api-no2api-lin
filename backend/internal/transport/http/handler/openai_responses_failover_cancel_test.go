@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 
+	appops "github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	middleware2 "github.com/DR-lin-eng/sub2api-no2api/internal/transport/http/server/middleware"
@@ -198,4 +199,39 @@ func TestOpenAIGatewayHandlerResponses_FailoverContinuesForConnectedClient(t *te
 	require.Equal(t, []int64{1, 2}, upstream.calls(), "在线客户端应正常切换账号")
 	require.Equal(t, http.StatusBadGateway, rec.Code)
 	require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
+}
+
+func TestOpenAIGatewayHandlerResponses_AccountSwitchMetricsMatchActualHTTPCalls(t *testing.T) {
+	service.EnableOpenAIAdvancedSchedulerStickyWeightedForTest(t)
+	for _, tc := range []struct {
+		name             string
+		budget, poolSize int
+		wantCalls        []int64
+		wantSwitches     int64
+	}{
+		{"budget exhausted", 0, 2, []int64{1}, 0},
+		{"no backup", 2, 1, []int64{1}, 0},
+		{"both failed", 2, 2, []int64{1, 2}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := &openAIResponsesFailoverCancelUpstream{}
+			h := newOpenAIResponsesFailoverTestHandler(t, upstream, func(accounts *[]service.Account, _ *config.Config) {
+				*accounts = (*accounts)[:tc.poolSize]
+			})
+			h.maxAccountSwitches = tc.budget
+			c, rec := newOpenAIResponsesFailoverTestContext(t, nil)
+			h.Responses(c)
+			require.Equal(t, http.StatusBadGateway, rec.Code)
+			require.Equal(t, tc.wantCalls, upstream.calls())
+			require.Equal(t, tc.wantSwitches, h.gatewayService.SnapshotOpenAIAccountSchedulerMetrics().AccountSwitchTotal)
+
+			entry := &service.OpsInsertErrorLogInput{}
+			applyOpsUpstreamFieldsFromContext(c, entry)
+			require.NoError(t, appops.SanitizeOpsUpstreamErrorsForQueue(entry))
+			require.NotNil(t, entry.UpstreamErrorsJSON)
+			count := gjson.Get(*entry.UpstreamErrorsJSON, "@reverse.0.request_switch_count")
+			require.True(t, count.Exists())
+			require.Equal(t, tc.wantSwitches, count.Int())
+		})
+	}
 }

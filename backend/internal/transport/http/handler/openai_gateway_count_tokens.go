@@ -101,6 +101,7 @@ func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
 	var failedAccountIDs map[int64]struct{}
 	var lastFailoverErr *domain.UpstreamFailoverError
 	switchCount := 0
+	var dispatch openAIAccountDispatch
 	for {
 		routingStart := time.Now()
 		selection, _, selectErr := gatewaycore.SelectOpenAIAccountByGroup(c.Request.Context(), apiKey.GroupID,
@@ -164,6 +165,7 @@ func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
 			if selection.Acquired && selection.ReleaseFunc != nil {
 				defer selection.ReleaseFunc()
 			}
+			dispatch.record(c, h.gatewayService, account.ID)
 			return h.gatewayService.ForwardResponsesInputTokens(attemptCtx, c, account, attemptBody)
 		}()
 		if forwardErr == nil || h.handleOpenAIDispatchStop(c, forwardErr, false, false) {
@@ -186,7 +188,6 @@ func (h *OpenAIGatewayHandler) ResponsesInputTokens(c *gin.Context) {
 			return
 		}
 		switchCount++
-		h.gatewayService.RecordOpenAIAccountSwitch()
 		reqLog.Warn("openai_input_tokens.account_rate_limit_switching",
 			zap.Int64("account_id", account.ID),
 			zap.Int("switch_count", switchCount),
@@ -387,6 +388,7 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 	var failedAccountIDs map[int64]struct{}
 	var lastFailoverErr *domain.UpstreamFailoverError
 	switchCount := 0
+	var dispatch openAIAccountDispatch
 
 	for {
 		requestStart := time.Now()
@@ -487,6 +489,7 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 			if accountRelease != nil {
 				defer accountRelease()
 			}
+			dispatch.record(c, h.gatewayService, account.ID)
 			return h.gatewayService.ForwardCountTokensAsAnthropic(attemptCtx, c, account, attemptBody, defaultMappedModel)
 		}()
 		if forwardErr == nil || h.handleOpenAIDispatchStop(c, forwardErr, false, true) {
@@ -512,7 +515,6 @@ func (h *OpenAIGatewayHandler) CountTokens(c *gin.Context) {
 			return
 		}
 		switchCount++
-		h.gatewayService.RecordOpenAIAccountSwitch()
 		reqLog.Warn("openai_count_tokens.upstream_failover_switching",
 			zap.Int64("account_id", account.ID),
 			zap.Int("upstream_status", failoverErr.StatusCode),

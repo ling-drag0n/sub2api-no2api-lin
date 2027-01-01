@@ -180,6 +180,7 @@ type openAIWSDispatch struct {
 	deadline time.Time
 	offset   int
 	blocked  bool
+	accounts openAIAccountDispatch
 }
 
 // 原生 WS 由一次调用管理整条连接。桥接下一帧先退出本次调用，释放槽位、
@@ -498,7 +499,6 @@ func (h *OpenAIGatewayHandler) dispatchResponsesWS(c *gin.Context, wsConn *coder
 		if failoverErr.Scope == domain.GatewayFailureScopeRequest && sessionHash != "" {
 			ctx = h.gatewayService.PreserveOpenAIStickyBindingForFailover(ctx, apiKey.GroupID, sessionHash, account.ID)
 		}
-		h.gatewayService.RecordOpenAIAccountSwitch()
 		addFailedAccountID(&failedAccountIDs, account.ID)
 		lastFailoverErr = failoverErr
 		if switchCount >= maxAccountSwitches {
@@ -774,7 +774,8 @@ func (h *OpenAIGatewayHandler) dispatchResponsesWS(c *gin.Context, wsConn *coder
 		var turnPricing openAIWSTurnPricing
 		var turnBillingAPIKeys openAIWSTurnBillingAPIKeys
 		attemptUsageCtx := openAIWSAttemptUsageContext(wsAttemptCtx)
-		attemptSwitches := switchCount
+		session.accounts.record(c, h.gatewayService, account.ID)
+		attemptSwitches := session.accounts.switches
 		hooks := &openaiws.OpenAIWSIngressHooks{
 			ForceHTTPBridge: bridgeSelected,
 			BridgeDeadline:  session.deadline,

@@ -245,6 +245,7 @@ func (h *OpenAIGatewayHandler) runForcedOpenAIImageChild(
 	}
 	var failedAccountIDs map[int64]struct{}
 	maxSwitches := h.maxAccountSwitches
+	var dispatch openAIAccountDispatch
 	for switchCount := 0; ; switchCount++ {
 		selection, _, selectErr := h.gatewayService.SelectAccountWithSchedulerForImages(
 			ctx,
@@ -308,6 +309,7 @@ func (h *OpenAIGatewayHandler) runForcedOpenAIImageChild(
 			if release != nil {
 				defer release()
 			}
+			dispatch.record(childContext, h.gatewayService, account.ID)
 			return h.gatewayService.ForwardOpenAIResponsesImagePlan(
 				ctx, childContext, account, input.plan, input.requestModel, upstreamModel, 1, input.stream, true, start,
 			)
@@ -316,7 +318,6 @@ func (h *OpenAIGatewayHandler) runForcedOpenAIImageChild(
 			var failoverErr *domain.UpstreamFailoverError
 			if errors.As(forwardErr, &failoverErr) && switchCount < maxSwitches {
 				h.gatewayService.ReportOpenAIAccountScheduleResult(account.ID, upstreamModel, false, nil)
-				h.gatewayService.RecordOpenAIAccountSwitch()
 				addFailedAccountID(&failedAccountIDs, account.ID)
 				continue
 			}

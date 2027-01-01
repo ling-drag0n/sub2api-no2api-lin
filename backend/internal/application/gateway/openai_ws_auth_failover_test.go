@@ -143,12 +143,29 @@ func TestIngressWSHandshakeFallbackScope(t *testing.T) {
 	require.False(t, bridges(&openaiws.OpenAIWSDialError{StatusCode: 403, ResponseBody: []byte(`{"error":{"message":"access denied"}}`)}, true))
 	require.False(t, bridges(&openaiws.OpenAIWSDialError{StatusCode: 404, Err: context.Canceled}, true))
 	require.False(t, openAIWSCooling(&svc.openaiWSIngressHandshakeUntil, account.ID))
-	for _, status := range []int{0, 400, 403, 404, 405, 426, 501, 502, 503, 504} {
+	for _, status := range []int{400, 403, 404, 405, 426, 501} {
 		require.True(t, bridges(&openaiws.OpenAIWSDialError{StatusCode: status}, true), "status=%d", status)
 	}
 	require.False(t, svc.IsOpenAIAccountTransportCompatible(account, domain.OpenAIUpstreamTransportResponsesWebsocketV2Ingress))
 	require.True(t, svc.IsOpenAIAccountTransportCompatible(account, domain.OpenAIUpstreamTransportResponsesWebsocketV2HTTPBridgeFallback))
 	require.False(t, svc.isOpenAIWSFallbackCooling(account.ID))
+}
+
+func TestIngressDialTransportFailuresUseSchedulerInAutoMode(t *testing.T) {
+	ctx := appsettings.WithOpenAIWSAdaptiveIngress(t.Context())
+	for _, passthrough := range []bool{false, true} {
+		for _, status := range []int{0, 502, 503, 504} {
+			svc := &OpenAIGatewayService{cfg: newSchedulerTestOpenAIWSV2Config(), httpUpstream: &testutil.HttpUpstreamRecorder{}}
+			account := &domain.Account{ID: 805, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth, Concurrency: 1}
+			c, _ := newOpenAIUpstreamErrorTestContext(t)
+			dial := &openaiws.OpenAIWSDialError{StatusCode: status, Err: errors.New("dial error")}
+			mapped, handled := svc.handleOpenAIWSIngressDialFailure(ctx, c, account, "m", dial, true, passthrough)
+			require.True(t, handled)
+			var failure *domain.UpstreamFailoverError
+			require.ErrorAs(t, mapped, &failure, "status=%d passthrough=%v", status, passthrough)
+			require.False(t, openAIWSCooling(&svc.openaiWSIngressHandshakeUntil, account.ID))
+		}
+	}
 }
 
 func TestIngressWSDial404FallsBackToHTTPBridge(t *testing.T) {

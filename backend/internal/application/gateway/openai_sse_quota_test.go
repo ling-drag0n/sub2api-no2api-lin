@@ -23,7 +23,7 @@ func TestOpenAIStreamTerminalQuotaClassification(t *testing.T) {
 				value := strings.ToUpper(quota)
 				payload := []byte(`{"type":"response.failed","response":{"error":{"` + field + `":" ` + value + ` "}}}`)
 				require.Equal(t, http.StatusTooManyRequests, OpenAIStreamFailedEventSemanticStatus(payload, "Quota exhausted"))
-				require.True(t, isOpenAITerminalQuotaExhaustedResponse(payload))
+				require.Equal(t, quota, openAIStreamQuotaCode(payload))
 			})
 		}
 	}
@@ -36,7 +36,7 @@ func TestOpenAIStreamQuotaClassificationKeepsExplicitCodePrecedence(t *testing.T
 		`{"type":"response.failed","response":{"error":{"code":"quota_exceeded","code":"unrelated"}}}`,
 	} {
 		require.Equal(t, http.StatusBadGateway, OpenAIStreamFailedEventSemanticStatus([]byte(payload), "Quota exhausted"))
-		require.False(t, isOpenAITerminalQuotaExhaustedResponse([]byte(payload)))
+		require.Empty(t, openAIStreamQuotaCode([]byte(payload)))
 	}
 	require.Equal(t, http.StatusTooManyRequests, OpenAIStreamFailedEventSemanticStatus(
 		[]byte(`{"type":"response.failed","response":{"error":{"type":"server_error","code":"rate_limit_exceeded"}}}`), ""))
@@ -83,6 +83,7 @@ func TestOpenAIStreamTerminalQuota(t *testing.T) {
 					var failure *domain.UpstreamFailoverError
 					require.ErrorAs(t, err, &failure)
 					require.Equal(t, http.StatusTooManyRequests, failure.StatusCode)
+					require.True(t, failure.StreamUsageLimitReached)
 					require.Empty(t, output)
 					require.Len(t, repo.rateLimitCalls, 1)
 					require.Empty(t, repo.modelRateLimitCalls)
@@ -123,10 +124,23 @@ func TestOpenAIStreamBareQuota(t *testing.T) {
 				var failure *domain.UpstreamFailoverError
 				require.ErrorAs(t, err, &failure)
 				require.Equal(t, http.StatusTooManyRequests, failure.StatusCode)
+				require.True(t, failure.StreamUsageLimitReached)
 				require.Empty(t, output)
 				require.Empty(t, repo.rateLimitCalls)
 				require.Equal(t, []string{"gpt-5"}, repo.modelRateLimitCalls)
 				require.WithinDuration(t, time.Now().Add(2*time.Hour), repo.modelResetAt, 2*time.Second)
+			})
+		}
+		for _, tc := range []struct{ name, preamble, ending string }{
+			{"prior-usage", `{"type":"codex.response.metadata","usage":{"total_tokens":2}}`, failed},
+			{"prior-tool-eof", `{"type":"response.in_progress","response":{"output":[{"type":"function_call","name":"f"}]}}`, bare},
+		} {
+			t.Run(fmt.Sprintf("pass=%t/%s", pass, tc.name), func(t *testing.T) {
+				_, output, err := runQuotaSSE(t, pass, false, tc.preamble, tc.ending)
+				var failure *domain.UpstreamFailoverError
+				require.Error(t, err)
+				require.NotErrorAs(t, err, &failure)
+				require.Contains(t, output, "response.failed")
 			})
 		}
 		t.Run(fmt.Sprintf("pass=%t/partial-eof", pass), func(t *testing.T) {

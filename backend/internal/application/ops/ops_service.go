@@ -658,6 +658,9 @@ func sanitizeOpsUpstreamErrors(entry *domain.OpsInsertErrorLogInput) error {
 		sanitized = append(sanitized, &evCopy)
 	}
 
+	if len(sanitized) > 0 {
+		sanitized[len(sanitized)-1].RequestSwitchCount = entry.RequestSwitchCount
+	}
 	entry.UpstreamErrorsJSON = marshalOpsUpstreamErrors(sanitized)
 	entry.UpstreamErrors = nil
 	return nil

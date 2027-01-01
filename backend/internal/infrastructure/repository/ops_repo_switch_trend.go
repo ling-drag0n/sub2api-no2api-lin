@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 )
 
@@ -26,14 +27,8 @@ func (r *opsRepository) GetSwitchTrend(ctx context.Context, filter *domain.OpsDa
 	q := `
 SELECT
   ` + bucketExpr + ` AS bucket,
-  COALESCE(SUM(CASE
-    WHEN split_part(ev->>'kind', ':', 1) IN ('failover', 'retry_exhausted_failover', 'failover_on_400') THEN 1
-    ELSE 0
-  END), 0) AS switch_count
+  ` + ops.AccountSwitchCountSQL + ` AS switch_count
 FROM ops_error_logs
-CROSS JOIN LATERAL jsonb_array_elements(
-  COALESCE(NULLIF(upstream_errors, 'null'::jsonb), '[]'::jsonb)
-) AS ev
 ` + where + `
   AND upstream_errors IS NOT NULL
 GROUP BY 1

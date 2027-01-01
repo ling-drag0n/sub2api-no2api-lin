@@ -198,10 +198,10 @@ func (f *openAIResponsesStream) processDataLine(line, data string, queueDrained,
 	observeOpenAITiming(f.c, dataBytes, eventTypeRaw)
 	if openAIStreamDataSignalsOutputProgressTrimmed(trimmedData, eventType) {
 		f.sawOutputProgressEvent = true
+	} else if !f.clientOutputStarted {
+		f.failureRules.observePreamble(eventType, dataBytes)
 	}
-	// 前置帧可能已上报用量，失败终态未必会再次携带。文本增量无需扫描。
-	if f.repairEncrypted != nil && (f.sawOutputProgressEvent ||
-		openAIStreamEventIsPreambleTrimmed(eventType) && (openAIResponseFailureReportsUsage(dataBytes) || openAIJSONFailureHasSemanticOutput(dataBytes))) {
+	if f.repairEncrypted != nil && (f.sawOutputProgressEvent || f.failureRules.preambleProgress) {
 		f.repairEncrypted = nil
 	}
 	failureEnvelopeMessage := ""
@@ -475,7 +475,7 @@ func (f *openAIResponsesStream) handleFailureEnvelope(dataBytes []byte, eventTyp
 		})
 	}
 	clientHadSemanticOutput := openAIStreamClientOutputStarted(f.c, f.clientOutputStarted) ||
-		openAIQuotaFailureHasProgress(dataBytes, f.usage, f.imageCounter.BillableCount())
+		f.failureRules.quotaFailureHasProgress(dataBytes, f.usage, f.imageCounter.BillableCount())
 	// 裸 error 后仍可能有带用量的终态，只在明确失败且无执行迹象时重发。
 	if f.repairEncrypted != nil && eventType == "response.failed" && !clientHadSemanticOutput &&
 		!f.clientDisconnected && !f.sawFailedEvent &&

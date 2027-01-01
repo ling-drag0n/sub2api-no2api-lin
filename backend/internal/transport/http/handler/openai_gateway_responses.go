@@ -404,6 +404,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 	// finite boundary is the eligible pool, not an arbitrary early switch cap.
 	gatewaycore.ConfigureOpenAIPassthroughAttemptBudget(c, maxAccountSwitches)
 	switchCount := 0
+	var dispatch openAIAccountDispatch
 	firstOutputTimeoutSwitchCount := 0
 	if imageIntent && requestPlatform == domain.PlatformOpenAI {
 		imageSize := gatewaycore.OpenAIResponsesImageRequestSize(body)
@@ -721,6 +722,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				defer lease.ReleaseAll()
 				forwardCtx = openaivideo.WithWorkingLease(attemptCtx, lease)
 			}
+			dispatch.record(c, h.gatewayService, account.ID)
 			return h.gatewayService.ForwardHTTPToolTurn(forwardCtx, c, account, attemptBody, toolTurn)
 		}()
 		cyberBlockKeyHTTP, cyberPayloadHash := "", ""
@@ -816,7 +818,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 						sessionHash = ""
 						affinitySource = "none"
 						switchCount++
-						h.gatewayService.RecordOpenAIAccountSwitch()
 						continue
 					}
 					if !recoverStreamPool && openAIFirstOutputFailoverExhausted(h.cfg, failoverErr, &firstOutputTimeoutSwitchCount) {
@@ -848,7 +849,6 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 					if failoverErr.Scope == domain.GatewayFailureScopeRequest && sessionHash != "" {
 						c.Request = c.Request.WithContext(h.gatewayService.PreserveOpenAIStickyBindingForFailover(c.Request.Context(), apiKey.GroupID, sessionHash, account.ID))
 					}
-					h.gatewayService.RecordOpenAIAccountSwitch()
 					addFailedAccountID(&failedAccountIDs, account.ID)
 					if videoRead && failoverErr.Reason == gatewaycore.OpenAIVideoReadToolUnsupportedReason {
 						// Compatibility skips consume neither the normal switch
@@ -918,7 +918,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}
 		}
 		if result != nil {
-			middleware2.RecordResponsesAffinity(c, affinitySource, sessionHash, scheduleDecision, switchCount, result)
+			middleware2.RecordResponsesAffinity(c, affinitySource, sessionHash, scheduleDecision, dispatch.switches, result)
 			// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 			if account.Type == domain.AccountTypeOAuth && !account.IsShadow() {
 				h.gatewayService.UpdateCodexUsageSnapshotFromHeaders(c.Request.Context(), account, result.ResponseHeaders)

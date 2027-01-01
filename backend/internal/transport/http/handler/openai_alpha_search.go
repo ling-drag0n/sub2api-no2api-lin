@@ -154,6 +154,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 	profitVetoCount := 0
 	var lastFailoverErr *domain.UpstreamFailoverError
 	switchCount := 0
+	var dispatch openAIAccountDispatch
 	var oauth429FailoverState gatewaycore.OpenAIOAuth429FailoverState
 	routingStart := time.Now()
 
@@ -225,6 +226,7 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			if accountRelease != nil {
 				defer accountRelease()
 			}
+			dispatch.record(c, h.gatewayService, account.ID)
 			return h.gatewayService.ForwardAlphaSearch(c.Request.Context(), c, account, forwardBody)
 		}()
 		ops.SetOpsLatencyMs(c, ops.OpsResponseLatencyMsKey, time.Since(forwardStart).Milliseconds())
@@ -269,7 +271,6 @@ func (h *OpenAIGatewayHandler) AlphaSearch(c *gin.Context) {
 			)
 			return
 		}
-		h.gatewayService.RecordOpenAIAccountSwitch()
 		addFailedAccountID(&failedAccountIDs, account.ID)
 		lastFailoverErr = failoverErr
 		if switchCount >= h.maxAccountSwitches {

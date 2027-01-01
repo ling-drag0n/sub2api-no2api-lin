@@ -238,6 +238,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint grokupst
 	var oauth429FailoverState gatewaycore.OpenAIOAuth429FailoverState
 	mediaEligibilityRejected := false
 	switchCount := 0
+	var dispatch openAIAccountDispatch
 	maxAccountSwitches := h.maxAccountSwitches
 	if maxAccountSwitches <= 0 {
 		maxAccountSwitches = 3
@@ -407,6 +408,7 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint grokupst
 		writerSizeBeforeForward := c.Writer.Size()
 		result, err := func() (*domain.OpenAIForwardResult, error) {
 			defer releaseAccount()
+			dispatch.record(c, h.gatewayService, account.ID)
 			return h.gatewayService.ForwardGrokMedia(requestCtx, c, account, endpoint, requestID, body, contentType)
 		}()
 
@@ -460,7 +462,6 @@ func (h *OpenAIGatewayHandler) handleGrokMedia(c *gin.Context, endpoint grokupst
 						continue
 					}
 				}
-				h.gatewayService.RecordOpenAIAccountSwitch()
 				addFailedAccountID(&failedAccountIDs, account.ID)
 				lastFailoverErr = failoverErr
 				if switchCount >= maxAccountSwitches {

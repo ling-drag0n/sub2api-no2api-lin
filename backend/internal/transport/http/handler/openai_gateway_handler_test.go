@@ -2117,6 +2117,7 @@ func (s *openAIWSUsageHandlerChannelRepoStub) GetGroupPlatforms(ctx context.Cont
 
 func TestOpenAIResponses_APIKeyPassthroughPool429RetriesThenExhaustsMaxSwitches(t *testing.T) {
 	gin.SetMode(gin.TestMode)
+	service.EnableOpenAIAdvancedSchedulerStickyWeightedForTest(t)
 	groupID := int64(4203)
 	accounts := []service.Account{
 		{
@@ -2199,6 +2200,7 @@ func TestOpenAIResponses_APIKeyPassthroughPool429RetriesThenExhaustsMaxSwitches(
 	h.Responses(c)
 
 	require.Equal(t, []int64{9910, 9910, 9911}, upstream.calls())
+	require.EqualValues(t, 1, gatewaySvc.SnapshotOpenAIAccountSchedulerMetrics().AccountSwitchTotal)
 	require.Equal(t, http.StatusTooManyRequests, rec.Code)
 	require.Equal(t, "upstream_error", gjson.GetBytes(rec.Body.Bytes(), "error.type").String())
 	require.Equal(t, "Upstream request failed", gjson.GetBytes(rec.Body.Bytes(), "error.message").String())

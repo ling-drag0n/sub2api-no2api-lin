@@ -123,6 +123,7 @@ func (h *OpenAIGatewayHandler) Decisions(c *gin.Context) {
 	profitVetoCount := 0
 	var lastFailoverErr *domain.UpstreamFailoverError
 	switchCount := 0
+	var dispatch openAIAccountDispatch
 	maxAccountSwitches := h.maxAccountSwitches
 	if maxAccountSwitches <= 0 {
 		maxAccountSwitches = 3
@@ -214,6 +215,7 @@ func (h *OpenAIGatewayHandler) Decisions(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
+			dispatch.record(c, h.gatewayService, account.ID)
 			return h.gatewayService.ForwardDecisions(c.Request.Context(), c, account, forwardBody)
 		}()
 
@@ -244,7 +246,6 @@ func (h *OpenAIGatewayHandler) Decisions(c *gin.Context) {
 					)
 					return
 				}
-				h.gatewayService.RecordOpenAIAccountSwitch()
 				addFailedAccountID(&failedAccountIDs, account.ID)
 				lastFailoverErr = failoverErr
 				if switchCount >= maxAccountSwitches {

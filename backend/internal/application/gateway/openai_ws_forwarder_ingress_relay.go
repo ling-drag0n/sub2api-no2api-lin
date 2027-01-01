@@ -228,7 +228,7 @@ func (r *openAIWSIngressRelay) relayEvent(upstreamMessage []byte) (*domain.OpenA
 		ms := int(time.Since(r.startedAt).Milliseconds())
 		r.localFirstEventTTFTMs = &ms
 	}
-	if r.rateLimitsPreambleOpen && openaiws.IsOpenAIWSRateLimitsPreamble(eventType) {
+	if r.rateLimitsPreambleOpen && openaiws.IsOpenAIWSRateLimitsPreamble(eventType) && !openAIFrameHasProgress(upstreamMessage) {
 		if r.rateLimitsPreambleBytes+len(upstreamMessage) <= appbilling.OpenAIStreamPreOutputBufferLimit {
 			buffered := append([]byte(nil), upstreamMessage...)
 			r.rateLimitsPreamble = append(r.rateLimitsPreamble, buffered)
@@ -252,7 +252,7 @@ func (r *openAIWSIngressRelay) relayEvent(upstreamMessage []byte) (*domain.OpenA
 	isTerminalEvent := terminalEvent != ""
 	r.pendingLimit.discardOnSuccess(terminalEvent)
 	if r.bufferSemanticPreamble && !r.wroteDownstream && eventType != "error" && !isTerminalEvent &&
-		!openAIStreamDataStartsClientOutput(string(upstreamMessage), eventType) {
+		!openAIStreamDataStartsClientOutput(string(upstreamMessage), eventType) && !openAIFrameHasProgress(upstreamMessage) {
 		if r.semanticPreambleBytes+len(upstreamMessage) <= appbilling.OpenAIStreamPreOutputBufferLimit {
 			buffered := append([]byte(nil), upstreamMessage...)
 			if r.needModelReplace && len(r.mappedModelBytes) > 0 && openaiws.OpenAIWSEventMayContainModel(eventType) && bytes.Contains(buffered, r.mappedModelBytes) {
@@ -431,11 +431,7 @@ func (r *openAIWSIngressRelay) handleUpstreamErrorEvent(eventType string, upstre
 		if !r.wroteDownstream && openAIWSQuotaCanFailover(upstreamMessage) {
 			r.discardRateLimitsPreamble("429_error")
 			r.lease.MarkBroken()
-			return &domain.UpstreamFailoverError{
-				StatusCode:      http.StatusTooManyRequests,
-				ResponseBody:    append([]byte(nil), upstreamMessage...),
-				ResponseHeaders: openaiws.CloneHeader(r.lease.HandshakeHeaders()),
-			}
+			return newOpenAIWSIngress429(r.lease.HandshakeHeaders(), upstreamMessage)
 		}
 	}
 	if eventType == "response.failed" && !r.wroteDownstream && openaiws.IsOpenAIWSOverloadPayload(upstreamMessage) {
@@ -449,14 +445,11 @@ func (r *openAIWSIngressRelay) handleUpstreamErrorEvent(eventType string, upstre
 	}
 
 	if eventType == "response.failed" && r.account.IsCodexPrewarmContinuationEnabled() &&
-		!r.wroteDownstream && openaiws.OpenAIWSPayloadStatusCode(upstreamMessage) == http.StatusTooManyRequests {
+		!r.wroteDownstream && openaiws.OpenAIWSPayloadStatusCode(upstreamMessage) == http.StatusTooManyRequests &&
+		!openAIFrameHasProgress(upstreamMessage) {
 		r.discardRateLimitsPreamble("429_response_failed")
 		r.lease.MarkBroken()
-		return &domain.UpstreamFailoverError{
-			StatusCode:      http.StatusTooManyRequests,
-			ResponseBody:    append([]byte(nil), upstreamMessage...),
-			ResponseHeaders: openaiws.CloneHeader(r.lease.HandshakeHeaders()),
-		}
+		return newOpenAIWSIngress429(r.lease.HandshakeHeaders(), upstreamMessage)
 	}
 
 	return nil

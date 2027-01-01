@@ -142,6 +142,11 @@ func TestOpenAIResponsesWebSocket_HTTPBridgeRejectsUnknownParentEvenWithFullInpu
 }
 
 func TestOpenAIResponsesWebSocket_FirstDispatchFailoverCanSelectHTTPOnlyAccount(t *testing.T) {
+	runWSFirstDispatchFailover(t, 2, true)
+}
+
+func runWSFirstDispatchFailover(t *testing.T, maxSwitches int, withBackup bool) *service.OpenAIGatewayService {
+	t.Helper()
 	// 9921 在第 3 次返回 429。首个候选失败后，仍属于首轮，允许补选 HTTP。
 	upstream := &wsReplayFailoverUpstream{calls: map[int64]int{9921: 2}, bodies: map[int64][][]byte{}}
 	accounts := []service.Account{
@@ -154,23 +159,34 @@ func TestOpenAIResponsesWebSocket_FirstDispatchFailoverCanSelectHTTPOnlyAccount(
 			Credentials: map[string]any{"api_key": "test"},
 			Extra:       map[string]any{"openai_apikey_responses_websockets_v2_mode": service.OpenAIWSIngressModeOff}},
 	}
+	if !withBackup {
+		accounts = accounts[:1]
+	}
+	url, gatewaySvc := newWSReplayServerWithBudget(t, upstream, accounts, maxSwitches)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	conn, _, err := coderws.Dial(ctx, newWSReplayServer(t, upstream, accounts), nil)
+	conn, _, err := coderws.Dial(ctx, url, nil)
 	require.NoError(t, err)
 	defer func() { _ = conn.CloseNow() }()
 	require.NoError(t, conn.Write(ctx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","input":"hello"}`)))
 	_, event, err := conn.Read(ctx)
-	require.NoError(t, err)
-	require.Equal(t, "resp_stored_1", gjson.GetBytes(event, "response.id").String(), string(event))
 	upstream.mu.Lock()
 	defer upstream.mu.Unlock()
 	require.Len(t, upstream.bodies[9921], 1)
-	require.Len(t, upstream.bodies[9934], 1)
+	if withBackup && maxSwitches > 0 {
+		require.NoError(t, err)
+		require.Equal(t, "resp_stored_1", gjson.GetBytes(event, "response.id").String(), string(event))
+		require.Len(t, upstream.bodies[9934], 1)
+	} else {
+		require.Equal(t, coderws.StatusTryAgainLater, coderws.CloseStatus(err))
+		require.Empty(t, upstream.bodies[9934])
+	}
+	return gatewaySvc
 }
 
-func runAPIKeyBridgeContinuation(t *testing.T, first, next string) (*wsReplayFailoverUpstream, string, error) {
+func runAPIKeyBridgeContinuation(t *testing.T, wantSwitches int64, first, next string) (*wsReplayFailoverUpstream, string, error) {
 	t.Helper()
+	service.EnableOpenAIAdvancedSchedulerStickyWeightedForTest(t)
 	upstream := &wsReplayFailoverUpstream{calls: map[int64]int{}, bodies: map[int64][][]byte{}}
 	account := func(id int64, model, mode string) service.Account {
 		return service.Account{
@@ -180,10 +196,10 @@ func runAPIKeyBridgeContinuation(t *testing.T, first, next string) (*wsReplayFai
 			Extra:       map[string]any{"openai_apikey_responses_websockets_v2_mode": mode},
 		}
 	}
-	url := newWSReplayServer(t, upstream, []service.Account{
+	url, svc := newWSReplayServerWithBudget(t, upstream, []service.Account{
 		account(9921, "gpt-5.1", service.OpenAIWSIngressModeHTTPBridge),
 		account(9934, "gpt-5.2", service.OpenAIWSIngressModeOff),
-	})
+	}, 2)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	conn, _, err := coderws.Dial(ctx, url, nil)
@@ -204,11 +220,12 @@ func runAPIKeyBridgeContinuation(t *testing.T, first, next string) (*wsReplayFai
 	require.NoError(t, err)
 	require.Equal(t, "resp_f1_seed", id)
 	id, err = send(next)
+	require.Equal(t, wantSwitches, svc.SnapshotOpenAIAccountSchedulerMetrics().AccountSwitchTotal)
 	return upstream, id, err
 }
 
 func TestOpenAIResponsesWebSocket_BridgeLargeCompaction(t *testing.T) {
-	upstream, _, err := runAPIKeyBridgeContinuation(t,
+	upstream, _, err := runAPIKeyBridgeContinuation(t, 0,
 		`{"type":"response.create","model":"gpt-5.1","store":false,"input":[{"role":"user","content":"old"},{"type":"compaction_trigger"}]}`,
 		`{"type":"response.create","model":"gpt-5.1","store":false,"previous_response_id":"resp_f1_seed","input":[{"role":"user","content":"next"}]}`)
 	require.NoError(t, err)
@@ -223,7 +240,7 @@ func TestOpenAIResponsesWebSocket_BridgeLargeCompaction(t *testing.T) {
 }
 
 func TestOpenAIResponsesWebSocket_PortableBridgeReschedulesBeforeSending(t *testing.T) {
-	upstream, id, err := runAPIKeyBridgeContinuation(t,
+	upstream, id, err := runAPIKeyBridgeContinuation(t, 1,
 		`{"type":"response.create","model":"gpt-5.1","tools":[{"type":"function","name":"inspect"}],"input":[{"role":"user","content":"seed"}]}`,
 		`{"type":"response.create","model":"gpt-5.2","previous_response_id":"resp_f1_seed","input":[{"role":"user","content":"next"}]}`)
 	require.NoError(t, err)
@@ -244,7 +261,7 @@ func TestOpenAIResponsesWebSocket_PortableBridgeReschedulesBeforeSending(t *test
 func TestOpenAIResponsesWebSocket_BridgeHostedToolHistory(t *testing.T) {
 	for _, tool := range []string{`{"type":"web_search"}`, `{"type":"file_search","vector_store_ids":["vs_test"]}`} {
 		t.Run(gjson.Get(tool, "type").String(), func(t *testing.T) {
-			upstream, id, err := runAPIKeyBridgeContinuation(t,
+			upstream, id, err := runAPIKeyBridgeContinuation(t, 0,
 				`{"type":"response.create","model":"gpt-5.1","store":false,"tools":[`+tool+`],"input":[{"role":"user","content":"seed"}]}`,
 				`{"type":"response.create","model":"gpt-5.1","store":false,"previous_response_id":"resp_f1_seed","input":[{"role":"user","content":"next"}]}`)
 			require.NoError(t, err)
@@ -270,7 +287,7 @@ func TestOpenAIResponsesWebSocket_BridgeStoredParent(t *testing.T) {
 		{"omitted", ""}, {"explicit false", `"store":false,`}, {"explicit true", `"store":true,`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			upstream, id, err := runAPIKeyBridgeContinuation(t, seed,
+			upstream, id, err := runAPIKeyBridgeContinuation(t, 0, seed,
 				`{"type":"response.create","model":"gpt-5.1",`+tc.store+`"previous_response_id":"resp_f1_seed","input":[{"role":"user","content":"next"}]}`)
 			require.NoError(t, err)
 			require.Equal(t, "resp_f1_turn1", id)
@@ -283,7 +300,7 @@ func TestOpenAIResponsesWebSocket_BridgeStoredParent(t *testing.T) {
 		})
 	}
 	t.Run("unsupported model cannot move stored parent to another account", func(t *testing.T) {
-		upstream, _, err := runAPIKeyBridgeContinuation(t, seed,
+		upstream, _, err := runAPIKeyBridgeContinuation(t, 0, seed,
 			`{"type":"response.create","model":"gpt-5.2","previous_response_id":"resp_f1_seed","input":"next"}`)
 		require.Equal(t, coderws.StatusPolicyViolation, coderws.CloseStatus(err))
 		upstream.mu.Lock()
@@ -527,6 +544,12 @@ func TestOpenAIResponsesWebSocket_AutoBridgeStoredAPIKeyReconnect(t *testing.T) 
 
 func newWSReplayServer(t *testing.T, upstream *wsReplayFailoverUpstream, accounts []service.Account) string {
 	t.Helper()
+	url, _ := newWSReplayServerWithBudget(t, upstream, accounts, 2)
+	return url
+}
+
+func newWSReplayServerWithBudget(t *testing.T, upstream *wsReplayFailoverUpstream, accounts []service.Account, maxSwitches int) (string, *service.OpenAIGatewayService) {
+	t.Helper()
 	groupID := int64(4291)
 	cfg := &config.Config{}
 	cfg.RunMode = config.RunModeSimple
@@ -541,7 +564,7 @@ func newWSReplayServer(t *testing.T, upstream *wsReplayFailoverUpstream, account
 	cfg.Gateway.OpenAIWS.DialTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
 	cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
-	cfg.Gateway.MaxAccountSwitches = 2
+	cfg.Gateway.MaxAccountSwitches = maxSwitches
 	if upstream.overload {
 		cfg.Gateway.StreamKeepaliveInterval = 1
 	}
@@ -569,7 +592,7 @@ func newWSReplayServer(t *testing.T, upstream *wsReplayFailoverUpstream, account
 		billingCacheService: billingCacheSvc,
 		apiKeyService:       &service.APIKeyService{},
 		concurrencyHelper:   NewConcurrencyHelper(service.NewConcurrencyService(cache), SSEPingFormatNone, time.Second),
-		maxAccountSwitches:  2,
+		maxAccountSwitches:  maxSwitches,
 	}
 	apiKey := &service.APIKey{
 		ID: 1891, GroupID: &groupID,
@@ -589,7 +612,7 @@ func newWSReplayServer(t *testing.T, upstream *wsReplayFailoverUpstream, account
 	router.GET("/openai/v1/responses", h.ResponsesWebSocket)
 	srv := httptest.NewServer(router)
 	t.Cleanup(srv.Close)
-	return "ws" + strings.TrimPrefix(srv.URL, "http") + "/openai/v1/responses"
+	return "ws" + strings.TrimPrefix(srv.URL, "http") + "/openai/v1/responses", gatewaySvc
 }
 
 func runWSCurrentTurnFailover(t *testing.T, overload bool) {

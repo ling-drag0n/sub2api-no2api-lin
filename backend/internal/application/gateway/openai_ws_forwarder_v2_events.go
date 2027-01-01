@@ -33,8 +33,7 @@ func (r *openAIWSResponseRelay) acceptEvent(message []byte) (terminal bool, err 
 	onlyPreambleBefore := r.upstreamPreambleOnly
 	r.upstreamPreambleOnly = r.upstreamPreambleOnly && preamble
 	if preamble && r.httpWSSession {
-		// 控制帧中的用量或输出只用于阻止重放，不作为新的结算来源。
-		r.upstreamProgress = r.upstreamProgress || openAIResponseFailureReportsUsage(message) || openAIJSONFailureHasSemanticOutput(message)
+		r.upstreamProgress = r.upstreamProgress || openAIFrameHasProgress(message)
 	}
 	control := preamble || eventType == "ping" || eventType == "pong" || openaiws.IsOpenAIWSRateLimitsPreamble(eventType)
 	if !control && gatewayprotocol.ObserveOpenAIWSUsage(message, eventType, isTerminalEvent, r.usage, r.imageCounter) {

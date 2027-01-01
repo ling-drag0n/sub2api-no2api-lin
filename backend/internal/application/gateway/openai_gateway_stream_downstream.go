@@ -258,7 +258,7 @@ func (f *openAIResponsesStream) resultWithUsage() *openaiStreamingResult {
 }
 
 func (f *openAIResponsesStream) endPendingQuota() error {
-	progress := f.clientOutputStarted || f.sawOutputProgressEvent || openAIResponseHasReportedUsage(f.usage) || f.imageCounter.BillableCount() > 0
+	progress := f.clientOutputStarted || f.sawOutputProgressEvent || f.failureRules.hasExecutionEvidence(f.usage, f.imageCounter.BillableCount())
 	return f.service.endOpenAIQuotaStream(f.c, f.account, false, f.upstreamRequestID, f.failureRules.pending.body, progress)
 }
 

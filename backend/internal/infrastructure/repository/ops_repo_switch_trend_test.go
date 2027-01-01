@@ -15,7 +15,7 @@ func TestGetSwitchTrendUsesOnlyErrorEventSource(t *testing.T) {
 	start := time.Date(2026, 7, 22, 8, 0, 0, 0, time.UTC)
 	end := start.Add(5 * time.Hour)
 
-	mock.ExpectQuery(`(?s)FROM ops_error_logs\s+CROSS JOIN LATERAL jsonb_array_elements.*upstream_errors IS NOT NULL`).
+	mock.ExpectQuery(`(?s)request_switch_count.*jsonb_array_elements.*FROM ops_error_logs.*upstream_errors IS NOT NULL`).
 		WithArgs(start, end).
 		WillReturnRows(sqlmock.NewRows([]string{"bucket", "switch_count"}).
 			AddRow(start, int64(9)))

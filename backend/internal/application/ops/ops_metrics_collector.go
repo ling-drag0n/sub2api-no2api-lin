@@ -594,18 +594,19 @@ WHERE created_at >= $1 AND created_at < $2
 	return errorTotal, businessLimited, errorSLA, upstreamExcl429529, upstream429, upstream529, nil
 }
 
+// 新日志直接取派发计数（含 0），旧日志和未接入的入口按原 failover 事件口径统计。
+const AccountSwitchCountSQL = `COALESCE(SUM(COALESCE(
+  (upstream_errors->-1->>'request_switch_count')::bigint,
+  (SELECT COUNT(*) FROM jsonb_array_elements(NULLIF(upstream_errors, 'null'::jsonb)) AS ev
+   WHERE split_part(ev->>'kind', ':', 1) IN ('failover', 'retry_exhausted_failover', 'failover_on_400'))
+)), 0)`
+
 func (c *OpsMetricsCollector) queryAccountSwitchCount(ctx context.Context, start, end time.Time) (int64, error) {
 	q := `
-SELECT
-  COALESCE(SUM(CASE
-    WHEN split_part(ev->>'kind', ':', 1) IN ('failover', 'retry_exhausted_failover', 'failover_on_400') THEN 1
-    ELSE 0
-  END), 0) AS switch_count
+SELECT ` + AccountSwitchCountSQL + ` AS switch_count
 FROM ops_error_logs o
-CROSS JOIN LATERAL jsonb_array_elements(
-  COALESCE(NULLIF(o.upstream_errors, 'null'::jsonb), '[]'::jsonb)
-) AS ev
 WHERE o.created_at >= $1 AND o.created_at < $2
+  AND o.upstream_errors IS NOT NULL
   AND o.is_count_tokens = FALSE`
 
 	var count int64

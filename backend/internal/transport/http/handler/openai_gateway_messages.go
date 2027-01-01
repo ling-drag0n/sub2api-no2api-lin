@@ -189,6 +189,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
+	var dispatch openAIAccountDispatch
 	var failedAccountIDs map[int64]struct{}
 	profitVetoCount := 0
 	// body is final here; hash it at most once per request, and only when a
@@ -341,6 +342,7 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
+			dispatch.record(c, h.gatewayService, account.ID)
 			return h.gatewayService.ForwardAsAnthropic(attemptCtx, c, account, forwardBody, promptCacheKey, defaultMappedModel)
 		}()
 		cyberBlockKeyMsg, cyberPayloadHash := "", ""
@@ -438,7 +440,6 @@ func (h *OpenAIGatewayHandler) Messages(c *gin.Context) {
 					if failoverErr.Scope == domain.GatewayFailureScopeRequest && sessionHash != "" {
 						c.Request = c.Request.WithContext(h.gatewayService.PreserveOpenAIStickyBindingForFailover(c.Request.Context(), apiKey.GroupID, sessionHash, account.ID))
 					}
-					h.gatewayService.RecordOpenAIAccountSwitch()
 					addFailedAccountID(&failedAccountIDs, account.ID)
 					lastFailoverErr = failoverErr
 					if switchCount >= maxAccountSwitches {

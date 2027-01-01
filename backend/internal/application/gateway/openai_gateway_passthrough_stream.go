@@ -419,6 +419,8 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 			s.observeCodexEncryptedContentPayload(ctx, c, account, openAICodexTurnStateModel(c), dataBytes, "http_passthrough_sse")
 			if openAIStreamDataSignalsOutputProgressTrimmed(trimmedData, eventType) {
 				sawOutputProgressEvent = true
+			} else if !clientOutputStarted {
+				failureRules.observePreamble(eventType, dataBytes)
 			}
 			failureEnvelopeMessage := ""
 			isFailureEnvelope := eventType == "response.failed"
@@ -471,7 +473,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 					})
 				}
 				clientHadSemanticOutput := openAIStreamClientOutputStarted(c, clientOutputStarted) ||
-					openAIQuotaFailureHasProgress(dataBytes, usage, imageCounter.BillableCount())
+					failureRules.quotaFailureHasProgress(dataBytes, usage, imageCounter.BillableCount())
 				if !clientHadSemanticOutput {
 					if handledErr, handled := s.handleOpenAIResponseFailedBeforeOutput(
 						c, account, true, upstreamRequestID, dataBytes, failedMessage, resp.Header, mappedModel, &failureRules,
@@ -711,7 +713,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 		}
 	}
 	if failureRules.pending.body != nil && !sawTerminalEvent && !clientDisconnected && ctx.Err() == nil {
-		progress := clientOutputStarted || sawOutputProgressEvent || openAIResponseHasReportedUsage(usage) || imageCounter.BillableCount() > 0
+		progress := clientOutputStarted || sawOutputProgressEvent || failureRules.hasExecutionEvidence(usage, imageCounter.BillableCount())
 		return resultWithUsage(), s.endOpenAIQuotaStream(c, account, true, upstreamRequestID, failureRules.pending.body, progress)
 	}
 	if scanErr != nil {

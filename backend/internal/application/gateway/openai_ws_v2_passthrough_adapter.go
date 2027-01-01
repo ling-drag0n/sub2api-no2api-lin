@@ -896,11 +896,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if completedTurns.Load() > 0 {
 					return openaiws.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "upstream rate limit exceeded; please reconnect", errors.New("later passthrough turn rate limited before output"))
 				}
-				return &domain.UpstreamFailoverError{
-					StatusCode:      http.StatusTooManyRequests,
-					ResponseBody:    append([]byte(nil), payload...),
-					ResponseHeaders: openaiws.CloneHeader(handshakeHeaders),
-				}
+				return newOpenAIWSIngress429(handshakeHeaders, payload)
 			},
 			BufferBeforeFirstSemanticOutput: func(msgType coderws.MessageType, payload []byte) bool {
 				// Keep API-key passthrough timing unchanged outside a tool
@@ -915,10 +911,8 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if eventType == "error" || openaiws.IsOpenAIWSTerminalEvent(eventType) {
 					return false
 				}
-				if openaiws.IsOpenAIWSRateLimitsPreamble(eventType) {
-					return true
-				}
-				return !openAIWSPassthroughStartsSemanticOutput(payload)
+				preamble := openaiws.IsOpenAIWSRateLimitsPreamble(eventType) || !openAIWSPassthroughStartsSemanticOutput(payload)
+				return preamble && !openAIFrameHasProgress(payload)
 			},
 			PreOutputBufferLimit: appbilling.OpenAIStreamPreOutputBufferLimit,
 			OnTrace: func(event openaiwsv2.RelayTraceEvent) {

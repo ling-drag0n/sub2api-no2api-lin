@@ -27,6 +27,8 @@ type OpsUpstreamErrorEvent struct {
 
 	// Kind: http_error | request_error | retry_exhausted | failover
 	Kind string `json:"kind,omitempty"`
+	// 请求级计数只随最后一条保留的事件写入。
+	RequestSwitchCount *int `json:"request_switch_count,omitempty"`
 	// Stage/Scope/Reason distinguish credential acquisition from inference
 	// without overloading upstream_status_code with a synthetic HTTP status.
 	Stage  string `json:"stage,omitempty"`

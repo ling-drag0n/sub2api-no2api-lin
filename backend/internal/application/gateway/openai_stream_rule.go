@@ -125,14 +125,21 @@ func openAIStreamUpstreamErrorStatus(payload []byte) int {
 // An upstream may send error followed by response.failed for one failure.
 // Keep the result on this attempt, never on the reused Gin context.
 type openAIStreamRuleState struct {
-	handled bool
-	blocked bool
-	pending openAIQuotaEvidence
+	handled          bool
+	blocked          bool
+	pending          openAIQuotaEvidence
+	preambleProgress bool
+}
+
+func (r *openAIStreamRuleState) observePreamble(eventType string, payload []byte) {
+	if !r.preambleProgress && openAIStreamEventIsPreambleTrimmed(eventType) {
+		r.preambleProgress = openAIFrameHasProgress(payload)
+	}
 }
 
 // 只暂存未计量的额度提示，避免把上游随后已恢复的错误发给客户端。
 func (r *openAIStreamRuleState) stageQuota(payload []byte) bool {
-	if !openAIStreamBareQuotaErrorEvent(payload) || openAIResponseFailureReportsUsage(payload) || openAIJSONFailureHasSemanticOutput(payload) {
+	if !openAIStreamBareQuotaErrorEvent(payload) || openAIFrameHasProgress(payload) {
 		return false
 	}
 	r.pending.add(payload)

@@ -98,12 +98,13 @@ func (s *OpenAIGatewayService) newOpenAIStreamFailoverError(
 			"message": message,
 		},
 	})
+	quotaExhausted := statusCode == http.StatusTooManyRequests && openAIStreamQuotaCode(payload) != ""
 	failoverErr := &domain.UpstreamFailoverError{
 		StatusCode:              statusCode,
 		ResponseBody:            body,
 		ResponseHeaders:         headers,
-		RetryableOnSameAccount:  openAIStreamFailedEventRetryableOnSameAccountWithHeaders(account, headers, payload, message),
-		StreamUsageLimitReached: gatewayprotocol.IsOpenAIUsageLimitReachedError(payload),
+		RetryableOnSameAccount:  !quotaExhausted && openAIStreamFailedEventRetryableOnSameAccountWithHeaders(account, headers, payload, message),
+		StreamUsageLimitReached: quotaExhausted,
 	}
 	if IsOpenAIGenericUpstreamFailureBody(payload) && !openAIResponseFailureReportsUsage(payload) {
 		failoverErr.Reason = openAIHTTP200GenericFailureReason

@@ -131,7 +131,7 @@ func explicitHTTPWSQuotaRejection(message []byte) bool {
 // 已提交的 WS 请求只有在明确拒绝、无执行迹象且不依赖原账号时才可重新调度。
 func (r *openAIWSResponseRelay) canRescheduleHTTPWSQuota(message []byte) bool {
 	if r.attempt != 1 || r.previousResponseID != "" || r.preferredConnID != "" || r.turnState != "" ||
-		!r.canReplay() || ops.IsResponseCommitted(r.c) || openAIResponseFailureReportsUsage(message) || openAIJSONFailureHasSemanticOutput(message) {
+		!r.canReplay() || ops.IsResponseCommitted(r.c) || openAIFrameHasProgress(message) {
 		return false
 	}
 	route := currentHTTPWSSession(r.c)

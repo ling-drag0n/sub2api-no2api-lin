@@ -31,6 +31,8 @@ func TestStreamUsageLimitUses429AndRegularSwitchBudget(t *testing.T) {
 	for _, frame := range []string{
 		`{"type":"response.failed","response":{"error":{"code":"usage_limit_reached"}}}`,
 		`{"type":"error","error":{"type":"usage_limit_reached"}}`,
+		`{"type":"response.failed","response":{"error":{"code":"insufficient_quota"}}}`,
+		`{"type":"error","error":{"type":"quota_exceeded","code":"rate_limit_exceeded"}}`,
 	} {
 		require.Equal(t, 429, OpenAIStreamFailedEventSemanticStatus([]byte(frame), ""))
 		failover := svc.newOpenAIStreamFailoverError(nil, account, false, "", []byte(frame), "exhausted")
@@ -39,7 +41,10 @@ func TestStreamUsageLimitUses429AndRegularSwitchBudget(t *testing.T) {
 		require.False(t, failover.RetryableOnSameAccount)
 		require.False(t, svc.ShouldStopOpenAIOAuth429Failover(account, failover, 4, &OpenAIOAuth429FailoverState{}))
 	}
-	require.True(t, svc.ShouldStopOpenAIOAuth429Failover(account, &domain.UpstreamFailoverError{StatusCode: 429}, 4, &OpenAIOAuth429FailoverState{}))
+	ordinary := svc.newOpenAIStreamFailoverError(nil, account, false, "",
+		[]byte(`{"type":"error","error":{"code":"rate_limit_exceeded","message":"quota_exceeded"}}`), "limited")
+	require.False(t, ordinary.StreamUsageLimitReached)
+	require.True(t, svc.ShouldStopOpenAIOAuth429Failover(account, ordinary, 4, &OpenAIOAuth429FailoverState{}))
 	require.Equal(t, 401, OpenAIStreamFailedEventSemanticStatus([]byte(`{"status":401,"error":{"code":"usage_limit_reached"}}`), ""))
 	require.Equal(t, 502, OpenAIStreamFailedEventSemanticStatus([]byte(`{"error":{"message":"usage_limit_reached"}}`), ""))
 }

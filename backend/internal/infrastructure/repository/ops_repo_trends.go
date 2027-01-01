@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 )
 
@@ -163,14 +164,8 @@ error_buckets AS (
 			ctes = append(ctes, `
 switch_buckets AS (
   SELECT `+errorBucketExpr+` AS bucket,
-         COALESCE(SUM(CASE
-           WHEN split_part(ev->>'kind', ':', 1) IN ('failover', 'retry_exhausted_failover', 'failover_on_400') THEN 1
-           ELSE 0
-         END), 0) AS switch_count
+         `+ops.AccountSwitchCountSQL+` AS switch_count
   FROM ops_error_logs
-  CROSS JOIN LATERAL jsonb_array_elements(
-    COALESCE(NULLIF(upstream_errors, 'null'::jsonb), '[]'::jsonb)
-  ) AS ev
   `+errorWhere+`
     AND upstream_errors IS NOT NULL
   GROUP BY 1

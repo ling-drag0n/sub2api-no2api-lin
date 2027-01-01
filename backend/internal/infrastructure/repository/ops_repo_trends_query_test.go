@@ -13,7 +13,7 @@ func TestBuildOpsThroughputTrendQueryIncludesLegacyErrorSources(t *testing.T) {
 	end := start.Add(time.Hour)
 	query, args := buildOpsThroughputTrendQuery(&service.OpsDashboardFilter{}, start, end, 60)
 
-	for _, fragment := range []string{"error_buckets AS", "switch_buckets AS", "jsonb_array_elements"} {
+	for _, fragment := range []string{"error_buckets AS", "switch_buckets AS", "request_switch_count", "jsonb_array_elements"} {
 		if !strings.Contains(query, fragment) {
 			t.Fatalf("query missing %q: %s", fragment, query)
 		}

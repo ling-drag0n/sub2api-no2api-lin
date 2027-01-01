@@ -433,7 +433,17 @@ func isOpenAIWSQuotaEvent(payload []byte) bool {
 }
 
 func openAIWSQuotaCanFailover(payload []byte) bool {
-	return isOpenAIWSQuotaEvent(payload) && !openAIResponseFailureReportsUsage(payload) && !openAIJSONFailureHasSemanticOutput(payload)
+	return isOpenAIWSQuotaEvent(payload) && !openAIFrameHasProgress(payload)
+}
+
+// 入口已确认本轮可以重选；只区分额度耗尽和普通限流，不重复写入额度状态。
+func newOpenAIWSIngress429(headers http.Header, payload []byte) *domain.UpstreamFailoverError {
+	return &domain.UpstreamFailoverError{
+		StatusCode:              http.StatusTooManyRequests,
+		ResponseBody:            append([]byte(nil), payload...),
+		ResponseHeaders:         openaiws.CloneHeader(headers),
+		StreamUsageLimitReached: openAIStreamQuotaCode(payload) != "",
+	}
 }
 
 type openAIWSPendingLimit struct {

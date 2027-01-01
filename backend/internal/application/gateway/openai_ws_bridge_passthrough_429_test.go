@@ -89,6 +89,40 @@ func TestWSHTTPBridge429NoMessageOnlyReplay(t *testing.T) {
 	require.Empty(t, repo.modelRateLimitCalls)
 }
 
+func TestWSHTTPBridge429AfterMeteredMetadata(t *testing.T) {
+	const stream = "data: " + `{"type":"codex.response.metadata","usage":{"total_tokens":2}}` + "\n\n" +
+		"data: " + `{"type":"response.failed","response":{"id":"resp_limit","status":"failed","error":{"code":"quota_exceeded"}}}` + "\n\n"
+	_, writes, err := runWSHTTPBridge429Case(t, 1, stream, nil)
+	var failure *domain.UpstreamFailoverError
+	require.NotErrorAs(t, err, &failure)
+	require.Len(t, writes, 2)
+}
+
+func TestWSPassthrough429AfterMeteredMetadata(t *testing.T) {
+	upstream := newStagedPassthroughConn()
+	cfg := passthroughLifecycleConfig()
+	cfg.Gateway.OpenAIWS.OAuthEnabled = true
+	svc := newPassthroughLifecycleService(cfg, upstream)
+	account := passthroughLifecycleAccount()
+	account.Type = domain.AccountTypeOAuth
+	account.Credentials = map[string]any{"access_token": "oauth-token"}
+	account.Extra = map[string]any{"openai_oauth_responses_websockets_v2_mode": domain.OpenAIWSIngressModePassthrough}
+	server, _ := startPassthroughLifecycleServer(t, t.Context(), svc, account)
+	defer server.Close()
+	client := dialPassthroughLifecycleClient(t, server)
+	defer func() { _ = client.CloseNow() }()
+	requirePassthroughUpstreamWrite(t, upstream, time.Second)
+	const metadata = `{"type":"codex.response.metadata","usage":{"total_tokens":2}}`
+	const failure = `{"type":"error","error":{"code":"quota_exceeded"}}`
+	upstream.Send(metadata)
+	upstream.Send(failure)
+	for _, want := range []string{metadata, failure} {
+		frame, err := readPassthroughLifecycleFrame(t, client, 3*time.Second)
+		require.NoError(t, err)
+		require.JSONEq(t, want, string(frame))
+	}
+}
+
 func TestWSPassthrough429PairedErrorsOncePerTurn(t *testing.T) {
 	upstream := newStagedPassthroughConn()
 	svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)

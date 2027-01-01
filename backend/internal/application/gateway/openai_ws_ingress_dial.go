@@ -22,10 +22,7 @@ import (
 var errOpenAIWSIngressHTTPBridge = errors.New("websocket handshake requires HTTP bridge")
 
 func (s *OpenAIGatewayService) fallbackOnIngressHandshake(ctx context.Context, account *domain.Account, status int, body []byte, passthrough bool) bool {
-	ttl := s.openAIWSFallbackCooldown()
-	if ttl < 30*time.Second {
-		ttl = 30 * time.Second
-	}
+	var ttl time.Duration
 	switch status {
 	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUpgradeRequired, http.StatusNotImplemented:
 		ttl = 10 * time.Minute
@@ -33,7 +30,10 @@ func (s *OpenAIGatewayService) fallbackOnIngressHandshake(ctx context.Context, a
 		if len(body) != 0 {
 			return false
 		}
-	case 0, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		ttl = s.openAIWSFallbackCooldown()
+		if ttl < 30*time.Second {
+			ttl = 30 * time.Second
+		}
 	default:
 		return false
 	}
@@ -80,10 +80,6 @@ func (s *OpenAIGatewayService) handleOpenAIWSIngressDialFailure(ctx context.Cont
 		status = openaiws.OpenAIWSDialAuthStatus(err)
 	}
 	canSwitch = canSwitch && !codexContinuationRecoveryForbidden(c) && !codexContinuationRequiresExactConnection(c)
-	accessDenied := isOpenAIUpstreamAccessStateCode(gjson.GetBytes(dial.ResponseBody, "error.code").String())
-	if canSwitch && s.httpUpstream != nil && !accessDenied && s.fallbackOnIngressHandshake(ctx, account, status, dial.ResponseBody, passthrough) {
-		return errOpenAIWSIngressHTTPBridge, true
-	}
 	if status <= 0 {
 		if canSwitch {
 			return s.handleOpenAIUpstreamTransportError(ctx, c, account, err, passthrough), true
@@ -92,6 +88,10 @@ func (s *OpenAIGatewayService) handleOpenAIWSIngressDialFailure(ctx context.Cont
 			return openaiws.NewOpenAIWSClientCloseError(coderws.StatusTryAgainLater, "upstream websocket connect timeout", err), true
 		}
 		return err, false
+	}
+	accessDenied := isOpenAIUpstreamAccessStateCode(gjson.GetBytes(dial.ResponseBody, "error.code").String())
+	if canSwitch && s.httpUpstream != nil && !accessDenied && s.fallbackOnIngressHandshake(ctx, account, status, dial.ResponseBody, passthrough) {
+		return errOpenAIWSIngressHTTPBridge, true
 	}
 	safe := upstreamerror.SanitizeUpstreamErrorMessage(err.Error())
 	detail := ""

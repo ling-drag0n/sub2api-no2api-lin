@@ -77,27 +77,30 @@ func openAIStreamQuotaCode(payload []byte) string {
 	return code
 }
 
-func isOpenAITerminalQuotaExhaustedResponse(payload []byte) bool {
-	return gjson.GetBytes(payload, "type").Str == "response.failed" && openAIStreamQuotaCode(payload) != ""
-}
-
 // HTTP 200 流里的裸额度提示可以被后续成功终态覆盖。明确的 HTTP 状态仍按原规则处理。
 func openAIStreamBareQuotaErrorEvent(payload []byte) bool {
 	return gjson.GetBytes(payload, "type").Str == "error" &&
 		openAIStreamUpstreamErrorStatus(payload) == 0 && openAIStreamQuotaCode(payload) != ""
 }
 
-func openAIQuotaFailureHasProgress(payload []byte, usage *domain.OpenAIUsage, images int) bool {
+// SSE 与 WS 控制帧也可能带有执行证据。只用于判断重放，不作为新的计费来源。
+func openAIFrameHasProgress(payload []byte) bool {
+	return openAIResponseFailureReportsUsage(payload) || openAIJSONFailureHasSemanticOutput(payload)
+}
+
+func (r *openAIStreamRuleState) hasExecutionEvidence(usage *domain.OpenAIUsage, images int) bool {
+	return r.preambleProgress || openAIResponseHasReportedUsage(usage) || images > 0
+}
+
+func (r *openAIStreamRuleState) quotaFailureHasProgress(payload []byte, usage *domain.OpenAIUsage, images int) bool {
 	return OpenAIStreamFailedEventSemanticStatus(payload, "") == http.StatusTooManyRequests &&
-		(openAIResponseHasReportedUsage(usage) || images > 0 || openAIResponseFailureReportsUsage(payload) || openAIJSONFailureHasSemanticOutput(payload))
+		(r.hasExecutionEvidence(usage, images) || openAIFrameHasProgress(payload))
 }
 
 // 裸额度错误后没有真实终态：断流和 [DONE] 都不是成功，已交付或已计量的请求不重放。
 func (s *OpenAIGatewayService) endOpenAIQuotaStream(c *gin.Context, account *domain.Account, passthrough bool, requestID string, payload []byte, progressed bool) error {
 	if !progressed && !openAIStreamClientOutputStarted(c, false) {
-		failure := s.newOpenAIStreamFailoverError(c, account, passthrough, requestID, payload, extractOpenAISSEErrorMessage(payload))
-		failure.RetryableOnSameAccount = false
-		return failure
+		return s.newOpenAIStreamFailoverError(c, account, passthrough, requestID, payload, extractOpenAISSEErrorMessage(payload))
 	}
 	code := openAIStreamQuotaCode(payload)
 	const detail = "The usage limit has been reached"
@@ -376,7 +379,7 @@ func openAIResponseFailureShouldFailover(payload []byte, message string) bool {
 }
 
 func openAIStreamFailedEventRetryableOnSameAccountWithHeaders(account *domain.Account, headers http.Header, payload []byte, message string) bool {
-	if account == nil || isOpenAITerminalQuotaExhaustedResponse(payload) {
+	if account == nil {
 		return false
 	}
 	if gatewayprotocol.IsOpenAIUpstreamCapacityShedEvent(payload) &&

@@ -203,6 +203,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
+	var dispatch openAIAccountDispatch
 	var failedAccountIDs map[int64]struct{}
 	var sameAccountRetryCount map[int64]int
 	var lastFailoverErr *domain.UpstreamFailoverError
@@ -318,6 +319,7 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 					accountReleaseFunc()
 				}
 			}()
+			dispatch.record(c, h.gatewayService, account.ID)
 			return h.gatewayService.ForwardImages(requestCtx, c, account, body, parsed, channelMapping.MappedModel)
 		}()
 		forwardDurationMs := time.Since(forwardStart).Milliseconds()
@@ -400,7 +402,6 @@ func (h *OpenAIGatewayHandler) Images(c *gin.Context) {
 							continue
 						}
 					}
-					h.gatewayService.RecordOpenAIAccountSwitch()
 					addFailedAccountID(&failedAccountIDs, account.ID)
 					lastFailoverErr = failoverErr
 					if switchCount >= maxAccountSwitches {

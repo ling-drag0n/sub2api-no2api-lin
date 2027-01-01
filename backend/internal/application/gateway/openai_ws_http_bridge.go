@@ -762,6 +762,9 @@ func (s *OpenAIGatewayService) proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 				gatewayprotocol.ObserveOpenAIWSUsage(upstreamMessage, eventType, openaiws.IsOpenAIWSTerminalEvent(eventType), &usage, imageCounter) {
 				upstreamProgress = true
 			}
+			if !upstreamProgress && openAIStreamEventIsPreambleTrimmed(eventType) {
+				upstreamProgress = openAIFrameHasProgress(upstreamMessage)
+			}
 		} else {
 			if openaiws.OpenAIWSEventShouldParseUsage(eventType) {
 				openaiws.ParseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)

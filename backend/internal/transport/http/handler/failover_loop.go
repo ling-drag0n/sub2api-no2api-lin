@@ -118,6 +118,25 @@ func NewFailoverState(maxSwitches int, hasBoundSession bool) *FailoverState {
 	}
 }
 
+// openAIAccountDispatch 只统计同一请求实际交给网关的账号变化。
+// 重选可能没有可用账号，不能用重选预算推算切号次数。
+type openAIAccountDispatch struct {
+	lastAccountID int64
+	switches      int
+}
+
+func (d *openAIAccountDispatch) record(c *gin.Context, s *gatewaycore.OpenAIGatewayService, accountID int64) {
+	if d.lastAccountID == accountID {
+		return
+	}
+	if d.lastAccountID != 0 {
+		s.RecordOpenAIAccountSwitch()
+		d.switches++
+	}
+	d.lastAccountID = accountID
+	c.Set(opsAccountSwitchCountKey, d.switches)
+}
+
 func addFailedAccountID(failedAccountIDs *map[int64]struct{}, accountID int64) {
 	if *failedAccountIDs == nil {
 		*failedAccountIDs = make(map[int64]struct{}, 1)

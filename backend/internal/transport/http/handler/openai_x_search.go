@@ -179,6 +179,7 @@ func (h *OpenAIGatewayHandler) grokStandaloneSearch(c *gin.Context, tool string)
 	var sameAccountRetryCount map[int64]int
 	profitVetoCount := 0
 	switchCount := 0
+	var dispatch openAIAccountDispatch
 	var lastFailoverErr *domain.UpstreamFailoverError
 	var oauth429FailoverState gatewaycore.OpenAIOAuth429FailoverState
 
@@ -238,6 +239,7 @@ func (h *OpenAIGatewayHandler) grokStandaloneSearch(c *gin.Context, tool string)
 			if accountRelease != nil {
 				defer accountRelease()
 			}
+			dispatch.record(c, h.gatewayService, account.ID)
 			return h.gatewayService.ForwardGrokXSearch(c.Request.Context(), c, account, forwardBody, requestID)
 		}()
 		ops.SetOpsLatencyMs(c, ops.OpsResponseLatencyMsKey, time.Since(forwardStart).Milliseconds())
@@ -300,7 +302,6 @@ func (h *OpenAIGatewayHandler) handleGrokXSearchFailover(
 			return sleepWithContext(c.Request.Context(), sameAccountRetryDelayFor(failoverErr, retryCount))
 		}
 	}
-	h.gatewayService.RecordOpenAIAccountSwitch()
 	addFailedAccountID(failedAccountIDs, account.ID)
 	*lastFailoverErr = failoverErr
 	if *switchCount >= h.maxAccountSwitches {

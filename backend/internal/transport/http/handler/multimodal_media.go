@@ -322,6 +322,7 @@ func (h *OpenAIGatewayHandler) handleMultimodalMedia(c *gin.Context, endpoint me
 	var lastCapabilityErr error
 	var oauth429FailoverState gatewaycore.OpenAIOAuth429FailoverState
 	switchCount := 0
+	var dispatch openAIAccountDispatch
 	maxAccountSwitches := h.maxAccountSwitches
 	if maxAccountSwitches <= 0 {
 		maxAccountSwitches = 3
@@ -619,6 +620,7 @@ func (h *OpenAIGatewayHandler) handleMultimodalMedia(c *gin.Context, endpoint me
 		writerSizeBeforeForward := gatewaycore.OpenAIImagesJSONKeepaliveAdjustedWrittenSize(c)
 		result, err := func() (*domain.OpenAIForwardResult, error) {
 			defer releaseAccount()
+			dispatch.record(c, h.gatewayService, account.ID)
 			return h.gatewayService.ForwardMultimodalMediaWithResolutionTierBilling(requestCtx, c, account, endpoint, requestID, attemptBody, contentType, videoHold, requestInfo.ResolutionTierLocked)
 		}()
 
@@ -691,7 +693,6 @@ func (h *OpenAIGatewayHandler) handleMultimodalMedia(c *gin.Context, endpoint me
 						continue
 					}
 				}
-				h.gatewayService.RecordOpenAIAccountSwitch()
 				addFailedAccountID(&failedAccountIDs, account.ID)
 				lastFailoverErr = failoverErr
 				if switchCount >= maxAccountSwitches {

@@ -36,6 +36,7 @@ const (
 	opsModelKey                  = "ops_model"
 	opsStreamKey                 = "ops_stream"
 	opsAccountIDKey              = "ops_account_id"
+	opsAccountSwitchCountKey     = "ops_account_switch_count"
 	opsRoutingCapacityLimitedKey = "ops_routing_capacity_limited"
 
 	opsUpstreamModelKey = appops.OpsUpstreamModelKey
@@ -1437,6 +1438,10 @@ func applyOpsUpstreamFieldsFromContext(c *gin.Context, entry *domain.OpsInsertEr
 	if v, ok := c.Get(appops.OpsUpstreamErrorsKey); ok {
 		if events, ok := v.([]*domain.OpsUpstreamErrorEvent); ok && len(events) > 0 {
 			entry.UpstreamErrors = events
+			count, _ := c.Get(opsAccountSwitchCountKey)
+			if switches, ok := count.(int); ok {
+				entry.RequestSwitchCount = &switches
+			}
 			last := events[len(events)-1]
 			if last == nil {
 				return
