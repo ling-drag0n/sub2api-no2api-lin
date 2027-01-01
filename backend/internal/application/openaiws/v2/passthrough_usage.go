@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"strings"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/jsonview"
 	"github.com/tidwall/gjson"
 )
 
@@ -40,7 +42,21 @@ func parseUsageAndAccumulate(
 		return Usage{}
 	}
 	requireTotals := isTerminalEvent(eventType) || eventType == "error"
-	parsedUsage := parseRelayUsage(message, eventType, requireTotals, onParseFailure)
+	hasUsage := bytes.Contains(message, []byte(`"usage"`))
+	if !requireTotals && !hasUsage {
+		return Usage{}
+	}
+	root := jsonview.ParseRaw(message)
+	var parsedUsage Usage
+	var nestedUsage bool
+	if hasUsage {
+		counts := root.Get("response.usage")
+		nestedUsage = counts.Exists()
+		if !nestedUsage {
+			counts = root.Get("usage")
+		}
+		parsedUsage = parseRelayUsage(root, counts, eventType, requireTotals, onParseFailure)
+	}
 	if !requireTotals {
 		// 进度帧是累计快照，按非零字段更新，不累加到连接账单。
 		mergeRelayUsageNonZero(&state.turnUsage.usage, parsedUsage)
@@ -48,10 +64,19 @@ func parseUsageAndAccumulate(
 	}
 	if !relayUsageHasTokens(parsedUsage) && relayUsageHasTokens(state.turnUsage.usage) {
 		parsedUsage = state.turnUsage.usage
+		// 仅借用进度帧计量时，诊断仍来自本轮完成帧的响应对象。
+		nestedUsage = root.Get("response").IsObject()
 	}
 	if eventType == "error" {
 		state.turnUsage.usage = parsedUsage
 		return Usage{}
+	}
+	if (eventType == "response.completed" || eventType == "response.done") && relayUsageHasTokens(parsedUsage) {
+		path := "prompt_cache_diagnostics"
+		if nestedUsage {
+			path = "response.prompt_cache_diagnostics"
+		}
+		parsedUsage.CacheDiagnostics = protocol.OpenAIUpstreamCacheDiagnostics(root.Get(path))
 	}
 	// 终态非零时整份替换，包括明确为零的缓存和输出。
 	return state.settleTurnUsage(parsedUsage)
@@ -72,14 +97,7 @@ func (state *relayState) settleTurnUsage(parsedUsage Usage) Usage {
 	return parsedUsage
 }
 
-func parseRelayUsage(message []byte, eventType string, requireTotals bool, onParseFailure func(string, string)) Usage {
-	if !bytes.Contains(message, []byte(`"usage"`)) {
-		return Usage{}
-	}
-	usageResult := gjson.GetBytes(message, "response.usage")
-	if !usageResult.Exists() {
-		usageResult = gjson.GetBytes(message, "usage")
-	}
+func parseRelayUsage(root, usageResult gjson.Result, eventType string, requireTotals bool, onParseFailure func(string, string)) Usage {
 	if !usageResult.Exists() || usageResult.Type == gjson.Null {
 		return Usage{}
 	}
@@ -87,7 +105,7 @@ func parseRelayUsage(message []byte, eventType string, requireTotals bool, onPar
 	if usageRaw == "" || !strings.HasPrefix(usageRaw, "{") {
 		recordUsageParseFailure()
 		if onParseFailure != nil {
-			onParseFailure(eventType, usageRaw)
+			onParseFailure(eventType, strings.Clone(usageRaw))
 		}
 		return Usage{}
 	}
@@ -115,9 +133,9 @@ func parseRelayUsage(message []byte, eventType string, requireTotals bool, onPar
 		imageTokens == 0 && imageInputTokens == 0 && cacheCreation == 0 && reasoning == nil {
 		return Usage{}
 	}
-	imageGen := gjson.GetBytes(message, "response.tool_usage.image_gen")
+	imageGen := root.Get("response.tool_usage.image_gen")
 	if !imageGen.Exists() {
-		imageGen = gjson.GetBytes(message, "tool_usage.image_gen")
+		imageGen = root.Get("tool_usage.image_gen")
 	}
 	if imageTokens <= 0 {
 		imageTokens = max(imageGen.Get("output_tokens_details.image_tokens").Int(), 0)
@@ -131,7 +149,7 @@ func parseRelayUsage(message []byte, eventType string, requireTotals bool, onPar
 	if !inputOK || !outputOK || cachedResult.Exists() && !apicompat.ReportedTokenCount(cachedResult) {
 		recordUsageParseFailure()
 		if onParseFailure != nil {
-			onParseFailure(eventType, usageRaw)
+			onParseFailure(eventType, strings.Clone(usageRaw))
 		}
 		// 解析失败时不做部分字段累加，避免计费 usage 出现“半有效”状态。
 		return Usage{}

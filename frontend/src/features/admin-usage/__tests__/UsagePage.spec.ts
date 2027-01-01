@@ -233,6 +233,7 @@ describe('admin UsageView route filters', () => {
     })
     getSnapshotV2.mockReset().mockResolvedValue({ trend: [], models: [], groups: [] })
     getModelStats.mockReset().mockResolvedValue({ models: [] })
+    getUserBreakdown.mockReset().mockResolvedValue({ users: [] })
     getById.mockReset()
   })
 
@@ -293,7 +294,8 @@ describe('admin UsageView route filters', () => {
     await tabs[3].trigger('click')
     await flushPromises()
     expect(getCacheAnalysis.mock.lastCall![0]).toMatchObject({ start_date: '2026-12-28', group_id: 6, granularity: 'hour' })
-    vm.filters.cache_input = '32k_100k'
+    const scope = { model: 'friendly', cache_upstream_model: 'routed', cache_input: '32k_100k', cache_key_source: 'derived', cache_conversation: 'identified', cache_mode: 'delta' }
+    Object.assign(vm.filters, scope)
     filters.vm.$emit('change')
     await flushPromises()
     expect(getCacheAnalysis).toHaveBeenCalledTimes(2)
@@ -302,25 +304,54 @@ describe('admin UsageView route filters', () => {
     filters.vm.$emit('refresh')
     await flushPromises()
     expect(getCacheAnalysis).toHaveBeenCalledTimes(3)
-    expect(getCacheAnalysis.mock.lastCall![0]).toMatchObject({ start_date: '2026-12-29', cache_input: '32k_100k' })
+    expect(getCacheAnalysis.mock.lastCall![0]).toMatchObject({ start_date: '2026-12-29', ...scope })
     filters.vm.$emit('refresh')
     await flushPromises()
     expect(getCacheAnalysis).toHaveBeenCalledTimes(4)
-    wrapper.getComponent({ name: 'UsageCacheAnalysis' }).vm.$emit('select-route', 'siwc_responses')
+    wrapper.getComponent({ name: 'UsageCacheAnalysis' }).vm.$emit('select-route', 'siwc_responses', 'http_ws')
     await flushPromises()
     expect(tabs[0].attributes('aria-pressed')).toBe('true')
     for (const fn of [list, getStats]) {
       expect(fn.mock.lastCall![0]).toMatchObject({
-        start_date: '2026-12-29', group_id: 6, cache_route: 'siwc_responses', cache_input: '32k_100k',
+        start_date: '2026-12-29', group_id: 6, cache_route: 'siwc_responses', cache_transport: 'http_ws', ...scope,
       })
     }
     expect(list.mock.lastCall![0].page).toBe(1)
     expect(getSnapshotV2).not.toHaveBeenCalled()
     filters.vm.$emit('reset')
     await flushPromises()
-    expect(list.mock.lastCall![0].cache_route).toBeUndefined()
-    expect(list.mock.lastCall![0].cache_input).toBeUndefined()
+    expect(Object.keys(list.mock.lastCall![0]).filter(key => key.startsWith('cache_'))).toEqual([])
     expect(getSnapshotV2).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('refreshes requested models only for relevant cache scope changes and ignores stale results', async () => {
+    getCacheAnalysis.mockReset().mockResolvedValue([])
+    getModelStats.mockResolvedValueOnce({ models: [{ model: 'A' }] })
+    const wrapper = mountRouteFilteredUsageView()
+    const vm = wrapper.vm as any
+    await flushPromises()
+    await wrapper.findAll('[data-testid="usage-detail-tab"]')[3].trigger('click')
+    expect(vm.modelNameOptions).toEqual(['A'])
+    let finishGroup!: (result: unknown) => void
+    getModelStats.mockReturnValueOnce(new Promise(resolve => { finishGroup = resolve }))
+    vm.filters.group_id = 4
+    await flushPromises()
+    expect(vm.modelNameOptions).toEqual([])
+    expect(getModelStats.mock.lastCall![0]).toMatchObject({ group_id: 4, model_source: 'requested' })
+    getModelStats.mockResolvedValueOnce({ models: [{ model: 'B' }] })
+    vm.filters.account_id = 9
+    await flushPromises()
+    expect(getModelStats.mock.lastCall![0]).toMatchObject({ group_id: 4, account_id: 9 })
+    finishGroup({ models: [{ model: 'stale' }] })
+    await flushPromises()
+    expect(vm.modelNameOptions).toEqual(['B'])
+    Object.assign(vm.filters, { model: 'B', cache_upstream_model: 'mapped', cache_key_source: 'client' })
+    await flushPromises()
+    wrapper.getComponent({ name: 'UsageCacheAnalysis' }).vm.$emit('select-route', 'native_chat')
+    await flushPromises()
+    expect(getModelStats).toHaveBeenCalledTimes(3)
+    expect(vm.modelNameOptions).toEqual(['B'])
     wrapper.unmount()
   })
 
@@ -346,6 +377,36 @@ describe('admin UsageView route filters', () => {
     expect(wrapper.getComponent({ name: 'UsageTable' }).props('data')).toEqual([{ id: 2 }])
     expect(wrapper.getComponent({ name: 'Pagination' }).props()).toMatchObject({ total: 1, totalIsLowerBound: false })
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps evidence filters through sorting, paging and route drill-down, then clears them on non-cache tabs', async () => {
+    list.mockResolvedValue({ items: [], total: 100, pages: 5 })
+    getCacheAnalysis.mockReset().mockResolvedValue([])
+    const wrapper = mountRouteFilteredUsageView()
+    const tabs = wrapper.findAll('[data-testid="usage-detail-tab"]')
+    const scope = { model: 'friendly', cache_upstream_model: 'routed', cache_transport: 'http_ws', cache_key_source: 'client', cache_conversation: 'identified', cache_mode: 'explicit' }
+    await tabs[3].trigger('click')
+    Object.assign((wrapper.vm as any).filters, { ...scope, group_id: 5 })
+    await flushPromises()
+    expect(getCacheAnalysis.mock.lastCall![0]).toMatchObject(scope)
+    wrapper.getComponent({ name: 'UsageCacheAnalysis' }).vm.$emit('select-route', 'native_responses')
+    await flushPromises()
+    wrapper.getComponent({ name: 'UsageTable' }).vm.$emit('sort', 'model', 'asc')
+    await flushPromises()
+    for (const page of [2, 1]) {
+      wrapper.getComponent({ name: 'Pagination' }).vm.$emit('update:page', page)
+      await flushPromises()
+      expect(list.mock.lastCall![0]).toMatchObject({
+        ...scope, cache_route: 'native_responses', page, sort_by: 'model', sort_order: 'asc',
+      })
+    }
+    await tabs[1].trigger('click')
+    await flushPromises()
+    for (const call of [list, getStats, listErrorLogs]) {
+      expect(call.mock.lastCall![0].group_id).toBe(5)
+      expect(Object.keys(call.mock.lastCall![0]).filter(key => key.startsWith('cache_'))).toEqual([])
+    }
     wrapper.unmount()
   })
 
@@ -430,23 +491,26 @@ describe('admin UsageView route filters', () => {
     wrapper.unmount()
   })
 
-  it('exports missing cache reads as blank without losing measured zeros or legacy values', async () => {
+  it.each([true, false])('keeps projected times and only adds local TTFT for a cache export (scoped: %s)', async (scoped) => {
     vi.useRealTimers()
     const wrapper = mountRouteFilteredUsageView()
     await flushPromises()
     const vm = wrapper.vm as any
-    vm.filters.cache_route = 'siwc_responses'
+    const scope = scoped
+      ? { model: 'friendly', cache_upstream_model: 'routed', cache_route: 'siwc_responses', cache_transport: 'http_http', cache_key_source: 'none', cache_mode: 'full', cache_conversation: 'unidentified' }
+      : { model: 'friendly' }
+    Object.assign(vm.filters, scope)
     list.mockResolvedValueOnce({
       items: [
-        { cache_read_tokens: 0, cache_diagnostic: { state: 'absent' } },
-        { cache_read_tokens: 0, cache_diagnostic: { state: 'zero' } },
-        { cache_read_tokens: 1024, cache_diagnostic: { state: 'hit' } },
-        { cache_read_tokens: 512 },
+        { cache_read_tokens: 0, cache_diagnostic: { state: 'absent' }, first_token_ms: 11 },
+        { cache_read_tokens: 0, cache_diagnostic: { state: 'zero' }, first_token_ms: 0, local_first_token_ms: 0 },
+        { cache_read_tokens: 1024, cache_diagnostic: { state: 'hit' }, first_token_ms: 350, local_first_token_ms: 800, local_duration_ms: 800 },
+        { cache_read_tokens: 512, first_token_ms: 73, local_first_token_ms: 91, local_duration_ms: 90 },
       ],
       total: 4,
     })
     await vm.exportToExcel()
-    expect(list.mock.lastCall![0]).toMatchObject({ exact_total: true, cache_route: 'siwc_responses' })
+    expect(list.mock.lastCall![0]).toMatchObject({ exact_total: true, ...scope })
     expect(list.mock.lastCall![0].include_cache_diagnostics).toBeUndefined()
     const bytes = await new Promise<ArrayBuffer>((resolve, reject) => {
       const reader = new FileReader()
@@ -459,12 +523,44 @@ describe('admin UsageView route filters', () => {
     const [headers, ...rows] = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' })
     const column = headers.indexOf('admin.usage.cacheReadTokens')
     expect(rows.map(row => row[column])).toEqual(['', 0, 1024, 512])
+    expect(rows.map(row => row[headers.indexOf('usage.firstToken')])).toEqual([11, 0, 350, 73])
+    const localColumn = headers.indexOf('usage.timingLocalFirst')
+    if (scoped) expect(rows.map(row => row[localColumn])).toEqual(['', 0, 800, ''])
+    else expect(localColumn).toBe(-1)
+    wrapper.unmount()
+  })
+
+  it('defers ranking filters while inspecting the cache and skips hidden manual reloads', async () => {
+    getCacheAnalysis.mockReset().mockResolvedValue([])
+    const wrapper = mountRouteFilteredUsageView()
+    const tabs = wrapper.findAll('[data-testid="usage-detail-tab"]')
+    await tabs[2].trigger('click')
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenCalledOnce()
+    await tabs[3].trigger('click')
+    const vm = wrapper.vm as any
+    vm.filters.group_id = 4
+    await flushPromises()
+    vm.filters.account_id = 9
+    await flushPromises()
+    wrapper.getComponent({ name: 'UsageCacheAnalysis' }).vm.$emit('select-route', 'native_chat')
+    await flushPromises()
+    wrapper.getComponent(UsageFiltersStub).vm.$emit('refresh')
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenCalledOnce()
+    await tabs[2].trigger('click')
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenCalledTimes(2)
+    expect(getUserBreakdown.mock.lastCall![0]).toMatchObject({ group_id: 4, account_id: 9 })
+    await tabs[0].trigger('click')
+    await tabs[2].trigger('click')
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenCalledTimes(2)
     wrapper.unmount()
   })
 
   it('reloads the mounted ranking once whether or not the timestamp changes', async () => {
     vi.setSystemTime(new Date(2026, 11, 28, 23, 59, 30))
-    getUserBreakdown.mockResolvedValue({ users: [] })
     const wrapper = mountRouteFilteredUsageView()
     const filters = wrapper.getComponent(UsageFiltersStub)
     await wrapper.findAll('[data-testid="usage-detail-tab"]')[2].trigger('click')

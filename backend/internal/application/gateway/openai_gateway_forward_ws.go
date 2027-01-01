@@ -410,7 +410,7 @@ wsRetryLoop:
 			s.markOpenAIWSHTTPRecovery(c, account, p.body, "http_ws_"+reason+"_http")
 			p.decoded = nil
 			p.view = NewOpenAIRequestView(p.body)
-			return nil, nil, true
+			return nil, wsErr, true
 		}
 		if fullSession {
 			if quota := s.newOpenAIWSDialUsageLimitFailover(ctx, account, upstreamModel, wsErr); quota != nil {
@@ -445,7 +445,7 @@ wsRetryLoop:
 		// Discard prewarm mutations; HTTP must replay the immutable full body.
 		p.decoded = nil
 		p.view = NewOpenAIRequestView(p.body)
-		return nil, nil, true
+		return nil, wsErr, true
 	} else {
 		if canReplayThroughHTTP {
 			if _, retryable := classifyOpenAIWSReconnectReason(wsErr); retryable {

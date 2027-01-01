@@ -210,10 +210,11 @@
             @update:pageSize="onErrPageSize"
             @ipGeoBatchFailed="handleIpGeoBatchFailed" />
         </div>
-        <!-- 懒挂载：首次切到该 tab 才请求排行数据，之后随筛选自动刷新 -->
+        <!-- 首次打开后保留排行排序和条数，隐藏时暂停查询。 -->
         <div v-if="rankingMounted" v-show="activeTab === 'ranking'" class="overflow-hidden rounded-b-2xl">
           <UserTokenRanking
             ref="rankingRef"
+            :active="activeTab === 'ranking'"
             :start-date="startDate"
             :end-date="endDate"
             :filters="breakdownFilters"
@@ -270,8 +271,9 @@ import UsageStatsCards from '@/features/admin-usage/presentation/widgets/UsageSt
 import UsageTable from '@/features/admin-usage/presentation/widgets/UsageTable.vue'; import UsageExportProgress from '@/features/admin-usage/presentation/widgets/UsageExportProgress.vue'
 import UserTokenRanking from '@/features/admin-usage/presentation/widgets/UserTokenRanking.vue'
 import UsageCacheAnalysis from '@/features/admin-usage/presentation/widgets/UsageCacheAnalysis.vue'
-import { observedCacheRead } from '../cacheComparison'
-import type { CacheRoute } from '@/features/admin-usage/data/dtos/cacheDiagnostic'
+import { cacheLocalFirstTokenMs, observedCacheRead } from '../cacheComparison'
+import type { CacheRoute, CacheTransport } from '@/features/admin-usage/data/dtos/cacheDiagnostic'
+import { cacheFilterKeys, hasCacheFilters } from '../cacheMetrics'
 import UsageCleanupDialog from '@/features/admin-usage/presentation/widgets/UsageCleanupDialog.vue'
 import UserBalanceHistoryModal from '@/features/admin-users/userBalanceHistoryDialog'
 import OpsErrorDetailModal from '@/features/admin-ops/errorDetailDialog'
@@ -473,6 +475,24 @@ const invalidateModelStatsCache = () => {
   loadedModelSources.mapping = false
 }
 
+// 模型候选只随 /dashboard/models 实际支持的筛选条件更新。
+const modelStatsParams = computed(() => {
+  const f = filters.value
+  const stream = f.request_type ? requestTypeToLegacyStream(f.request_type) : f.stream
+  return {
+    start_date: startDate.value,
+    end_date: endDate.value,
+    user_id: f.user_id,
+    api_key_id: f.api_key_id,
+    account_id: f.account_id,
+    group_id: f.group_id,
+    request_type: f.request_type,
+    stream: stream ?? undefined,
+    billing_type: f.billing_type,
+    upstream_model_mismatch: f.upstream_model_mismatch,
+  }
+})
+
 const loadModelStats = async (source: ModelDistributionSource, force = false) => {
   if (!force && loadedModelSources[source]) {
     return
@@ -481,24 +501,7 @@ const loadModelStats = async (source: ModelDistributionSource, force = false) =>
   const seq = ++modelStatsReqSeq
   modelStatsLoading.value = true
   try {
-    const requestType = filters.value.request_type
-    const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
-    const baseParams = {
-      start_date: startDate.value,
-      end_date: endDate.value,
-      user_id: filters.value.user_id,
-      model: filters.value.model,
-      api_key_id: filters.value.api_key_id,
-      account_id: filters.value.account_id,
-      group_id: filters.value.group_id,
-      request_type: requestType,
-      stream: legacyStream === null ? undefined : legacyStream,
-      billing_type: filters.value.billing_type,
-      upstream_model_mismatch: filters.value.upstream_model_mismatch,
-      native_compaction_v2: filters.value.native_compaction_v2,
-    }
-
-    const response = await getModelStats({ ...baseParams, model_source: source })
+    const response = await getModelStats({ ...modelStatsParams.value, model_source: source })
 
     if (seq !== modelStatsReqSeq) return
 
@@ -559,11 +562,13 @@ const loadChartData = async () => {
 }
 const loadData = (force = false) => {
   if (activeTab.value === 'cache') return
-  invalidateModelStatsCache()
   loadLogs()
   loadStats(force)
-  loadModelStats(modelDistributionSource.value, true)
-  if (showUsageCharts.value) loadChartData()
+  if (showUsageCharts.value) {
+    invalidateModelStatsCache()
+    loadModelStats(modelDistributionSource.value, true)
+    loadChartData()
+  }
   if (activeTab.value === 'errors') {
     loadAdminErrors()
   } else {
@@ -585,6 +590,7 @@ const applyFilters = () => {
 }
 const refreshData = () => {
   const rangeChanged = refreshDateRange()
+  if (!showUsageCharts.value && !rangeChanged) void loadModelStats('requested', true)
   if (activeTab.value === 'cache') {
     if (!rangeChanged) cacheRef.value?.reload()
     return
@@ -592,7 +598,7 @@ const refreshData = () => {
   if (rangeChanged) resetDetailPages()
   loadData(true)
   // 时间变化会触发排行组件自身的 watch，手动重载仅用于范围不变的刷新。
-  if (!rangeChanged) rankingRef.value?.reload()
+  if (activeTab.value === 'ranking' && !rangeChanged) rankingRef.value?.reload()
 }
 const resetFilters = () => {
   filters.value = { request_type: undefined, billing_type: null, billing_mode: undefined, upstream_model_mismatch: null, native_compaction_v2: null }
@@ -631,6 +637,7 @@ const exportToExcel = async () => {
   try {
     // 导出过程中页面仍可刷新，所有分批请求及文件名使用开始时的筛选。
     const exportParams = buildUsageListParams(1, 100, true)
+    const includeLocalTTFT = hasCacheFilters(exportParams)
     let p = 1; let total = pagination.total; let exportedCount = 0
     const includeUsername = !hiddenColumns.has('username')
     const XLSX = await import('xlsx')
@@ -646,7 +653,8 @@ const exportToExcel = async () => {
       t('usage.imageInputCost'), t('usage.imageOutputCost'),
       t('admin.usage.cacheReadCost'), t('admin.usage.cacheCreationCost'),
       t('usage.rate'), t('usage.accountMultiplier'), t('usage.original'), t('usage.userBilled'), t('usage.accountBilled'),
-      t('usage.firstToken'), t('usage.duration'), `${t('usage.outputSpeed')} (${t('usage.tokensPerSecondUnit')})`,
+      t('usage.firstToken'), ...(includeLocalTTFT ? [t('usage.timingLocalFirst')] : []),
+      t('usage.duration'), `${t('usage.outputSpeed')} (${t('usage.tokensPerSecondUnit')})`,
       t('admin.usage.requestId'), t('admin.usage.upstreamRequestId'), t('usage.userAgent'), t('admin.usage.ipAddress')
     ]
     const ws = XLSX.utils.aoa_to_sheet([headers])
@@ -666,7 +674,8 @@ const exportToExcel = async () => {
         log.cache_read_cost?.toFixed(6) || '0.000000', log.cache_creation_cost?.toFixed(6) || '0.000000',
         log.rate_multiplier?.toPrecision(4) || '1.00', (log.account_rate_multiplier ?? 1).toPrecision(4),
         log.total_cost?.toFixed(6) || '0.000000', log.actual_cost?.toFixed(6) || '0.000000',
-        ((log.account_stats_cost ?? log.total_cost) * (log.account_rate_multiplier ?? 1)).toFixed(6), log.first_token_ms ?? '', log.duration_ms,
+        ((log.account_stats_cost ?? log.total_cost) * (log.account_rate_multiplier ?? 1)).toFixed(6),
+        log.first_token_ms ?? '', ...(includeLocalTTFT ? [cacheLocalFirstTokenMs(log) ?? ''] : []), log.duration_ms,
         calculateOutputTokensPerSecond(log)?.toFixed(0) ?? '',
         log.request_id || '', log.upstream_request_id || '', log.user_agent || '', log.ip_address || ''
       ])
@@ -862,8 +871,8 @@ const loadSavedColumns = () => {
 // Detail tabs
 type DetailTab = 'usage' | 'errors' | 'ranking' | 'cache'
 const activeTab = ref<DetailTab>('usage')
-// 原分布图不支持缓存路径和输入长度，避免下钻后显示范围更大的统计。
-const cacheScoped = computed(() => !!(filters.value.cache_route || filters.value.cache_input))
+// 原分布图不支持缓存筛选，避免下钻后显示范围更大的统计。
+const cacheScoped = computed(() => hasCacheFilters(filters.value))
 const showUsageCharts = computed(() => activeTab.value !== 'cache' && !cacheScoped.value)
 const cacheRef = ref<InstanceType<typeof UsageCacheAnalysis> | null>(null)
 const detailTabs = computed(() => [
@@ -880,8 +889,7 @@ const switchTab = (tab: DetailTab) => {
   const leavingCache = activeTab.value === 'cache'
   const clearCacheScope = cacheScoped.value && (tab === 'errors' || tab === 'ranking')
   if (clearCacheScope) {
-    delete filters.value.cache_route
-    delete filters.value.cache_input
+    for (const key of cacheFilterKeys) delete filters.value[key]
   }
   activeTab.value = tab
   if (leavingCache || clearCacheScope) applyFilters()
@@ -889,8 +897,9 @@ const switchTab = (tab: DetailTab) => {
   if (tab === 'ranking') rankingMounted.value = true
 }
 
-const showCacheDetails = (path: CacheRoute) => {
+const showCacheDetails = (path: CacheRoute, transport?: CacheTransport) => {
   filters.value.cache_route = path
+  if (transport) filters.value.cache_transport = transport
   switchTab('usage')
 }
 
@@ -1002,9 +1011,12 @@ watch(modelDistributionSource, (source) => {
   void loadModelStats(source)
 })
 
-// 缓存视图不拉取常规图表，但日期切换时仍要更新模型筛选项。
-watch([startDate, endDate], () => {
-  if (activeTab.value === 'cache') void loadModelStats('requested', true)
+// 缓存页和下钻明细只需要请求模型选项。切换查询范围时先移除旧候选。
+watch([modelStatsParams, showUsageCharts], ([scope, showCharts], [previous]) => {
+  if (showCharts) return
+  if (scope === previous && (modelDistributionSource.value === 'requested' || loadedModelSources.requested)) return
+  requestedModelStats.value = []
+  void loadModelStats('requested', true)
 })
 
 defineExpose({ requestedModelStats, refreshData })

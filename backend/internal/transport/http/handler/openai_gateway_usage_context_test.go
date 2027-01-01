@@ -2,13 +2,38 @@ package handler
 
 import (
 	"context"
-	"github.com/gin-gonic/gin"
 	"net/http/httptest"
 	"testing"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/ctxkey"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOpenAICacheDispatchUsesActualAccountSwitches(t *testing.T) {
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	var dispatch openAIAccountDispatch
+	for _, id := range []int64{1, 1, 2, 2, 3} {
+		dispatch.record(c, nil, id)
+	}
+	for _, tc := range []struct {
+		decision domain.OpenAIAccountScheduleDecision
+		hit      string
+	}{
+		{domain.OpenAIAccountScheduleDecision{StickyPreviousHit: true, StickySessionHit: true}, "previous"},
+		{domain.OpenAIAccountScheduleDecision{StickySessionHit: true}, "session"},
+		{domain.OpenAIAccountScheduleDecision{}, "none"},
+	} {
+		obs := &domain.CacheObservation{DispatchAttempts: 1}
+		observeOpenAICacheDispatch(obs, "content", tc.decision, dispatch.switches)
+		require.Equal(t, tc.hit, obs.StickyHit)
+		require.Equal(t, "content", obs.AffinitySource)
+		require.Equal(t, 2, obs.AccountSwitches)
+		require.Equal(t, 1, obs.DispatchAttempts)
+	}
+	observeOpenAICacheDispatch(nil, "header", domain.OpenAIAccountScheduleDecision{}, 0)
+}
 
 func TestSubmitUsageRecordTaskCopiesRequestContext(t *testing.T) {
 	parent := context.WithValue(context.Background(), ctxkey.ClientRequestID, "client-request-123")

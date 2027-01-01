@@ -403,11 +403,20 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		sessionDigest = openaiws.OutboundSessionDigest(headers)
 	}
 	var cacheObservation atomic.Pointer[domain.CacheObservation]
+	// 透传在一次成功拨号后始终使用同一个上游连接。
+	completeTurnObservation := func(turnNo int) *domain.CacheObservation {
+		obs := completeCacheObservation(cacheObservation.Load())
+		if obs != nil {
+			reused := turnNo > 1
+			obs.ConnectionReused = &reused
+		}
+		return obs
+	}
 	var turnImages wsTurnImages
 	turnHookGate := &openAIWSPassthroughTurnHookGate{}
 	finishHookTurn := func(turnNo int, result *domain.OpenAIForwardResult, turnErr error) {
 		// 在释放本轮的 gate 前读取，避免把下一帧的快照归给当前终帧。
-		snapshot := completeCacheObservation(cacheObservation.Load())
+		snapshot := completeTurnObservation(turnNo)
 		if turnNo <= 0 || !activeHookTurn.CompareAndSwap(int32(turnNo), 0) {
 			return
 		}
@@ -430,7 +439,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			result = nil
 		}
 		if result != nil {
-			result.CacheObservation = completeCacheObservation(cacheObservation.Load())
+			result.CacheObservation = completeTurnObservation(int(turnNo))
 		}
 		if hooks != nil && hooks.AfterTurn != nil {
 			hooks.AfterTurn(int(turnNo), result, turnErr)
@@ -523,6 +532,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					return payload, nil, openaiws.NewOpenAIWSClientCloseError(coderws.StatusGoingAway, "websocket request canceled", err)
 				}
 				defer endHookProcessing()
+				CaptureOpenAIWSCacheInput(c, clientPayload, "")
 				if err := s.AdmitOpenAIOAuthGatewayModelRequest(withOpenAIOAuthGatewayTurnKey(ctx, turnNo), account); err != nil {
 					return payload, nil, openAIOAuthGatewayRateLimitWSFailover(err, turnNo, payload)
 				}
@@ -685,7 +695,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 				acceptedTurn = true
 				WithSIWCCapabilityDispatch(c, account, out, "ws")
-				cacheObservation.Store(cacheWSObservation(c, out, cacheConversation(c, account, clientPayload), sessionDigest))
+				cacheObservation.Store(cacheWSObservation(c, out, wsCacheClient(c, account, clientPayload, ""), sessionDigest))
 				s.observeOpenAIRequestIntegrity(ctx, c, account, integrityOriginalPayload, out, "websocket_passthrough")
 			}
 			return out, blocked, policyErr
@@ -707,7 +717,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	upstreamFirstMessageSent := false
 	firstWriteCtx, cancelFirstWrite := context.WithTimeout(ctx, s.openAIWSWriteTimeout())
 	WithSIWCCapabilityDispatch(c, account, firstClientMessage, "ws")
-	cacheObservation.Store(cacheWSObservation(c, firstClientMessage, cacheConversation(c, account, originalFirstMessage), sessionDigest))
+	cacheObservation.Store(cacheWSObservation(c, firstClientMessage, wsCacheClient(c, account, originalFirstMessage, ""), sessionDigest))
 	firstWriteErr := relayUpstreamFrameConn.WriteFrame(firstWriteCtx, coderws.MessageText, firstClientMessage)
 	cancelFirstWrite()
 	if firstWriteErr != nil {

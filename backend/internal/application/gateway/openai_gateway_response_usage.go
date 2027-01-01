@@ -8,6 +8,7 @@ import (
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/jsonview"
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
@@ -35,11 +36,22 @@ func (s *OpenAIGatewayService) ParseSSEUsageBytes(data []byte, usage *domain.Ope
 	}
 }
 
-// Typed Responses usage contains only token counts; retain the envelope's actual
-// service tier separately so compatibility conversions bill the served tier.
-func captureOpenAIResponseServiceTier(body []byte, usage *domain.OpenAIUsage) {
-	if parsed, ok := gatewayprotocol.ExtractOpenAIUsageFromJSONBytes(body); ok && parsed.ServiceTier != nil {
-		usage.ServiceTier = parsed.ServiceTier
+// Chat 转换后的用量仅含计数；从同一上游响应保留实际服务层和缓存诊断。
+func captureOpenAIResponseMetadata(body []byte, usage *domain.OpenAIUsage) {
+	if parsed, ok := gatewayprotocol.ExtractOpenAIUsageFromJSONBytes(body); ok {
+		if parsed.ServiceTier != nil {
+			usage.ServiceTier = parsed.ServiceTier
+		}
+		usage.CacheDiagnostics = parsed.CacheDiagnostics
+		// Chat 兼容层在根与 response 同时有用量时采纳后者，诊断与计数必须同源。
+		if bytes.Contains(body, []byte(`"prompt_cache_diagnostics"`)) {
+			root := jsonview.ParseRaw(body)
+			if root.Get("usage").IsObject() {
+				if nested := root.Get("response"); nested.Get("usage").IsObject() {
+					usage.CacheDiagnostics = gatewayprotocol.OpenAIUpstreamCacheDiagnostics(nested.Get("prompt_cache_diagnostics"))
+				}
+			}
+		}
 	}
 }
 

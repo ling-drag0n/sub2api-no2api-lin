@@ -8,9 +8,18 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openaitiming"
 )
 
+// UpstreamCacheDiagnostics 仅保留上游对指定基准的诊断，不作为计费用量。
+type UpstreamCacheDiagnostics struct {
+	Type                     string `json:"type"`
+	Reason                   string `json:"reason,omitempty"`
+	CacheMissedTokens        *int64 `json:"cache_missed_tokens,omitempty"`
+	ComparisonReusableTokens *int64 `json:"comparison_reusable_tokens,omitempty"`
+}
+
 // OpenAIUsage represents OpenAI API response usage
 type OpenAIUsage struct {
-	SVGUsage *OpenAIImagesSVGUsage `json:"svg_usage,omitempty"`
+	SVGUsage         *OpenAIImagesSVGUsage     `json:"svg_usage,omitempty"`
+	CacheDiagnostics *UpstreamCacheDiagnostics `json:"-" yaml:"-"`
 
 	ImageCacheReadTokens            int     `json:"image_cache_read_tokens,omitempty"`
 	ServiceTier                     *string `json:"-"` // Actual upstream tier, when supplied alongside usage.

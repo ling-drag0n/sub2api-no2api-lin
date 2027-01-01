@@ -12,8 +12,11 @@ const OpenAIWSHTTPRecoveryAccountKey = "openai_ws_http_recovery_account"
 // Choosing HTTP before a WS send cannot duplicate hosted tools or stored
 // responses. Only continuation state can prevent this initial transport choice.
 func OpenAIWSHTTPFullInputBody(body []byte) bool {
-	if !gjson.ValidBytes(body) || !gjson.ParseBytes(body).IsObject() ||
-		!openAIWSHTTPUnambiguousFields(gjson.ParseBytes(body), "store", "background", "conversation", "previous_response_id", "input", "tools") {
+	if !gjson.ValidBytes(body) {
+		return false
+	}
+	root := gjson.Parse(gatewayprotocol.RequestJSONReadOnlyString(body))
+	if !openAIWSHTTPUnambiguousFields(root, "store", "background", "conversation", "previous_response_id", "input", "tools") {
 		return false
 	}
 	classification := gatewayprotocol.ClassifyCodexContinuationBody(body)
@@ -32,16 +35,18 @@ func ClassifyOpenAIWSHTTPBody(body []byte) (fullInput, replaySafe bool) {
 }
 
 func openAIWSHTTPReplaySafeOptions(body []byte) bool {
-	if (gjson.GetBytes(body, "store").Exists() && gjson.GetBytes(body, "store").Type != gjson.False) ||
-		(gjson.GetBytes(body, "background").Exists() && gjson.GetBytes(body, "background").Type != gjson.False) ||
-		gjson.GetBytes(body, "conversation").Exists() {
-		return false
+	// 仅在本次检查内读取，避免为 input 和 tools 复制整段历史。
+	raw := gatewayprotocol.RequestJSONReadOnlyString(body)
+	for _, key := range []string{"store", "background"} {
+		if flag := gjson.Get(raw, key); flag.Exists() && flag.Type != gjson.False {
+			return false
+		}
 	}
-	if !openAIWSHTTPReplaySafeTools(gjson.GetBytes(body, "tools")) {
+	if gjson.Get(raw, "conversation").Exists() || !openAIWSHTTPReplaySafeTools(gjson.Get(raw, "tools")) {
 		return false
 	}
 	// Responses Lite can carry hosted tools inside input.additional_tools.
-	if input := gjson.GetBytes(body, "input"); input.IsArray() {
+	if input := gjson.Get(raw, "input"); input.IsArray() {
 		for _, item := range input.Array() {
 			if !openAIWSHTTPUnambiguousFields(item, "type", "tools") {
 				return false

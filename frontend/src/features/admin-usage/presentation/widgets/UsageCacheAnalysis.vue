@@ -10,7 +10,7 @@
     {{ t('usage.analysis.empty') }}
   </div>
   <div v-else class="overflow-hidden rounded-b-2xl tabular-nums">
-    <dl class="grid grid-cols-2 gap-y-5 py-6 xl:grid-cols-4">
+    <dl class="grid grid-cols-2 gap-y-5 py-5 xl:grid-cols-4">
       <div
         v-for="(metric, i) in metrics"
         :key="metric.label"
@@ -24,11 +24,26 @@
           class="mt-1 break-words text-base font-bold sm:text-xl xl:text-2xl"
           :class="i === 0 ? 'text-primary-700 dark:text-primary-400' : 'text-gray-900 dark:text-white'"
         >{{ metric.value }}</dd>
-        <dd v-if="metric.notes" class="mt-1 flex flex-wrap gap-x-2 text-xs leading-5 text-gray-500 dark:text-dark-400">
-          <span v-for="note in metric.notes" :key="note">{{ note }}</span>
+      </div>
+    </dl>
+
+    <dl v-if="summary.totals.eligible" class="mx-4 mb-5 grid gap-x-7 gap-y-3 sm:mx-5 md:grid-cols-3">
+      <div v-for="item in coverage" :key="item.label" class="min-w-0">
+        <dt class="flex items-center gap-1 text-xs text-gray-600 dark:text-dark-300">
+          {{ item.label }}<HelpTooltip :content="item.hint" />
+          <span class="ml-auto">{{ item.count.toLocaleString() }} / {{ summary.totals.eligible.toLocaleString() }}</span>
+        </dt>
+        <dd class="mt-1 flex items-center gap-3 text-sm font-semibold">
+          <div class="h-1.5 flex-1 overflow-hidden rounded-full bg-gray-100 dark:bg-dark-700">
+            <div class="h-full rounded-full bg-primary-500" :style="{ width: item.rate + '%' }" />
+          </div>
+          {{ formatCacheRate(item.rate) }}
         </dd>
       </div>
     </dl>
+    <p v-if="summary.totals.historical" class="mx-4 mb-4 text-xs text-gray-500 dark:text-dark-400 sm:mx-5">
+      {{ historicalLabel(summary.totals) }} · {{ t('usage.analysis.historyScope') }}
+    </p>
 
     <section class="mx-4 border-t border-gray-100 py-6 dark:border-dark-700 sm:mx-5">
       <div class="mb-5 flex flex-wrap items-center justify-between gap-3">
@@ -88,11 +103,23 @@
         </div>
       </div>
     </section>
-    <h3 class="px-4 pb-4 pt-2 font-semibold sm:px-5">{{ t('usage.analysis.distribution') }}</h3>
+    <div class="flex flex-wrap items-center justify-between gap-3 px-4 pb-4 pt-2 sm:px-5">
+      <h3 class="font-semibold">{{ t('usage.analysis.distribution') }}</h3>
+      <div class="inline-flex rounded-lg bg-gray-100 p-1 text-xs dark:bg-dark-900" role="group" :aria-label="t('usage.analysis.distribution')">
+        <button
+          v-for="split in [false, true]" :key="String(split)" type="button" :aria-pressed="byTransport === split"
+          class="rounded-md px-3 py-1.5 font-medium transition-colors"
+          :class="byTransport === split
+            ? 'bg-white text-primary-700 shadow-sm dark:bg-dark-700 dark:text-primary-300'
+            : 'text-gray-600 hover:text-gray-900 dark:text-dark-300 dark:hover:text-white'"
+          @click="byTransport = split"
+        >{{ t(split ? 'usage.analysis.byTransport' : 'usage.analysis.byRoute') }}</button>
+      </div>
+    </div>
     <DataTable
       :columns="columns"
-      :data="summary.routes"
-      row-key="route"
+      :data="byTransport ? summary.transports : summary.routes"
+      row-key="id"
       default-sort-key="missed"
       default-sort-order="desc"
       :sticky-actions-column="false"
@@ -102,6 +129,9 @@
           <i class="h-2 w-2 rounded-full" :style="{ backgroundColor: routeColors[value as CacheRoute] }" />
           {{ labels[value as CacheRoute] }}
         </span>
+        <div v-if="byTransport" class="text-xs text-gray-500 dark:text-dark-400">
+          {{ transportLabel(row.transport) || t('usage.analysis.unknownTransport') }}
+        </div>
         <div v-if="row.historical" class="text-xs text-gray-500 dark:text-dark-400">{{ historicalLabel(row) }}</div>
       </template>
       <template #cell-requests="{ value, row }">
@@ -112,6 +142,21 @@
         <span class="font-semibold text-primary-700 dark:text-primary-400">{{ formatCacheRate(value) }}</span>
         <div v-if="row.eligible" class="text-xs text-gray-500 dark:text-dark-400">{{ coverageLabel(row) }}</div>
       </template>
+      <template #cell-firstTokenMean="{ value, row }">
+        <template v-if="value !== null">
+          {{ value.toLocaleString(undefined, { maximumFractionDigits: 1 }) }} ms
+          <div class="text-xs text-gray-500 dark:text-dark-400">
+            {{ t('usage.analysis.samples', { count: row.firstTokenSamples.toLocaleString() }) }}
+          </div>
+        </template>
+        <span v-else>—</span>
+      </template>
+      <template #cell-identifiedRate="{ value, row }">
+        {{ formatCacheRate(value) }}
+        <div v-if="row.eligible" class="text-xs text-gray-500 dark:text-dark-400">
+          {{ t('usage.analysis.dispatch', { rate: formatCacheRate(row.dispatchRate) }) }}
+        </div>
+      </template>
       <template #cell-share="{ value, row }">
         <span v-if="value !== null" class="mr-2 inline-block h-1.5 w-10 overflow-hidden rounded-full bg-gray-100 align-middle dark:bg-dark-700 2xl:w-16">
           <i class="block h-full rounded-full" :style="{ width: value + '%', backgroundColor: routeColors[row.route as CacheRoute] }" />
@@ -119,10 +164,11 @@
         {{ formatCacheRate(value) }}
       </template>
       <template #cell-actions="{ row }">
-        <button v-if="row.requests" type="button" class="inline-flex items-center gap-1 font-medium text-primary-600 hover:underline dark:text-primary-400" @click="emit('select-route', row.route)">
+        <span v-if="!row.requests" class="text-xs text-gray-500 dark:text-dark-400">{{ t('usage.cacheDiagnostic.missing') }}</span>
+        <span v-else-if="byTransport && !row.transport" :title="t('usage.analysis.unknownTransport')">—</span>
+        <button v-else type="button" class="inline-flex items-center gap-1 font-medium text-primary-600 hover:underline dark:text-primary-400" @click="showDetails(row)">
           {{ t('usage.analysis.details') }}<Icon name="chevronRight" size="xs" />
         </button>
-        <span v-else class="text-xs text-gray-500 dark:text-dark-400">{{ t('usage.cacheDiagnostic.missing') }}</span>
       </template>
     </DataTable>
   </div>
@@ -139,13 +185,19 @@ import LoadingSpinner from '@/common/widgets/feedback/LoadingSpinner.vue'
 import Icon from '@/common/widgets/icons/Icon.vue'
 import { formatLocalDate, hasTimeComponent } from '@/core/utils/dateRange'
 import { getCacheAnalysis, type AdminUsageQueryParams, type CacheBucket } from '../../data/datasources/adminUsageDatasource'
-import type { CacheRoute } from '../../data/dtos/cacheDiagnostic'
+import type { CacheRoute, CacheTransport } from '../../data/dtos/cacheDiagnostic'
 import { cacheRouteLabels, formatCacheRate, routeColors, summarizeCache } from '../cacheMetrics'
+import { transportLabel } from '../cacheComparison'
 
 ChartJS.register(CategoryScale, LinearScale, LineElement, PointElement)
 const { t } = useI18n()
 const props = defineProps<{ filters: AdminUsageQueryParams; granularity: 'hour' | 'day' }>()
-const emit = defineEmits<{ 'select-route': [route: CacheRoute] }>()
+const emit = defineEmits<{ 'select-route': [route: CacheRoute, transport?: CacheTransport] }>()
+const byTransport = ref(false)
+function showDetails({ route, transport }: { route: CacheRoute; transport?: CacheTransport }) {
+  if (transport) emit('select-route', route, transport)
+  else emit('select-route', route)
+}
 const loading = ref(false)
 const failed = ref(false)
 const buckets = shallowRef<CacheBucket[]>([])
@@ -163,13 +215,19 @@ const historicalLabel = ({ historical }: CacheTotals) => t('usage.analysis.histo
 const formatTokens = (value: number, row: CacheTotals) => row.requests ? value.toLocaleString() : '—'
 const metrics = computed(() => {
   const { totals } = summary.value
-  const notes = totals.eligible ? [reportedLabel(totals), coverageLabel(totals)] : []
-  if (totals.historical) notes.push(historicalLabel(totals))
   return [
-    { label: t('usage.analysis.hitRate'), value: formatCacheRate(totals.rate), hint: t('usage.analysis.definition'), notes },
+    { label: t('usage.analysis.hitRate'), value: formatCacheRate(totals.rate), hint: t('usage.analysis.definition') },
     { label: t('usage.analysis.missed'), value: formatTokens(totals.missed, totals), hint: t('usage.analysis.missedHint') },
     { label: t('usage.cacheReadTokens'), value: formatTokens(totals.read, totals) },
     { label: t('usage.analysis.total'), value: formatTokens(totals.input, totals) },
+  ]
+})
+const coverage = computed(() => {
+  const { totals } = summary.value
+  return [
+    { label: t('usage.analysis.coverageLabel'), hint: t('usage.analysis.reportHint'), count: totals.reported, rate: totals.coverage },
+    { label: t('usage.analysis.dispatchRate'), hint: t('usage.analysis.dispatchHint'), count: totals.dispatched, rate: totals.dispatchRate },
+    { label: t('usage.analysis.identifiedRate'), hint: t('usage.analysis.identifiedHint'), count: totals.identified, rate: totals.identifiedRate },
   ]
 })
 const columns = computed(() => [
@@ -177,6 +235,8 @@ const columns = computed(() => [
   { key: 'requests', label: t('usage.analysis.periodRequests'), sortable: true, class: 'text-right' },
   { key: 'input', label: t('usage.analysis.total'), sortable: true, class: 'text-right', formatter: formatTokens },
   { key: 'rate', label: t('usage.analysis.rate'), sortable: true, class: 'text-right' },
+  { key: 'firstTokenMean', label: t('usage.analysis.avgFirstToken'), sortable: true, class: 'text-right' },
+  { key: 'identifiedRate', label: t('usage.analysis.identifiedRate'), sortable: true, class: 'text-right' },
   { key: 'missed', label: t('usage.analysis.missed'), sortable: true, class: 'text-right font-semibold', formatter: formatTokens },
   { key: 'share', label: t('usage.analysis.share'), class: 'text-right' },
   { key: 'actions', label: t('common.actions'), class: 'text-right' },

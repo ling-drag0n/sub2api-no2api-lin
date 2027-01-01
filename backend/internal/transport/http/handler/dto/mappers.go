@@ -829,6 +829,11 @@ func UsageLogFromServiceAdmin(l *domain.UsageLog) *AdminUsageLog {
 		return nil
 	}
 	usageLog := usageLogFromServiceUser(l)
+	// 管理端的 model 已投影为请求模型。仅在投影会丢失实际出站值时补齐稀疏列。
+	var upstreamModel *string
+	if sent := l.EffectiveUpstreamModel(); sent != usageLog.Model || l.UpstreamModel != nil {
+		upstreamModel = &sent
+	}
 	_, firstTokenSource := usageLogFirstTokenProjection(l)
 	durationSource := "local"
 	if l.OpenAITiming.DurationMs() != nil {
@@ -838,7 +843,18 @@ func UsageLogFromServiceAdmin(l *domain.UsageLog) *AdminUsageLog {
 	if obs := l.CacheObservation; obs != nil {
 		diagnostic = &CacheDiagnostic{
 			Route: obs.Route, Transport: obs.Transport, State: obs.State,
+			KeySource: obs.KeySource, AffinitySource: obs.AffinitySource, StickyHit: obs.StickyHit,
+			Mode: obs.Mode, Plan: obs.Plan, ConnectionReused: obs.ConnectionReused, WSFallback: obs.WSFallback,
+			DispatchAttempts: obs.DispatchAttempts, Upstream: obs.Upstream,
 			CacheComparison: l.CacheComparison,
+		}
+		// 旧快照没有单次出站证据时，未知与“确定没有”须分开。
+		if obs.DispatchAttempts > 0 {
+			identified, key, session := obs.Conversation != "", obs.ClientKey != "", obs.Session != ""
+			diagnostic.Identified, diagnostic.ClientKeyPresent, diagnostic.SessionPresent = &identified, &key, &session
+		}
+		if obs.StickyHit != "" {
+			diagnostic.AccountSwitches = &obs.AccountSwitches
 		}
 		if obs.CompletedAt > 0 {
 			completed := time.UnixMicro(obs.CompletedAt).UTC()
@@ -855,7 +871,7 @@ func UsageLogFromServiceAdmin(l *domain.UsageLog) *AdminUsageLog {
 		OpenAITiming:            l.OpenAITiming,
 		CacheDiagnostic:         diagnostic,
 		UpstreamEndpoint:        l.UpstreamEndpoint,
-		UpstreamModel:           l.UpstreamModel,
+		UpstreamModel:           upstreamModel,
 		UpstreamReasoningEffort: upstreamReasoningEffort(l),
 		UpstreamRequestID:       l.UpstreamRequestID,
 		UpstreamResponseModel:   l.UpstreamResponseModel,

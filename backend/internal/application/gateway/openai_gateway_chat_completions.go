@@ -59,7 +59,7 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	defaultMappedModel string,
 ) (forwardResult *domain.OpenAIForwardResult, returnErr error) {
 	defer func() { finishSIWCCapabilityAttempt(c, account, forwardResult, returnErr) }()
-	ctx, observation := beginCacheTurn(ctx, cacheConversation(c, account, body))
+	ctx, observation := beginHTTPCacheTurn(ctx, c, account, body)
 	defer func() { observation.finish(forwardResult) }()
 	if err := ensureOllamaPricing(ctx, c, account, body, s.resolver, s.billingService); err != nil {
 		return nil, err
@@ -805,7 +805,7 @@ func (s *OpenAIGatewayService) HandleChatStreamingResponse(
 			if event.Response != nil && event.Response.Usage != nil {
 				usage = CopyOpenAIUsageFromResponsesUsage(event.Response.Usage)
 			}
-			captureOpenAIResponseServiceTier([]byte(payload), &usage)
+			captureOpenAIResponseMetadata([]byte(payload), &usage)
 		}
 		markOpenAITerminalSafety(c, strings.TrimSpace(event.Type), []byte(payload), requestID)
 		if event.Type == "response.failed" || event.Type == "error" {

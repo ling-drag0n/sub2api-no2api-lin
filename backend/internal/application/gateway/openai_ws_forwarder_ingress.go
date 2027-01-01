@@ -148,6 +148,7 @@ func (u *openAIWSIngressSession) selectRoute(firstClientMessage []byte) (handled
 			}
 			if u.service.shouldBridgeOpenAIWSPassthroughFirstMessage(u.account, firstClientMessage) {
 				forceHTTPBridge = true
+				recordWSBridgeReason(u.c, "size")
 				break
 			}
 			passthroughErr := u.service.proxyResponsesWebSocketV2Passthrough(
@@ -216,7 +217,11 @@ func (u *openAIWSIngressSession) prepareFirstPayload(firstClientMessage []byte) 
 	}
 	u.fingerprintIDs = firstPayload.fingerprintIDs
 
-	u.bridgeHTTP = u.forceHTTPBridge || u.service.shouldBridgeOpenAIWSHTTP(u.account, firstPayload.payloadRaw, firstPayload.previousResponseID)
+	u.bridgeHTTP = u.forceHTTPBridge
+	if !u.forceHTTPBridge && u.service.shouldBridgeOpenAIWSHTTP(u.account, firstPayload.payloadRaw, firstPayload.previousResponseID) {
+		u.bridgeHTTP = true
+		recordWSBridgeReason(u.c, "size")
+	}
 	u.turnState = strings.TrimSpace(u.c.GetHeader(openaiws.OpenAIWSTurnStateHeader))
 	u.stateStore = u.service.getOpenAIWSStateStore()
 	u.groupID = openaiws.GetOpenAIGroupIDFromContext(u.c)

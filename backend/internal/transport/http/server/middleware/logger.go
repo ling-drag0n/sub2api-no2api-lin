@@ -34,14 +34,7 @@ func RecordResponsesAffinity(c *gin.Context, source, sessionHash string, decisio
 		entry.id = hex.EncodeToString(sum[:8])
 	}
 	entry.source, entry.switches = source, switches
-	switch {
-	case decision.StickyPreviousHit:
-		entry.hit = "previous"
-	case decision.StickySessionHit:
-		entry.hit = "session"
-	default:
-		entry.hit = "none"
-	}
+	entry.hit = decision.StickyHit()
 	entry.turns++
 	entry.input += result.Usage.InputTokens
 	entry.cached += result.Usage.CacheReadInputTokens

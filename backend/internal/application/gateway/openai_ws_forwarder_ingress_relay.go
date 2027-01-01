@@ -78,7 +78,16 @@ func (p *openAIWSIngressPooledSession) sendAndRelay() (*domain.OpenAIForwardResu
 	relay.allowPrevResponseRecovery = !p.previousResponseRecoveryTried &&
 		p.replayInputComplete &&
 		!p.hasCurrentOrReplayFunctionCallOutput(p.current.payloadRaw)
-	if err := relay.sendRequest(); err != nil {
+	err := relay.sendRequest()
+	// 同一租约可跨多轮；连接是否复用与本轮尝试次数分别按连接、按轮次计算。
+	if obs := relay.cacheObservation; obs != nil {
+		reused := p.leaseUsed
+		p.leaseUsed = true
+		p.turnDispatches++
+		obs.DispatchAttempts = p.turnDispatches
+		obs.ConnectionReused = &reused
+	}
+	if err != nil {
 		return nil, err
 	}
 	// 首帧未声明搜索时，后续启用搜索可能需要在新连接重建完整的对话。
@@ -114,7 +123,7 @@ func (r *openAIWSIngressRelay) sendRequest() error {
 	}
 	r.service.notifyOpenAIUsageActivity(r.account)
 	WithSIWCCapabilityDispatch(r.c, r.account, upstreamPayload, "ws")
-	r.cacheObservation = cacheWSObservation(r.c, upstreamPayload, r.payload.cacheConversation, r.lease.OutboundSessionDigest())
+	r.cacheObservation = cacheWSObservation(r.c, upstreamPayload, r.payload.cacheClient, r.lease.OutboundSessionDigest())
 	if err := r.lease.WriteJSONWithContextTimeout(r.ctx, json.RawMessage(upstreamPayload), r.service.openAIWSWriteTimeout()); err != nil {
 		return openaiws.WrapOpenAIWSIngressTurnError(
 			"write_upstream",

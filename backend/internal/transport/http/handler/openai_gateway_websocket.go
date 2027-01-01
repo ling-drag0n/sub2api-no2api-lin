@@ -32,10 +32,6 @@ import (
 // It stays well below the default Codex stream idle timeout of five minutes.
 var openAIWSUserSlotWait = 60 * time.Second
 
-func shouldStripOpenAIWSPreviousResponseID(previousResponseID string, stickyPreviousHit, previousResponseCanMove, ownerAffinity bool) bool {
-	return strings.TrimSpace(previousResponseID) != "" && !stickyPreviousHit && previousResponseCanMove && !ownerAffinity
-}
-
 // ResponsesWebSocket handles OpenAI Responses API WebSocket ingress endpoint
 // GET /openai/v1/responses (Upgrade: websocket)
 func (h *OpenAIGatewayHandler) ResponsesWebSocket(c *gin.Context) {
@@ -203,6 +199,9 @@ func (h *OpenAIGatewayHandler) dispatchResponsesWS(c *gin.Context, wsConn *coder
 		middleware2.MarkIngressRejected(c, middleware2.IngressRejectModelNotAllowed)
 		closeOpenAIClientWS(wsConn, coderws.StatusPolicyViolation, fmt.Sprintf("Model %q is not available for this group", blocked))
 		return
+	}
+	if session.offset == 0 {
+		gatewaycore.CaptureOpenAIWSCacheInput(c, firstMessage, "")
 	}
 	firstMessage = normalizeOpenAIWSBootstrapBeforeScheduling(reqLog, firstMessage)
 	// The handshake is a GET, so the composite route middleware cannot see the
@@ -458,6 +457,8 @@ func (h *OpenAIGatewayHandler) dispatchResponsesWS(c *gin.Context, wsConn *coder
 	}
 	maxAccountSwitches := h.maxAccountSwitches
 	switchCount := 0
+	// 连接计数包含桥接上一帧到本帧的正常换号；本轮从首次实际派发后起算。
+	turnSwitchBase := -1
 	var failedAccountIDs map[int64]struct{}
 	profitVetoCount := 0
 	var lastFailoverErr *domain.UpstreamFailoverError
@@ -776,6 +777,10 @@ func (h *OpenAIGatewayHandler) dispatchResponsesWS(c *gin.Context, wsConn *coder
 		attemptUsageCtx := openAIWSAttemptUsageContext(wsAttemptCtx)
 		session.accounts.record(c, h.gatewayService, account.ID)
 		attemptSwitches := session.accounts.switches
+		if turnSwitchBase < 0 {
+			turnSwitchBase = attemptSwitches
+		}
+		turnSwitches := attemptSwitches - turnSwitchBase
 		hooks := &openaiws.OpenAIWSIngressHooks{
 			ForceHTTPBridge: bridgeSelected,
 			BridgeDeadline:  session.deadline,
@@ -1019,6 +1024,12 @@ func (h *OpenAIGatewayHandler) dispatchResponsesWS(c *gin.Context, wsConn *coder
 					return
 				}
 				result.BillingModel = openAIWSTurnBillingModel(result, turnMapping, turnRequestedModel, turnUpstreamModel)
+				// 同一连接内部的后续帧没有重新选号，不能沿用握手时的决策。
+				if turn == 1 {
+					observeOpenAICacheDispatch(result.CacheObservation, affinitySource, scheduleDecision, turnSwitches)
+					// 已结算后，下一轮若触发跨账号重放，只计该轮新产生的切换。
+					turnSwitchBase = attemptSwitches
+				}
 				middleware2.RecordResponsesAffinity(c, affinitySource, sessionHash, scheduleDecision, attemptSwitches, result)
 				reqLog.Debug("openai.websocket_turn_billing",
 					zap.Int("turn", session.offset+turn),

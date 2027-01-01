@@ -72,6 +72,7 @@ func (s *OpenAIGatewayService) handleOpenAIWSIngressDialFailure(ctx context.Cont
 		}
 		return err, false
 	}
+	recordWSBridgeReason(c, "handshake")
 	if denied := openAIWSDialWorkspaceIPFailure(account, err); denied != nil {
 		return denied, true
 	}

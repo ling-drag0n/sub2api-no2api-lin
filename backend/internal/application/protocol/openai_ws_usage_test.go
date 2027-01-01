@@ -1,11 +1,72 @@
 package protocol
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOpenAICacheDiagnosticsFollowTheUsageEnvelope(t *testing.T) {
+	const response = `{"usage":{"input_tokens":113,"input_tokens_details":{"cached_tokens":80}},"prompt_cache_diagnostics":{"type":"cache_miss","reason":"tools_changed","comparison_reusable_tokens":95,"cache_missed_tokens":0,"detail":"private"}}`
+	for _, raw := range []string{response, `{"response":` + response + `}`, `{"data":` + response + `}`, `{"data":{"response":` + response + `}}`} {
+		body := []byte(raw)
+		httpUsage, ok := ExtractOpenAIUsageFromJSONBytes(body)
+		require.True(t, ok)
+		var wsUsage domain.OpenAIUsage
+		ObserveOpenAIWSUsage(body, "response.completed", true, &wsUsage, NewOpenAIImageOutputCounter())
+		clear(body)
+		require.Equal(t, httpUsage, wsUsage)
+		require.NotNil(t, httpUsage.CacheDiagnostics)
+		diagnostic, err := json.Marshal(httpUsage.CacheDiagnostics)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"type":"cache_miss","reason":"tools_changed","comparison_reusable_tokens":95,"cache_missed_tokens":0}`, string(diagnostic))
+		encoded, err := json.Marshal(httpUsage)
+		require.NoError(t, err)
+		require.NotContains(t, string(encoded), "tools_changed")
+		require.Equal(t, domain.UsageTokens{InputTokens: 33, CacheReadTokens: 80}, httpUsage.BillingUsageTokens())
+	}
+	top, ok := ExtractOpenAIUsageFromJSONBytes([]byte(`{"usage":{"input_tokens":2},"response":` + response + `}`))
+	require.True(t, ok)
+	require.Nil(t, top.CacheDiagnostics)
+	for _, raw := range []string{
+		`{"usage":{"input_tokens":5},"prompt_cache_diagnostics":{"type":"cache_hit"},"response":{"id":"r"}}`,
+		`{"usage":{"input_tokens":5},"prompt_cache_diagnostics":{"type":"cache_hit"},"response":` + response + `}`,
+		`{"prompt_cache_diagnostics":{"type":"cache_miss"},"response":{"usage":{"input_tokens":5},"prompt_cache_diagnostics":{"type":"cache_hit"}}}`,
+	} {
+		var managed domain.OpenAIUsage
+		ObserveOpenAIWSUsage([]byte(raw), "response.completed", true, &managed, NewOpenAIImageOutputCounter())
+		require.Equal(t, 5, managed.InputTokens)
+		require.Equal(t, &domain.UpstreamCacheDiagnostics{Type: "cache_hit"}, managed.CacheDiagnostics)
+	}
+	var partial domain.OpenAIUsage
+	images := NewOpenAIImageOutputCounter()
+	ObserveOpenAIWSUsage([]byte(response), "response.in_progress", false, &partial, images)
+	require.Nil(t, partial.CacheDiagnostics)
+	ObserveOpenAIWSUsage([]byte(`{"response":{"prompt_cache_diagnostics":{"type":"cache_hit"}},"data":{"prompt_cache_diagnostics":{"type":"cache_miss"}}}`), "response.completed", true, &partial, images)
+	require.Equal(t, &domain.UpstreamCacheDiagnostics{Type: "cache_hit"}, partial.CacheDiagnostics)
+	require.Equal(t, 80, partial.CacheReadInputTokens)
+}
+
+func TestOpenAICacheDiagnosticsAreBounded(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  *domain.UpstreamCacheDiagnostics
+	}{
+		{`{"type":"private"}`, nil},
+		{`{"type":"cache_hit","reason":"tools_changed","cache_missed_tokens":5}`, &domain.UpstreamCacheDiagnostics{Type: "cache_hit"}},
+		{`{"type":"unavailable"}`, &domain.UpstreamCacheDiagnostics{Type: "unavailable"}},
+		{`{"type":"comparison_response_not_found"}`, &domain.UpstreamCacheDiagnostics{Type: "comparison_response_not_found"}},
+		{`{"type":"cache_miss","reason":"private","cache_missed_tokens":"4","comparison_reusable_tokens":-1}`, &domain.UpstreamCacheDiagnostics{Type: "cache_miss"}},
+		{`{"type":"cache_miss","cache_missed_tokens":1.5,"comparison_reusable_tokens":9223372036854775808}`, &domain.UpstreamCacheDiagnostics{Type: "cache_miss"}},
+	} {
+		body := []byte(`{"usage":{"input_tokens":6},"prompt_cache_diagnostics":` + tc.value + `}`)
+		usage, ok := ExtractOpenAIUsageFromJSONBytes(body)
+		require.True(t, ok)
+		require.Equal(t, domain.OpenAIUsage{InputTokens: 6, CacheDiagnostics: tc.want}, usage)
+	}
+}
 
 func TestObserveOpenAIWSUsageSnapshots(t *testing.T) {
 	images := NewOpenAIImageOutputCounter()

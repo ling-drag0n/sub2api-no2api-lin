@@ -19,6 +19,8 @@ type openAIWSIngressPooledSession struct {
 	acquireRequest         openaiws.OpenAIWSAcquireRequest
 	acquireTimeout         time.Duration
 	lease                  *openaiws.OpenAIWSConnLease
+	leaseUsed              bool
+	turnDispatches         int
 	connID                 string
 	pinnedConnID           string
 	agentTaskRecoveryTried bool
@@ -314,6 +316,7 @@ func (p *openAIWSIngressPooledSession) readNextTurn() (bool, error) {
 		p.toolHistory.begin(nextClientMessage, nextPayload.originalModel)
 	}
 	p.current = nextPayload
+	p.turnDispatches = 0
 	p.storeDisabled = p.service.isOpenAIWSStoreDisabledInRequestRaw(p.current.payloadRaw, p.account)
 	if !p.storeDisabled {
 		p.unpinConn(p.connID)

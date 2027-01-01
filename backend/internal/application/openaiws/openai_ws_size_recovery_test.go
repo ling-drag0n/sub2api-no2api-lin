@@ -28,8 +28,15 @@ func TestOpenAIWSSizeReplaySafety(t *testing.T) {
 		{"ambiguous storage", `{"input":"hello","store":false,"store":true}`, false},
 		{"ambiguous tool type", `{"input":"hello","tools":[{"type":"function","type":"mcp"}]}`, false},
 		{"ambiguous input", `{"input":"hello","input":[{"type":"function_call_output","call_id":"missing"}]}`, false},
+		{"non-object", `[{"input":"hello"}]`, false},
+		{"null flag", `{"input":"hello","store":null}`, false},
+		{"string flag", `{"input":"hello","background":"false"}`, false},
 		{"invalid JSON", `{"input":`, false},
 	} {
-		t.Run(tc.name, func(t *testing.T) { require.Equal(t, tc.want, OpenAIWSHTTPReplaySafeBody([]byte(tc.body))) })
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(tc.body)
+			require.Equal(t, tc.want, OpenAIWSHTTPReplaySafeBody(body))
+			require.Equal(t, tc.body, string(body))
+		})
 	}
 }

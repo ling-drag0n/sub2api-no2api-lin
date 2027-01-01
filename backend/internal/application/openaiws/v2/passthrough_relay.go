@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openaitiming"
 	coderws "github.com/coder/websocket"
 	"github.com/tidwall/gjson"
@@ -23,6 +24,7 @@ type FrameConn interface {
 }
 
 type Usage struct {
+	CacheDiagnostics            *domain.UpstreamCacheDiagnostics `json:"-" yaml:"-"`
 	ReasoningTokens             *int
 	InputTokens                 int
 	ImageInputTokens            int

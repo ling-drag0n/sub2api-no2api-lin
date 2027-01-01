@@ -21,6 +21,11 @@ type usageStatsCacheKeyData struct {
 	RequestID             string `json:"request_id,omitempty"`
 	CacheRoute            string `json:"cache_route,omitempty"`
 	CacheInput            string `json:"cache_input,omitempty"`
+	CacheTransport        string `json:"cache_transport,omitempty"`
+	CacheKeySource        string `json:"cache_key_source,omitempty"`
+	CacheConversation     string `json:"cache_conversation,omitempty"`
+	CacheMode             string `json:"cache_mode,omitempty"`
+	CacheUpstreamModel    string `json:"cache_upstream_model,omitempty"`
 	BillingMode           string `json:"billing_mode"`
 	RequestType           *int16 `json:"request_type"`
 	Stream                *bool  `json:"stream"`
@@ -49,6 +54,11 @@ func usageStatsCacheKey(filters usagestats.UsageLogFilters) string {
 		RequestID:             filters.RequestID,
 		CacheRoute:            filters.CacheRoute,
 		CacheInput:            filters.CacheInput,
+		CacheTransport:        filters.CacheTransport,
+		CacheKeySource:        filters.CacheKeySource,
+		CacheConversation:     filters.CacheConversation,
+		CacheMode:             filters.CacheMode,
+		CacheUpstreamModel:    filters.CacheUpstreamModel,
 		BillingMode:           filters.BillingMode,
 		RequestType:           filters.RequestType,
 		Stream:                filters.Stream,

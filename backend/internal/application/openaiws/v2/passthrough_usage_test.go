@@ -9,6 +9,57 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRelayUsageCacheDiagnosticsFollowUsageEnvelope(t *testing.T) {
+	const usage = `"usage":{"input_tokens":5,"output_tokens":1}`
+	const top = `"prompt_cache_diagnostics":{"type":"cache_hit"}`
+	const nested = `"prompt_cache_diagnostics":{"type":"cache_miss","reason":"model_changed"}`
+	for _, test := range []struct{ body, kind string }{
+		{`{` + usage + `,` + top + `,"response":{"id":"r"}}`, "cache_hit"},
+		{`{` + usage + `,` + top + `,"response":{` + nested + `}}`, "cache_hit"},
+		{`{` + top + `,"response":{` + usage + `,` + nested + `}}`, "cache_miss"},
+		{`{` + usage + `,` + top + `,"response":{` + usage + `,` + nested + `}}`, "cache_miss"},
+	} {
+		turn := parseUsageAndAccumulate(&relayState{}, []byte(test.body), "response.completed", nil)
+		require.Equal(t, 5, turn.InputTokens)
+		require.NotNil(t, turn.CacheDiagnostics)
+		require.Equal(t, test.kind, turn.CacheDiagnostics.Type)
+	}
+	unpaired := parseUsageAndAccumulate(&relayState{}, []byte(`{`+usage+`,"response":{`+nested+`}}`), "response.done", nil)
+	require.Nil(t, unpaired.CacheDiagnostics)
+}
+
+func TestRelayUsageCacheDiagnosticsStayOnCompletedTurn(t *testing.T) {
+	state := &relayState{}
+	const usage = `"usage":{"input_tokens":43,"output_tokens":7}`
+	body := []byte(`{"response":{` + usage + `,"prompt_cache_diagnostics":{"type":"cache_miss","reason":"input_changed"}}}`)
+	turn := parseUsageAndAccumulate(state, body, "response.completed", nil)
+	require.NotNil(t, turn.CacheDiagnostics)
+	require.Equal(t, "input_changed", turn.CacheDiagnostics.Reason)
+	require.Nil(t, state.usage.CacheDiagnostics)
+	parseUsageAndAccumulate(state, body, "response.in_progress", nil)
+	next := parseUsageAndAccumulate(state, []byte(`{"response":{}}`), "response.done", nil)
+	require.Equal(t, Usage{InputTokens: 43, OutputTokens: 7}, next)
+	parseUsageAndAccumulate(state, body, "response.in_progress", nil)
+	last := parseUsageAndAccumulate(state, []byte(`{"response":{"prompt_cache_diagnostics":{"type":"cache_hit"}}}`), "response.completed", nil)
+	require.NotNil(t, last.CacheDiagnostics)
+	require.Equal(t, "cache_hit", last.CacheDiagnostics.Type)
+	require.Equal(t, 43, last.InputTokens)
+}
+
+func TestRelayUsageDiagnosticsDoNotChangeProgressSettlement(t *testing.T) {
+	state := &relayState{}
+	progress := []byte(`{"response":{"usage":{"input_tokens":43,"output_tokens":7}}}`)
+	parseUsageAndAccumulate(state, progress, "response.in_progress", nil)
+	// 计量只接受含字面 "usage" 的帧，提取诊断不应改变已有的进度结算。
+	done := []byte(`{"response":{"\u0075sage":{"input_tokens":5,"output_tokens":1},"prompt_cache_diagnostics":{"type":"cache_hit"}}}`)
+	turn := parseUsageAndAccumulate(state, done, "response.completed", nil)
+	require.Equal(t, Usage{InputTokens: 43, OutputTokens: 7}, state.usage)
+	require.Equal(t, 43, turn.InputTokens)
+	require.Equal(t, 7, turn.OutputTokens)
+	require.NotNil(t, turn.CacheDiagnostics)
+	require.Equal(t, "cache_hit", turn.CacheDiagnostics.Type)
+}
+
 func TestRelayUsageCacheAliases(t *testing.T) {
 	for _, tc := range []struct {
 		fields  string

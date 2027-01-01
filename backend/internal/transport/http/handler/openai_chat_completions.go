@@ -175,11 +175,12 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 	}
 	defer inflightRelease()
 
-	sessionHashForRequest := h.gatewayService.GenerateSessionHashForRequest
+	var sessionHash, affinitySource string
 	if usesOpenAIChatAffinity(c, effectiveAPIKeyPlatform(c, apiKey)) {
-		sessionHashForRequest = h.gatewayService.GenerateChatSessionHashForRequest
+		sessionHash, affinitySource = h.gatewayService.GenerateChatSessionHashForRequest(c, apiKey.GroupID, body)
+	} else {
+		sessionHash = h.gatewayService.GenerateSessionHashForRequest(c, apiKey.GroupID, body)
 	}
-	sessionHash := sessionHashForRequest(c, apiKey.GroupID, body)
 	defer h.gatewayService.ReleaseOpenAIContentSessionRequest(c.Request.Context(), apiKey.GroupID, sessionHash)
 	promptCacheKey := h.gatewayService.ExtractSessionID(c, body)
 
@@ -265,7 +266,6 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		account := selection.Account
 		sessionHash = ensureOpenAIPoolModeSessionHash(sessionHash, account)
 		reqLog.Debug("openai_chat_completions.account_selected", zap.Int64("account_id", account.ID), zap.String("account_name", account.Name))
-		_ = scheduleDecision
 		setOpsSelectedAccount(c, account.ID, account.Platform)
 		accountReleaseFunc, acquireOutcome := h.acquireResponsesAccountSlot(c, apiKey.GroupID, sessionHash, selection, reqStream, &streamStarted, reqLog)
 		if acquireOutcome == accountSlotAcquireProfitVeto {
@@ -326,7 +326,8 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 				}
 			}()
 			dispatch.record(c, h.gatewayService, account.ID)
-			return h.gatewayService.ForwardAsChatCompletions(attemptCtx, c, account, forwardBody, promptCacheKey, "")
+			forwardCtx := gatewaycore.WithOpenAICacheInput(attemptCtx, c, account, body, forwardBody)
+			return h.gatewayService.ForwardAsChatCompletions(forwardCtx, c, account, forwardBody, promptCacheKey, "")
 		}()
 		cyberBlockKeyChat, cyberPayloadHash := "", ""
 		clearAttemptSafety(c, err)
@@ -468,6 +469,7 @@ func (h *OpenAIGatewayHandler) ChatCompletions(c *gin.Context) {
 		sessionID := gatewaycore.ExtractClientSessionID(c)
 
 		cyberBlocked := gatewaycore.GetOpsCyberPolicy(c) != nil
+		observeOpenAICacheDispatch(result.CacheObservation, affinitySource, scheduleDecision, dispatch.switches)
 		channelUsageFields := clientRequestedUsageFields(c, attemptChannelMapping, reqModel, result.UpstreamModel)
 		h.submitOpenAIUsageRecordTask(c.Request.Context(), result, func(ctx context.Context) {
 			if err := h.gatewayService.RecordUsage(ctx, &gatewaycore.OpenAIRecordUsageInput{

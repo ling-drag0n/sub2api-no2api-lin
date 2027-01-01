@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
 	"github.com/gin-gonic/gin"
@@ -105,6 +106,26 @@ func TestChatCacheOAuthWireKeys(t *testing.T) {
 	}
 }
 
+func TestChatCacheAffinitySourceMatchesSelectedSeed(t *testing.T) {
+	for _, tc := range []struct{ source, header, body, seed string }{
+		{"header", "thread", `{"prompt_cache_key":"key","metadata":{"session_id":"meta"}}`, "thread"},
+		{"prompt_cache_key", "", `{"prompt_cache_key":" key ","metadata":{"session_id":"meta"}}`, "key"},
+		{"claude_metadata", "", `{"prompt_cache_key":" ","metadata":{"session_id":"meta"}}`, "claude-code-metadata|meta"},
+		{"none", "", `{}`, ""},
+	} {
+		t.Run(tc.source, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			c.Request.Header.Set("session_id", tc.header)
+			svc := &OpenAIGatewayService{}
+			hash, source := svc.GenerateChatSessionHashForRequest(c, nil, []byte(tc.body))
+			defer svc.ReleaseOpenAIContentSessionRequest(c.Request.Context(), nil, hash)
+			require.Equal(t, tc.source, source)
+			require.Equal(t, gatewayprotocol.DeriveSessionHashFromSeed(tc.seed), hash)
+		})
+	}
+}
+
 func TestChatCacheToolAffinity(t *testing.T) {
 	const lookup = `"tools":[{"type":"function","function":{"name":"lookup"}}]`
 	hash := func(fields string) string {
@@ -112,8 +133,9 @@ func TestChatCacheToolAffinity(t *testing.T) {
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 		body := []byte(`{"model":"gpt-5.4","messages":[{"role":"user","content":"hello"}],` + fields + `}`)
 		svc := &OpenAIGatewayService{}
-		hash := svc.GenerateChatSessionHashForRequest(c, nil, body)
+		hash, source := svc.GenerateChatSessionHashForRequest(c, nil, body)
 		svc.ReleaseOpenAIContentSessionRequest(c.Request.Context(), nil, hash)
+		require.Equal(t, "content", source)
 		return hash
 	}
 	want := hash(lookup)

@@ -35,6 +35,7 @@ func ObserveOpenAIWSUsage(message []byte, eventType string, terminal bool, usage
 		}
 	}
 	observed := false
+	var envelope gjson.Result
 	for _, view := range views {
 		if view.Output.IsArray() && view.Output.Get("0").Exists() ||
 			view.toolUsage.IsObject() && len(view.toolUsage.Map()) > 0 {
@@ -42,6 +43,10 @@ func ObserveOpenAIWSUsage(message []byte, eventType string, terminal bool, usage
 		}
 		if view.Duplicate {
 			continue
+		}
+		// 一旦命中非零用量，后续包装层就不再参与诊断归属。
+		if !observed && view.Object.Exists() {
+			envelope = view.Object
 		}
 		image := view.toolUsage.Get("image_gen")
 		if image.IsObject() && validWSUsageCounters(image, 0) {
@@ -65,6 +70,13 @@ func ObserveOpenAIWSUsage(message []byte, eventType string, terminal bool, usage
 		MergeHostedImageGenToolUsage(image, &snapshot)
 		mergeWSUsageSnapshot(usage, snapshot, terminal)
 		observed = snapshot.HasObservedTokens()
+	}
+	if (eventType == "response.completed" || eventType == "response.done") && usage.HasObservedTokens() {
+		// 仅借用进度帧计量时才从完成帧回退取诊断。response 优先于旁路 data。
+		if !observed && !response.Duplicate && response.Object.Exists() {
+			envelope = response.Object
+		}
+		usage.CacheDiagnostics = OpenAIUpstreamCacheDiagnostics(envelope.Get("prompt_cache_diagnostics"))
 	}
 	return progress
 }

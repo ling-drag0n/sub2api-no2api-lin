@@ -124,7 +124,17 @@ it('keeps cache scope visible on drill-down without offering a broader cleanup',
   const wrapper = mountFilters()
   await wrapper.setProps({ mode: 'cache', showActions: true })
   expect(wrapper.find('[aria-label="usage.analysis.route"]').exists()).toBe(true)
-  expect(wrapper.find('[aria-label="usage.analysis.allLengths"]').exists()).toBe(true)
+  expect(wrapper.find('[aria-label="usage.analysis.inputLength"]').exists()).toBe(true)
+  for (const [label, values] of Object.entries({
+    'usage.cacheDiagnostic.transport': ['http_http', 'http_ws', 'ws_http', 'ws_ws'],
+    'usage.analysis.keySource': ['client', 'derived', 'none', 'empty', 'unknown'],
+    'usage.analysis.conversation': ['identified', 'unidentified'],
+    'usage.analysis.mode': ['full', 'delta', 'explicit', 'prewarm'],
+  })) {
+    const field = wrapper.getComponent(`[aria-label="${label}"]`)
+    expect(field.props('options').map((option: { value: string | null }) => option.value)).toEqual([null, ...values])
+  }
+  await wrapper.setProps({ mode: 'usage', modelValue: { ...defaultFilters(), cache_conversation: 'unidentified' } })
   expect(wrapper.text()).not.toContain('Cleanup')
   await wrapper.setProps({ mode: 'usage', modelValue: { ...defaultFilters(), cache_route: 'native_chat' } })
   const route = wrapper.getComponent('[aria-label="usage.analysis.route"]')
@@ -135,6 +145,30 @@ it('keeps cache scope visible on drill-down without offering a broader cleanup',
   expect(wrapper.text()).toContain('Export')
   await wrapper.setProps({ modelValue: defaultFilters() })
   expect(wrapper.text()).toContain('Cleanup')
+  wrapper.unmount()
+})
+
+it('commits the upstream model independently of the requested model, only in cache scope', async () => {
+  const wrapper = mountFilters()
+  const selector = 'input[name="cache_upstream_model"]'
+  expect(wrapper.find(selector).exists()).toBe(false)
+  await wrapper.setProps({ mode: 'cache', modelValue: { ...defaultFilters(), model: 'friendly' } })
+  await wrapper.get('[aria-controls]').trigger('click')
+  expect(wrapper.text()).toContain('admin.ops.errorDetail.requestedModel')
+  const input = wrapper.get<HTMLInputElement>(selector)
+  input.element.value = '  routed  '
+  await input.trigger('input')
+  expect(wrapper.props('modelValue')).not.toHaveProperty('cache_upstream_model')
+  await input.trigger('keydown.enter')
+  await input.trigger('change')
+  expect(wrapper.emitted('change')).toHaveLength(1)
+  expect(wrapper.props('modelValue')).toMatchObject({ model: 'friendly', cache_upstream_model: 'routed' })
+  await wrapper.setProps({ mode: 'usage' })
+  expect(wrapper.get<HTMLInputElement>(selector).element.value).toBe('routed')
+  await input.setValue('')
+  expect(wrapper.props('modelValue')).not.toHaveProperty('cache_upstream_model')
+  expect(wrapper.props('modelValue').model).toBe('friendly')
+  expect(wrapper.find(selector).exists()).toBe(false)
   wrapper.unmount()
 })
 

@@ -582,6 +582,8 @@ func TestOpenAIGatewayService_Forward_CodexPrewarmWSDial403FallbackHTTP(t *testi
 	require.NoError(t, err)
 	require.NotNil(t, result)
 	require.False(t, result.OpenAIWSMode)
+	require.NotNil(t, result.CacheObservation)
+	require.Equal(t, "handshake", result.CacheObservation.WSFallback)
 	require.Equal(t, int32(1), rejectDialer.dialCount.Load())
 	require.NotEmpty(t, rejectDialer.RequestHeaders().Get("X-Client-Request-ID"))
 	require.NotEqual(t, "request-prewarm-403", rejectDialer.RequestHeaders().Get("X-Client-Request-ID"), "Codex session headers must be isolated before an OAuth WS handshake")

@@ -79,7 +79,7 @@ func TestOpenAIWSRoutingUsesHardLimitAfterImagePolicy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			svc.cfg.Gateway.OpenAIWS.WSMaxRequestBytes = tc.limit
 			body := []byte(`{"input":"` + strings.Repeat("x", 40*1024*1024) + `"}`)
-			require.Equal(t, tc.want, svc.shouldBypassOpenAIWSForSize(context.Background(), c, account, body, body))
+			require.Equal(t, tc.want, svc.openAIWSHTTPBypassReason(context.Background(), c, account, body, body) != "")
 		})
 	}
 }

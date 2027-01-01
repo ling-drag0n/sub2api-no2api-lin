@@ -31,6 +31,7 @@ type wsReplayFailoverUpstream struct {
 	calls    map[int64]int
 	bodies   map[int64][][]byte
 	overload bool
+	usage    chan *service.UsageLog
 }
 
 func (u *wsReplayFailoverUpstream) Do(req *http.Request, proxyURL string, accountID int64, accountConcurrency int) (*http.Response, error) {
@@ -139,6 +140,52 @@ func TestOpenAIResponsesWebSocket_HTTPBridgeRejectsUnknownParentEvenWithFullInpu
 	upstream.mu.Lock()
 	defer upstream.mu.Unlock()
 	require.Empty(t, upstream.calls)
+}
+
+func TestOpenAIResponsesWebSocket_CacheInputAcrossHandshakeFailover(t *testing.T) {
+	var dials atomic.Int32
+	reject := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		dials.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer reject.Close()
+
+	upstream := &wsReplayFailoverUpstream{calls: map[int64]int{}, bodies: map[int64][][]byte{}, usage: make(chan *service.UsageLog, 2)}
+	accounts := []service.Account{
+		{ID: 9921, Platform: service.PlatformOpenAI, Type: service.AccountTypeAPIKey,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 2,
+			Credentials: map[string]any{"api_key": "test", "base_url": reject.URL},
+			Extra:       map[string]any{"openai_apikey_responses_websockets_v2_mode": service.OpenAIWSIngressModeCtxPool}},
+		{ID: 9922, Platform: service.PlatformOpenAI, Type: service.AccountTypeOAuth,
+			Status: service.StatusActive, Schedulable: true, Concurrency: 2, Priority: 5,
+			Credentials: map[string]any{"access_token": "tok", "chatgpt_account_id": "acct"},
+			Extra:       map[string]any{"openai_oauth_responses_websockets_v2_mode": service.OpenAIWSIngressModeOff}},
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
+	conn, _, err := coderws.Dial(ctx, newWSReplayServer(t, upstream, accounts), nil)
+	require.NoError(t, err)
+	defer func() { _ = conn.CloseNow() }()
+	send := func(input string) *domain.CacheObservation {
+		t.Helper()
+		frame := `{"type":"response.create","model":"gpt-5.1","input":` + input + `}`
+		require.NoError(t, conn.Write(ctx, coderws.MessageText, []byte(frame)))
+		_, msg, err := conn.Read(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "response.completed", gjson.GetBytes(msg, "type").String(), string(msg))
+		return upstream.observationFor(t, 9922)
+	}
+	// Codex bootstrap 在首次选号前会转成 user 消息，原帧并没有首问。
+	first := send(`[{"type":"function_call_output","id":"fco_1","namespace":"codex_app","name":"create_thread","output":"<codex_delegation><source_thread_id>thread-1</source_thread_id><input>inspect</input></codex_delegation>"}]`)
+	require.Positive(t, dials.Load())
+	require.Empty(t, first.ClientPrefix)
+	require.NotEmpty(t, first.Prefix)
+	require.Equal(t, "ws_http", first.Transport)
+	require.Equal(t, 1, first.AccountSwitches)
+	require.Equal(t, "handshake", first.WSFallback)
+	second := send(`"next"`)
+	require.NotEmpty(t, second.ClientPrefix)
+	require.Empty(t, second.WSFallback)
 }
 
 func TestOpenAIResponsesWebSocket_FirstDispatchFailoverCanSelectHTTPOnlyAccount(t *testing.T) {
@@ -342,6 +389,9 @@ func TestOpenAIResponsesWebSocket_BridgeHistoryBoundaries(t *testing.T) {
 					Extra:       map[string]any{"openai_" + kind + "_responses_websockets_v2_mode": service.OpenAIWSIngressModeHTTPBridge},
 				}
 				if kind == service.AccountTypeOAuth {
+					if tc.name == "new window" {
+						upstream.usage = make(chan *service.UsageLog, 2)
+					}
 					account.Credentials = map[string]any{"access_token": "tok", "chatgpt_account_id": "acct"}
 				}
 				accounts := []service.Account{account}
@@ -374,6 +424,9 @@ func TestOpenAIResponsesWebSocket_BridgeHistoryBoundaries(t *testing.T) {
 				first, err := send(initial, `"prompt_cache_key":"a","tools":[{"type":"function","name":"inspect"}],`, "seed")
 				require.NoError(t, err)
 				require.NotEmpty(t, first.Get("response.id").String())
+				if upstream.usage != nil {
+					require.NotEmpty(t, upstream.observationFor(t, account.ID).ClientPrefix)
+				}
 				reply := first.Get("response.output.0.content.0.text").String()
 				require.NotEmpty(t, reply)
 				parent := ""
@@ -385,6 +438,12 @@ func TestOpenAIResponsesWebSocket_BridgeHistoryBoundaries(t *testing.T) {
 					cache = "b"
 				}
 				second, err := send(tc.metadata, parent+`"prompt_cache_key":"`+cache+`",`, "next")
+				if upstream.usage != nil {
+					require.NoError(t, err)
+					obs := upstream.observationFor(t, account.ID)
+					require.Empty(t, obs.ClientPrefix, "the original frame still carried a parent")
+					require.NotEmpty(t, obs.Prefix, "the bridge reset the window before dispatch")
+				}
 				upstream.mu.Lock()
 				defer upstream.mu.Unlock()
 				require.Zero(t, upstream.calls[9922], "cross-thread replay reached a second account")
@@ -574,7 +633,7 @@ func newWSReplayServerWithBudget(t *testing.T, upstream *wsReplayFailoverUpstrea
 	billingCacheSvc := service.NewBillingCacheService(nil, nil, nil, nil, nil, nil, cfg, nil)
 	t.Cleanup(billingCacheSvc.Stop)
 	gatewaySvc := service.NewOpenAIGatewayService(
-		accountRepo, nil, nil, nil, nil, nil, nil, cfg, nil, nil,
+		accountRepo, &openAIWSUsageHandlerUsageLogRepoStub{created: upstream.usage}, nil, nil, nil, nil, nil, cfg, nil, nil,
 		service.NewBillingService(cfg, nil), rateLimitSvc, billingCacheSvc,
 		upstream, &service.DeferredService{},
 		nil, nil, nil, nil, nil, nil, nil,
@@ -615,10 +674,26 @@ func newWSReplayServerWithBudget(t *testing.T, upstream *wsReplayFailoverUpstrea
 	return "ws" + strings.TrimPrefix(srv.URL, "http") + "/openai/v1/responses", gatewaySvc
 }
 
+func (u *wsReplayFailoverUpstream) observationFor(t *testing.T, accountID int64) *domain.CacheObservation {
+	t.Helper()
+	timeout := time.After(3 * time.Second)
+	for {
+		select {
+		case log := <-u.usage:
+			if log.AccountID == accountID {
+				require.NotNil(t, log.CacheObservation, "inbound: %v", log.InboundEndpoint)
+				return log.CacheObservation
+			}
+		case <-timeout:
+			t.Fatalf("missing usage for account %d", accountID)
+		}
+	}
+}
+
 func runWSCurrentTurnFailover(t *testing.T, overload bool) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
-	upstream := &wsReplayFailoverUpstream{calls: map[int64]int{}, bodies: map[int64][][]byte{}, overload: overload}
+	upstream := &wsReplayFailoverUpstream{calls: map[int64]int{}, bodies: map[int64][][]byte{}, overload: overload, usage: make(chan *service.UsageLog, 4)}
 
 	accounts := []service.Account{
 		{
@@ -678,7 +753,7 @@ func runWSCurrentTurnFailover(t *testing.T, overload bool) {
 	// 非存储型续接必须保留产生响应的连接，不能靠重连丢弃父 ID。
 	c1 := dial()
 	defer func() { _ = c1.CloseNow() }()
-	write(c1, `{"type":"response.create","model":"gpt-5.1","input":[{"type":"message","role":"user","content":"seed"}]}`)
+	write(c1, `{"type":"response.create","model":"gpt-5.1","tools":[{"type":"function","name":"inspect"}],"input":[{"type":"message","role":"user","content":"seed"}]}`)
 	msg, err := readUntilTerminal(c1)
 	require.NoError(t, err)
 	require.Equal(t, "resp_f1_seed", gjson.GetBytes(msg, "response.id").String(), string(msg))
@@ -695,6 +770,14 @@ func runWSCurrentTurnFailover(t *testing.T, overload bool) {
 	require.Equal(t, "response.completed", gjson.GetBytes(msg, "type").String(), string(msg))
 	require.Equal(t, "resp_f1_replayed", gjson.GetBytes(msg, "response.id").String())
 
+	// 客户端只发了带 parent 的增量；换号重放的完整历史只属于出站侧。
+	obs := upstream.observationFor(t, 9922)
+	require.Empty(t, obs.ClientPrefix)
+	require.Empty(t, obs.ClientTools)
+	require.NotEmpty(t, obs.Prefix)
+	require.NotEmpty(t, obs.Tools)
+	require.Equal(t, "full", obs.Mode)
+
 	upstream.mu.Lock()
 	defer upstream.mu.Unlock()
 	if overload {
@@ -704,6 +787,7 @@ func runWSCurrentTurnFailover(t *testing.T, overload bool) {
 	}
 	require.Len(t, upstream.bodies[9922], 1)
 	require.False(t, gjson.GetBytes(upstream.bodies[9922][0], "previous_response_id").Exists())
+	require.Equal(t, "inspect", gjson.GetBytes(upstream.bodies[9922][0], "tools.0.name").String())
 	input := gjson.GetBytes(upstream.bodies[9922][0], "input")
 	require.Equal(t, "seed", input.Get("0.content").String())
 	require.Equal(t, "ok-resp_f1_seed", input.Get("1.content.0.text").String())

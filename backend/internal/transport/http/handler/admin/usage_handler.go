@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -106,24 +107,30 @@ func (h *UsageHandler) List(c *gin.Context) {
 // Keep list, statistics and cache drill-downs on the same predicates.
 func parseAdminUsageFilters(c *gin.Context) (usagestats.UsageLogFilters, bool) {
 	f := usagestats.UsageLogFilters{
-		RequestID:         strings.TrimSpace(c.Query("request_id")),
-		Model:             c.Query("model"),
-		ModelFilterSource: usagestats.ModelSourceRequested,
-		BillingMode:       strings.TrimSpace(c.Query("billing_mode")),
-		CacheRoute:        strings.TrimSpace(c.Query("cache_route")),
-		CacheInput:        strings.TrimSpace(c.Query("cache_input")),
+		RequestID:          strings.TrimSpace(c.Query("request_id")),
+		Model:              c.Query("model"),
+		ModelFilterSource:  usagestats.ModelSourceRequested,
+		BillingMode:        strings.TrimSpace(c.Query("billing_mode")),
+		CacheUpstreamModel: strings.TrimSpace(c.Query("cache_upstream_model")),
 	}
-	switch f.CacheRoute {
-	case "", "all", "native_chat", "native_responses", "siwc_chat", "siwc_responses":
-	default:
-		response.BadRequest(c, "Invalid cache_route")
-		return f, false
-	}
-	switch f.CacheInput {
-	case "", "lt8k", "8k_32k", "32k_100k", "gte100k":
-	default:
-		response.BadRequest(c, "Invalid cache_input")
-		return f, false
+	for _, field := range []struct {
+		name    string
+		dest    *string
+		allowed []string
+	}{
+		{"cache_route", &f.CacheRoute, []string{"all", "native_chat", "native_responses", "siwc_chat", "siwc_responses"}},
+		{"cache_input", &f.CacheInput, []string{"lt8k", "8k_32k", "32k_100k", "gte100k"}},
+		{"cache_transport", &f.CacheTransport, []string{"http_http", "http_ws", "ws_ws", "ws_http"}},
+		{"cache_key_source", &f.CacheKeySource, []string{"client", "derived", "none", "empty", "unknown"}},
+		{"cache_conversation", &f.CacheConversation, []string{"identified", "unidentified"}},
+		{"cache_mode", &f.CacheMode, []string{"full", "delta", "explicit", "prewarm"}},
+	} {
+		raw := strings.TrimSpace(c.Query(field.name))
+		if raw != "" && !slices.Contains(field.allowed, raw) {
+			response.BadRequest(c, "Invalid "+field.name)
+			return f, false
+		}
+		*field.dest = raw
 	}
 
 	for _, field := range []struct {

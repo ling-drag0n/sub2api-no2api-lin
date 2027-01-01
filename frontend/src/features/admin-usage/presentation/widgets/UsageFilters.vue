@@ -88,7 +88,7 @@
         <!-- Model Filter -->
         <div class="min-w-0">
           <label class="mb-1 block text-xs font-medium text-gray-500 dark:text-gray-400">
-            {{ t('usage.model') }}
+            {{ showCacheFilters ? t('admin.ops.errorDetail.requestedModel') : t('usage.model') }}
           </label>
           <Select v-model="filters.model" :options="modelOptions" searchable @change="emitChange" />
         </div>
@@ -99,6 +99,20 @@
             {{ t('admin.usage.group') }}
           </label>
           <Select v-model="filters.group_id" :options="groupOptions" searchable @change="emitChange" />
+        </div>
+      </div>
+
+      <!-- 下钻后继续展示全部缓存条件，避免导出时误解样本范围。 -->
+      <div v-if="showCacheFilters" class="grid grid-cols-2 gap-3 md:grid-cols-3 2xl:grid-cols-6">
+        <div v-for="field in cacheFields" :key="field.key" class="min-w-0">
+          <label class="mb-1 block text-xs font-medium text-gray-500 dark:text-gray-400">{{ field.label }}</label>
+          <Select
+            v-model="filters[field.key]"
+            :aria-label="field.label"
+            :placeholder="field.options[0].label"
+            :options="field.options"
+            @change="emitChange"
+          />
         </div>
       </div>
 
@@ -127,26 +141,6 @@
           />
         </button>
 
-        <template v-if="mode === 'cache' || (mode === 'usage' && cacheScoped)">
-          <div class="w-44 max-w-full">
-            <Select
-              v-model="filters.cache_route"
-              :aria-label="t('usage.analysis.route')"
-              :placeholder="t('usage.analysis.allRoutes')"
-              :options="cacheRouteOptions"
-              @change="emitChange"
-            />
-          </div>
-          <div class="w-48 max-w-full">
-            <Select
-              v-model="filters.cache_input"
-              :aria-label="t('usage.analysis.allLengths')"
-              :placeholder="t('usage.analysis.allLengths')"
-              :options="cacheLengthOptions"
-              @change="emitChange"
-            />
-          </div>
-        </template>
         <div v-if="showActions" class="ml-auto flex flex-wrap items-center justify-end gap-2">
           <button type="button" @click="$emit('refresh')" class="btn btn-secondary">
             {{ t('common.refresh') }}
@@ -213,6 +207,21 @@
               </button>
             </div>
           </div>
+
+          <label v-if="showCacheFilters" class="min-w-0">
+            <span class="mb-1 block text-xs font-medium text-gray-500 dark:text-gray-400">
+              {{ t('admin.ops.errorDetail.upstreamModel') }}
+            </span>
+            <input
+              type="search"
+              class="input"
+              name="cache_upstream_model"
+              :value="filters.cache_upstream_model"
+              :placeholder="t('admin.usage.allModels')"
+              @change="applyUpstreamModel"
+              @keydown.enter.prevent="applyUpstreamModel"
+            />
+          </label>
 
           <!-- Request Type Filter (usage & ranking) -->
           <div v-if="mode !== 'errors'" class="min-w-0">
@@ -292,9 +301,10 @@ import {
 import Select, { type SelectOption } from '@/common/widgets/forms/Select.vue'
 import Icon from '@/common/widgets/icons/Icon.vue'
 import { COMMON_ERROR_STATUS_CODES } from '@/core/utils/errorBadges'
-import type { SimpleApiKey, SimpleUser } from '@/features/admin-usage/data/datasources/adminUsageDatasource'
+import type { CacheFilters, SimpleApiKey, SimpleUser } from '@/features/admin-usage/data/datasources/adminUsageDatasource'
 import { usageErrorCategoryLabel } from '@/core/utils/usageLocale'
-import { cacheRouteLabels } from '../cacheMetrics'
+import { cacheRouteLabels, hasCacheFilters } from '../cacheMetrics'
+import { transportLabel } from '../cacheComparison'
 
 type ModelValue = Record<string, any>
 
@@ -331,18 +341,27 @@ const emit = defineEmits([
 const { t } = useI18n()
 const filters = toRef(props, 'modelValue')
 const showUsageFilters = computed(() => props.mode === 'usage' || props.mode === 'cache')
-const cacheScoped = computed(() => !!(filters.value.cache_route || filters.value.cache_input))
-const cacheRouteOptions = computed<SelectOption[]>(() => [
-  { value: 'all', label: t('usage.analysis.allRoutes') },
-  ...Object.entries(cacheRouteLabels(t)).map(([value, label]) => ({ value, label })),
-])
-const cacheLengthOptions = computed<SelectOption[]>(() => [
-  { value: null, label: t('usage.analysis.allLengths') },
-  { value: 'lt8k', label: t('usage.analysis.lengths.lt8k') },
-  { value: '8k_32k', label: t('usage.analysis.lengths.8k_32k') },
-  { value: '32k_100k', label: t('usage.analysis.lengths.32k_100k') },
-  { value: 'gte100k', label: t('usage.analysis.lengths.gte100k') },
-])
+const cacheScoped = computed(() => hasCacheFilters(filters.value))
+const showCacheFilters = computed(() => props.mode === 'cache' || (props.mode === 'usage' && cacheScoped.value))
+const cacheFields = computed(() => {
+  const all = { value: null, label: t('common.all') }
+  const options = (path: string, values: string[]) => [all, ...values.map(value => ({
+    value, label: t(`usage.analysis.${path}.${value}`),
+  }))]
+  return [
+    { key: 'cache_route', label: t('usage.analysis.route'), options: [
+      { value: 'all', label: t('usage.analysis.allRoutes') },
+      ...Object.entries(cacheRouteLabels(t)).map(([value, label]) => ({ value, label })),
+    ] },
+    { key: 'cache_input', label: t('usage.analysis.inputLength'), options: options('lengths', ['lt8k', '8k_32k', '32k_100k', 'gte100k']) },
+    { key: 'cache_transport', label: t('usage.cacheDiagnostic.transport'), options: [
+      all, ...(['http_http', 'http_ws', 'ws_http', 'ws_ws'] as const).map(value => ({ value, label: transportLabel(value)! })),
+    ] },
+    { key: 'cache_key_source', label: t('usage.analysis.keySource'), options: options('keySources', ['client', 'derived', 'none', 'empty', 'unknown']) },
+    { key: 'cache_conversation', label: t('usage.analysis.conversation'), options: options('conversations', ['identified', 'unidentified']) },
+    { key: 'cache_mode', label: t('usage.analysis.mode'), options: options('modes', ['full', 'delta', 'explicit', 'prewarm']) },
+  ] satisfies { key: keyof CacheFilters; label: string; options: SelectOption[] }[]
+})
 
 const moreFiltersOpen = ref(false)
 const moreFiltersId = useId()
@@ -351,6 +370,7 @@ const isFilterActive = (value: unknown) => value !== null && value !== undefined
 const activeSecondaryFilterCount = computed(() => {
   const f = filters.value
   const keys: string[] = ['account_id']
+  if (showCacheFilters.value) keys.push('cache_upstream_model')
   if (props.mode === 'errors') {
     keys.push('error_phase', 'error_category', 'status_code')
   } else {
@@ -455,6 +475,17 @@ const upstreamModelMismatchOptions = computed<SelectOption[]>(() => [
 ])
 
 const emitChange = () => emit('change')
+
+// 分析视图深度监听筛选条件，只在确认或失焦时提交完整模型名。
+function applyUpstreamModel(event: Event) {
+  const input = event.target as HTMLInputElement
+  const model = input.value.trim()
+  input.value = model
+  if (model === (filters.value.cache_upstream_model ?? '')) return
+  if (model) filters.value.cache_upstream_model = model
+  else delete filters.value.cache_upstream_model
+  emitChange()
+}
 
 const clearPendingUserSearch = () => {
   if (userSearchTimeout) {

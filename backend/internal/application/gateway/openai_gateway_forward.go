@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"context"
+	"errors"
 
 	openaiws "github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
@@ -12,8 +13,14 @@ import (
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *domain.Account, body []byte) (result *domain.OpenAIForwardResult, err error) {
 	defer func() { finishSIWCCapabilityAttempt(c, account, result, err) }()
-	ctx, observation := beginCacheTurn(ctx, cacheConversation(c, account, body))
-	defer func() { observation.finish(result) }()
+	ctx, observation := beginHTTPCacheTurn(ctx, c, account, body)
+	var fallback string
+	defer func() {
+		observation.finish(result)
+		if fallback != "" && result != nil && result.CacheObservation != nil {
+			result.CacheObservation.WSFallback = fallback
+		}
+	}()
 	if s.invalidEncryptedLineage.Load() != nil {
 		body = s.stripKnownInvalidEncrypted(c, account, body, openaiws.InvalidEncryptedScope{})
 	}
@@ -88,16 +95,23 @@ func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, acco
 	if err != nil {
 		return nil, err
 	}
-	if route.wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 && !isOpenAIHTTPWSSessionDecision(route.wsDecision) &&
-		s.shouldBypassOpenAIWSForSize(ctx, c, account, payload.body, payload.canonicalTransportBody) {
-		s.markOpenAIWSHTTPRecovery(c, account, payload.body, "ws_request_size_http")
-		route.wsDecision = openaiws.OpenAIWSHTTPDecision("ws_request_size_http")
+	if route.wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 && !isOpenAIHTTPWSSessionDecision(route.wsDecision) {
+		if reason := s.openAIWSHTTPBypassReason(ctx, c, account, payload.body, payload.canonicalTransportBody); reason != "" {
+			s.markOpenAIWSHTTPRecovery(c, account, payload.body, reason)
+			fallback = cacheHTTPFallback(reason)
+			route.wsDecision = openaiws.OpenAIWSHTTPDecision(reason)
+		}
 	}
 	if route.wsDecision.Transport == domain.OpenAIUpstreamTransportResponsesWebsocketV2 {
 		setOpenAIHTTPToolResultRetry(c, account, payload.body)
 		result, err, retryHTTP := s.forwardOpenAIResponsesWS(ctx, c, account, &route, protocol, &payload, &token)
 		if !retryHTTP {
 			return result, err
+		}
+		fallback = cacheHTTPFallback(c.GetString("openai_ws_transport_reason"))
+		var dial *openaiws.OpenAIWSDialError
+		if fallback == "other" && errors.As(err, &dial) {
+			fallback = "handshake"
 		}
 	}
 	return s.forwardOpenAIResponsesHTTP(ctx, c, account, &route, protocol, &payload, token)

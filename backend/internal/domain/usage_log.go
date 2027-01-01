@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"strings"
 	"time"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/openaitiming"
@@ -201,6 +202,16 @@ type UsageLog struct {
 
 func (u *UsageLog) TotalTokens() int {
 	return u.InputTokens + u.OutputTokens + u.CacheCreationTokens + u.CacheReadTokens
+}
+
+// EffectiveUpstreamModel 与用量的上游模型筛选一致。请求别名和响应自报模型都不是出站模型。
+func (u *UsageLog) EffectiveUpstreamModel() string {
+	if u.UpstreamModel != nil {
+		if sent := strings.TrimSpace(*u.UpstreamModel); sent != "" {
+			return sent
+		}
+	}
+	return strings.TrimSpace(u.Model)
 }
 
 func (u *UsageLog) EffectiveRequestType() RequestType {

@@ -35,4 +35,14 @@ func TestUsageStatsCacheKey_StableAndDistinct(t *testing.T) {
 	require.NotEqual(t, k1, usageStatsCacheKey(byRoute))
 	require.NotEqual(t, usageStatsCacheKey(byRoute), usageStatsCacheKey(byInput))
 	require.NotEqual(t, usageStatsCacheKey(byInput), usageStatsCacheKey(byRequest))
+
+	keys := map[string]bool{usageStatsCacheKey(usagestats.UsageLogFilters{}): true}
+	for _, f := range []usagestats.UsageLogFilters{
+		{CacheTransport: "ws_http"}, {CacheKeySource: "none"},
+		{CacheConversation: "unidentified"}, {CacheMode: "full"}, {CacheUpstreamModel: "origin"},
+	} {
+		key := usageStatsCacheKey(f)
+		require.NotContains(t, keys, key)
+		keys[key] = true
+	}
 }

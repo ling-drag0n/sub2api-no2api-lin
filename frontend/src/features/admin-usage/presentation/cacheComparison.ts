@@ -15,6 +15,12 @@ export function transportLabel(transport?: CacheTransport) {
   return transport && transportLabels[transport]
 }
 
+// 老快照缺少 identified；没有匹配记录也不能反推是首轮。
+export function noPreviousKey({ identified }: CacheDiagnostic) {
+  if (identified == null) return 'usage.cacheDiagnostic.noPrevious'
+  return identified ? 'usage.cacheDiagnostic.noMatch' : 'usage.cacheDiagnostic.noConversation'
+}
+
 function reportedRead(state: CacheDiagnostic['state'], read: number) {
   return state === 'hit' || state === 'zero' ? read : null
 }
@@ -24,6 +30,12 @@ export function observedCacheRead(log: AdminUsageLog): number | null {
   return log.cache_diagnostic
     ? reportedRead(log.cache_diagnostic.state, log.cache_read_tokens)
     : log.cache_read_tokens
+}
+
+// 与缓存分析 SQL 使用同一时钟和样本条件，不回退到上游首字。
+export function cacheLocalFirstTokenMs(log: AdminUsageLog): number | null {
+  const { local_first_token_ms: ms, local_duration_ms: duration } = log
+  return ms != null && ms >= 0 && (duration == null || ms <= duration) ? ms : null
 }
 
 function turn(total: number, read: number | null) {

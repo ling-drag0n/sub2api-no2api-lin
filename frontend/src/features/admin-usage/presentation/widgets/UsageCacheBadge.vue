@@ -28,7 +28,7 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import HelpTooltip from '@/common/widgets/feedback/HelpTooltip.vue'
 import Icon from '@/common/widgets/icons/Icon.vue'
-import { compareCache, type ObservedUsage } from '../cacheComparison'
+import { compareCache, noPreviousKey, type ObservedUsage } from '../cacheComparison'
 import { formatCacheRate } from '../cacheMetrics'
 
 const props = defineProps<{ row: ObservedUsage }>()
@@ -42,6 +42,6 @@ const hint = computed(() => {
   const { prior } = comparison.value
   return prior
     ? t('usage.cacheDiagnostic.hover', { rate: prior.read === null ? t('usage.cacheDiagnostic.missing') : formatCacheRate(prior.rate) })
-    : t('usage.cacheDiagnostic.noPrevious')
+    : t(noPreviousKey(props.row.cache_diagnostic))
 })
 </script>

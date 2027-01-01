@@ -64,13 +64,46 @@
                   <dt>{{ t('usage.cacheDiagnostic.totalInput') }}</dt>
                   <dd class="font-medium text-gray-800 dark:text-dark-100">{{ turn.stats.total.toLocaleString() }}</dd>
                 </div>
+                <div v-if="!previous && turn.stats.missed !== null" class="flex flex-wrap justify-between gap-x-1">
+                  <dt>{{ t('usage.analysis.missed') }}</dt>
+                  <dd class="font-medium text-gray-800 dark:text-dark-100">{{ turn.stats.missed.toLocaleString() }}</dd>
+                </div>
               </dl>
             </div>
           </div>
           <p v-if="comparison.current.read === null || comparison.prior?.read === null" class="mt-3 text-gray-500 dark:text-dark-400">
             {{ t('usage.cacheDiagnostic.absent') }}
           </p>
-          <p v-if="!previous" class="mt-3 text-gray-500 dark:text-dark-400">{{ t('usage.cacheDiagnostic.noPrevious') }}</p>
+          <p v-if="!previous" class="mt-3 text-gray-500 dark:text-dark-400">{{ t(noPreviousKey(diagnostic)) }}</p>
+        </section>
+
+        <section v-if="upstream" class="space-y-2 border-l-2 border-primary-500 pl-4">
+          <h3 class="text-xs font-medium text-gray-500 dark:text-dark-400">{{ t('usage.cacheDiagnostic.provider') }}</h3>
+          <p class="font-semibold">
+            {{ enumLabel('usage.cacheDiagnostic.upstreamTypes', upstream.type) }}
+            <span v-if="upstream.reason"> · {{ enumLabel('usage.cacheDiagnostic.reasons', upstream.reason) }}</span>
+          </p>
+          <dl class="flex flex-wrap gap-x-5 gap-y-2 text-xs tabular-nums">
+            <div v-if="upstream.comparison_reusable_tokens != null" class="flex gap-2">
+              <dt class="text-gray-500 dark:text-dark-400">{{ t('usage.cacheDiagnostic.reusable') }}</dt>
+              <dd>{{ upstream.comparison_reusable_tokens.toLocaleString() }}</dd>
+            </div>
+            <div v-if="upstream.cache_missed_tokens != null" class="flex gap-2">
+              <dt class="text-gray-500 dark:text-dark-400">{{ t('usage.cacheDiagnostic.estimatedMiss') }}</dt>
+              <dd>{{ upstream.cache_missed_tokens.toLocaleString() }}</dd>
+            </div>
+          </dl>
+        </section>
+
+        <section v-if="facts.length">
+          <h3 class="mb-3 text-base font-semibold">{{ t('usage.cacheDiagnostic.facts') }}</h3>
+          <dl class="grid gap-x-6 border-t border-gray-200 text-xs tabular-nums min-[480px]:grid-cols-2 sm:text-sm dark:border-dark-700">
+            <div v-for="fact in facts" :key="fact.label"
+              class="flex items-baseline justify-between gap-x-2 border-b border-gray-100 py-2.5 dark:border-dark-800">
+              <dt class="text-gray-500 dark:text-dark-400">{{ fact.label }}</dt>
+              <dd class="min-w-0 break-words text-right font-medium">{{ fact.value }}</dd>
+            </div>
+          </dl>
         </section>
 
         <template v-if="previous">
@@ -127,6 +160,7 @@
                 {{ comparison.delta.toLocaleString(undefined, { signDisplay: 'exceptZero' }) }} {{ t('usage.tokens') }}
               </strong>
             </div>
+            <p class="mt-2 text-xs leading-5 text-gray-500 dark:text-dark-400">{{ t('usage.analysis.missedHint') }}</p>
           </section>
 
           <aside v-if="hint" class="space-y-2 rounded-xl border border-primary-100 bg-primary-50 p-4 leading-relaxed dark:border-primary-800 dark:bg-primary-950">
@@ -157,14 +191,15 @@ import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef } from 'vue'
 import { useI18n } from 'vue-i18n'
 import Icon from '@/common/widgets/icons/Icon.vue'
 import { acquireBodyScrollLock } from '@/core/utils/bodyScrollLock'
-import { formatDateTime } from '@/core/utils/format'
+import { formatDateTime, formatReasoningEffort } from '@/core/utils/format'
+import { getUsageServiceTierLabel } from '@/core/utils/usageServiceTier'
 import type { CacheField } from '../../data/dtos/cacheDiagnostic'
-import { compareCache, transportLabel, type ObservedUsage } from '../cacheComparison'
+import { cacheLocalFirstTokenMs, compareCache, noPreviousKey, transportLabel, type ObservedUsage } from '../cacheComparison'
 import { cacheRouteLabels, formatCacheRate } from '../cacheMetrics'
 
 const props = defineProps<{ rows: ObservedUsage[]; initialId: number }>()
 const emit = defineEmits<{ close: [] }>()
-const { t } = useI18n()
+const { t, te } = useI18n()
 const dialog = useTemplateRef<HTMLDialogElement>('dialog')
 let unlock: (() => void) | undefined
 onMounted(() => {
@@ -179,6 +214,7 @@ onBeforeUnmount(() => {
 const index = ref(props.rows.findIndex(item => item.id === props.initialId))
 const row = computed(() => props.rows[index.value])
 const diagnostic = computed(() => row.value.cache_diagnostic)
+const upstream = computed(() => diagnostic.value.upstream)
 const completedAt = computed(() => diagnostic.value.completed_at ?? row.value.created_at)
 const previous = computed(() => diagnostic.value.previous)
 const comparison = computed(() => compareCache(row.value))
@@ -193,38 +229,98 @@ const turns = computed(() => {
   ]
 })
 
+function enumLabel(group: string, value: string) {
+  const key = `${group}.${value}`
+  return te(key) ? t(key) : t('common.unknown')
+}
+
+const facts = computed(() => {
+  const d = diagnostic.value
+  const log = row.value
+  const items: { label: string; value: string }[] = []
+  function add(label: string, value: string | number | boolean | undefined) {
+    if (value == null) return
+    const text = typeof value === 'boolean' ? t(value ? 'common.yes' : 'common.no') : String(value)
+    items.push({ label: t(label), value: text })
+  }
+
+  if (d.identified != null) {
+    add('usage.analysis.conversation', t(d.identified ? 'usage.analysis.conversations.identified' : 'usage.analysis.conversations.unidentified'))
+  }
+  add('usage.cacheDiagnostic.sessionSent', d.session_present)
+  add('usage.cacheDiagnostic.clientKey', d.client_key_present)
+  if (d.key_source) add('usage.analysis.keySource', fieldValue('key_source', false))
+  if (d.affinity_source) add('usage.cacheDiagnostic.affinity', enumLabel('usage.cacheDiagnostic.sources', d.affinity_source))
+  if (d.sticky_hit) add('usage.cacheDiagnostic.sticky', enumLabel('usage.cacheDiagnostic.stickyHits', d.sticky_hit))
+  if (log.account_id != null) add('usage.cacheDiagnostic.account', '#' + log.account_id)
+  add('usage.cacheDiagnostic.switches', d.account_switches)
+  add('usage.cacheDiagnostic.attempts', d.dispatch_attempts)
+  add('usage.cacheDiagnostic.reused', d.connection_reused)
+  if (d.mode) add('usage.analysis.mode', fieldValue('mode', false))
+  if (d.plan) add('usage.cacheDiagnostic.plan', enumLabel('usage.cacheDiagnostic.reasons', d.plan))
+  if (d.ws_fallback) add('usage.cacheDiagnostic.fallback', enumLabel('usage.cacheDiagnostic.fallbackReasons', d.ws_fallback))
+  if (log.service_tier) add('usage.serviceTier', fieldValue('service_tier', false))
+  if (log.upstream_reasoning_effort || log.reasoning_effort) add('usage.reasoningEffort', fieldValue('reasoning_effort', false))
+  const ttft = cacheLocalFirstTokenMs(log)
+  if (ttft != null) add('usage.timingLocalFirst', ttft.toLocaleString() + ' ms')
+  if (log.cache_creation_tokens > 0) add('usage.cacheCreationTokens', log.cache_creation_tokens.toLocaleString())
+  return items
+})
+
 const changed = computed(() => diagnostic.value.changed ?? [])
 const unchanged = computed(() => diagnostic.value.unchanged ?? [])
 const labels = computed<Record<CacheField, string>>(() => ({
   account: t('usage.cacheDiagnostic.account'),
+  route: t('usage.analysis.route'),
   session: t('usage.cacheDiagnostic.session'),
-  key: t('usage.cacheDiagnostic.key'),
-  tools: t('usage.cacheDiagnostic.tools'),
-  prefix: t('usage.cacheDiagnostic.prefix'),
+  key: t('usage.cacheDiagnostic.outbound') + ' · ' + t('usage.cacheDiagnostic.key'),
+  client_key: t('usage.cacheDiagnostic.inbound') + ' · ' + t('usage.cacheDiagnostic.key'),
+  tools: t('usage.cacheDiagnostic.outbound') + ' · ' + t('usage.cacheDiagnostic.tools'),
+  client_tools: t('usage.cacheDiagnostic.inbound') + ' · ' + t('usage.cacheDiagnostic.tools'),
+  prefix: t('usage.cacheDiagnostic.outbound') + ' · ' + t('usage.cacheDiagnostic.prefix'),
+  client_prefix: t('usage.cacheDiagnostic.inbound') + ' · ' + t('usage.cacheDiagnostic.prefix'),
+  instructions: t('usage.cacheDiagnostic.outbound') + ' · ' + t('usage.cacheDiagnostic.instructions'),
+  client_instructions: t('usage.cacheDiagnostic.inbound') + ' · ' + t('usage.cacheDiagnostic.instructions'),
+  mode: t('usage.analysis.mode'),
+  key_source: t('usage.analysis.keySource'),
+  service_tier: t('usage.serviceTier'),
+  reasoning_effort: t('usage.reasoningEffort'),
+  format: t('usage.cacheDiagnostic.format'),
   model: t('usage.model'),
   transport: t('usage.cacheDiagnostic.transport'),
 }))
 
 function fieldValue(field: CacheField, before: boolean) {
   const prior = previous.value
-  if (!prior) return '—'
+  const wire = before ? prior : diagnostic.value
   switch (field) {
     case 'account': {
-      const id = before ? prior.account_id : row.value.account_id
+      const id = before ? prior?.account_id : row.value.account_id
       return id == null ? '—' : '#' + id
     }
-    case 'model': return before ? prior.model : row.value.upstream_model || row.value.model
-    case 'transport': return transportLabel(before ? prior.transport : diagnostic.value.transport) || t('common.unknown')
+    case 'model': return before ? prior?.model ?? '—' : row.value.upstream_model || row.value.model
+    case 'route': return wire?.route ? cacheRouteLabels(t)[wire.route] || t('common.unknown') : '—'
+    case 'transport': return transportLabel(wire?.transport) || t('common.unknown')
+    case 'mode': return wire?.mode ? enumLabel('usage.analysis.modes', wire.mode) : '—'
+    case 'key_source': return wire?.key_source ? enumLabel('usage.analysis.keySources', wire.key_source) : '—'
+    case 'service_tier': {
+      const tier = before ? prior?.service_tier : row.value.service_tier
+      return tier ? getUsageServiceTierLabel(tier, t) : '—'
+    }
+    case 'reasoning_effort': {
+      const effort = before ? prior?.reasoning_effort : row.value.upstream_reasoning_effort || row.value.reasoning_effort
+      return effort ? formatReasoningEffort(effort) : '—'
+    }
     default: return before ? t('usage.cacheDiagnostic.masked') : t('usage.cacheDiagnostic.different')
   }
 }
 
 const hint = computed(() => {
   if (changed.value.includes('account')) return t('usage.cacheDiagnostic.accountHint')
-  if (changed.value.includes('session') || changed.value.includes('key')) return t('usage.cacheDiagnostic.identityHint')
+  if (changed.value.some(field => ['session', 'key', 'client_key', 'key_source'].includes(field))) return t('usage.cacheDiagnostic.identityHint')
   if (changed.value.includes('model')) return t('usage.cacheDiagnostic.modelHint')
-  if (changed.value.includes('tools') || changed.value.includes('prefix')) return t('usage.cacheDiagnostic.prefixHint')
-  if (changed.value.includes('transport')) return t('usage.cacheDiagnostic.transportHint')
+  if (changed.value.some(field => ['tools', 'prefix', 'instructions', 'client_tools', 'client_prefix', 'client_instructions'].includes(field))) return t('usage.cacheDiagnostic.prefixHint')
+  if (changed.value.includes('transport') || changed.value.includes('mode')) return t('usage.cacheDiagnostic.transportHint')
   return ''
 })
 </script>

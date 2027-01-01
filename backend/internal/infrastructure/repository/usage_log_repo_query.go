@@ -148,7 +148,8 @@ func usageLogFilterConditions(filters UsageLogFilters) ([]string, []any) {
 
 func usageLogFilterSQL(filters UsageLogFilters) (string, []any) {
 	conditions, args := usageLogFilterConditions(filters)
-	if filters.CacheRoute != "" || filters.CacheInput != "" {
+	if filters.CacheRoute != "" || filters.CacheInput != "" || filters.CacheTransport != "" ||
+		filters.CacheKeySource != "" || filters.CacheConversation != "" || filters.CacheMode != "" || filters.CacheUpstreamModel != "" {
 		return cacheAnalysisFilterSQL(filters, append(conditions, cacheSampleSQL), args)
 	}
 	return buildWhere(conditions), args

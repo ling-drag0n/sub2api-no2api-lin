@@ -21,7 +21,7 @@ import (
 type openAIWSClientPayload struct {
 	payloadRaw         []byte
 	rawForHash         []byte
-	cacheConversation  string
+	cacheClient        *cacheClientSnapshot
 	fingerprintIDs     *codexFingerprintIDs
 	promptCacheKey     string
 	previousResponseID string
@@ -89,6 +89,11 @@ func applyOpenAIWSIngressPayloadMutation(current []byte, path string, value any)
 }
 
 func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openAIWSClientPayload, error) {
+	return u.parseClientFrame(turn, raw, raw)
+}
+
+// 桥接时 raw 可能已按窗口或预热状态改写，original 始终来自本轮客户端。
+func (u *openAIWSIngressSession) parseClientFrame(turn int, raw, original []byte) (openAIWSClientPayload, error) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
 		return openAIWSClientPayload{}, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "empty websocket request payload", nil)
@@ -115,8 +120,9 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 			normalized = sanitized
 		}
 	}
-	values := gjson.GetManyBytes(normalized, "type", "model", "prompt_cache_key", "previous_response_id")
-	eventType := strings.TrimSpace(values[0].String())
+	// 同一帧只建一次顶层索引，避免逐个查找缺省字段时反复扫描输入历史。
+	fields := gatewayprotocol.ReadOnlyOpenAIRequestBodyIndexFor(u.c, normalized)
+	eventType := strings.TrimSpace(fields.Lookup("type").String())
 	switch eventType {
 	case "":
 		eventType = "response.create"
@@ -156,7 +162,7 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 			return openAIWSClientPayload{}, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, "invalid websocket request payload", sanitizeErr)
 		}
 	}
-	clientModel := strings.TrimSpace(values[1].String())
+	clientModel := strings.TrimSpace(fields.Get("model").String())
 	originalModel := approuting.CompositeWSFrameModel(u.ctx, clientModel)
 	modelRouted := originalModel != clientModel
 	modelMissing := originalModel == ""
@@ -190,8 +196,8 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 		return openAIWSClientPayload{}, openaiws.NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, policyErr.Error(), policyErr)
 	}
 	normalized = next
-	promptCacheKey := strings.TrimSpace(values[2].String())
-	previousResponseID := strings.TrimSpace(values[3].String())
+	promptCacheKey := strings.TrimSpace(fields.Get("prompt_cache_key").String())
+	previousResponseID := strings.TrimSpace(fields.Get("previous_response_id").String())
 	previousResponseIDKind := ClassifyOpenAIPreviousResponseIDKind(previousResponseID)
 	if previousResponseID != "" && previousResponseIDKind == OpenAIPreviousResponseIDKindMessageID {
 		return openAIWSClientPayload{}, openaiws.NewOpenAIWSClientCloseError(
@@ -200,17 +206,21 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 			nil,
 		)
 	}
-	frameFields := gatewayprotocol.ReadOnlyOpenAIRequestBodyIndexFor(u.c, normalized)
+	frameFields := fields
+	if !frameFields.Covers(normalized) {
+		frameFields = gatewayprotocol.ReadOnlyOpenAIRequestBodyIndexFor(u.c, normalized)
+	}
 	frameMeta := frameFields.Lookup("client_metadata")
 	frameTurnMetadata := strings.TrimSpace(frameMeta.Get(openaiws.OpenAIWSTurnMetadataHeader).String())
 	frameWindowID := strings.TrimSpace(frameMeta.Get("x-codex-window-id").String())
+	// Lookup 返回原帧的只读视图；跨轮状态只保留自己持有的短字段。
 	if frameTurnMetadata != "" {
-		u.activeTurnMetadata = frameTurnMetadata
-		if window := strings.TrimSpace(gjson.Get(frameTurnMetadata, "window_id").String()); window != "" {
+		u.activeTurnMetadata = strings.Clone(frameTurnMetadata)
+		if window := strings.TrimSpace(gjson.Get(u.activeTurnMetadata, "window_id").String()); window != "" {
 			u.activeWindowID = window
 		}
 	} else if frameWindowID != "" {
-		u.activeWindowID = frameWindowID
+		u.activeWindowID = strings.Clone(frameWindowID)
 		if u.activeTurnMetadata != "" && strings.TrimSpace(gjson.Get(u.activeTurnMetadata, "window_id").String()) != frameWindowID {
 			u.activeTurnMetadata = ""
 		}
@@ -228,13 +238,18 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 		}
 	}
 	// 诊断和出站投影都从补默认值前的帧取身份，继承值仅补缺失字段。
-	var inheritedTurn, cacheConversationID string
+	var inheritedTurn string
 	if frameTurnMetadata == "" {
 		inheritedTurn = u.activeTurnMetadata
 	}
-	if u.account.IsOpenAIOAuth() {
-		cacheConversationID = cacheConversationFromFields(u.c, frameFields.Lookup, inheritedTurn)
+	if turn > 1 && u.account.IsOpenAI() {
+		if !fields.Covers(original) {
+			fields = gatewayprotocol.ReadOnlyOpenAIRequestBodyIndexFor(u.c, original)
+		}
+		client := cacheClientFromFields(u.c, original, inheritedTurn, fields.Lookup)
+		u.c.Set(wsCacheInputKey, wsCacheFrame{client: client})
 	}
+	clientEvidence := wsCacheClient(u.c, u.account, original, inheritedTurn)
 
 	if isOpenAIResponsesLiteWebSocketPayload(normalized) {
 		litePayload, _, liteErr := normalizeOpenAIResponsesLitePayloadForAccount(normalized, u.account)
@@ -437,7 +452,7 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 	return openAIWSClientPayload{
 		payloadRaw:         normalized,
 		rawForHash:         trimmed,
-		cacheConversation:  cacheConversationID,
+		cacheClient:        clientEvidence,
 		clientWindowID:     openaiws.OpenAIWSPayloadCodexWindowID(normalized),
 		fingerprintIDs:     turnFingerprintIDs,
 		promptCacheKey:     promptCacheKey,

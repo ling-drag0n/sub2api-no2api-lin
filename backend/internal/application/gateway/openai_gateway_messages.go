@@ -2255,7 +2255,7 @@ func (s *OpenAIGatewayService) readCompatTerminalImages(
 							if event.Response.Usage != nil {
 								usage = CopyOpenAIUsageFromResponsesUsage(event.Response.Usage)
 							}
-							captureOpenAIResponseServiceTier([]byte(payload), &usage)
+							captureOpenAIResponseMetadata([]byte(payload), &usage)
 							if failedFrame != nil && strings.TrimSpace(event.Response.Status) == "failed" {
 								*failedFrame = payload
 							}
@@ -2317,7 +2317,7 @@ func (s *OpenAIGatewayService) readCompatTerminalImages(
 				if event.Response.Usage != nil {
 					usage = CopyOpenAIUsageFromResponsesUsage(event.Response.Usage)
 				}
-				captureOpenAIResponseServiceTier([]byte(payload), &usage)
+				captureOpenAIResponseMetadata([]byte(payload), &usage)
 				if failedFrame != nil && strings.TrimSpace(event.Response.Status) == "failed" {
 					*failedFrame = payload
 				}
@@ -2515,7 +2515,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 			}
 
 			markOpenAITerminalSafety(c, eventType, []byte(payload), requestID)
-			captureOpenAIResponseServiceTier([]byte(payload), &usage)
+			captureOpenAIResponseMetadata([]byte(payload), &usage)
 			// cyber_policy 致命不可重试：标记供 handler 事后记录；以 Anthropic SSE error 事件
 			// 回写让客户端感知并停止重试（F4），丢弃后续转换输出。
 			if eventType == "response.failed" || isBareErrorEvent {

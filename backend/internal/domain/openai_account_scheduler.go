@@ -38,3 +38,15 @@ type OpenAIAccountScheduleDecision struct {
 	SelectedAccountID   int64
 	SelectedAccountType string
 }
+
+// StickyHit 描述本次选号命中的绑定，不代表上游读取了提示缓存。
+func (d OpenAIAccountScheduleDecision) StickyHit() string {
+	switch {
+	case d.StickyPreviousHit:
+		return "previous"
+	case d.StickySessionHit:
+		return "session"
+	default:
+		return "none"
+	}
+}

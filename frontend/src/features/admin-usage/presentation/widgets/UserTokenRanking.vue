@@ -9,7 +9,7 @@
           {{ t('admin.usage.tokenRanking.userCount', { count: items.length }) }}
         </span>
         <div class="w-28">
-          <Select v-model="limit" :options="limitOptions" @change="load" />
+          <Select v-model="limit" :options="limitOptions" />
         </div>
       </div>
     </div>
@@ -28,7 +28,7 @@
               :key="col.key"
               class="cursor-pointer select-none whitespace-nowrap px-4 py-3 text-right text-xs font-medium uppercase tracking-wider transition-colors hover:bg-gray-100 dark:hover:bg-dark-700"
               :class="sortBy === col.key ? 'text-primary-600 dark:text-primary-400' : 'text-gray-500 dark:text-dark-400'"
-              @click="setSort(col.key)"
+              @click="sortBy = col.key"
             >
               {{ t(col.label) }}
               <span v-if="sortBy === col.key" aria-hidden="true">↓</span>
@@ -80,7 +80,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { getUserBreakdown, type UserBreakdownParams } from '@/features/admin-dashboard/data/datasources/adminDashboardDatasource'
 import { formatCompactNumber, formatCostFixed } from '@/core/utils/format'
@@ -89,6 +89,7 @@ import Select from '@/common/widgets/forms/Select.vue'
 import LoadingSpinner from '@/common/widgets/feedback/LoadingSpinner.vue'
 
 const props = defineProps<{
+  active: boolean
   startDate: string
   endDate: string
   filters: Record<string, unknown>
@@ -132,25 +133,20 @@ let reqSeq = 0
 const fmtTokens = (v: number) => formatCompactNumber(v)
 const fmtCost = (v: number) => formatCostFixed(v, 4)
 
-const setSort = (key: SortKey) => {
-  if (sortBy.value === key) return
-  sortBy.value = key
-  load()
-}
+const params = computed<UserBreakdownParams>(() => ({
+  ...props.filters,
+  start_date: props.startDate,
+  end_date: props.endDate,
+  sort_by: sortBy.value,
+  limit: limit.value,
+  ...(props.model ? { model: props.model } : {}),
+}))
 
 const load = async () => {
   const seq = ++reqSeq
   loading.value = true
   try {
-    const params: UserBreakdownParams = {
-      ...props.filters,
-      start_date: props.startDate,
-      end_date: props.endDate,
-      sort_by: sortBy.value,
-      limit: limit.value,
-    }
-    if (props.model) params.model = props.model
-    const res = await getUserBreakdown(params)
+    const res = await getUserBreakdown(params.value)
     if (seq !== reqSeq) return
     items.value = res.users || []
   } catch {
@@ -161,10 +157,15 @@ const load = async () => {
   }
 }
 
-// Reload when the shared filters / date range / model change.
+// 只比较可见时的实际查询，隐藏期间改回原筛选也不重取。手动刷新直接调用 load。
+let lastQuery = ''
 watch(
-  () => [props.startDate, props.endDate, props.model, JSON.stringify(props.filters)],
-  () => load(),
+  () => props.active ? JSON.stringify(params.value) : '',
+  (query) => {
+    if (!query || query === lastQuery) return
+    lastQuery = query
+    void load()
+  },
   { immediate: true }
 )
 

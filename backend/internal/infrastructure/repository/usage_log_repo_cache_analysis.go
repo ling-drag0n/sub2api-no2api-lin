@@ -13,6 +13,8 @@ const cacheInputSQL = "(input_tokens::bigint + cache_creation_tokens + cache_rea
 // 明细、导出和命中率使用同一组样本。缺失读量的请求仅计入覆盖率分母。
 const cacheSampleSQL = "cache_observation->>'state' IS DISTINCT FROM 'absent'"
 
+const cacheConversationSQL = "NULLIF(cache_observation->>'conversation', '')"
+
 // 只给没有观测快照的历史记录补当前授权类型。新记录不依赖账号后续换绑或删除。
 const cacheHistoryJoin = `
 	LEFT JOIN (
@@ -51,27 +53,52 @@ func cacheAnalysisFilterSQL(f UsageLogFilters, conditions []string, args []any) 
 	case "gte100k":
 		conditions = append(conditions, cacheInputSQL+" >= 100000")
 	}
+	conditions, args = appendUsageLogModelWhereCondition(conditions, args, f.CacheUpstreamModel, usagestats.ModelSourceUpstream)
+	// 只按出站时记录的事实筛选，旧快照缺字段不等同于明确的 none 或 unknown。
+	for _, field := range []struct{ name, value string }{
+		{"transport", f.CacheTransport}, {"key_source", f.CacheKeySource}, {"mode", f.CacheMode},
+	} {
+		if field.value != "" {
+			conditions = append(conditions, fmt.Sprintf("cache_observation->>'%s' = $%d", field.name, len(args)+1))
+			args = append(args, field.value)
+		}
+	}
+	switch f.CacheConversation {
+	case "identified":
+		conditions = append(conditions, cacheConversationSQL+" IS NOT NULL")
+	case "unidentified":
+		conditions = append(conditions, "cache_observation IS NOT NULL", cacheConversationSQL+" IS NULL")
+	}
 	return cacheHistoryJoin + buildWhere(conditions), args
 }
 
-// 一个分组查询同时统计命中率和上报覆盖率；无快照的历史用量不推断为已上报。
+// 出站与会话覆盖率包含缺读量的快照；首字耗时只统计命中率样本中有计时的请求。
 func (r *usageLogRepository) GetCacheAnalysis(ctx context.Context, filters UsageLogFilters, granularity string, loc *time.Location) ([]usagestats.CacheAnalysisBucket, error) {
 	conditions, args := usageLogFilterConditions(filters)
 	filterSQL, args := cacheAnalysisFilterSQL(filters, conditions, args)
 	query := fmt.Sprintf(`
-		SELECT date_trunc($%d, created_at, $%d), route,
+		SELECT date_trunc($%d, created_at, $%d), route, transport,
 			COUNT(*) FILTER (WHERE included),
 			COUNT(*) FILTER (WHERE NOT included),
 			COUNT(*) FILTER (WHERE historical),
+			COUNT(*) FILTER (WHERE dispatched),
+			COUNT(*) FILTER (WHERE identified),
 			COUNT(*) FILTER (WHERE included AND total_input >= 32768),
 			COALESCE(SUM(total_input) FILTER (WHERE included), 0),
-			COALESCE(SUM(cache_read_tokens) FILTER (WHERE included), 0)
+			COALESCE(SUM(cache_read_tokens) FILTER (WHERE included), 0),
+			COALESCE(SUM(ttft) FILTER (WHERE included), 0),
+			COUNT(ttft) FILTER (WHERE included)
 		FROM (
 			SELECT created_at, %s AS route, %s AS total_input, cache_read_tokens,
-				%s AS included, cache_observation IS NULL AS historical
+				CASE WHEN first_token_ms >= 0 AND (duration_ms IS NULL OR first_token_ms <= duration_ms)
+					THEN first_token_ms END AS ttft,
+				%s AS included, cache_observation IS NULL AS historical,
+				COALESCE(cache_observation->>'transport', '') AS transport,
+				cache_observation->>'started_at' IS NOT NULL AS dispatched,
+				%s IS NOT NULL AS identified
 			FROM usage_logs %s
 		) scoped
-		GROUP BY 1, 2 ORDER BY 1, 2`, len(args)+1, len(args)+2, cacheRouteSQL, cacheInputSQL, cacheSampleSQL, filterSQL)
+		GROUP BY 1, 2, 3 ORDER BY 1, 2, 3`, len(args)+1, len(args)+2, cacheRouteSQL, cacheInputSQL, cacheSampleSQL, cacheConversationSQL, filterSQL)
 	args = append(args, granularity, loc.String())
 	rows, err := r.sql.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -82,8 +109,9 @@ func (r *usageLogRepository) GetCacheAnalysis(ctx context.Context, filters Usage
 	buckets := make([]usagestats.CacheAnalysisBucket, 0)
 	for rows.Next() {
 		var b usagestats.CacheAnalysisBucket
-		if err := rows.Scan(&b.Time, &b.Route, &b.Requests, &b.MissingRequests, &b.HistoricalRequests,
-			&b.LongRequests, &b.TotalInput, &b.CacheRead); err != nil {
+		if err := rows.Scan(&b.Time, &b.Route, &b.Transport, &b.Requests, &b.MissingRequests, &b.HistoricalRequests,
+			&b.DispatchRequests, &b.IdentifiedRequests, &b.LongRequests, &b.TotalInput, &b.CacheRead,
+			&b.FirstTokenMsSum, &b.FirstTokenSamples); err != nil {
 			return nil, err
 		}
 		b.Time = b.Time.In(loc)

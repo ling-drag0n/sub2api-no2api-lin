@@ -1,5 +1,14 @@
-import type { CacheBucket } from '../data/datasources/adminUsageDatasource'
-import type { CacheRoute } from '../data/dtos/cacheDiagnostic'
+import type { CacheBucket, CacheFilters } from '../data/datasources/adminUsageDatasource'
+import type { CacheRoute, CacheTransport } from '../data/dtos/cacheDiagnostic'
+
+export const cacheFilterKeys = [
+  'cache_route', 'cache_input', 'cache_transport', 'cache_key_source', 'cache_conversation', 'cache_mode',
+  'cache_upstream_model',
+] as const satisfies readonly (keyof CacheFilters)[]
+
+export function hasCacheFilters(filters: CacheFilters) {
+  return cacheFilterKeys.some(key => !!filters[key])
+}
 
 export function cacheRouteLabels(t: (key: string) => string): Record<CacheRoute, string> {
   return {
@@ -28,12 +37,17 @@ export const routeColors: Record<CacheRoute, string> = {
 function sum(rows: CacheBucket[]) {
   let requests = 0, input = 0, read = 0
   let historical = 0, missing = 0
+  let dispatched = 0, identified = 0, firstTokenMs = 0, firstTokenSamples = 0
   for (const row of rows) {
     requests += row.requests
     historical += row.historical_requests
     missing += row.missing_requests
     input += row.total_input
     read += row.cache_read
+    dispatched += row.dispatch_requests
+    identified += row.identified_requests
+    firstTokenMs += row.first_token_ms_sum
+    firstTokenSamples += row.first_token_samples
   }
   // 命中率按 Token 加权，覆盖率按有观测能力的请求数计算，历史记录只参与前者。
   const reported = requests - historical
@@ -41,17 +55,29 @@ function sum(rows: CacheBucket[]) {
   return {
     requests, input, read, missed: input - read, rate: cacheHitRate(read, input),
     historical, reported, eligible, coverage: cacheHitRate(reported, eligible),
+    dispatched, dispatchRate: cacheHitRate(dispatched, eligible),
+    identified, identifiedRate: cacheHitRate(identified, eligible),
+    firstTokenSamples, firstTokenMean: firstTokenSamples ? firstTokenMs / firstTokenSamples : null,
   }
 }
 
 // 先汇总 Token 再求比率；没有请求的时段保留空点，不填成 0%。
 export function summarizeCache(buckets: CacheBucket[], granularity: 'hour' | 'day') {
   const totals = sum(buckets)
+  function distribution(route: CacheRoute, rows: CacheBucket[], transport?: CacheTransport) {
+    const stats = sum(rows)
+    return { route, transport, id: route + ':' + (transport ?? ''), ...stats,
+      share: stats.requests ? cacheHitRate(stats.missed, totals.missed) : null }
+  }
+  const transports: ReturnType<typeof distribution>[] = []
   const routes = (Object.keys(routeColors) as CacheRoute[]).flatMap(route => {
     const rows = buckets.filter(b => b.route === route)
     if (!rows.length) return []
-    const stats = sum(rows)
-    return [{ route, ...stats, share: stats.requests ? cacheHitRate(stats.missed, totals.missed) : null }]
+    // 同一路径下再拆传输方式。旧记录的未知出口单列，不按账号配置补成 HTTP。
+    for (const protocol of new Set(rows.map(row => row.transport))) {
+      transports.push(distribution(route, rows.filter(row => row.transport === protocol), protocol))
+    }
+    return [distribution(route, rows)]
   })
   const byTime = new Map<number, CacheBucket[]>()
   let first = Infinity, last = -Infinity
@@ -79,5 +105,5 @@ export function summarizeCache(buckets: CacheBucket[], granularity: 'hour' | 'da
       siwcLong: siwc.reduce((total, row) => total + row.long_requests, 0),
     })
   }
-  return { totals, routes, periods }
+  return { totals, routes, transports, periods }
 }

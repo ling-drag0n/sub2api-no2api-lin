@@ -9,6 +9,7 @@ import (
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/pagination"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/usagestats"
 	"github.com/stretchr/testify/require"
 )
 
@@ -125,4 +126,88 @@ func TestUsageLog_CacheAnalysisDrillDown(t *testing.T) {
 	logs, _, err := repo.ListWithFilters(ctx, pagination.PaginationParams{Page: 1, PageSize: 20}, f)
 	require.NoError(t, err)
 	require.Len(t, logs, 2)
+}
+
+func TestUsageLog_CacheAnalysisEvidence(t *testing.T) {
+	ctx := context.Background()
+	tx := testEntTx(t)
+	client := tx.Client()
+	repo := newUsageLogRepositoryWithSQL(client, tx)
+	user := mustCreateUser(t, client, &domain.User{Email: "cache-evidence@test.com"})
+	key := mustCreateApiKey(t, client, &domain.APIKey{UserID: user.ID, Key: "sk-cache-evidence", Name: "evidence"})
+	account := mustCreateAccount(t, client, &domain.Account{Name: "native", Platform: "openai"})
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	endpoint, routed := "/v1/responses", " routed "
+	const route = "native_responses"
+	duration, zero, first, invalid := 500, 0, 340, 501
+	insert := func(obs *domain.CacheObservation, ttft *int) {
+		t.Helper()
+		var upstream *string
+		if obs != nil && obs.Transport == "http_ws" {
+			upstream = &routed
+		}
+		_, err := repo.Create(ctx, &domain.UsageLog{
+			UserID: user.ID, APIKeyID: key.ID, AccountID: account.ID, Model: " any ", CreatedAt: start,
+			RequestedModel: "alias", UpstreamModel: upstream,
+			InboundEndpoint: &endpoint, RequestType: domain.RequestTypeStream, InputTokens: 4000,
+			CacheObservation: obs, DurationMs: &duration, FirstTokenMs: ttft,
+		})
+		require.NoError(t, err)
+	}
+	insert(nil, nil) // 历史估算，不能归入“无会话”或“未带键”。
+	insert(&domain.CacheObservation{Route: route, State: "zero", Transport: "http_http"}, nil)
+	insert(&domain.CacheObservation{Route: route, State: "zero", Transport: "http_http", StartedAt: 1, KeySource: "none", Mode: "full"}, &invalid)
+	insert(&domain.CacheObservation{Route: route, State: "zero", Transport: "http_ws", StartedAt: 2, KeySource: "unknown", Mode: "full"}, &zero)
+	insert(&domain.CacheObservation{Route: route, State: "zero", Transport: "http_ws", StartedAt: 3, KeySource: "derived", Mode: "delta", Conversation: "a"}, &first)
+	insert(&domain.CacheObservation{Route: route, State: "absent", Transport: "http_ws", StartedAt: 4, KeySource: "derived", Mode: "delta", Conversation: "a"}, &first)
+
+	rows, err := repo.GetCacheAnalysis(ctx, UsageLogFilters{UserID: user.ID}, "hour", time.UTC)
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
+	require.Empty(t, rows[0].Transport)
+	require.Equal(t, int64(1), rows[0].HistoricalRequests)
+	require.Equal(t, "http_http", rows[1].Transport)
+	require.Equal(t, int64(1), rows[1].DispatchRequests)
+	require.Zero(t, rows[1].FirstTokenSamples)
+	require.Equal(t, "http_ws", rows[2].Transport)
+	require.Equal(t, int64(3), rows[2].DispatchRequests)
+	require.Equal(t, int64(2), rows[2].IdentifiedRequests)
+	require.Equal(t, int64(1), rows[2].MissingRequests)
+	require.Equal(t, int64(2), rows[2].FirstTokenSamples)
+	require.Equal(t, int64(first), rows[2].FirstTokenMsSum)
+
+	for _, tc := range []struct {
+		f UsageLogFilters
+		n int64
+	}{
+		{UsageLogFilters{CacheTransport: "http_http"}, 2},
+		{UsageLogFilters{CacheKeySource: "unknown"}, 1},
+		{UsageLogFilters{CacheKeySource: "none"}, 1},
+		{UsageLogFilters{CacheKeySource: "empty"}, 0},
+		{UsageLogFilters{CacheConversation: "unidentified"}, 3},
+		{UsageLogFilters{CacheConversation: "identified"}, 1},
+		{UsageLogFilters{CacheMode: "full"}, 2},
+		{UsageLogFilters{CacheUpstreamModel: "any"}, 3}, // 未映射的记录沿用 model。
+		{UsageLogFilters{Model: "alias", CacheUpstreamModel: "routed"}, 2},
+		{UsageLogFilters{Model: "routed", CacheUpstreamModel: "routed"}, 0},
+		{UsageLogFilters{CacheTransport: "http_ws", CacheKeySource: "derived", CacheConversation: "identified", CacheMode: "delta"}, 1},
+	} {
+		f := tc.f
+		f.ModelFilterSource = usagestats.ModelSourceRequested
+		f.UserID, f.StartTime, f.EndTime = user.ID, &start, &end
+		stats, err := repo.GetStatsWithFilters(ctx, f)
+		require.NoError(t, err)
+		require.Equal(t, tc.n, stats.TotalRequests, "%+v", f)
+		logs, _, err := repo.ListWithFilters(ctx, pagination.PaginationParams{Page: 1, PageSize: 10}, f)
+		require.NoError(t, err)
+		require.Len(t, logs, int(tc.n))
+		buckets, err := repo.GetCacheAnalysis(ctx, f, "hour", time.UTC)
+		require.NoError(t, err)
+		var count int64
+		for _, bucket := range buckets {
+			count += bucket.Requests
+		}
+		require.Equal(t, tc.n, count)
+	}
 }

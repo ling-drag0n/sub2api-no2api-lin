@@ -723,6 +723,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 				forwardCtx = openaivideo.WithWorkingLease(attemptCtx, lease)
 			}
 			dispatch.record(c, h.gatewayService, account.ID)
+			forwardCtx = gatewaycore.WithOpenAICacheInput(forwardCtx, c, account, sessionHashBody, attemptBody)
 			return h.gatewayService.ForwardHTTPToolTurn(forwardCtx, c, account, attemptBody, toolTurn)
 		}()
 		cyberBlockKeyHTTP, cyberPayloadHash := "", ""
@@ -918,6 +919,7 @@ func (h *OpenAIGatewayHandler) Responses(c *gin.Context) {
 			}
 		}
 		if result != nil {
+			observeOpenAICacheDispatch(result.CacheObservation, affinitySource, scheduleDecision, dispatch.switches)
 			middleware2.RecordResponsesAffinity(c, affinitySource, sessionHash, scheduleDecision, dispatch.switches, result)
 			// 排除 spark 影子:其 codex_* 仅由 QueryUsage(/wham/usage bengalfox)更新(外审第7轮 P1)。
 			if account.Type == domain.AccountTypeOAuth && !account.IsShadow() {

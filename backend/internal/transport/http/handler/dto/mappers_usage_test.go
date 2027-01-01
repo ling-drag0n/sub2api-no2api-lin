@@ -40,6 +40,18 @@ func TestUsageLogFromService_CacheDiagnosticIsAdminOnly(t *testing.T) {
 	log.CacheObservation.State = "absent"
 	admin = fields(UsageLogFromServiceAdmin(log))
 	require.JSONEq(t, `{"route":"siwc_responses","state":"absent"}`, string(admin["cache_diagnostic"]))
+	log.CacheObservation = &domain.CacheObservation{
+		Route: "siwc_responses", State: "zero", Transport: "http_http",
+		Session: "digest-session", Key: "digest-key", ClientTools: "digest-tools",
+		ClientPrefix: "digest-first", ClientInstructions: "digest-instructions", Format: "digest-format",
+		DispatchAttempts: 1, KeySource: "none", Mode: "full", StickyHit: "none",
+		Upstream: &domain.UpstreamCacheDiagnostics{Type: "unavailable"},
+	}
+	require.NotContains(t, fields(UsageLogFromService(log)), "cache_diagnostic")
+	admin = fields(UsageLogFromServiceAdmin(log))
+	require.JSONEq(t, `{"route":"siwc_responses","state":"zero","transport":"http_http","identified":false,
+		"client_key_present":false,"session_present":true,"key_source":"none","dispatch_attempts":1,
+		"mode":"full","sticky_hit":"none","account_switches":0,"upstream":{"type":"unavailable"}}`, string(admin["cache_diagnostic"]))
 	log.CacheObservation = nil
 	require.NotContains(t, fields(UsageLogFromServiceAdmin(log)), "cache_diagnostic")
 }
@@ -215,6 +227,19 @@ func TestUsageLogFromService_KeepsUserBillingAndIPWithoutAdminCostFields(t *test
 	require.NotContains(t, string(userJSON), "account_rate_multiplier")
 	require.NotContains(t, string(userJSON), "account_stats_cost")
 	require.NotContains(t, string(userJSON), "account_cost")
+}
+
+func TestAdminUsageCacheModelMatchesStoredModel(t *testing.T) {
+	log := &service.UsageLog{RequestedModel: "alias", Model: " mapped "}
+	require.Equal(t, "alias", UsageLogFromService(log).Model)
+	admin := UsageLogFromServiceAdmin(log)
+	require.Equal(t, "alias", admin.Model)
+	require.NotNil(t, admin.UpstreamModel)
+	require.Equal(t, "mapped", *admin.UpstreamModel)
+	require.Nil(t, log.UpstreamModel)
+	log.Model = "mapped"
+	log.RequestedModel = log.Model
+	require.Nil(t, UsageLogFromServiceAdmin(log).UpstreamModel)
 }
 
 func TestUsageLogFromService_FallsBackToLegacyModelWhenRequestedModelMissing(t *testing.T) {

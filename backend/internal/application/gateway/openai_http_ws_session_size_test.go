@@ -77,6 +77,11 @@ func TestHTTPWSSessionForwardUsesDeltaSizeForRouting(t *testing.T) {
 	second, _ := forwardHTTPWSSessionFlowTurn(t, svc, account, secondBody)
 	require.True(t, first.OpenAIWSMode)
 	require.True(t, second.OpenAIWSMode)
+	require.NotNil(t, second.CacheObservation)
+	require.Equal(t, "delta", second.CacheObservation.Mode)
+	require.Equal(t, "history_prefix_delta", second.CacheObservation.Plan)
+	require.Empty(t, second.CacheObservation.Prefix)
+	require.NotEmpty(t, second.CacheObservation.ClientPrefix)
 	require.Empty(t, httpUpstream.Requests, "a large repeated history must not force HTTP when its delta is small")
 
 	payloads := conn.payloads()
@@ -92,6 +97,9 @@ func TestHTTPWSSessionForwardUsesDeltaSizeForRouting(t *testing.T) {
 	require.False(t, third.OpenAIWSMode)
 	require.Contains(t, thirdRecorder.Body.String(), "resp_size_forward_http")
 	require.Equal(t, "http_ws_frame_size_http", thirdCtx.GetString("openai_ws_transport_reason"))
+	require.NotNil(t, third.CacheObservation)
+	require.Equal(t, "size", third.CacheObservation.WSFallback)
+	require.Equal(t, "full", third.CacheObservation.Mode)
 	require.Greater(t, len(httpUpstream.LastBody), int(effectiveLimit))
 
 	// 本轮超限不是连接故障。下一次短的完整输入应立即复用原连接，不带旧锚点。

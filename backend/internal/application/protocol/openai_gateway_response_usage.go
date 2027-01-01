@@ -1,8 +1,12 @@
 package protocol
 
 import (
+	"strconv"
+	"strings"
+
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/jsonview"
 	"github.com/tidwall/gjson"
 )
 
@@ -10,27 +14,55 @@ func ExtractOpenAIUsageFromJSONBytes(body []byte) (domain.OpenAIUsage, bool) {
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return domain.OpenAIUsage{}, false
 	}
-	if usage, ok := OpenAIUsageFromGJSON(gjson.GetBytes(body, "usage")); ok {
-		usage.ServiceTier = NormalizeOpenAIServiceTier(gjson.GetBytes(body, "service_tier").String())
-		MergeHostedImageGenToolUsage(gjson.GetBytes(body, "tool_usage.image_gen"), &usage)
-		return usage, true
-	}
-	if usage, ok := OpenAIUsageFromGJSON(gjson.GetBytes(body, "response.usage")); ok {
-		usage.ServiceTier = NormalizeOpenAIServiceTier(gjson.GetBytes(body, "response.service_tier").String())
-		MergeHostedImageGenToolUsage(gjson.GetBytes(body, "response.tool_usage.image_gen"), &usage)
-		return usage, true
-	}
-	if usage, ok := OpenAIUsageFromGJSON(gjson.GetBytes(body, "data.usage")); ok {
-		usage.ServiceTier = NormalizeOpenAIServiceTier(gjson.GetBytes(body, "data.service_tier").String())
-		MergeHostedImageGenToolUsage(gjson.GetBytes(body, "data.tool_usage.image_gen"), &usage)
-		return usage, true
-	}
-	if usage, ok := OpenAIUsageFromGJSON(gjson.GetBytes(body, "data.response.usage")); ok {
-		usage.ServiceTier = NormalizeOpenAIServiceTier(gjson.GetBytes(body, "data.response.service_tier").String())
-		MergeHostedImageGenToolUsage(gjson.GetBytes(body, "data.response.tool_usage.image_gen"), &usage)
+	// 诊断、服务层和计量必须取自同一个响应对象，不能跨包装层拼接。
+	root := jsonview.ParseRaw(body)
+	for _, path := range [...]string{"", "response", "data", "data.response"} {
+		response := root
+		if path != "" {
+			response = root.Get(path)
+		}
+		usage, ok := OpenAIUsageFromGJSON(response.Get("usage"))
+		if !ok {
+			continue
+		}
+		usage.ServiceTier = NormalizeOpenAIServiceTier(strings.Clone(response.Get("service_tier").Str))
+		usage.CacheDiagnostics = OpenAIUpstreamCacheDiagnostics(response.Get("prompt_cache_diagnostics"))
+		MergeHostedImageGenToolUsage(response.Get("tool_usage.image_gen"), &usage)
 		return usage, true
 	}
 	return domain.OpenAIUsage{}, false
+}
+
+// OpenAIUpstreamCacheDiagnostics 只接收公开枚举和非负整数；不保留原文、响应 ID 或未知错误说明。
+func OpenAIUpstreamCacheDiagnostics(value gjson.Result) *domain.UpstreamCacheDiagnostics {
+	kind := value.Get("type").Str
+	switch kind {
+	case "cache_hit", "comparison_response_not_found", "unavailable":
+		return &domain.UpstreamCacheDiagnostics{Type: strings.Clone(kind)}
+	case "cache_miss":
+	default:
+		return nil
+	}
+	d := &domain.UpstreamCacheDiagnostics{Type: "cache_miss"}
+	switch reason := value.Get("reason").Str; reason {
+	case "model_changed", "prompt_cache_key_changed", "service_tier_changed", "tools_changed",
+		"text_format_changed", "reasoning_effort_changed", "verbosity_changed", "context_compacted", "input_changed":
+		d.Reason = strings.Clone(reason)
+	}
+	count := func(name string) *int64 {
+		v := value.Get(name)
+		if v.Type != gjson.Number {
+			return nil
+		}
+		n, err := strconv.ParseInt(v.Raw, 10, 64)
+		if err != nil || n < 0 {
+			return nil
+		}
+		return &n
+	}
+	d.CacheMissedTokens = count("cache_missed_tokens")
+	d.ComparisonReusableTokens = count("comparison_reusable_tokens")
+	return d
 }
 
 func MergeHostedImageGenToolUsage(imageGen gjson.Result, usage *domain.OpenAIUsage) {

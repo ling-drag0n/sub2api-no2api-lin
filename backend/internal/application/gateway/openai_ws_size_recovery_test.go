@@ -67,12 +67,16 @@ func TestOpenAIWSSizeHTTPThresholdAndRetryBudget(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	small := []byte(`{"input":"hello","store":false}`)
 	large := []byte(`{"input":"` + strings.Repeat("x", 1024) + `","store":false}`)
-	require.False(t, svc.shouldBypassOpenAIWSForSize(context.Background(), c, account, small, small))
-	require.True(t, svc.shouldBypassOpenAIWSForSize(context.Background(), c, account, large, large))
-	svc.markOpenAIWSHTTPRecovery(c, account, small, "ws_message_too_big_http")
-	require.True(t, svc.shouldBypassOpenAIWSForSize(context.Background(), c, account, small, small), "reselecting the same account must not replenish its WS attempt")
+	require.Empty(t, svc.openAIWSHTTPBypassReason(t.Context(), c, account, small, small))
+	require.Equal(t, "ws_request_size_http", svc.openAIWSHTTPBypassReason(t.Context(), c, account, large, large))
+	for _, reason := range []string{"ws_message_too_big_http", "ws_transport_retry_http"} {
+		svc.markOpenAIWSHTTPRecovery(c, account, small, reason)
+		c.Set("openai_ws_transport_reason", "new_decision")
+		require.Equal(t, reason, svc.openAIWSHTTPBypassReason(t.Context(), c, account, small, small))
+		require.Empty(t, svc.openAIWSHTTPBypassReason(t.Context(), c, account, large, []byte(`{"input":"unsafe","store":true}`)))
+	}
 	other := &domain.Account{ID: 19, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeAPIKey}
-	require.False(t, svc.shouldBypassOpenAIWSForSize(context.Background(), c, other, small, small))
+	require.Empty(t, svc.openAIWSHTTPBypassReason(t.Context(), c, other, small, small))
 }
 
 func TestOpenAIWSInlineImageHTTPRouting(t *testing.T) {
@@ -101,7 +105,7 @@ func TestOpenAIWSInlineImageHTTPRouting(t *testing.T) {
 			body := []byte(tc.body)
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-			require.Equal(t, tc.want, svc.shouldBypassOpenAIWSForSize(context.Background(), c, account, body, body))
+			require.Equal(t, tc.want, svc.openAIWSHTTPBypassReason(t.Context(), c, account, body, body) != "")
 			require.Equal(t, tc.want, svc.shouldBridgeOpenAIWSHTTP(account, body, ""))
 			require.Equal(t, tc.want, svc.shouldBridgeOpenAIWSPassthroughFirstMessage(account, body))
 		})
@@ -111,7 +115,7 @@ func TestOpenAIWSInlineImageHTTPRouting(t *testing.T) {
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
 	svc.cfg.Gateway.OpenAIWS.HTTPBridgeEnabled = false
 	svc.cfg.Gateway.OpenAIWS.WSMaxRequestBytes = 1
-	require.False(t, svc.shouldBypassOpenAIWSForSize(context.Background(), c, account, image, image))
+	require.Empty(t, svc.openAIWSHTTPBypassReason(t.Context(), c, account, image, image))
 	require.False(t, svc.shouldBridgeOpenAIWSHTTP(account, image, ""))
 	require.False(t, svc.shouldBridgeOpenAIWSPassthroughFirstMessage(account, image))
 }
@@ -127,7 +131,7 @@ func TestOpenAIWSInitialRoutingDoesNotRelaxReplaySafety(t *testing.T) {
 			body := []byte(`{"input":[{"type":"input_image","image_url":"data:image/png;base64,AQID"}],` + field + `}`)
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
-			require.True(t, svc.shouldBypassOpenAIWSForSize(context.Background(), c, account, body, body))
+			require.Equal(t, "ws_request_size_http", svc.openAIWSHTTPBypassReason(t.Context(), c, account, body, body))
 			require.False(t, svc.prepareOpenAIWSHTTPFallback(context.Background(), c, account, openaiws.WrapOpenAIWSFallback("message_too_big", errors.New("close 1009")), body, body))
 		})
 	}

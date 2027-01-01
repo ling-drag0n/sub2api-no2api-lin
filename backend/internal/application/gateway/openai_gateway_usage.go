@@ -175,6 +175,7 @@ func usageCacheObservation(input *OpenAIRecordUsageInput) *domain.CacheObservati
 	if r.CacheObservation != nil {
 		obs = *r.CacheObservation
 	}
+	obs.Upstream = r.Usage.CacheDiagnostics
 	switch input.InboundEndpoint {
 	case "/v1/chat/completions":
 		obs.Route = kind + "_chat"

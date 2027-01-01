@@ -98,7 +98,7 @@ describe('usage cache diagnostics', () => {
     row.input_tokens = row.cache_creation_tokens = 0
     const wrapper = table([row])
     await wrapper.get(trigger).trigger('click')
-    expect(wrapper.get('dialog').text()).not.toContain('未命中 Token 对比')
+    expect(wrapper.get('dialog').text()).not.toContain(zh.usage.cacheDiagnostic.misses)
   })
 
   it.each(['absent', 'zero'] as const)('excludes unavailable previous reads or input from change calculations (%s)', async state => {
@@ -106,7 +106,7 @@ describe('usage cache diagnostics', () => {
     const wrapper = table([usage(1, { ...diagnostic, previous })])
     await wrapper.get(trigger).trigger('click')
     const text = wrapper.get('dialog').text()
-    expect(text).not.toContain('未命中 Token 对比')
+    expect(text).not.toContain(zh.usage.cacheDiagnostic.misses)
     expect(text).not.toContain('0.00%')
   })
 
@@ -174,8 +174,111 @@ describe('usage cache diagnostics', () => {
     expect(wrapper.text()).not.toContain('95.92%')
   })
 
+  it('shows dispatch evidence without joining anonymous turns or treating false and zero as missing', async () => {
+    const wrapper = table([usage(1, {
+      state: 'zero', route: 'siwc_responses', transport: 'http_ws', identified: false,
+      client_key_present: false, key_source: 'derived', session_present: true, affinity_source: 'content',
+      sticky_hit: 'none', account_switches: 0, dispatch_attempts: 2, connection_reused: false,
+      mode: 'full', plan: 'history_prefix_changed',
+    })])
+    const button = wrapper.get(trigger)
+    await button.trigger('focusin')
+    const { cacheDiagnostic: labels, analysis } = zh.usage
+    expect(wrapper.get('[role="tooltip"]').text()).toContain(labels.noConversation)
+    await button.trigger('click')
+    const drawer = wrapper.get('dialog')
+    expect(drawer.text()).toContain(labels.noConversation)
+    expect(drawer.text()).not.toContain(labels.provider)
+    expect(drawer.text()).not.toContain(labels.misses)
+    const rows = Object.fromEntries(drawer.findAll('dl > div').map(item => [item.get('dt').text(), item.get('dd').text()]))
+    expect(rows).toMatchObject({
+      [analysis.conversation]: analysis.conversations.unidentified,
+      [analysis.keySource]: analysis.keySources.derived,
+      [analysis.mode]: analysis.modes.full,
+      [labels.affinity]: labels.sources.content, [labels.sticky]: labels.stickyHits.none,
+      [labels.clientKey]: '否', [labels.sessionSent]: '是', [labels.reused]: '否',
+      [labels.switches]: '0', [labels.attempts]: '2', [labels.plan]: labels.reasons.history_prefix_changed,
+    })
+    expect(drawer.text()).not.toContain('sensitive-session')
+  })
+
+  it.each([[0, '0 ms'], [800, '800 ms'], [-1, undefined], [801, undefined], [null, undefined]] as const)(
+    'matches the analysis clock for local TTFT %s rather than the projected upstream value',
+    async (local, expected) => {
+      const wrapper = table([{
+        ...usage(1, diagnostic), local_first_token_ms: local, local_duration_ms: 800, first_token_ms: 42,
+      }])
+      await wrapper.get(trigger).trigger('click')
+      const fact = wrapper.get('dialog').findAll('dl > div').find(item => item.get('dt').text() === zh.usage.timingLocalFirst)
+      expect(fact?.get('dd').text()).toBe(expected)
+    },
+  )
+
+  it('shows a confirmed WS fallback separately from the final HTTP transport', async () => {
+    const wrapper = table([usage(1, {
+      state: 'zero', route: 'native_responses', transport: 'http_http', ws_fallback: 'size',
+    })])
+    await wrapper.get(trigger).trigger('click')
+    const drawer = wrapper.get('dialog')
+    expect(drawer.text()).toContain(zh.usage.cacheDiagnostic.fallback)
+    expect(drawer.text()).toContain(zh.usage.cacheDiagnostic.fallbackReasons.size)
+  })
+
+  it('keeps an upstream comparison independent of local conversation pairing and token usage', async () => {
+    const wrapper = table([usage(1, {
+      state: 'absent', route: 'native_chat', identified: true, key_source: 'empty',
+      upstream: { type: 'cache_miss', reason: 'tools_changed', comparison_reusable_tokens: 12345, cache_missed_tokens: 0 },
+    })], 'admin', 'en')
+    await wrapper.get(trigger).trigger('click')
+    const drawer = wrapper.get('dialog')
+    const labels = en.usage.cacheDiagnostic
+    for (const expected of [labels.noMatch, labels.upstreamTypes.cache_miss, labels.reasons.tools_changed,
+      labels.absent, en.usage.analysis.keySources.empty, '12,345']) expect(drawer.text()).toContain(expected)
+    expect(drawer.text()).not.toContain('0.00%')
+    expect(drawer.findAll('dd').some(item => item.text() === '0')).toBe(true)
+  })
+
+  it('compares client and outbound fields separately without exposing private input', async () => {
+    const wrapper = table([usage(1, {
+      ...diagnostic, identified: true,
+      changed: ['tools', 'client_key', 'instructions'], unchanged: ['client_tools', 'client_instructions'],
+    })])
+    await wrapper.get(trigger).trigger('click')
+    const drawer = wrapper.get('dialog')
+    expect(drawer.get('table').text()).toContain('出站 · 工具定义')
+    expect(drawer.get('table').text()).toContain('客户端 · 缓存键')
+    expect(drawer.get('details').text()).toContain('客户端 · 工具定义')
+    expect(drawer.text()).toContain(zh.usage.analysis.missedHint)
+    expect(drawer.text()).not.toContain('sensitive-session')
+  })
+
+  it('shows actual non-sensitive dispatch values instead of a generic change marker', async () => {
+    const row = usage(1, {
+      ...diagnostic, mode: 'delta', key_source: 'derived',
+      previous: { ...diagnostic.previous, route: 'siwc_responses', mode: 'full', key_source: 'client', service_tier: 'flex', reasoning_effort: 'low' },
+      changed: ['route', 'mode', 'key_source', 'service_tier', 'reasoning_effort'],
+    })
+    row.service_tier = 'priority'
+    row.reasoning_effort = 'medium'
+    row.upstream_reasoning_effort = 'high'
+    const wrapper = table([row])
+    await wrapper.get(trigger).trigger('click')
+    const rows = wrapper.findAll('dialog tbody tr').map(tr => tr.findAll('td').map(td => td.text()))
+    const { analysis } = zh.usage
+    expect(rows).toEqual([
+      [analysis.route, analysis.routes.siwc_responses, analysis.routes.native_responses],
+      [analysis.mode, analysis.modes.full, analysis.modes.delta],
+      [analysis.keySource, analysis.keySources.client, analysis.keySources.derived],
+      [zh.usage.serviceTier, 'Flex', 'Fast'],
+      [zh.usage.reasoningEffort, 'Low', 'High'],
+    ])
+  })
+
   it('localizes unknown protocol values without displaying them or guessing a hit', async () => {
-    const unknown = { state: 'future-state', route: 'future-route', transport: 'test-transport' } as unknown as CacheDiagnostic
+    const unknown = {
+      state: 'future-state', route: 'future-route', transport: 'test-transport',
+      key_source: 'test-key', plan: 'test-plan', upstream: { type: 'test-type', reason: 'test-reason' },
+    } as unknown as CacheDiagnostic
     const wrapper = table([usage(3, unknown)], 'admin', 'en')
     await wrapper.get(trigger).trigger('click')
     const text = wrapper.get('dialog').text()
@@ -183,5 +286,6 @@ describe('usage cache diagnostics', () => {
     expect(text).toContain('Not reported')
     expect(text).not.toContain('future-route')
     expect(text).not.toContain('test-transport')
+    expect(text).not.toMatch(/test-(?:key|plan|type|reason)/)
   })
 })

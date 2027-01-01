@@ -199,6 +199,7 @@ func (p *openAIWSIngressPooledSession) acquireTurnLease(forcePreferredConn, forc
 		openaiws.TruncateOpenAIWSLogValue(req.PreferredConnID, openaiws.OpenAIWSIDValueMaxLen),
 	)
 	p.lease, p.connID = lease, connID
+	p.leaseUsed = lease.Reused()
 	p.pinConn(connID)
 	return nil
 }

@@ -123,7 +123,7 @@ func sanitizeOpenAIResponsesServerOwnedFields(body []byte) ([]byte, bool, error)
 	if len(body) == 0 || !gjson.ValidBytes(body) {
 		return body, false, nil
 	}
-	parsed := gjson.ParseBytes(body)
+	parsed := gjson.Parse(gatewayprotocol.RequestJSONReadOnlyString(body))
 	if !parsed.IsObject() {
 		return body, false, nil
 	}

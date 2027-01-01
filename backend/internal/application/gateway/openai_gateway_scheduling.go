@@ -58,18 +58,28 @@ func openAIRequestPayloadView(body []byte) gjson.Result {
 // Grok group. This keeps an unrelated x-grok-conv-id header from changing
 // scheduling or upstream session behavior for non-Grok groups.
 func explicitOpenAIRequestSessionID(c *gin.Context, body []byte) string {
+	id, _ := explicitOpenAIRequestSignal(c, body)
+	return id
+}
+
+func explicitOpenAIRequestSignal(c *gin.Context, body []byte) (string, string) {
 	if c == nil {
-		return ""
+		return "", ""
 	}
 
 	sessionID := gatewayprotocol.ExplicitOpenAIHeaderSessionID(c)
 	if sessionID == "" && isGrokRequestContext(c) {
 		sessionID = strings.TrimSpace(c.GetHeader(gatewayprotocol.GrokConversationIDHeader))
 	}
-	if sessionID == "" && len(body) > 0 {
-		sessionID = strings.TrimSpace(gatewayprotocol.OpenAIRequestBodyField(c, body, "prompt_cache_key").String())
+	if sessionID != "" {
+		return sessionID, "header"
 	}
-	return sessionID
+	if len(body) > 0 {
+		if key := strings.TrimSpace(gatewayprotocol.OpenAIRequestBodyField(c, body, "prompt_cache_key").String()); key != "" {
+			return key, "prompt_cache_key"
+		}
+	}
+	return "", ""
 }
 
 // GenerateExplicitSessionHash generates a sticky-session hash only from explicit
@@ -99,7 +109,8 @@ func (s *OpenAIGatewayService) GenerateExplicitSessionHash(c *gin.Context, body 
 //  8. Body:   Claude metadata session identity
 //  9. Body:   content-based fallback (model + system + tools + first user message)
 func (s *OpenAIGatewayService) GenerateSessionHash(c *gin.Context, body []byte) string {
-	return s.generateSessionHash(c, nil, body, false, gatewayprotocol.DeriveOpenAIRequestContentSessionSeed)
+	hash, _ := s.generateSessionHash(c, nil, body, false, gatewayprotocol.DeriveOpenAIRequestContentSessionSeed)
+	return hash
 }
 
 // 转发阶段只读协议身份，不能用出站请求覆盖选号时的粘性和并发跟踪信息。
@@ -112,7 +123,8 @@ func openAITransportSessionHash(c *gin.Context, body []byte) string {
 // burst-balance setting is enabled, tracks overlapping content-derived requests.
 // Callers must pair a non-empty result with ReleaseOpenAIContentSessionRequest.
 func (s *OpenAIGatewayService) GenerateSessionHashForRequest(c *gin.Context, groupID *int64, body []byte) string {
-	return s.generateSessionHash(c, groupID, body, true, gatewayprotocol.DeriveOpenAIRequestContentSessionSeed)
+	hash, _ := s.generateSessionHash(c, groupID, body, true, gatewayprotocol.DeriveOpenAIRequestContentSessionSeed)
+	return hash
 }
 
 // GenerateResponsesSessionHashForRequest 在选号前从原始请求取一次软亲和信号。
@@ -174,7 +186,7 @@ func responsesConversationSignal(c *gin.Context, body []byte) (string, string) {
 
 // GenerateChatSessionHashForRequest 与普通请求共用显式身份优先级和并发跟踪，
 // 只有 Chat 的内容回退使用转换后的工具。
-func (s *OpenAIGatewayService) GenerateChatSessionHashForRequest(c *gin.Context, groupID *int64, body []byte) string {
+func (s *OpenAIGatewayService) GenerateChatSessionHashForRequest(c *gin.Context, groupID *int64, body []byte) (string, string) {
 	return s.generateSessionHash(c, groupID, body, true, gatewayprotocol.DeriveOpenAIChatContentSessionSeed)
 }
 
@@ -187,23 +199,26 @@ func CompositeOpenAIChatSessionHash(c *gin.Context, body []byte) string {
 
 type openAIContentSeedFunc func(*gin.Context, []byte) string
 
-func openAIRequestSessionSeed(c *gin.Context, body []byte, contentSeed openAIContentSeedFunc) (string, bool) {
-	if explicit := explicitOpenAIRequestSessionID(c, body); explicit != "" {
-		return explicit, false
+func openAIRequestSessionSeed(c *gin.Context, body []byte, contentSeed openAIContentSeedFunc) (string, string) {
+	if explicit, source := explicitOpenAIRequestSignal(c, body); explicit != "" {
+		return explicit, source
 	}
 	if metadata := deriveClaudeCodeMetadataRequestSessionSeed(c, body); metadata != "" {
-		return metadata, false
+		return metadata, "claude_metadata"
 	}
-	return contentSeed(c, body), true
+	if seed := contentSeed(c, body); seed != "" {
+		return seed, "content"
+	}
+	return "", "none"
 }
 
-func (s *OpenAIGatewayService) generateSessionHash(c *gin.Context, groupID *int64, body []byte, trackContentRequest bool, contentSeed openAIContentSeedFunc) string {
+func (s *OpenAIGatewayService) generateSessionHash(c *gin.Context, groupID *int64, body []byte, trackContentRequest bool, contentSeed openAIContentSeedFunc) (string, string) {
 	if c == nil {
-		return ""
+		return "", "none"
 	}
 
-	sessionID, contentDerived := openAIRequestSessionSeed(c, body, contentSeed)
-	return s.trackSessionHash(c, groupID, sessionID, contentDerived, trackContentRequest)
+	sessionID, source := openAIRequestSessionSeed(c, body, contentSeed)
+	return s.trackSessionHash(c, groupID, sessionID, source == "content", trackContentRequest), source
 }
 
 func (s *OpenAIGatewayService) trackSessionHash(c *gin.Context, groupID *int64, sessionID string, contentDerived, trackContentRequest bool) string {

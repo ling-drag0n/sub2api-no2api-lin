@@ -136,6 +136,7 @@ func (m *openAIWSPassthroughUsageMeta) turnResult(turn *openaiwsv2.RelayTurnResu
 	return &domain.OpenAIForwardResult{
 		RequestID: turn.RequestID,
 		Usage: domain.OpenAIUsage{
+			CacheDiagnostics:            turn.Usage.CacheDiagnostics,
 			InputTokens:                 turn.Usage.InputTokens,
 			ImageInputTokens:            turn.Usage.ImageInputTokens,
 			OutputTokens:                turn.Usage.OutputTokens,

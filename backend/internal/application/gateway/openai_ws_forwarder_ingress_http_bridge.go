@@ -132,11 +132,12 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload, c
 				if frame != nil {
 					u.c.Request.Header.Del(openaiws.OpenAIWSTurnStateHeader)
 					u.c.Set(openAIWSBridgeIdentityKey, identity)
+					CaptureOpenAIWSCacheInput(u.c, next, u.activeTurnMetadata)
 					u.hooks.DispatchBridgeTurn(frame, turn-1)
 					return nil
 				}
 			}
-			currentBridgePayload, err = u.parseClientPayload(turn, clientFrame)
+			currentBridgePayload, err = u.parseClientFrame(turn, clientFrame, next)
 			if err != nil {
 				return err
 			}
@@ -282,7 +283,7 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload, c
 			budget: &historyBudget, disabled: historyUnavailable,
 			allOnly: persistent, allTruncated: failoverHistoryUnavailable && !persistent,
 		}
-		turnCtx, observation := beginCacheTurn(u.ctx, currentBridgePayload.cacheConversation)
+		turnCtx, observation := beginCacheTurn(u.ctx, currentBridgePayload.cacheClient)
 		result, bridgeErr := u.service.proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
 			turnCtx,
 			u.c,
@@ -305,6 +306,9 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload, c
 		stopBridgeKeepalive()
 		if result != nil {
 			result.RequestedReasoningEffort = currentBridgePayload.requestedReasoningEffort
+			if result.CacheObservation != nil {
+				result.CacheObservation.WSFallback = currentWSCacheFrame(u.c).fallback
+			}
 		}
 		if u.hooks != nil && u.hooks.AfterTurn != nil {
 			u.hooks.AfterTurn(turn, result, bridgeErr)

@@ -619,10 +619,23 @@ type UsageLog struct {
 
 // CacheDiagnostic 始终投影本轮事实，只有管理员列表按需加载上轮。
 type CacheDiagnostic struct {
-	Route       string     `json:"route"`
-	Transport   string     `json:"transport,omitempty"`
-	State       string     `json:"state"`
-	CompletedAt *time.Time `json:"completed_at,omitempty"`
+	WSFallback       string                           `json:"ws_fallback,omitempty"`
+	Identified       *bool                            `json:"identified,omitempty"`
+	ClientKeyPresent *bool                            `json:"client_key_present,omitempty"`
+	KeySource        string                           `json:"key_source,omitempty"`
+	SessionPresent   *bool                            `json:"session_present,omitempty"`
+	AffinitySource   string                           `json:"affinity_source,omitempty"`
+	StickyHit        string                           `json:"sticky_hit,omitempty"`
+	AccountSwitches  *int                             `json:"account_switches,omitempty"`
+	DispatchAttempts int                              `json:"dispatch_attempts,omitempty"`
+	Mode             string                           `json:"mode,omitempty"`
+	Plan             string                           `json:"plan,omitempty"`
+	ConnectionReused *bool                            `json:"connection_reused,omitempty"`
+	Upstream         *domain.UpstreamCacheDiagnostics `json:"upstream,omitempty"`
+	Route            string                           `json:"route"`
+	Transport        string                           `json:"transport,omitempty"`
+	State            string                           `json:"state"`
+	CompletedAt      *time.Time                       `json:"completed_at,omitempty"`
 	*domain.CacheComparison
 }
 

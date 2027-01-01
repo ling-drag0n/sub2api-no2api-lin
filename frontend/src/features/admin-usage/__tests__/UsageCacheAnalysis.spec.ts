@@ -12,7 +12,11 @@ vi.mock('../data/datasources/adminUsageDatasource', () => ({ getCacheAnalysis })
 vi.mock('vue-chartjs', () => ({ Line: { props: ['data', 'options'], template: '<canvas />' } }))
 
 function row(route: CacheRoute, time: string, total: number, read: number): CacheBucket {
-  return { route, time, requests: 1, missing_requests: 0, historical_requests: 0, long_requests: total >= 32768 ? 1 : 0, total_input: total, cache_read: read }
+  return {
+    route, time, requests: 1, missing_requests: 0, historical_requests: 0, long_requests: total >= 32768 ? 1 : 0,
+    dispatch_requests: 0, identified_requests: 0, first_token_samples: 0, first_token_ms_sum: 0,
+    total_input: total, cache_read: read,
+  }
 }
 
 describe('cache analysis', () => {
@@ -51,6 +55,54 @@ describe('cache analysis', () => {
     expect(result.periods[0]).toMatchObject({ coverage: 80, requests: 801 })
   })
 
+  it('merges protocol buckets by route and weights coverage and latency by their own sample sizes', () => {
+    const time = '2027-01-01T00:00:00Z'
+    const result = summarizeCache([
+      { ...row('native_responses', time, 3000, 2700), transport: 'http_ws', requests: 3, missing_requests: 1,
+        dispatch_requests: 4, identified_requests: 2, first_token_samples: 3, first_token_ms_sum: 1200 },
+      { ...row('native_responses', time, 1000, 100), transport: 'http_http', first_token_samples: 1 },
+      { ...row('native_chat', time, 1000, 800), historical_requests: 1 },
+    ], 'hour')
+    expect(result.totals).toMatchObject({
+      requests: 5, reported: 4, eligible: 5, dispatched: 4, dispatchRate: 80, identified: 2, identifiedRate: 40,
+      rate: 72, firstTokenSamples: 4, firstTokenMean: 300,
+    })
+    expect(result.routes).toHaveLength(2)
+    expect(result.periods[0].rates).toEqual([72, 80, 70])
+    expect(result.transports).toHaveLength(3)
+    expect(result.transports.find(r => r.transport === 'http_http')).toMatchObject({ rate: 10, firstTokenMean: 0 })
+    expect(result.transports.find(r => r.historical)).toMatchObject({
+      firstTokenMean: null, identifiedRate: null, dispatchRate: null, transport: undefined,
+    })
+  })
+
+  it('splits paths by transport without refetching, and does not drill unknown transport into all protocols', async () => {
+    const base = row('siwc_responses', '2027-01-01T00:00:00Z', 1000, 400)
+    getCacheAnalysis.mockReset().mockResolvedValueOnce([
+      { ...base, transport: 'http_ws', dispatch_requests: 1, first_token_samples: 1 },
+      { ...base, historical_requests: 1 },
+    ])
+    const wrapper = mount(UsageCacheAnalysis, {
+      props: { filters: {}, granularity: 'hour' },
+      global: {
+        plugins: [createI18n({ legacy: false, locale: 'en', missingWarn: false, fallbackWarn: false })],
+        stubs: { HelpTooltip: true },
+      },
+    })
+    await flushPromises()
+    expect(wrapper.findAll('tbody tr')).toHaveLength(1)
+    await wrapper.get('button[aria-pressed="false"]').trigger('click')
+    expect(getCacheAnalysis).toHaveBeenCalledOnce()
+    const rows = wrapper.findAll('tbody tr')
+    expect(rows).toHaveLength(2)
+    expect(rows.find(r => r.text().includes('usage.analysis.unknownTransport'))!.find('button').exists()).toBe(false)
+    const ws = rows.find(r => r.text().includes('HTTP → WS'))!
+    expect(ws.text()).toContain('0 ms')
+    await ws.get('button').trigger('click')
+    expect(wrapper.emitted('select-route')).toEqual([['siwc_responses', 'http_ws']])
+    wrapper.unmount()
+  })
+
   it('shows zero coverage without fabricating a zero hit rate or an empty drill-down', async () => {
     getCacheAnalysis.mockResolvedValueOnce([{
       ...row('siwc_responses', '2027-01-01T00:00:00Z', 0, 0), requests: 0, missing_requests: 8,
@@ -65,8 +117,9 @@ describe('cache analysis', () => {
       },
     })
     await flushPromises()
-    expect(wrapper.get('dl').text()).toContain('Reported 0/8')
-    expect(wrapper.get('dl').text()).toContain('Coverage 0.00%')
+    const coverage = wrapper.findAll('dl')[1]
+    expect(coverage.text()).toContain('0 / 8')
+    expect(coverage.text()).toContain('0.00%')
     const cells = wrapper.findAll('tbody tr:first-child td').map(cell => cell.text())
     expect(cells[1]).toContain('Reported 0/8')
     expect(cells[2]).toBe('—')

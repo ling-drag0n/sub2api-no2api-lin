@@ -43,17 +43,26 @@ func (s *OpenAIGatewayService) openAIWSHTTPRecoveryAllowed(ctx context.Context, 
 		openaiws.OpenAIWSHTTPReplaySafeBody(body) && openaiws.OpenAIWSHTTPReplaySafeBody(canonicalBody)
 }
 
-func (s *OpenAIGatewayService) shouldBypassOpenAIWSForSize(ctx context.Context, c *gin.Context, account *domain.Account, body, canonicalBody []byte) bool {
-	requestAlreadyFellBack := false
+// 同一请求重新选到该账号时，路由器已更新 transport_reason，保留第一次回退的真实原因。
+type openAIWSHTTPRecovery struct {
+	accountID int64
+	reason    string
+}
+
+func (s *OpenAIGatewayService) openAIWSHTTPBypassReason(ctx context.Context, c *gin.Context, account *domain.Account, body, canonicalBody []byte) string {
 	if c != nil && account != nil {
 		value, _ := c.Get(openaiws.OpenAIWSHTTPRecoveryAccountKey)
-		id, _ := value.(int64)
-		requestAlreadyFellBack = id == account.ID
+		if previous, ok := value.(openAIWSHTTPRecovery); ok && previous.accountID == account.ID {
+			if s.openAIWSHTTPRecoveryAllowed(ctx, c, account, body, canonicalBody) {
+				return previous.reason
+			}
+			return ""
+		}
 	}
-	if requestAlreadyFellBack {
-		return s.openAIWSHTTPRecoveryAllowed(ctx, c, account, body, canonicalBody)
+	if s.shouldRouteOpenAIWSHTTPPayloadForAccount(account, body) && s.openAIWSHTTPRoutingAllowed(ctx, c, account, body, canonicalBody) {
+		return "ws_request_size_http"
 	}
-	return s.shouldRouteOpenAIWSHTTPPayloadForAccount(account, body) && s.openAIWSHTTPRoutingAllowed(ctx, c, account, body, canonicalBody)
+	return ""
 }
 
 func (s *OpenAIGatewayService) shouldRouteOpenAIWSHTTPPayloadForAccount(account *domain.Account, payload []byte) bool {
@@ -102,7 +111,7 @@ func (s *OpenAIGatewayService) prepareOpenAIWSHTTPFallback(ctx context.Context, 
 }
 
 func (s *OpenAIGatewayService) markOpenAIWSHTTPRecovery(c *gin.Context, account *domain.Account, body []byte, reason string) {
-	c.Set(openaiws.OpenAIWSHTTPRecoveryAccountKey, account.ID)
+	c.Set(openaiws.OpenAIWSHTTPRecoveryAccountKey, openAIWSHTTPRecovery{accountID: account.ID, reason: reason})
 	c.Set("openai_ws_transport_decision", string(domain.OpenAIUpstreamTransportHTTPSSE))
 	c.Set("openai_ws_transport_reason", reason)
 	openaiws.LogOpenAIWSModeInfo("fallback_http_sse account_id=%d reason=%s request_bytes=%d input_bytes=%d tools_bytes=%d threshold_bytes=%d",

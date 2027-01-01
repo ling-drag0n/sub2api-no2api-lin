@@ -33,6 +33,7 @@ const item = (id: number, tokens: number) => ({
 const mountRanking = (props: Record<string, unknown> = {}) =>
   mount(UserTokenRanking, {
     props: {
+      active: true,
       startDate: '2026-07-01',
       endDate: '2026-07-08',
       filters: {},
@@ -77,5 +78,34 @@ describe('UserTokenRanking', () => {
 
     expect(getUserBreakdown).toHaveBeenCalledTimes(2)
     expect(getUserBreakdown).toHaveBeenLastCalledWith(expect.objectContaining({ user_id: 9 }))
+  })
+
+  it('keeps sort and limit, skips reverted hidden edits and allows manual retry after failure', async () => {
+    const wrapper = mountRanking()
+    await flushPromises()
+    await wrapper.findAll('th')[2].trigger('click')
+    const select = wrapper.getComponent({ name: 'Select' })
+    select.vm.$emit('update:modelValue', 100)
+    select.vm.$emit('change', 100)
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenCalledTimes(3)
+    await wrapper.setProps({ active: false })
+    await wrapper.setProps({ filters: { account_id: 9 } })
+    await wrapper.setProps({ filters: {} })
+    await wrapper.setProps({ active: true })
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenCalledTimes(3)
+    await wrapper.setProps({ active: false, model: 'new-model' })
+    getUserBreakdown.mockRejectedValueOnce(new Error('ranking unavailable'))
+    await wrapper.setProps({ active: true })
+    await flushPromises()
+    expect(getUserBreakdown).toHaveBeenCalledTimes(4)
+    expect(getUserBreakdown).toHaveBeenLastCalledWith(expect.objectContaining({
+      sort_by: 'requests', limit: 100, model: 'new-model',
+    }))
+    await wrapper.vm.reload()
+    expect(getUserBreakdown).toHaveBeenCalledTimes(5)
+    expect(wrapper.text()).toContain('u1@test.com')
+    wrapper.unmount()
   })
 })

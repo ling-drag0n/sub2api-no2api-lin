@@ -188,12 +188,9 @@ func TestIngressWSDial404FallsBackToHTTPBridge(t *testing.T) {
 				statusCode: http.StatusNotFound,
 				err:        errors.New("failed to WebSocket dial: expected handshake response status code 101 but got 404"),
 			}
-			upstream := &testutil.HttpUpstreamRecorder{Resp: &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
-				Body: io.NopCloser(strings.NewReader(
-					"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ingress_http_404\",\"model\":\"gpt-5.6-luna\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n",
-				)),
+			upstream := &testutil.HttpUpstreamRecorder{Responses: []*http.Response{
+				openAICompatSSECompletedResponse("resp_ingress_http_404", "gpt-5.6-luna"),
+				openAICompatSSECompletedResponse("resp_ingress_http_next", "gpt-5.6-luna"),
 			}}
 			svc := &OpenAIGatewayService{
 				cfg: cfg, httpUpstream: upstream, cache: &stubGatewayCache{},
@@ -217,6 +214,10 @@ func TestIngressWSDial404FallsBackToHTTPBridge(t *testing.T) {
 				},
 			}
 
+			var results []*domain.OpenAIForwardResult
+			hooks := &openaiws.OpenAIWSIngressHooks{
+				AfterTurn: func(_ int, result *domain.OpenAIForwardResult, _ error) { results = append(results, result) },
+			}
 			serverErr := make(chan error, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				conn, acceptErr := coderws.Accept(w, r, nil)
@@ -233,7 +234,7 @@ func TestIngressWSDial404FallsBackToHTTPBridge(t *testing.T) {
 				ginCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
 				ginCtx.Request = r.Clone(r.Context())
 				serverErr <- svc.ProxyResponsesWebSocketFromClient(
-					appsettings.WithOpenAIWSAdaptiveIngress(r.Context()), ginCtx, conn, account, "oauth", firstMessage, nil,
+					appsettings.WithOpenAIWSAdaptiveIngress(r.Context()), ginCtx, conn, account, "oauth", firstMessage, hooks,
 				)
 			}))
 			defer server.Close()
@@ -241,16 +242,18 @@ func TestIngressWSDial404FallsBackToHTTPBridge(t *testing.T) {
 			client, _, dialErr := coderws.Dial(context.Background(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
 			require.NoError(t, dialErr)
 			defer func() { _ = client.CloseNow() }()
-			require.NoError(t, client.Write(
-				context.Background(), coderws.MessageText,
-				[]byte(`{"type":"response.create","model":"gpt-5.6-luna","stream":true,"input":"hello"}`),
-			))
-			readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
-			_, event, readErr := client.Read(readCtx)
-			cancelRead()
-			require.NoError(t, readErr)
-			require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
-			require.NotContains(t, string(event), "upstream_error")
+			for range 2 {
+				require.NoError(t, client.Write(
+					context.Background(), coderws.MessageText,
+					[]byte(`{"type":"response.create","model":"gpt-5.6-luna","stream":true,"input":"hello"}`),
+				))
+				readCtx, cancelRead := context.WithTimeout(context.Background(), 3*time.Second)
+				_, event, readErr := client.Read(readCtx)
+				cancelRead()
+				require.NoError(t, readErr)
+				require.Equal(t, "response.completed", gjson.GetBytes(event, "type").String())
+				require.NotContains(t, string(event), "upstream_error")
+			}
 			require.NoError(t, client.Close(coderws.StatusNormalClosure, "done"))
 
 			select {
@@ -261,6 +264,12 @@ func TestIngressWSDial404FallsBackToHTTPBridge(t *testing.T) {
 			}
 			require.Equal(t, int32(1), rejectDialer.dialCount.Load())
 			require.NotNil(t, upstream.LastReq)
+			require.Len(t, results, 2)
+			for i, result := range results {
+				require.NotNil(t, result)
+				require.NotNil(t, result.CacheObservation)
+				require.Equal(t, []string{"handshake", ""}[i], result.CacheObservation.WSFallback)
+			}
 		})
 	}
 }

@@ -600,7 +600,20 @@ func (a *openAIWSForwardAttempt) sendRequest(lease *openaiws.OpenAIWSConnLease, 
 	}
 	a.requestWriteStarted = true
 	if turn, _ := a.ctx.Value(cacheTurnKey{}).(*openAICacheTurn); turn != nil {
-		turn.sent.Store(cacheWSObservation(a.c, a.resolvePayloadJSON(), turn.conversation, lease.OutboundSessionDigest()))
+		obs := cacheBodyObservation(a.c, a.resolvePayloadJSON(), turn.client)
+		obs.Session = lease.OutboundSessionDigest()
+		reused := lease.Reused()
+		obs.ConnectionReused = &reused
+		if plan := a.httpWSSessionPlan; plan != nil {
+			obs.Plan = plan.Reason
+			if plan.Delta {
+				obs.Mode = "delta"
+			}
+		}
+		if a.prewarmContinuation {
+			obs.Mode = "prewarm"
+		}
+		turn.record(&obs)
 	}
 	if err := lease.WriteJSONWithContextTimeout(a.ctx, a.payload, a.service.openAIWSWriteTimeout()); err != nil {
 		lease.MarkBroken()

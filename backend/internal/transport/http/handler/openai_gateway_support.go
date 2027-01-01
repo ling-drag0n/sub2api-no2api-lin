@@ -157,6 +157,16 @@ func (h *OpenAIGatewayHandler) submitUsageRecordTask(parent context.Context, tas
 	task(ctx)
 }
 
+// 只投影本次真实选号；来源由选号入口提供，不从转换后的请求反推。
+func observeOpenAICacheDispatch(obs *domain.CacheObservation, source string, decision domain.OpenAIAccountScheduleDecision, switches int) {
+	if obs == nil {
+		return
+	}
+	obs.AffinitySource = source
+	obs.StickyHit = decision.StickyHit()
+	obs.AccountSwitches = switches
+}
+
 func (h *OpenAIGatewayHandler) submitOpenAIUsageRecordTask(parent context.Context, result *domain.OpenAIForwardResult, task appbilling.UsageRecordTask) {
 	if result != nil && (result.ImageCount > 0 || len(result.TurnUsages) > 0) {
 		h.submitMandatoryUsageRecordTask(parent, task)
@@ -858,6 +868,10 @@ func closeOpenAIClientWS(conn *coderws.Conn, status coderws.StatusCode, reason s
 	}
 	_ = conn.Close(status, reason)
 	_ = conn.CloseNow()
+}
+
+func shouldStripOpenAIWSPreviousResponseID(previousResponseID string, stickyPreviousHit, previousResponseCanMove, ownerAffinity bool) bool {
+	return strings.TrimSpace(previousResponseID) != "" && !stickyPreviousHit && previousResponseCanMove && !ownerAffinity
 }
 
 func openAIWSNextAttemptMessage(current, retryPayload []byte, retryCurrentTurn bool) ([]byte, bool) {

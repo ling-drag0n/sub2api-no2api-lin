@@ -6,7 +6,7 @@
 import { apiClient } from '@/core/networks/client'
 import type { AdminUsageLog, UsageQueryParams, PaginatedResponse, UsageRequestType } from '@/types'
 import type { EndpointStat } from '@/types'
-import type { CacheRoute } from '../dtos/cacheDiagnostic'
+import type { CacheConversation, CacheKeySource, CacheMode, CacheRoute, CacheTransport } from '../dtos/cacheDiagnostic'
 
 // ==================== Types ====================
 
@@ -84,20 +84,33 @@ export interface CreateUsageCleanupTaskRequest {
 export interface CacheBucket {
   time: string
   route: CacheRoute
+  transport?: CacheTransport
   requests: number
   missing_requests: number
   historical_requests: number
+  dispatch_requests: number
+  identified_requests: number
+  first_token_ms_sum: number
+  first_token_samples: number
   long_requests: number
   total_input: number
   cache_read: number
 }
 
-export interface AdminUsageQueryParams extends UsageQueryParams {
+export interface CacheFilters {
+  cache_route?: CacheRoute | 'all' | null
+  cache_input?: 'lt8k' | '8k_32k' | '32k_100k' | 'gte100k' | null
+  cache_transport?: CacheTransport | null
+  cache_key_source?: CacheKeySource | null
+  cache_conversation?: CacheConversation | null
+  cache_mode?: CacheMode | null
+  cache_upstream_model?: string
+}
+
+export interface AdminUsageQueryParams extends UsageQueryParams, CacheFilters {
   user_id?: number
   exact_total?: boolean
   include_cache_diagnostics?: 1
-  cache_route?: CacheRoute | 'all' | null
-  cache_input?: 'lt8k' | '8k_32k' | '32k_100k' | 'gte100k' | null
   billing_mode?: string
   upstream_model_mismatch?: boolean | null
   native_compaction_v2?: boolean | null
@@ -140,7 +153,7 @@ export async function list(
  * @param params - Query parameters for filtering
  * @returns Usage statistics
  */
-export async function getStats(params: Pick<AdminUsageQueryParams, 'cache_route' | 'cache_input'> & {
+export async function getStats(params: CacheFilters & {
   user_id?: number
   api_key_id?: number
   account_id?: number

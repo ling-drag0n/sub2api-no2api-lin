@@ -23,6 +23,36 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestChatCacheDiagnosticsFromResponses(t *testing.T) {
+	const event = `{"type":"response.completed","response":{"model":"gpt-5.4","id":"r1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":50,"output_tokens":4},"prompt_cache_diagnostics":{"type":"cache_miss","reason":"tools_changed"}}}`
+	s := &OpenAIGatewayService{cfg: &config.Config{}}
+	account := &domain.Account{ID: 1, Platform: domain.PlatformOpenAI, Type: domain.AccountTypeOAuth}
+	var responseUsage domain.OpenAIUsage
+	s.ParseSSEUsageBytes([]byte(event), &responseUsage)
+	require.Equal(t, &domain.UpstreamCacheDiagnostics{Type: "cache_miss", Reason: "tools_changed"}, responseUsage.CacheDiagnostics)
+	var dual domain.OpenAIUsage
+	captureOpenAIResponseMetadata([]byte(`{"usage":{},"prompt_cache_diagnostics":{"type":"cache_hit"},"response":{"usage":{},"prompt_cache_diagnostics":{"type":"cache_miss","reason":"tools_changed"}}}`), &dual)
+	require.Equal(t, responseUsage.CacheDiagnostics, dual.CacheDiagnostics)
+	captureOpenAIResponseMetadata([]byte(`{"usage":{},"prompt_cache_diagnostics":{"type":"cache_hit"},"response":{"usage":{}}}`), &dual)
+	require.Nil(t, dual.CacheDiagnostics)
+	for _, stream := range []bool{true, false} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		resp := &http.Response{Header: http.Header{}, Body: io.NopCloser(strings.NewReader("data: " + event + "\n\n"))}
+		var result *domain.OpenAIForwardResult
+		var err error
+		if stream {
+			result, err = s.HandleChatStreamingResponse(resp, c, account, "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now(), 0)
+		} else {
+			result, err = s.handleChatBufferedStreamingResponse(resp, c, account, "gpt-5.4", "gpt-5.4", "gpt-5.4", time.Now())
+		}
+		require.NoError(t, err)
+		require.Equal(t, responseUsage.CacheDiagnostics, result.Usage.CacheDiagnostics)
+		require.NotContains(t, rec.Body.String(), "tools_changed")
+	}
+}
+
 type openAIChatFailingWriter struct {
 	gin.ResponseWriter
 	failAfter int
