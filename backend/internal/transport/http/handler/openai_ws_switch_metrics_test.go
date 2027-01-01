@@ -5,12 +5,11 @@ package handler
 import (
 	"testing"
 
-	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
 	"github.com/stretchr/testify/require"
 )
 
 func TestOpenAIResponsesWebSocket_AccountSwitchMetrics(t *testing.T) {
-	service.EnableOpenAIAdvancedSchedulerStickyWeightedForTest(t)
+	enableStickyWeightedScheduler(t)
 	for _, tc := range []struct {
 		name        string
 		maxSwitches int

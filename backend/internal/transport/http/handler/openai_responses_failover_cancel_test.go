@@ -202,7 +202,7 @@ func TestOpenAIGatewayHandlerResponses_FailoverContinuesForConnectedClient(t *te
 }
 
 func TestOpenAIGatewayHandlerResponses_AccountSwitchMetricsMatchActualHTTPCalls(t *testing.T) {
-	service.EnableOpenAIAdvancedSchedulerStickyWeightedForTest(t)
+	enableStickyWeightedScheduler(t)
 	for _, tc := range []struct {
 		name             string
 		budget, poolSize int

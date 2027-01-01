@@ -186,7 +186,7 @@ func runWSFirstDispatchFailover(t *testing.T, maxSwitches int, withBackup bool) 
 
 func runAPIKeyBridgeContinuation(t *testing.T, wantSwitches int64, first, next string) (*wsReplayFailoverUpstream, string, error) {
 	t.Helper()
-	service.EnableOpenAIAdvancedSchedulerStickyWeightedForTest(t)
+	enableStickyWeightedScheduler(t)
 	upstream := &wsReplayFailoverUpstream{calls: map[int64]int{}, bodies: map[int64][][]byte{}}
 	account := func(id int64, model, mode string) service.Account {
 		return service.Account{

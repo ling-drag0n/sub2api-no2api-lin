@@ -22,7 +22,7 @@ import (
 
 func TestOpenAIResponsesWebSocket_FirstFrameContinuationPinsBoundAccountInStickyWeightedMode(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	service.EnableOpenAIAdvancedSchedulerStickyWeightedForTest(t)
+	enableStickyWeightedScheduler(t)
 
 	var preferredHits atomic.Int32
 	boundReceivedCh := make(chan []byte, 4)

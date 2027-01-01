@@ -11,10 +11,14 @@ describe('OpenAI WS mode locale descriptions', () => {
     expect(en.accounts.openai.wsModeDesc).toContain('http_bridge')
   })
 
-  it('keeps the Codex account prewarm label concise', () => {
+  it('keeps the Codex prewarm label concise and explains the WebSocket quota limits', () => {
     expect(zh.accounts.openai.codexPrewarmContinuation).toBe('Codex 账号预热')
     expect(en.accounts.openai.codexPrewarmContinuation).toBe('Codex account prewarm')
-    expect('codexPrewarmContinuationDesc' in zh.accounts.openai).toBe(false)
-    expect('codexPrewarmContinuationDesc' in en.accounts.openai).toBe(false)
+    for (const locale of [zh, en]) {
+      const description = locale.accounts.openai.codexPrewarmContinuationDesc
+      expect(description).toContain('WebSocket')
+      expect(description).toContain('429')
+      expect(description).toContain('5h/7d')
+    }
   })
 })

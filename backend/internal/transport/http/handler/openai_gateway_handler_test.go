@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +21,7 @@ import (
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/openaiws"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/ops"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
+	appsettings "github.com/DR-lin-eng/sub2api-no2api/internal/application/settings"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/platform/config"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/ctxkey"
@@ -2115,9 +2117,21 @@ func (s *openAIWSUsageHandlerChannelRepoStub) GetGroupPlatforms(ctx context.Cont
 	return out, nil
 }
 
+// 仅供串行测试使用，结束时恢复原有调度设置。
+func enableStickyWeightedScheduler(t *testing.T) {
+	t.Helper()
+	previous, _ := appsettings.OpenAIAdvancedSchedulerSettingCache.Load().(*appsettings.CachedOpenAIAdvancedSchedulerSetting)
+	t.Cleanup(func() { appsettings.OpenAIAdvancedSchedulerSettingCache.Store(previous) })
+	appsettings.OpenAIAdvancedSchedulerSettingCache.Store(&appsettings.CachedOpenAIAdvancedSchedulerSetting{
+		Enabled:               true,
+		StickyWeightedEnabled: true,
+		ExpiresAt:             math.MaxInt64,
+	})
+}
+
 func TestOpenAIResponses_APIKeyPassthroughPool429RetriesThenExhaustsMaxSwitches(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	service.EnableOpenAIAdvancedSchedulerStickyWeightedForTest(t)
+	enableStickyWeightedScheduler(t)
 	groupID := int64(4203)
 	accounts := []service.Account{
 		{
