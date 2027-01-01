@@ -15,6 +15,7 @@ import (
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	approuting "github.com/DR-lin-eng/sub2api-no2api/internal/application/routing"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/apicompat"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/logger"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/responseheaders"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/upstreamerror"
@@ -232,7 +233,7 @@ func extractOpenAIEmbeddingsUsage(body []byte) domain.OpenAIUsage {
 		usage.Get("completion_tokens"),
 		usage.Get("output_tokens"),
 	)
-	cacheReadTokens := gatewayprotocol.OpenAICacheReadTokensFromUsage(usage)
+	cacheReadTokens, cacheReadPresent := apicompat.CacheReadTokensFromUsage(usage)
 	cacheCreationTokens := gatewayprotocol.OpenAICacheCreationTokensFromUsage(usage)
 	// 多模态 embedding（如 doubao-embedding-vision）回传图文 token 拆分，
 	// 用于图文不同价计费；纯文本 embedding 该字段为 0，行为不变。
@@ -241,11 +242,12 @@ func extractOpenAIEmbeddingsUsage(body []byte) domain.OpenAIUsage {
 		usage.Get("input_tokens_details.image_tokens"),
 	)
 	return domain.OpenAIUsage{
-		InputTokens:              inputTokens,
-		ImageInputTokens:         imageInputTokens,
-		OutputTokens:             outputTokens,
-		CacheReadInputTokens:     cacheReadTokens,
-		CacheCreationInputTokens: cacheCreationTokens,
+		InputTokens:                 inputTokens,
+		ImageInputTokens:            imageInputTokens,
+		OutputTokens:                outputTokens,
+		CacheReadInputTokens:        cacheReadTokens,
+		CacheReadInputTokensPresent: cacheReadPresent,
+		CacheCreationInputTokens:    cacheCreationTokens,
 	}
 }
 

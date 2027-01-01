@@ -685,6 +685,12 @@ func (_c *UsageLogCreate) SetNillableCreatedAt(v *time.Time) *UsageLogCreate {
 	return _c
 }
 
+// SetCacheObservation sets the "cache_observation" field.
+func (_c *UsageLogCreate) SetCacheObservation(v map[string]interface{}) *UsageLogCreate {
+	_c.mutation.SetCacheObservation(v)
+	return _c
+}
+
 // SetUser sets the "user" edge to the User entity.
 func (_c *UsageLogCreate) SetUser(v *User) *UsageLogCreate {
 	return _c.SetUserID(v.ID)
@@ -1217,6 +1223,10 @@ func (_c *UsageLogCreate) createSpec() (*UsageLog, *sqlgraph.CreateSpec) {
 	if value, ok := _c.mutation.CreatedAt(); ok {
 		_spec.SetField(usagelog.FieldCreatedAt, field.TypeTime, value)
 		_node.CreatedAt = value
+	}
+	if value, ok := _c.mutation.CacheObservation(); ok {
+		_spec.SetField(usagelog.FieldCacheObservation, field.TypeJSON, value)
+		_node.CacheObservation = value
 	}
 	if nodes := _c.mutation.UserIDs(); len(nodes) > 0 {
 		edge := &sqlgraph.EdgeSpec{
@@ -2256,6 +2266,9 @@ func (u *UsageLogUpsertOne) UpdateNewValues() *UsageLogUpsertOne {
 	u.create.conflict = append(u.create.conflict, sql.ResolveWith(func(s *sql.UpdateSet) {
 		if _, exists := u.create.mutation.CreatedAt(); exists {
 			s.SetIgnore(usagelog.FieldCreatedAt)
+		}
+		if _, exists := u.create.mutation.CacheObservation(); exists {
+			s.SetIgnore(usagelog.FieldCacheObservation)
 		}
 	}))
 	return u
@@ -3502,6 +3515,9 @@ func (u *UsageLogUpsertBulk) UpdateNewValues() *UsageLogUpsertBulk {
 		for _, b := range u.create.builders {
 			if _, exists := b.mutation.CreatedAt(); exists {
 				s.SetIgnore(usagelog.FieldCreatedAt)
+			}
+			if _, exists := b.mutation.CacheObservation(); exists {
+				s.SetIgnore(usagelog.FieldCacheObservation)
 			}
 		}
 	}))

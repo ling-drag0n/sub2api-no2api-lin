@@ -2050,6 +2050,7 @@ func sumOpenAIUsage(a domain.OpenAIUsage, b domain.OpenAIUsage) domain.OpenAIUsa
 		CacheCreation30mInputTokens: a.CacheCreation30mInputTokens + b.CacheCreation30mInputTokens,
 		CacheCreation12hInputTokens: a.CacheCreation12hInputTokens + b.CacheCreation12hInputTokens,
 		CacheReadInputTokens:        a.CacheReadInputTokens + b.CacheReadInputTokens,
+		CacheReadInputTokensPresent: a.CacheReadInputTokensPresent || b.CacheReadInputTokensPresent,
 		ImageOutputTokens:           a.ImageOutputTokens + b.ImageOutputTokens,
 	}
 }
@@ -3183,8 +3184,12 @@ func CopyOpenAIUsageFromResponsesUsage(usage *apicompat.ResponsesUsage) domain.O
 		CacheCreation30mInputTokens: usage.CacheCreation30mInputTokens,
 		CacheCreation12hInputTokens: usage.CacheCreation12hInputTokens,
 	}
-	if usage.InputTokensDetails != nil {
+	if usage.RecordedCacheReadTokens != nil {
+		result.CacheReadInputTokens = *usage.RecordedCacheReadTokens
+		result.CacheReadInputTokensPresent = true
+	} else if usage.InputTokensDetails != nil && usage.InputTokensDetails.CachedTokens > 0 && usage.InputTokensDetails.CachedTokens <= 2147483647 {
 		result.CacheReadInputTokens = usage.InputTokensDetails.CachedTokens
+		result.CacheReadInputTokensPresent = true
 	}
 	return result
 }

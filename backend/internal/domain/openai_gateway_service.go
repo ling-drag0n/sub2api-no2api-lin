@@ -24,6 +24,7 @@ type OpenAIUsage struct {
 	CacheCreation30mInputTokens     int     `json:"cache_creation_30m_input_tokens,omitempty"`
 	CacheCreation12hInputTokens     int     `json:"cache_creation_12h_input_tokens,omitempty"`
 	CacheReadInputTokens            int     `json:"cache_read_input_tokens,omitempty"`
+	CacheReadInputTokensPresent     bool    `json:"-" yaml:"-"`
 	ImageOutputTokens               int     `json:"image_output_tokens,omitempty"`
 	CacheCreationInputTokensPresent bool    `json:"-" yaml:"-"`
 }
@@ -81,6 +82,7 @@ type OpenAIForwardResult struct {
 	Duration              time.Duration
 	FirstTokenMs          *int
 	OpenAITiming          *openaitiming.Metrics
+	CacheObservation      *CacheObservation `json:"-" yaml:"-"`
 	ClientDisconnect      bool
 	ImageCount            int
 	ImageCountUnmeasured  bool // Native Chat does not report structured image outputs.

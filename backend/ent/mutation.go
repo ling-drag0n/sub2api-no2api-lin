@@ -53873,6 +53873,7 @@ type UsageLogMutation struct {
 	addvideo_duration_seconds    *int
 	cache_ttl_overridden         *bool
 	created_at                   *time.Time
+	cache_observation            *map[string]interface{}
 	clearedFields                map[string]struct{}
 	user                         *int64
 	cleareduser                  bool
@@ -56621,6 +56622,55 @@ func (m *UsageLogMutation) ResetCreatedAt() {
 	m.created_at = nil
 }
 
+// SetCacheObservation sets the "cache_observation" field.
+func (m *UsageLogMutation) SetCacheObservation(value map[string]interface{}) {
+	m.cache_observation = &value
+}
+
+// CacheObservation returns the value of the "cache_observation" field in the mutation.
+func (m *UsageLogMutation) CacheObservation() (r map[string]interface{}, exists bool) {
+	v := m.cache_observation
+	if v == nil {
+		return
+	}
+	return *v, true
+}
+
+// OldCacheObservation returns the old "cache_observation" field's value of the UsageLog entity.
+// If the UsageLog object wasn't provided to the builder, the object is fetched from the database.
+// An error is returned if the mutation operation is not UpdateOne, or the database query fails.
+func (m *UsageLogMutation) OldCacheObservation(ctx context.Context) (v map[string]interface{}, err error) {
+	if !m.op.Is(OpUpdateOne) {
+		return v, errors.New("OldCacheObservation is only allowed on UpdateOne operations")
+	}
+	if m.id == nil || m.oldValue == nil {
+		return v, errors.New("OldCacheObservation requires an ID field in the mutation")
+	}
+	oldValue, err := m.oldValue(ctx)
+	if err != nil {
+		return v, fmt.Errorf("querying old value for OldCacheObservation: %w", err)
+	}
+	return oldValue.CacheObservation, nil
+}
+
+// ClearCacheObservation clears the value of the "cache_observation" field.
+func (m *UsageLogMutation) ClearCacheObservation() {
+	m.cache_observation = nil
+	m.clearedFields[usagelog.FieldCacheObservation] = struct{}{}
+}
+
+// CacheObservationCleared returns if the "cache_observation" field was cleared in this mutation.
+func (m *UsageLogMutation) CacheObservationCleared() bool {
+	_, ok := m.clearedFields[usagelog.FieldCacheObservation]
+	return ok
+}
+
+// ResetCacheObservation resets all changes to the "cache_observation" field.
+func (m *UsageLogMutation) ResetCacheObservation() {
+	m.cache_observation = nil
+	delete(m.clearedFields, usagelog.FieldCacheObservation)
+}
+
 // ClearUser clears the "user" edge to the User entity.
 func (m *UsageLogMutation) ClearUser() {
 	m.cleareduser = true
@@ -56790,7 +56840,7 @@ func (m *UsageLogMutation) Type() string {
 // order to get all numeric fields that were incremented/decremented, call
 // AddedFields().
 func (m *UsageLogMutation) Fields() []string {
-	fields := make([]string, 0, 51)
+	fields := make([]string, 0, 52)
 	if m.user != nil {
 		fields = append(fields, usagelog.FieldUserID)
 	}
@@ -56944,6 +56994,9 @@ func (m *UsageLogMutation) Fields() []string {
 	if m.created_at != nil {
 		fields = append(fields, usagelog.FieldCreatedAt)
 	}
+	if m.cache_observation != nil {
+		fields = append(fields, usagelog.FieldCacheObservation)
+	}
 	return fields
 }
 
@@ -57054,6 +57107,8 @@ func (m *UsageLogMutation) Field(name string) (ent.Value, bool) {
 		return m.CacheTTLOverridden()
 	case usagelog.FieldCreatedAt:
 		return m.CreatedAt()
+	case usagelog.FieldCacheObservation:
+		return m.CacheObservation()
 	}
 	return nil, false
 }
@@ -57165,6 +57220,8 @@ func (m *UsageLogMutation) OldField(ctx context.Context, name string) (ent.Value
 		return m.OldCacheTTLOverridden(ctx)
 	case usagelog.FieldCreatedAt:
 		return m.OldCreatedAt(ctx)
+	case usagelog.FieldCacheObservation:
+		return m.OldCacheObservation(ctx)
 	}
 	return nil, fmt.Errorf("unknown UsageLog field %s", name)
 }
@@ -57530,6 +57587,13 @@ func (m *UsageLogMutation) SetField(name string, value ent.Value) error {
 			return fmt.Errorf("unexpected type %T for field %s", value, name)
 		}
 		m.SetCreatedAt(v)
+		return nil
+	case usagelog.FieldCacheObservation:
+		v, ok := value.(map[string]interface{})
+		if !ok {
+			return fmt.Errorf("unexpected type %T for field %s", value, name)
+		}
+		m.SetCacheObservation(v)
 		return nil
 	}
 	return fmt.Errorf("unknown UsageLog field %s", name)
@@ -57924,6 +57988,9 @@ func (m *UsageLogMutation) ClearedFields() []string {
 	if m.FieldCleared(usagelog.FieldVideoDurationSeconds) {
 		fields = append(fields, usagelog.FieldVideoDurationSeconds)
 	}
+	if m.FieldCleared(usagelog.FieldCacheObservation) {
+		fields = append(fields, usagelog.FieldCacheObservation)
+	}
 	return fields
 }
 
@@ -58009,6 +58076,9 @@ func (m *UsageLogMutation) ClearField(name string) error {
 		return nil
 	case usagelog.FieldVideoDurationSeconds:
 		m.ClearVideoDurationSeconds()
+		return nil
+	case usagelog.FieldCacheObservation:
+		m.ClearCacheObservation()
 		return nil
 	}
 	return fmt.Errorf("unknown UsageLog nullable field %s", name)
@@ -58170,6 +58240,9 @@ func (m *UsageLogMutation) ResetField(name string) error {
 		return nil
 	case usagelog.FieldCreatedAt:
 		m.ResetCreatedAt()
+		return nil
+	case usagelog.FieldCacheObservation:
+		m.ResetCacheObservation()
 		return nil
 	}
 	return fmt.Errorf("unknown UsageLog field %s", name)

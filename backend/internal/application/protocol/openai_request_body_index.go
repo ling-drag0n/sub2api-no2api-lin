@@ -166,6 +166,16 @@ func (x *openAIRequestBodyIndex) InputItemTypes() []string {
 // on the request context when it was built from the same slice. Only the most
 // recent body is kept, so at most one superseded body stays reachable.
 func OpenAIRequestBodyIndexFor(c *gin.Context, body []byte) *openAIRequestBodyIndex {
+	return openAIRequestIndex(c, body, true)
+}
+
+// ReadOnlyOpenAIRequestBodyIndexFor 复用当前索引，但不为临时的出站帧替换
+// 入站索引，也不让长连接因观测而持有上一轮的完整请求。
+func ReadOnlyOpenAIRequestBodyIndexFor(c *gin.Context, body []byte) *openAIRequestBodyIndex {
+	return openAIRequestIndex(c, body, false)
+}
+
+func openAIRequestIndex(c *gin.Context, body []byte, remember bool) *openAIRequestBodyIndex {
 	if c == nil {
 		return NewOpenAIRequestBodyIndex(body)
 	}
@@ -175,7 +185,9 @@ func OpenAIRequestBodyIndexFor(c *gin.Context, body []byte) *openAIRequestBodyIn
 		}
 	}
 	index := NewOpenAIRequestBodyIndex(body)
-	c.Set(openAIRequestBodyIndexContextKey, index)
+	if remember {
+		c.Set(openAIRequestBodyIndexContextKey, index)
+	}
 	return index
 }
 

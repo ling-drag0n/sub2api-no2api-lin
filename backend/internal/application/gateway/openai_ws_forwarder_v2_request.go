@@ -599,6 +599,9 @@ func (a *openAIWSForwardAttempt) sendRequest(lease *openaiws.OpenAIWSConnLease, 
 		WithSIWCCapabilityDispatch(a.c, a.account, a.resolvePayloadJSON(), "ws")
 	}
 	a.requestWriteStarted = true
+	if turn, _ := a.ctx.Value(cacheTurnKey{}).(*openAICacheTurn); turn != nil {
+		turn.sent.Store(cacheWSObservation(a.c, a.resolvePayloadJSON(), turn.conversation, lease.OutboundSessionDigest()))
+	}
 	if err := lease.WriteJSONWithContextTimeout(a.ctx, a.payload, a.service.openAIWSWriteTimeout()); err != nil {
 		lease.MarkBroken()
 		openaiws.LogOpenAIWSModeInfo(

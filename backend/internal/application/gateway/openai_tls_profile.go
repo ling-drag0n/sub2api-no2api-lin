@@ -85,6 +85,7 @@ func (s *OpenAIGatewayService) doAccountHTTPUpstream(
 		if err := checkOpenAIDispatch(req.Context()); err != nil {
 			return nil, err
 		}
+		observeCacheHTTPDispatch(req)
 	}
 	if openaiupstream.IsOpenAIUsageModelCall(req, account) {
 		s.notifyOpenAIUsageActivity(account)

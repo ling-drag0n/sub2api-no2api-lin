@@ -23,15 +23,16 @@ type FrameConn interface {
 }
 
 type Usage struct {
-	ReasoningTokens          *int
-	InputTokens              int
-	ImageInputTokens         int
-	OutputTokens             int
-	CacheCreationInputTokens int
-	CacheCreation30mTokens   int
-	CacheCreation12hTokens   int
-	CacheReadInputTokens     int
-	ImageOutputTokens        int
+	ReasoningTokens             *int
+	InputTokens                 int
+	ImageInputTokens            int
+	OutputTokens                int
+	CacheCreationInputTokens    int
+	CacheCreation30mTokens      int
+	CacheCreation12hTokens      int
+	CacheReadInputTokens        int
+	CacheReadInputTokensPresent bool `json:"-"`
+	ImageOutputTokens           int
 }
 
 type RelayResult struct {

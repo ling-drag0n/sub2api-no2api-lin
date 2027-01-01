@@ -1,7 +1,16 @@
 <template>
   <AppLayout>
     <div class="space-y-6">
-      <UsageStatsCards audience="admin" :stats="usageStats" />
+      <template v-if="activeTab !== 'cache'">
+        <div v-if="statsLoading" role="status" :aria-label="t('common.loading')" class="grid grid-cols-2 gap-4 lg:grid-cols-4">
+          <div v-for="i in 4" :key="i" class="card h-24 animate-pulse" />
+        </div>
+        <UsageStatsCards v-else-if="usageStats" audience="admin" :stats="usageStats" />
+        <div v-else role="alert" class="card flex min-h-24 items-center justify-center gap-3 text-sm">
+          {{ t('usage.statsLoadFailed') }}
+          <button type="button" class="btn btn-secondary" @click="loadStats(true)">{{ t('common.retry') }}</button>
+        </div>
+      </template>
       <!-- Charts Section -->
       <div class="space-y-4">
         <div class="card p-4">
@@ -16,13 +25,14 @@
               />
             </div>
             <div class="ml-auto flex flex-wrap items-center gap-3">
-              <div class="flex items-center gap-2">
+              <div v-if="showUsageCharts || activeTab === 'cache'" class="flex items-center gap-2">
                 <span class="text-sm font-medium text-gray-700 dark:text-gray-300">{{ t('admin.dashboard.granularity') }}:</span>
                 <div class="w-28">
-                  <Select v-model="granularity" :options="granularityOptions" @change="loadChartData" />
+                  <Select v-model="granularity" :options="granularityOptions" @change="showUsageCharts && loadChartData()" />
                 </div>
               </div>
               <button
+                v-if="showUsageCharts"
                 type="button"
                 class="btn btn-secondary inline-flex items-center gap-1.5"
                 :aria-expanded="chartsExpanded"
@@ -40,7 +50,7 @@
             </div>
           </div>
         </div>
-        <div v-show="chartsExpanded" class="space-y-4">
+        <div v-if="showUsageCharts" v-show="chartsExpanded" class="space-y-4">
           <div
             v-if="filters.native_compaction_v2 != null"
             data-testid="compaction-charts-unfiltered-note"
@@ -77,10 +87,10 @@
             <EndpointDistributionChart
               v-model:source="endpointDistributionSource"
               v-model:metric="endpointDistributionMetric"
-              :endpoint-stats="inboundEndpointStats"
-              :upstream-endpoint-stats="upstreamEndpointStats"
-              :endpoint-path-stats="endpointPathStats"
-              :loading="endpointStatsLoading"
+              :endpoint-stats="usageStats?.endpoints ?? []"
+              :upstream-endpoint-stats="usageStats?.upstream_endpoints ?? []"
+              :endpoint-path-stats="usageStats?.endpoint_paths ?? []"
+              :loading="statsLoading"
               :show-source-toggle="true"
               :show-metric-toggle="true"
               :title="t('usage.endpointDistribution')"
@@ -101,6 +111,7 @@
               :key="tab.key"
               type="button"
               data-testid="usage-detail-tab"
+              :aria-pressed="activeTab === tab.key"
               class="-mb-px inline-flex items-center gap-1.5 border-b-2 px-3 py-3 text-sm font-medium transition-colors sm:px-4"
               :class="activeTab === tab.key
                 ? 'border-primary-500 text-primary-600 dark:text-primary-400'
@@ -122,7 +133,7 @@
 
         <UsageFilters v-model="filters" ref="usageFiltersRef" flat :mode="activeTab" class="border-b border-gray-100 dark:border-dark-700/50" :start-date="startDate" :end-date="endDate" :exporting="exporting" :model-options="modelNameOptions" @change="applyFilters" @refresh="refreshData" @reset="resetFilters" @cleanup="openCleanupDialog" @export="exportToExcel">
           <template #after-reset>
-            <div v-if="activeTab !== 'ranking'" class="relative" ref="columnDropdownRef">
+            <div v-if="activeTab === 'usage' || activeTab === 'errors'" class="relative" ref="columnDropdownRef">
               <button
                 @click="showColumnDropdown = !showColumnDropdown"
                 class="btn btn-secondary px-2 md:px-3"
@@ -157,16 +168,28 @@
           </template>
         </UsageFilters>
 
+        <UsageCacheAnalysis
+          v-if="activeTab === 'cache'"
+          ref="cacheRef"
+          :filters="filters"
+          :granularity="granularity"
+          @select-route="showCacheDetails"
+        />
         <div v-show="activeTab === 'usage'" class="overflow-hidden rounded-b-2xl">
+          <div v-if="usageLogs === null" role="alert" class="flex min-h-64 items-center justify-center gap-3 text-sm">
+            {{ t('usage.failedToLoad') }}
+            <button type="button" class="btn btn-secondary" @click="loadLogs">{{ t('common.retry') }}</button>
+          </div>
           <UsageTable
+            v-else
             audience="admin"
             flat
             :data="usageLogs"
             :loading="loading"
             :columns="visibleColumns"
             :server-side-sort="true"
-            :default-sort-key="'created_at'"
-            :default-sort-order="'desc'"
+            :default-sort-key="sortState.sort_by"
+            :default-sort-order="sortState.sort_order"
             @sort="handleSort"
             @userClick="handleUserClick"
             @ipGeoBatchFailed="handleIpGeoBatchFailed"
@@ -246,6 +269,9 @@ import AppLayout from '@/common/widgets/layout/AppLayout.vue'; import Pagination
 import UsageStatsCards from '@/features/admin-usage/presentation/widgets/UsageStatsCards.vue'; import UsageFilters from '@/features/admin-usage/presentation/widgets/UsageFilters.vue'
 import UsageTable from '@/features/admin-usage/presentation/widgets/UsageTable.vue'; import UsageExportProgress from '@/features/admin-usage/presentation/widgets/UsageExportProgress.vue'
 import UserTokenRanking from '@/features/admin-usage/presentation/widgets/UserTokenRanking.vue'
+import UsageCacheAnalysis from '@/features/admin-usage/presentation/widgets/UsageCacheAnalysis.vue'
+import { observedCacheRead } from '../cacheComparison'
+import type { CacheRoute } from '@/features/admin-usage/data/dtos/cacheDiagnostic'
 import UsageCleanupDialog from '@/features/admin-usage/presentation/widgets/UsageCleanupDialog.vue'
 import UserBalanceHistoryModal from '@/features/admin-users/userBalanceHistoryDialog'
 import OpsErrorDetailModal from '@/features/admin-ops/errorDetailDialog'
@@ -255,7 +281,7 @@ import type { OpsErrorLog } from '@/features/admin-ops/data/dtos/opsErrorDtos'
 import ModelDistributionChart from '@/common/widgets/charts/ModelDistributionChart.vue'; import GroupDistributionChart from '@/common/widgets/charts/GroupDistributionChart.vue'; import TokenUsageTrend from '@/common/widgets/charts/TokenUsageTrend.vue'
 import EndpointDistributionChart from '@/common/widgets/charts/EndpointDistributionChart.vue'
 import Icon from '@/common/widgets/icons/Icon.vue'
-import type { AdminUsageLog, TrendDataPoint, ModelStat, GroupStat, EndpointStat, AdminUser } from '@/types'
+import type { AdminUsageLog, TrendDataPoint, ModelStat, GroupStat, AdminUser } from '@/types'
 import type { AdminUsageStatsResponse, AdminUsageQueryParams } from '@/features/admin-usage/data/datasources/adminUsageDatasource'
 
 const { t } = useI18n()
@@ -264,7 +290,11 @@ type DistributionMetric = 'tokens' | 'actual_cost'
 type EndpointSource = 'inbound' | 'upstream' | 'path'
 type ModelDistributionSource = 'requested' | 'upstream' | 'mapping'
 const route = useRoute()
-const usageStats = ref<AdminUsageStatsResponse | null>(null); const usageLogs = ref<AdminUsageLog[]>([]); const loading = ref(false); const exporting = ref(false)
+const usageStats = ref<AdminUsageStatsResponse | null>(null)
+const statsLoading = ref(true)
+const usageLogs = ref<AdminUsageLog[] | null>([])
+const loading = ref(false)
+const exporting = ref(false)
 const trendData = ref<TrendDataPoint[]>([]); const requestedModelStats = ref<ModelStat[]>([]); const upstreamModelStats = ref<ModelStat[]>([]); const mappingModelStats = ref<ModelStat[]>([]); const groupStats = ref<GroupStat[]>([]); const chartsLoading = ref(false); const modelStatsLoading = ref(false)
 const modelDistributionMetric = ref<DistributionMetric>('tokens')
 const modelDistributionSource = ref<ModelDistributionSource>('requested')
@@ -276,10 +306,6 @@ const loadedModelSources = reactive<Record<ModelDistributionSource, boolean>>({
 const groupDistributionMetric = ref<DistributionMetric>('tokens')
 const endpointDistributionMetric = ref<DistributionMetric>('tokens')
 const endpointDistributionSource = ref<EndpointSource>('inbound')
-const inboundEndpointStats = ref<EndpointStat[]>([])
-const upstreamEndpointStats = ref<EndpointStat[]>([])
-const endpointPathStats = ref<EndpointStat[]>([])
-const endpointStatsLoading = ref(false)
 let abortController: AbortController | null = null; let exportAbortController: AbortController | null = null
 let chartReqSeq = 0
 let statsReqSeq = 0
@@ -400,10 +426,14 @@ const buildUsageListParams = (
 }
 
 const loadLogs = async () => {
-  abortController?.abort(); const c = new AbortController(); abortController = c; loading.value = true
+  abortController?.abort()
+  const c = new AbortController()
+  abortController = c
+  loading.value = true
+  usageLogs.value = []
   try {
     const res = await listUsage(
-      buildUsageListParams(pagination.page, pagination.page_size, false),
+      { ...buildUsageListParams(pagination.page, pagination.page_size, false), include_cache_diagnostics: 1 },
       { signal: c.signal }
     )
     if (!c.signal.aborted) {
@@ -411,33 +441,29 @@ const loadLogs = async () => {
       pagination.total = res.total
       pagination.totalIsLowerBound = res.total_is_lower_bound === true
     }
-  } catch (error: any) { if(error?.name !== 'AbortError') console.error('Failed to load usage logs:', error) } finally { if(abortController === c) loading.value = false }
+  } catch {
+    if (c.signal.aborted) return
+    usageLogs.value = null
+    pagination.total = 0
+    pagination.totalIsLowerBound = false
+  } finally {
+    if (abortController === c) loading.value = false
+  }
 }
 const loadStats = async (force = false) => {
   const seq = ++statsReqSeq
-  endpointStatsLoading.value = true
-  try {
-    const requestType = filters.value.request_type
-    const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
-    const s = await getUsageStats({
-      ...filters.value,
-      stream: legacyStream === null ? undefined : legacyStream,
-      ...(force ? { nocache: 1 } : {}),
-    })
-    if (seq !== statsReqSeq) return
-    usageStats.value = s
-    inboundEndpointStats.value = s.endpoints || []
-    upstreamEndpointStats.value = s.upstream_endpoints || []
-    endpointPathStats.value = s.endpoint_paths || []
-  } catch (error) {
-    if (seq !== statsReqSeq) return
-    console.error('Failed to load usage stats:', error)
-    inboundEndpointStats.value = []
-    upstreamEndpointStats.value = []
-    endpointPathStats.value = []
-  } finally {
-    if (seq === statsReqSeq) endpointStatsLoading.value = false
-  }
+  statsLoading.value = true
+  usageStats.value = null
+  const requestType = filters.value.request_type
+  const legacyStream = requestType ? requestTypeToLegacyStream(requestType) : filters.value.stream
+  const stats = await getUsageStats({
+    ...filters.value,
+    stream: legacyStream === null ? undefined : legacyStream,
+    ...(force ? { nocache: 1 } : {}),
+  }).catch(() => null)
+  if (seq !== statsReqSeq) return
+  usageStats.value = stats
+  statsLoading.value = false
 }
 
 // 失效模型统计缓存:仅标记需要重取,保留旧数据直到新数据到达(避免刷新时图表闪空)。
@@ -532,11 +558,12 @@ const loadChartData = async () => {
   } catch (error) { console.error('Failed to load chart data:', error) } finally { if (seq === chartReqSeq) chartsLoading.value = false }
 }
 const loadData = (force = false) => {
+  if (activeTab.value === 'cache') return
   invalidateModelStatsCache()
   loadLogs()
   loadStats(force)
   loadModelStats(modelDistributionSource.value, true)
-  loadChartData()
+  if (showUsageCharts.value) loadChartData()
   if (activeTab.value === 'errors') {
     loadAdminErrors()
   } else {
@@ -546,13 +573,23 @@ const loadData = (force = false) => {
     errTotal.value = 0
   }
 }
-const applyFilters = () => {
+const resetDetailPages = () => {
   pagination.page = 1
+  pagination.total = 0
+  pagination.totalIsLowerBound = false
   errPage.value = 1
+}
+const applyFilters = () => {
+  resetDetailPages()
   loadData()
 }
 const refreshData = () => {
   const rangeChanged = refreshDateRange()
+  if (activeTab.value === 'cache') {
+    if (!rangeChanged) cacheRef.value?.reload()
+    return
+  }
+  if (rangeChanged) resetDetailPages()
   loadData(true)
   // 时间变化会触发排行组件自身的 watch，手动重载仅用于范围不变的刷新。
   if (!rangeChanged) rankingRef.value?.reload()
@@ -623,7 +660,7 @@ const exportToExcel = async () => {
         log.created_at, log.user?.email || '', ...(includeUsername ? [log.user?.username || ''] : []), log.api_key?.name || '', log.account?.name || '', log.model,
         log.upstream_model || log.model, log.upstream_response_model || '', log.upstream_model_mismatch == null ? '' : t(log.upstream_model_mismatch ? 'common.yes' : 'common.no'), formatReasoningEffort(log.reasoning_effort), log.upstream_reasoning_effort ? formatReasoningEffort(log.upstream_reasoning_effort) : '', log.group?.name || '',
         log.inbound_endpoint || '', log.upstream_endpoint || '', getRequestTypeLabel(log), log.native_compaction_v2 ? t('common.yes') : t('common.no'),
-        log.input_tokens, log.output_tokens, log.reasoning_tokens ?? '', log.cache_read_tokens, log.cache_creation_tokens,
+        log.input_tokens, log.output_tokens, log.reasoning_tokens ?? '', observedCacheRead(log) ?? '', log.cache_creation_tokens,
         log.input_cost?.toFixed(6) || '0.000000', log.output_cost?.toFixed(6) || '0.000000',
         log.image_input_cost ?? 0, log.image_output_cost ?? 0,
         log.cache_read_cost?.toFixed(6) || '0.000000', log.cache_creation_cost?.toFixed(6) || '0.000000',
@@ -823,20 +860,38 @@ const loadSavedColumns = () => {
 }
 
 // Detail tabs
-type DetailTab = 'usage' | 'errors' | 'ranking'
+type DetailTab = 'usage' | 'errors' | 'ranking' | 'cache'
 const activeTab = ref<DetailTab>('usage')
+// 原分布图不支持缓存路径和输入长度，避免下钻后显示范围更大的统计。
+const cacheScoped = computed(() => !!(filters.value.cache_route || filters.value.cache_input))
+const showUsageCharts = computed(() => activeTab.value !== 'cache' && !cacheScoped.value)
+const cacheRef = ref<InstanceType<typeof UsageCacheAnalysis> | null>(null)
 const detailTabs = computed(() => [
   { key: 'usage' as const, label: t('usage.tabs.usage'), icon: 'document' as const },
   { key: 'errors' as const, label: t('usage.tabs.errors'), icon: 'exclamationTriangle' as const },
   { key: 'ranking' as const, label: t('usage.tabs.ranking'), icon: 'chart' as const },
+  { key: 'cache' as const, label: t('usage.tabs.cache'), icon: 'database' as const },
 ])
 const rankingMounted = ref(false)
 const rankingRef = ref<InstanceType<typeof UserTokenRanking> | null>(null)
 
 const switchTab = (tab: DetailTab) => {
+  if (tab === activeTab.value) return
+  const leavingCache = activeTab.value === 'cache'
+  const clearCacheScope = cacheScoped.value && (tab === 'errors' || tab === 'ranking')
+  if (clearCacheScope) {
+    delete filters.value.cache_route
+    delete filters.value.cache_input
+  }
   activeTab.value = tab
-  if (tab === 'errors' && errRows.value.length === 0) loadAdminErrors()
+  if (leavingCache || clearCacheScope) applyFilters()
+  else if (tab === 'errors' && errRows.value.length === 0) loadAdminErrors()
   if (tab === 'ranking') rankingMounted.value = true
+}
+
+const showCacheDetails = (path: CacheRoute) => {
+  filters.value.cache_route = path
+  switchTab('usage')
 }
 
 // Error tab state
@@ -935,7 +990,7 @@ onMounted(() => {
   loadStats()
   loadModelStats(modelDistributionSource.value, true)
   window.setTimeout(() => {
-    void loadChartData()
+    if (showUsageCharts.value) void loadChartData()
   }, 120)
   loadSavedColumns()
   loadSavedErrColumns()
@@ -945,6 +1000,11 @@ onUnmounted(() => { errReqSeq++; abortController?.abort(); exportAbortController
 
 watch(modelDistributionSource, (source) => {
   void loadModelStats(source)
+})
+
+// 缓存视图不拉取常规图表，但日期切换时仍要更新模型筛选项。
+watch([startDate, endDate], () => {
+  if (activeTab.value === 'cache') void loadModelStats('requested', true)
 })
 
 defineExpose({ requestedModelStats, refreshData })

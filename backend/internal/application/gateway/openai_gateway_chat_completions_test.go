@@ -790,6 +790,7 @@ func TestForwardAsChatCompletions_StreamsTopLevelTerminalUsage(t *testing.T) {
 	require.Equal(t, 21, result.Usage.InputTokens)
 	require.Equal(t, 9, result.Usage.OutputTokens)
 	require.Equal(t, 4, result.Usage.CacheReadInputTokens)
+	require.True(t, result.Usage.CacheReadInputTokensPresent)
 
 	responseBody := rec.Body.String()
 	require.Contains(t, responseBody, `"usage"`)
@@ -837,6 +838,7 @@ func TestForwardAsChatCompletions_BufferedTopLevelTerminalUsage(t *testing.T) {
 	require.Equal(t, 18, result.Usage.InputTokens)
 	require.Equal(t, 6, result.Usage.OutputTokens)
 	require.Equal(t, 3, result.Usage.CacheReadInputTokens)
+	require.True(t, result.Usage.CacheReadInputTokensPresent)
 
 	responseBody := rec.Body.String()
 	require.Contains(t, responseBody, `"usage"`)

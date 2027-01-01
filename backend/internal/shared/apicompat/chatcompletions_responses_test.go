@@ -81,6 +81,33 @@ func TestUsageConversionsPreserveCacheWriteTokens(t *testing.T) {
 	require.Equal(t, 200, roundTrip.InputTokensDetails.CacheWriteTokens)
 }
 
+func TestResponsesUsageCacheReadPresence(t *testing.T) {
+	var u ResponsesUsage
+	for _, tc := range []struct {
+		body string
+		want bool
+	}{
+		{`{"input_tokens_details":{"cached_tokens":0}}`, true},
+		{`{"input_tokens_details":{"cached_tokens":null}}`, false},
+		{`{"prompt_tokens_details":{"cached_tokens":0}}`, true},
+		{`{"input_tokens_details":{},"prompt_tokens_details":{"cached_tokens":5}}`, true},
+		{`{"input_token_details":{"cached_tokens":0}}`, true},
+		{`{"cache_read_input_tokens":4}`, true},
+		{`{"cache_read_tokens":null}`, false},
+		{`{"cached_tokens":"0"}`, true},
+		{`{"cached_tokens":"5"}`, true},
+		{`{"input_tokens_details":{"cached_tokens":"512"}}`, true},
+		{`{"input_tokens_details":{"cached_tokens":"1.5"}}`, false},
+		{`{"prompt_cache_hit_tokens":0}`, true},
+		{`{"input_tokens_details":{"cached_tokens":-1}}`, false},
+		{`{"input_tokens_details":{"cached_tokens":4}}`, true},
+		{`{"input_tokens":8}`, false},
+	} {
+		require.NoError(t, json.Unmarshal([]byte(tc.body), &u))
+		require.Equal(t, tc.want, u.RecordedCacheReadTokens != nil, tc.body)
+	}
+}
+
 func TestResponsesUsageNestedCacheWritePresenceOverridesTopLevelAlias(t *testing.T) {
 	tests := []struct {
 		name       string

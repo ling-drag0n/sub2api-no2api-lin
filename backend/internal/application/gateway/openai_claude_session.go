@@ -6,6 +6,7 @@ import (
 	clientidentity "github.com/DR-lin-eng/sub2api-no2api/internal/application/clientidentity"
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // deriveClaudeCodeMetadataSessionSeed returns a stable, tenant-specific seed
@@ -20,7 +21,11 @@ func deriveClaudeCodeMetadataRequestSessionSeed(c *gin.Context, body []byte) str
 	if len(body) == 0 {
 		return ""
 	}
-	userID := strings.TrimSpace(gatewayprotocol.OpenAIRequestBodyField(c, body, "metadata.user_id").String())
+	return claudeCodeMetadataSeed(gatewayprotocol.OpenAIRequestBodyIndexFor(c, body).Lookup)
+}
+
+func claudeCodeMetadataSeed(lookup func(string) gjson.Result) string {
+	userID := strings.TrimSpace(lookup("metadata.user_id").String())
 	if userID != "" {
 		if parsed := clientidentity.ParseMetadataUserID(userID); parsed != nil && strings.TrimSpace(parsed.SessionID) != "" {
 			return strings.Join([]string{
@@ -31,7 +36,7 @@ func deriveClaudeCodeMetadataRequestSessionSeed(c *gin.Context, body []byte) str
 			}, "|")
 		}
 	}
-	if sessionID := strings.TrimSpace(gatewayprotocol.OpenAIRequestBodyField(c, body, "metadata.session_id").String()); sessionID != "" {
+	if sessionID := strings.TrimSpace(lookup("metadata.session_id").String()); sessionID != "" {
 		return "claude-code-metadata|" + sessionID
 	}
 	return ""

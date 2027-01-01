@@ -164,6 +164,8 @@ type UsageLog struct {
 	DurationMs        *int
 	FirstTokenMs      *int
 	OpenAITiming      *openaitiming.Metrics
+	CacheObservation  *CacheObservation `json:"-"`
+	CacheComparison   *CacheComparison  `json:"-"`
 	UserAgent         *string
 	IPAddress         *string
 	// SessionID is the explicit client-provided request correlation identifier

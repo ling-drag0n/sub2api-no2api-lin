@@ -21,6 +21,7 @@ import (
 type openAIWSClientPayload struct {
 	payloadRaw         []byte
 	rawForHash         []byte
+	cacheConversation  string
 	fingerprintIDs     *codexFingerprintIDs
 	promptCacheKey     string
 	previousResponseID string
@@ -199,7 +200,8 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 			nil,
 		)
 	}
-	frameMeta := gjson.Get(gatewayprotocol.RequestJSONReadOnlyString(normalized), "client_metadata")
+	frameFields := gatewayprotocol.ReadOnlyOpenAIRequestBodyIndexFor(u.c, normalized)
+	frameMeta := frameFields.Lookup("client_metadata")
 	frameTurnMetadata := strings.TrimSpace(frameMeta.Get(openaiws.OpenAIWSTurnMetadataHeader).String())
 	frameWindowID := strings.TrimSpace(frameMeta.Get("x-codex-window-id").String())
 	if frameTurnMetadata != "" {
@@ -224,6 +226,14 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 			}
 			normalized = next
 		}
+	}
+	// 诊断和出站投影都从补默认值前的帧取身份，继承值仅补缺失字段。
+	var inheritedTurn, cacheConversationID string
+	if frameTurnMetadata == "" {
+		inheritedTurn = u.activeTurnMetadata
+	}
+	if u.account.IsOpenAIOAuth() {
+		cacheConversationID = cacheConversationFromFields(u.c, frameFields.Lookup, inheritedTurn)
 	}
 
 	if isOpenAIResponsesLiteWebSocketPayload(normalized) {
@@ -395,11 +405,6 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 		}
 		normalized = fingerprinted
 	} else if u.account.IsOpenAIOAuth() {
-		// 从补默认值前的帧读取身份。继承的轮次元数据仅补缺失字段。
-		inheritedTurn := ""
-		if frameTurnMetadata == "" {
-			inheritedTurn = u.activeTurnMetadata
-		}
 		ids := codexSessionIDsFromMetadata(u.c, u.account, frameMeta, promptCacheKey, inheritedTurn)
 		rewritten, rewriteErr := rewriteCodexOutboundSessionMetadata(normalized, u.account, ids, u.c)
 		if rewriteErr != nil {
@@ -432,6 +437,7 @@ func (u *openAIWSIngressSession) parseClientPayload(turn int, raw []byte) (openA
 	return openAIWSClientPayload{
 		payloadRaw:         normalized,
 		rawForHash:         trimmed,
+		cacheConversation:  cacheConversationID,
 		clientWindowID:     openaiws.OpenAIWSPayloadCodexWindowID(normalized),
 		fingerprintIDs:     turnFingerprintIDs,
 		promptCacheKey:     promptCacheKey,

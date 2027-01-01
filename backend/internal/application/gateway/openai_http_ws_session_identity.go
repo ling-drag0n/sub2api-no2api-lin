@@ -7,11 +7,21 @@ import (
 	gatewayprotocol "github.com/DR-lin-eng/sub2api-no2api/internal/application/protocol"
 	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/gin-gonic/gin"
+	"github.com/tidwall/gjson"
 )
 
 // 只认客户端声明的线程或会话。内容前缀和 prompt_cache_key 仅参与调度。
 func httpWSSessionIdentity(c *gin.Context, body []byte) string {
-	session, thread, lane := codexClientConversation(c, openAIRequestBodyFieldView(c, body, "client_metadata"))
+	seed := codexConversationSeed(c, openAIRequestBodyFieldView(c, body, "client_metadata"), "")
+	if seed == "" {
+		return ""
+	}
+	hash, _ := gatewayprotocol.DeriveOpenAISessionHashes(seed)
+	return hash
+}
+
+func codexConversationSeed(c *gin.Context, metadata gjson.Result, inheritedTurn string) string {
+	session, thread, lane := codexClientConversation(c, metadata, inheritedTurn)
 	kind, id := "thread", thread
 	if id == "" {
 		kind, id = "session", session
@@ -19,8 +29,7 @@ func httpWSSessionIdentity(c *gin.Context, body []byte) string {
 	if id == "" {
 		return ""
 	}
-	hash, _ := gatewayprotocol.DeriveOpenAISessionHashes(fmt.Sprintf("%s:%q:%q", kind, id, lane))
-	return hash
+	return fmt.Sprintf("%s:%q:%q", kind, id, lane)
 }
 
 func httpWSAccountIdentity(account *domain.Account) string {

@@ -144,6 +144,7 @@ func (m *openAIWSPassthroughUsageMeta) turnResult(turn *openaiwsv2.RelayTurnResu
 			CacheCreation30mInputTokens: turn.Usage.CacheCreation30mTokens,
 			CacheCreation12hInputTokens: turn.Usage.CacheCreation12hTokens,
 			CacheReadInputTokens:        turn.Usage.CacheReadInputTokens,
+			CacheReadInputTokensPresent: turn.Usage.CacheReadInputTokensPresent,
 			ImageOutputTokens:           turn.Usage.ImageOutputTokens,
 		},
 		Model:                         resultRequestModel,

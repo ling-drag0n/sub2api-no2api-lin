@@ -1,3 +1,4 @@
+import type { CacheDiagnostic } from '@/features/admin-usage/data/dtos/cacheDiagnostic'
 import type { RequestSchedulingTier, User } from './common'
 import type { ApiKey, Group } from './gateway'
 
@@ -92,6 +93,7 @@ export interface UsageLogAccountSummary {
 }
 
 export interface AdminUsageLog extends UsageLog {
+  cache_diagnostic?: CacheDiagnostic
   reasoning_tokens?: number | null
   local_first_token_ms?: number | null
   local_duration_ms?: number | null

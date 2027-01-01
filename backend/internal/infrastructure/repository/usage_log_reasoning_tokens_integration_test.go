@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/application/service"
+	"github.com/DR-lin-eng/sub2api-no2api/internal/domain"
 	"github.com/stretchr/testify/require"
 )
 
@@ -27,6 +28,10 @@ func TestUsageLogReasoningTokensPersistence(t *testing.T) {
 					UserID: user.ID, APIKeyID: key.ID, AccountID: account.ID,
 					RequestID: fmt.Sprintf("reasoning-%s-%d", mode, index), Model: "reasoning-model",
 					InputTokens: 100, OutputTokens: 2000, ReasoningTokens: value,
+				}
+				// 四条写入路径共用列顺序，同时验证末尾两个可空字段不会错位。
+				if index == 1 {
+					log.CacheObservation = &domain.CacheObservation{Route: "native_responses", State: "zero", Conversation: "thread"}
 				}
 				prepared := prepareUsageLogInsert(log)
 				switch mode {
@@ -52,6 +57,7 @@ func TestUsageLogReasoningTokensPersistence(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, rows.Close())
 				require.Equal(t, value, got.ReasoningTokens)
+				require.Equal(t, log.CacheObservation, got.CacheObservation)
 				require.Equal(t, 2000, got.OutputTokens)
 			})
 		}

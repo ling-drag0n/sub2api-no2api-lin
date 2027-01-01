@@ -282,8 +282,9 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload, c
 			budget: &historyBudget, disabled: historyUnavailable,
 			allOnly: persistent, allTruncated: failoverHistoryUnavailable && !persistent,
 		}
+		turnCtx, observation := beginCacheTurn(u.ctx, currentBridgePayload.cacheConversation)
 		result, bridgeErr := u.service.proxyOpenAIWSHTTPBridgeTurnWithFingerprint(
-			u.ctx,
+			turnCtx,
 			u.c,
 			u.account,
 			u.token,
@@ -300,6 +301,7 @@ func (u *openAIWSIngressSession) relayHTTP(firstPayload openAIWSClientPayload, c
 			replayBase,
 			u.writeClientMessage,
 		)
+		observation.finish(result)
 		stopBridgeKeepalive()
 		if result != nil {
 			result.RequestedReasoningEffort = currentBridgePayload.requestedReasoningEffort

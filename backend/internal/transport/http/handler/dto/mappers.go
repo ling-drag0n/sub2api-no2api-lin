@@ -834,6 +834,17 @@ func UsageLogFromServiceAdmin(l *domain.UsageLog) *AdminUsageLog {
 	if l.OpenAITiming.DurationMs() != nil {
 		durationSource = "openai"
 	}
+	var diagnostic *CacheDiagnostic
+	if obs := l.CacheObservation; obs != nil {
+		diagnostic = &CacheDiagnostic{
+			Route: obs.Route, Transport: obs.Transport, State: obs.State,
+			CacheComparison: l.CacheComparison,
+		}
+		if obs.CompletedAt > 0 {
+			completed := time.UnixMicro(obs.CompletedAt).UTC()
+			diagnostic.CompletedAt = &completed
+		}
+	}
 	return &AdminUsageLog{
 		UsageLog:                usageLog,
 		ReasoningTokens:         l.ReasoningTokens,
@@ -842,6 +853,7 @@ func UsageLogFromServiceAdmin(l *domain.UsageLog) *AdminUsageLog {
 		FirstTokenSource:        firstTokenSource,
 		DurationSource:          durationSource,
 		OpenAITiming:            l.OpenAITiming,
+		CacheDiagnostic:         diagnostic,
 		UpstreamEndpoint:        l.UpstreamEndpoint,
 		UpstreamModel:           l.UpstreamModel,
 		UpstreamReasoningEffort: upstreamReasoningEffort(l),

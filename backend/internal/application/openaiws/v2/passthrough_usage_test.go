@@ -9,6 +9,39 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRelayUsageCacheAliases(t *testing.T) {
+	for _, tc := range []struct {
+		fields  string
+		read    int
+		present bool
+	}{
+		{`"input_tokens_details":{}`, 0, false},
+		{`"input_tokens_details":{},"prompt_tokens_details":{"cached_tokens":5}`, 5, true},
+		{`"input_token_details":{"cached_tokens":6}`, 6, true},
+		{`"input_tokens_details":{"cached_tokens":0},"cached_tokens":5`, 0, true},
+		{`"cache_read_input_tokens":4`, 4, true},
+		{`"cache_read_tokens":3`, 3, true},
+		{`"cached_tokens":2`, 2, true},
+		{`"prompt_cache_hit_tokens":0`, 0, true},
+		{`"cache_read_input_tokens":0,"cached_tokens":5`, 5, true},
+		{`"cached_tokens":"5"`, 0, false},
+	} {
+		body := []byte(`{"response":{"usage":{"input_tokens":10,"output_tokens":1,"cache_write_tokens":2,` + tc.fields + `}}}`)
+		usage := parseUsageAndAccumulate(&relayState{}, body, "response.completed", nil)
+		require.Equal(t, Usage{
+			InputTokens: 10, OutputTokens: 1, CacheCreationInputTokens: 2,
+			CacheReadInputTokens: tc.read, CacheReadInputTokensPresent: tc.present,
+		}, usage, tc.fields)
+	}
+	for _, invalid := range []string{`null`, `"5"`, `-1`, `1.5`} {
+		body := []byte(`{"usage":{"input_tokens":10,"output_tokens":1,"input_tokens_details":{"cached_tokens":` + invalid + `},"cached_tokens":4}}`)
+		failed := false
+		usage := parseUsageAndAccumulate(&relayState{}, body, "response.completed", func(string, string) { failed = true })
+		require.True(t, failed, invalid)
+		require.Empty(t, usage, invalid)
+	}
+}
+
 func TestRelayUsageSnapshot(t *testing.T) {
 	t.Parallel()
 
@@ -16,7 +49,7 @@ func TestRelayUsageSnapshot(t *testing.T) {
 	const done = `{"type":"response.completed","response":{"id":"resp_1"}}`
 	const bare = `{"type":"error","usage":{"input_tokens":5,"output_tokens":1},"error":{"message":"failed"}}`
 	const failed = `{"type":"response.failed","response":{"id":"resp_1"}}`
-	snapshot := Usage{InputTokens: 9, OutputTokens: 4, CacheReadInputTokens: 6}
+	snapshot := Usage{InputTokens: 9, OutputTokens: 4, CacheReadInputTokens: 6, CacheReadInputTokensPresent: true}
 	for _, tc := range []struct {
 		name   string
 		frames []string
@@ -26,7 +59,9 @@ func TestRelayUsageSnapshot(t *testing.T) {
 		{"top_level", []string{`{"type":"response.completed","response_id":"resp_1","usage":{"input_tokens":9,"output_tokens":4,"input_token_details":{"cached_tokens":6}}}`}, snapshot},
 		{"repeated_snapshot", []string{progress, progress, `{"type":"response.done","response_id":"resp_1","usage":{"input_tokens":9,"output_tokens":4,"input_tokens_details":{"cached_tokens":6}}}`}, snapshot},
 		{"terminal_zero", []string{progress, `{"type":"response.done","response_id":"resp_1","usage":{"input_tokens":0,"output_tokens":0}}`}, snapshot},
-		{"replace_whole_snapshot", []string{progress, `{"type":"response.done","response_id":"resp_1","usage":{"input_tokens":3,"output_tokens":0,"input_tokens_details":{"cached_tokens":0}}}`}, Usage{InputTokens: 3}},
+		{"replace_whole_snapshot", []string{progress, `{"type":"response.done","response_id":"resp_1","usage":{"input_tokens":3,"output_tokens":0,"input_tokens_details":{"cached_tokens":0}}}`}, Usage{InputTokens: 3, CacheReadInputTokensPresent: true}},
+		{"replace_without_cache", []string{progress, `{"type":"response.done","response_id":"resp_1","usage":{"input_tokens":3,"output_tokens":0}}`}, Usage{InputTokens: 3}},
+		{"zero_progress", []string{`{"type":"response.in_progress","usage":{"input_tokens":3,"prompt_tokens_details":{"cached_tokens":0}}}`, done}, Usage{InputTokens: 3, CacheReadInputTokensPresent: true}},
 		{"invalid_terminal", []string{progress, `{"type":"response.done","response_id":"resp_1","usage":{"input_tokens":3,"output_tokens":"bad"}}`}, snapshot},
 		{"ignore_delta", []string{`{"type":"response.output_text.delta","usage":{"input_tokens":3,"output_tokens":2}}`, done}, Usage{}},
 		{"unrelated_delta", []string{progress, `{"type":"response.output_text.delta","response_id":"resp_other"}`, done}, snapshot},
@@ -73,7 +108,7 @@ func TestRelayUsageProgressiveDetailsDoNotLeakToNextTurn(t *testing.T) {
 	reasoning := 3
 	want := Usage{
 		InputTokens: 20, OutputTokens: 7, ReasoningTokens: &reasoning,
-		ImageInputTokens: 2, ImageOutputTokens: 1, CacheReadInputTokens: 10,
+		ImageInputTokens: 2, ImageOutputTokens: 1, CacheReadInputTokens: 10, CacheReadInputTokensPresent: true,
 		CacheCreationInputTokens: 5, CacheCreation30mTokens: 2, CacheCreation12hTokens: 3,
 	}
 	require.Equal(t, want, turns[0].Usage)

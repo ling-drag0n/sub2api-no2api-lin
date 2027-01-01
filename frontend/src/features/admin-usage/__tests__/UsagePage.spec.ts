@@ -1,11 +1,11 @@
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import { defineComponent, ref } from 'vue'
-
 import { saveAs } from 'file-saver'
+
 import UsageView from '@/features/admin-usage/presentation/pages/UsagePage.vue'
 
-const { list, getStats, getSnapshotV2, getById, getModelStats, getUserBreakdown, listErrorLogs, routeQuery } = vi.hoisted(() => {
+const { list, getStats, getCacheAnalysis, getSnapshotV2, getById, getModelStats, getUserBreakdown, listErrorLogs, routeQuery } = vi.hoisted(() => {
   vi.stubGlobal('localStorage', {
     getItem: vi.fn(() => null),
     setItem: vi.fn(),
@@ -15,6 +15,7 @@ const { list, getStats, getSnapshotV2, getById, getModelStats, getUserBreakdown,
   return {
     list: vi.fn(),
     getStats: vi.fn(),
+    getCacheAnalysis: vi.fn(),
     getSnapshotV2: vi.fn(),
     getById: vi.fn(),
     getModelStats: vi.fn(),
@@ -25,10 +26,6 @@ const { list, getStats, getSnapshotV2, getById, getModelStats, getUserBreakdown,
 })
 
 vi.mock('file-saver', () => ({ saveAs: vi.fn() }))
-vi.mock('xlsx', () => ({
-  utils: { aoa_to_sheet: vi.fn(), sheet_add_aoa: vi.fn(), book_new: vi.fn(), book_append_sheet: vi.fn() },
-  write: () => new Uint8Array()
-}))
 
 const messages: Record<string, string> = {
   'admin.dashboard.timeRange': 'Time Range',
@@ -43,6 +40,7 @@ vi.mock('@/features/admin-usage/data/datasources/adminUsageDatasource', () => ({
   cancelCleanupTask: vi.fn(),
   createCleanupTask: vi.fn(),
   getStats,
+  getCacheAnalysis,
   list,
   listCleanupTasks: vi.fn(),
   searchApiKeys: vi.fn(),
@@ -276,6 +274,191 @@ describe('admin UsageView route filters', () => {
     wrapper.getComponent({ name: 'Pagination' }).vm.$emit('update:page', 2)
     await flushPromises()
     expect(list.mock.lastCall![0]).toMatchObject({ page: 2, start_date, end_date })
+    wrapper.getComponent(UsageFiltersStub).vm.$emit('refresh')
+    await flushPromises()
+    expect(list.mock.lastCall![0].page).toBe(1)
+    expect(Date.parse(list.mock.lastCall![0].end_date)).toBe(Date.now())
+    wrapper.unmount()
+  })
+
+  it('loads cache buckets only on demand and carries the selected scope into lists and totals', async () => {
+    vi.setSystemTime(new Date(2026, 11, 28, 23, 59, 30))
+    getCacheAnalysis.mockReset().mockResolvedValue([])
+    const wrapper = mountRouteFilteredUsageView()
+    const tabs = wrapper.findAll('[data-testid="usage-detail-tab"]')
+    const filters = wrapper.getComponent(UsageFiltersStub)
+    const vm = wrapper.vm as any
+    expect(getCacheAnalysis).not.toHaveBeenCalled()
+    vm.filters.group_id = 6
+    await tabs[3].trigger('click')
+    await flushPromises()
+    expect(getCacheAnalysis.mock.lastCall![0]).toMatchObject({ start_date: '2026-12-28', group_id: 6, granularity: 'hour' })
+    vm.filters.cache_input = '32k_100k'
+    filters.vm.$emit('change')
+    await flushPromises()
+    expect(getCacheAnalysis).toHaveBeenCalledTimes(2)
+    expect(list).toHaveBeenCalledTimes(1)
+    vi.advanceTimersByTime(60_000)
+    filters.vm.$emit('refresh')
+    await flushPromises()
+    expect(getCacheAnalysis).toHaveBeenCalledTimes(3)
+    expect(getCacheAnalysis.mock.lastCall![0]).toMatchObject({ start_date: '2026-12-29', cache_input: '32k_100k' })
+    filters.vm.$emit('refresh')
+    await flushPromises()
+    expect(getCacheAnalysis).toHaveBeenCalledTimes(4)
+    wrapper.getComponent({ name: 'UsageCacheAnalysis' }).vm.$emit('select-route', 'siwc_responses')
+    await flushPromises()
+    expect(tabs[0].attributes('aria-pressed')).toBe('true')
+    for (const fn of [list, getStats]) {
+      expect(fn.mock.lastCall![0]).toMatchObject({
+        start_date: '2026-12-29', group_id: 6, cache_route: 'siwc_responses', cache_input: '32k_100k',
+      })
+    }
+    expect(list.mock.lastCall![0].page).toBe(1)
+    expect(getSnapshotV2).not.toHaveBeenCalled()
+    filters.vm.$emit('reset')
+    await flushPromises()
+    expect(list.mock.lastCall![0].cache_route).toBeUndefined()
+    expect(list.mock.lastCall![0].cache_input).toBeUndefined()
+    expect(getSnapshotV2).toHaveBeenCalledOnce()
+    wrapper.unmount()
+  })
+
+  it('drops rows and pagination on a failed cache drill-down and retries only that list', async () => {
+    list.mockResolvedValueOnce({ items: [{ id: 1 }, { id: 2 }, { id: 3 }], total: 3, total_is_lower_bound: true })
+      .mockRejectedValueOnce(new Error('list unavailable'))
+      .mockResolvedValueOnce({ items: [{ id: 2 }], total: 1 })
+    getCacheAnalysis.mockReset().mockResolvedValue([])
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    expect(wrapper.getComponent({ name: 'Pagination' }).props('total')).toBe(3)
+    await wrapper.findAll('[data-testid="usage-detail-tab"]')[3].trigger('click')
+    wrapper.getComponent({ name: 'UsageCacheAnalysis' }).vm.$emit('select-route', 'siwc_responses')
+    await flushPromises()
+
+    expect(wrapper.findComponent({ name: 'UsageTable' }).exists()).toBe(false)
+    expect(wrapper.findComponent({ name: 'Pagination' }).exists()).toBe(false)
+    expect(wrapper.get('[role="alert"]').text()).toContain('usage.failedToLoad')
+    await wrapper.get('[role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(list.mock.lastCall![0]).toMatchObject({ page: 1, cache_route: 'siwc_responses', include_cache_diagnostics: 1 })
+    expect(getStats).toHaveBeenCalledTimes(2)
+    expect(wrapper.getComponent({ name: 'UsageTable' }).props('data')).toEqual([{ id: 2 }])
+    expect(wrapper.getComponent({ name: 'Pagination' }).props()).toMatchObject({ total: 1, totalIsLowerBound: false })
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('never displays previous totals for a failed scope and retries only its statistics', async () => {
+    getStats.mockResolvedValueOnce({ total_requests: 42 })
+      .mockRejectedValueOnce(new Error('stats unavailable'))
+      .mockResolvedValueOnce({ total_requests: 2 })
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    expect(wrapper.getComponent({ name: 'UsageStatsCards' }).props('stats')).toMatchObject({ total_requests: 42 })
+    ;(wrapper.vm as any).filters.cache_input = '32k_100k'
+    wrapper.getComponent(UsageFiltersStub).vm.$emit('change')
+    await flushPromises()
+    expect(wrapper.findComponent({ name: 'UsageStatsCards' }).exists()).toBe(false)
+    expect(wrapper.get('[role="alert"]').text()).toContain('usage.statsLoadFailed')
+    await wrapper.get('[role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(getStats.mock.lastCall![0]).toMatchObject({ cache_input: '32k_100k', nocache: 1 })
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(wrapper.getComponent({ name: 'UsageStatsCards' }).props('stats')).toMatchObject({ total_requests: 2 })
+    wrapper.unmount()
+  })
+
+  it('ignores late list and stats failures after a newer selection succeeds', async () => {
+    let rejectList!: (reason: Error) => void
+    let rejectStats!: (reason: Error) => void
+    list.mockReturnValueOnce(new Promise((_, reject) => { rejectList = reject }))
+      .mockResolvedValueOnce({ items: [{ id: 2 }], total: 1 })
+    getStats.mockReturnValueOnce(new Promise((_, reject) => { rejectStats = reject }))
+      .mockResolvedValueOnce({ total_requests: 1 })
+    const wrapper = mountRouteFilteredUsageView()
+    ;(wrapper.vm as any).filters.cache_route = 'native_chat'
+    wrapper.getComponent(UsageFiltersStub).vm.$emit('change')
+    await flushPromises()
+    expect(list.mock.calls[0][1].signal.aborted).toBe(true)
+    rejectList(new Error('cancelled'))
+    rejectStats(new Error('stale'))
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.getComponent({ name: 'UsageTable' }).props('data')).toEqual([{ id: 2 }])
+    expect(wrapper.getComponent({ name: 'UsageStatsCards' }).props('stats')).toMatchObject({ total_requests: 1 })
+    wrapper.unmount()
+  })
+
+  it('does not let late responses replace a new result with no matching rows', async () => {
+    let finishList!: (value: unknown) => void
+    let finishStats!: (value: unknown) => void
+    list.mockReturnValueOnce(new Promise(resolve => { finishList = resolve }))
+    getStats.mockReturnValueOnce(new Promise(resolve => { finishStats = resolve }))
+    const wrapper = mountRouteFilteredUsageView()
+    ;(wrapper.vm as any).filters.cache_route = 'native_responses'
+    wrapper.getComponent(UsageFiltersStub).vm.$emit('change')
+    await flushPromises()
+    finishList({ items: [{ id: 1 }], total: 21, total_is_lower_bound: true })
+    finishStats({ total_requests: 21 })
+    await flushPromises()
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.getComponent({ name: 'UsageTable' }).props()).toMatchObject({ data: [], loading: false })
+    expect(wrapper.getComponent({ name: 'UsageStatsCards' }).props('stats')).toMatchObject({ total_requests: 0 })
+    expect(wrapper.findComponent({ name: 'Pagination' }).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('retries a failed page without resetting the selected page or sort order', async () => {
+    list.mockResolvedValue({ items: [{ id: 1 }], total: 21, total_is_lower_bound: true })
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    wrapper.getComponent({ name: 'UsageTable' }).vm.$emit('sort', 'model', 'asc')
+    await flushPromises()
+    list.mockRejectedValueOnce(new Error('page unavailable')).mockResolvedValueOnce({ items: [{ id: 21 }], total: 21 })
+    wrapper.getComponent({ name: 'Pagination' }).vm.$emit('update:page', 2)
+    await flushPromises()
+    expect(wrapper.findComponent({ name: 'Pagination' }).exists()).toBe(false)
+    await wrapper.get('[role="alert"] button').trigger('click')
+    await flushPromises()
+    expect(list.mock.lastCall![0]).toMatchObject({ page: 2, sort_by: 'model', sort_order: 'asc' })
+    expect(wrapper.getComponent({ name: 'Pagination' }).props()).toMatchObject({ page: 2, total: 21, totalIsLowerBound: false })
+    expect(wrapper.getComponent({ name: 'UsageTable' }).props()).toMatchObject({
+      data: [{ id: 21 }], defaultSortKey: 'model', defaultSortOrder: 'asc',
+    })
+    expect(getStats).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('exports missing cache reads as blank without losing measured zeros or legacy values', async () => {
+    vi.useRealTimers()
+    const wrapper = mountRouteFilteredUsageView()
+    await flushPromises()
+    const vm = wrapper.vm as any
+    vm.filters.cache_route = 'siwc_responses'
+    list.mockResolvedValueOnce({
+      items: [
+        { cache_read_tokens: 0, cache_diagnostic: { state: 'absent' } },
+        { cache_read_tokens: 0, cache_diagnostic: { state: 'zero' } },
+        { cache_read_tokens: 1024, cache_diagnostic: { state: 'hit' } },
+        { cache_read_tokens: 512 },
+      ],
+      total: 4,
+    })
+    await vm.exportToExcel()
+    expect(list.mock.lastCall![0]).toMatchObject({ exact_total: true, cache_route: 'siwc_responses' })
+    expect(list.mock.lastCall![0].include_cache_diagnostics).toBeUndefined()
+    const bytes = await new Promise<ArrayBuffer>((resolve, reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(reader.result as ArrayBuffer)
+      reader.onerror = () => reject(reader.error)
+      reader.readAsArrayBuffer(vi.mocked(saveAs).mock.lastCall![0] as Blob)
+    })
+    const XLSX = await import('xlsx')
+    const sheet = XLSX.read(bytes).Sheets.Usage
+    const [headers, ...rows] = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' })
+    const column = headers.indexOf('admin.usage.cacheReadTokens')
+    expect(rows.map(row => row[column])).toEqual(['', 0, 1024, 512])
     wrapper.unmount()
   })
 
@@ -382,7 +565,7 @@ describe('admin UsageView route filters', () => {
     await flushPromises()
     const pagination = wrapper.getComponent({ name: 'Pagination' })
     expect(pagination.props('totalIsLowerBound')).toBe(true)
-    expect(list).toHaveBeenCalledWith(expect.objectContaining({ exact_total: false }), expect.anything())
+    expect(list).toHaveBeenCalledWith(expect.objectContaining({ exact_total: false, include_cache_diagnostics: 1 }), expect.anything())
 
     pagination.vm.$emit('update:page', 2)
     await flushPromises()
@@ -879,7 +1062,7 @@ describe('admin UsageView ranking tab', () => {
     expect(wrapper.find('[data-test="ranking"]').exists()).toBe(false)
 
     const tabs = wrapper.findAll('[data-testid="usage-detail-tab"]')
-    expect(tabs).toHaveLength(3)
+    expect(tabs).toHaveLength(4)
     await tabs[2].trigger('click')
     await flushPromises()
     expect(wrapper.find('[data-test="ranking"]').exists()).toBe(true)

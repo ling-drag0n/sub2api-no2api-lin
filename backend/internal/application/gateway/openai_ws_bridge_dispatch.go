@@ -26,7 +26,7 @@ type openAIWSBridgeIdentity struct {
 }
 
 func openAIWSBridgeFrameIdentity(c *gin.Context, raw []byte) openAIWSBridgeIdentity {
-	session, thread, lane := codexClientConversation(c, gjson.GetBytes(raw, "client_metadata"))
+	session, thread, lane := codexClientConversation(c, gjson.GetBytes(raw, "client_metadata"), "")
 	window, _, _ := strings.Cut(codexInboundHeaderValue(c, "x-codex-window-id"), ":")
 	return openAIWSBridgeIdentity{thread: gatewayprotocol.FirstNonEmptyString(thread, window), session: session, lane: lane}
 }
