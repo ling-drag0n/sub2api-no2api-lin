@@ -63,6 +63,7 @@ func parseUsageAndAccumulate(
 	state.usage.CacheCreation30mTokens += parsedUsage.CacheCreation30mTokens
 	state.usage.CacheCreation12hTokens += parsedUsage.CacheCreation12hTokens
 	state.usage.CacheReadInputTokens += parsedUsage.CacheReadInputTokens
+	state.usage.CacheReadInputTokensPresent = state.usage.CacheReadInputTokensPresent || parsedUsage.CacheReadInputTokensPresent
 	state.usage.ImageOutputTokens += parsedUsage.ImageOutputTokens
 	return parsedUsage
 }
@@ -95,13 +96,7 @@ func parseRelayUsage(message []byte, eventType string, requireTotals bool, onPar
 	if !outputResult.Exists() {
 		outputResult = usageResult.Get("completion_tokens")
 	}
-	cachedResult := usageResult.Get("input_tokens_details.cached_tokens")
-	if !cachedResult.Exists() {
-		cachedResult = usageResult.Get("prompt_tokens_details.cached_tokens")
-	}
-	if !cachedResult.Exists() {
-		cachedResult = usageResult.Get("input_token_details.cached_tokens")
-	}
+	cachedResult := apicompat.CacheReadTokenField(usageResult, false)
 	imageTokens := usageResult.Get("output_tokens_details.image_tokens").Int()
 	if imageTokens == 0 {
 		imageTokens = usageResult.Get("completion_tokens_details.image_tokens").Int()
@@ -129,8 +124,7 @@ func parseRelayUsage(message []byte, eventType string, requireTotals bool, onPar
 
 	inputTokens, inputOK := parseUsageIntField(inputResult, requireTotals)
 	outputTokens, outputOK := parseUsageIntField(outputResult, requireTotals)
-	cachedTokens, cachedOK := parseUsageIntField(cachedResult, false)
-	if !inputOK || !outputOK || !cachedOK {
+	if !inputOK || !outputOK || cachedResult.Exists() && !apicompat.ReportedTokenCount(cachedResult) {
 		recordUsageParseFailure()
 		if onParseFailure != nil {
 			onParseFailure(eventType, usageRaw)
@@ -139,13 +133,14 @@ func parseRelayUsage(message []byte, eventType string, requireTotals bool, onPar
 		return Usage{}
 	}
 	parsedUsage := Usage{
-		ReasoningTokens:          reasoning,
-		InputTokens:              inputTokens,
-		ImageInputTokens:         int(imageInputTokens),
-		OutputTokens:             outputTokens,
-		CacheCreationInputTokens: cacheCreation,
-		CacheReadInputTokens:     cachedTokens,
-		ImageOutputTokens:        int(imageTokens),
+		ReasoningTokens:             reasoning,
+		InputTokens:                 inputTokens,
+		ImageInputTokens:            int(imageInputTokens),
+		OutputTokens:                outputTokens,
+		CacheCreationInputTokens:    cacheCreation,
+		CacheReadInputTokens:        int(cachedResult.Int()),
+		CacheReadInputTokensPresent: cachedResult.Exists(),
+		ImageOutputTokens:           int(imageTokens),
 	}
 	parsedUsage.CacheCreation30mTokens, parsedUsage.CacheCreation12hTokens = apicompat.CacheCreationTTLTokensFromUsage(usageResult, parsedUsage.CacheCreationInputTokens)
 	return parsedUsage
@@ -174,6 +169,7 @@ func mergeRelayUsageNonZero(dst *Usage, src Usage) {
 	if src.CacheReadInputTokens > 0 {
 		dst.CacheReadInputTokens = src.CacheReadInputTokens
 	}
+	dst.CacheReadInputTokensPresent = dst.CacheReadInputTokensPresent || src.CacheReadInputTokensPresent
 	if src.ImageInputTokens > 0 {
 		dst.ImageInputTokens = src.ImageInputTokens
 	}

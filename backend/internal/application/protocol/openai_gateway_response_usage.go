@@ -61,7 +61,7 @@ func OpenAIUsageFromGJSON(value gjson.Result) (domain.OpenAIUsage, bool) {
 	if outputTokens == 0 {
 		outputTokens = value.Get("completion_tokens").Int()
 	}
-	cacheReadTokens := OpenAICacheReadTokensFromUsage(value)
+	cacheReadTokens, cacheReadPresent := apicompat.CacheReadTokensFromUsage(value)
 	cacheCreationTokens := OpenAICacheCreationTokensFromUsage(value)
 	cache30m, cache12h := OpenAICacheCreationTTLTokensFromUsage(value, cacheCreationTokens)
 	imageOutputTokens := value.Get("output_tokens_details.image_tokens").Int()
@@ -82,6 +82,7 @@ func OpenAIUsageFromGJSON(value gjson.Result) (domain.OpenAIUsage, bool) {
 		OutputTokens:                int(outputTokens),
 		CacheCreationInputTokens:    cacheCreationTokens,
 		CacheReadInputTokens:        cacheReadTokens,
+		CacheReadInputTokensPresent: cacheReadPresent,
 		ImageOutputTokens:           int(imageOutputTokens),
 		CacheCreation30mInputTokens: cache30m,
 		CacheCreation12hInputTokens: cache12h,
@@ -93,24 +94,6 @@ func OpenAIUsageFromGJSON(value gjson.Result) (domain.OpenAIUsage, bool) {
 // request-side TTL hints never prove which lifetime was written.
 func OpenAICacheCreationTTLTokensFromUsage(value gjson.Result, aggregate int) (int, int) {
 	return apicompat.CacheCreationTTLTokensFromUsage(value, aggregate)
-}
-
-func OpenAICacheReadTokensFromUsage(value gjson.Result) int {
-	for _, nested := range []gjson.Result{
-		value.Get("input_tokens_details.cached_tokens"),
-		value.Get("prompt_tokens_details.cached_tokens"),
-	} {
-		if nested.Exists() {
-			return max(int(nested.Int()), 0)
-		}
-	}
-
-	return FirstPositiveGJSONInt(
-		value.Get("cache_read_input_tokens"),
-		value.Get("cache_read_tokens"),
-		value.Get("cached_tokens"),
-		value.Get("prompt_cache_hit_tokens"),
-	)
 }
 
 func OpenAICacheCreationTokensFromUsage(value gjson.Result) int {

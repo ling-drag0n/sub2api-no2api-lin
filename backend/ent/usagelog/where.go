@@ -2655,6 +2655,16 @@ func CreatedAtLTE(v time.Time) predicate.UsageLog {
 	return predicate.UsageLog(sql.FieldLTE(FieldCreatedAt, v))
 }
 
+// CacheObservationIsNil applies the IsNil predicate on the "cache_observation" field.
+func CacheObservationIsNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldIsNull(FieldCacheObservation))
+}
+
+// CacheObservationNotNil applies the NotNil predicate on the "cache_observation" field.
+func CacheObservationNotNil() predicate.UsageLog {
+	return predicate.UsageLog(sql.FieldNotNull(FieldCacheObservation))
+}
+
 // HasUser applies the HasEdge predicate on the "user" edge.
 func HasUser() predicate.UsageLog {
 	return predicate.UsageLog(func(s *sql.Selector) {

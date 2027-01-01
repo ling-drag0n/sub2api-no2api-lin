@@ -7,6 +7,8 @@ package apicompat
 import (
 	"bytes"
 	"encoding/json"
+	"math"
+	"strconv"
 
 	"github.com/DR-lin-eng/sub2api-no2api/internal/shared/jsonx"
 	"github.com/tidwall/gjson"
@@ -510,8 +512,9 @@ type ResponsesSummary struct {
 
 // ResponsesUsage holds token counts in Responses API format.
 type ResponsesUsage struct {
-	// RecordedReasoningTokens preserves presence for administrator usage logs.
+	// 内部计量保留显式零，不把兼容字段回写到客户端响应。
 	RecordedReasoningTokens  *int `json:"-"`
+	RecordedCacheReadTokens  *int `json:"-"`
 	InputTokens              int  `json:"input_tokens"`
 	OutputTokens             int  `json:"output_tokens"`
 	TotalTokens              int  `json:"total_tokens"`
@@ -532,9 +535,11 @@ type ResponsesUsage struct {
 
 func (u *ResponsesUsage) UnmarshalJSON(data []byte) error {
 	type responsesUsageAlias ResponsesUsage
-	type cacheTokenPresence struct {
-		CacheCreationTokens *int `json:"cache_creation_tokens"`
-		CacheWriteTokens    *int `json:"cache_write_tokens"`
+	type inputDetails struct {
+		CachedTokens        json.RawMessage `json:"cached_tokens"`
+		AudioTokens         int             `json:"audio_tokens"`
+		CacheCreationTokens *int            `json:"cache_creation_tokens"`
+		CacheWriteTokens    *int            `json:"cache_write_tokens"`
 	}
 	var aux struct {
 		responsesUsageAlias
@@ -543,21 +548,19 @@ func (u *ResponsesUsage) UnmarshalJSON(data []byte) error {
 		CacheCreationTokens     int                           `json:"cache_creation_tokens"`
 		CacheWriteInputTokens   int                           `json:"cache_write_input_tokens"`
 		CacheWriteTokens        int                           `json:"cache_write_tokens"`
-		PromptTokensDetails     *ResponsesInputTokensDetails  `json:"prompt_tokens_details,omitempty"`
+		InputTokensDetails      *inputDetails                 `json:"input_tokens_details"`
+		PromptTokensDetails     *inputDetails                 `json:"prompt_tokens_details"`
 		CompletionTokensDetails *ResponsesOutputTokensDetails `json:"completion_tokens_details,omitempty"`
 	}
 	if err := jsonx.UnmarshalNested(data, &aux); err != nil {
 		return err
 	}
-	var nestedPresence struct {
-		InputTokensDetails  *cacheTokenPresence `json:"input_tokens_details"`
-		PromptTokensDetails *cacheTokenPresence `json:"prompt_tokens_details"`
-	}
-	if err := jsonx.UnmarshalNested(data, &nestedPresence); err != nil {
-		return err
-	}
 	*u = ResponsesUsage(aux.responsesUsageAlias)
-	u.RecordedReasoningTokens = reasoningTokensFromJSON(data)
+	raw := gjson.ParseBytes(data)
+	u.RecordedReasoningTokens = ReasoningTokensFromUsage(raw)
+	if count, present := CacheReadTokensFromUsage(raw); present {
+		u.RecordedCacheReadTokens = &count
+	}
 	if u.InputTokens == 0 && aux.PromptTokens != 0 {
 		u.InputTokens = aux.PromptTokens
 	}
@@ -574,22 +577,37 @@ func (u *ResponsesUsage) UnmarshalJSON(data []byte) error {
 			u.CacheCreationInputTokens = aux.CacheWriteTokens
 		}
 	}
-	if u.InputTokensDetails == nil && aux.PromptTokensDetails != nil {
-		u.InputTokensDetails = aux.PromptTokensDetails
+	details := aux.InputTokensDetails
+	if details == nil {
+		details = aux.PromptTokensDetails
+	}
+	if details != nil {
+		// 只投影选中明细自身的字段，计量兼容别名不写回客户端。
+		out := &ResponsesInputTokensDetails{AudioTokens: details.AudioTokens}
+		if len(details.CachedTokens) > 0 && u.RecordedCacheReadTokens != nil {
+			out.CachedTokens = *u.RecordedCacheReadTokens
+		}
+		if details.CacheCreationTokens != nil {
+			out.CacheCreationTokens = *details.CacheCreationTokens
+		}
+		if details.CacheWriteTokens != nil {
+			out.CacheWriteTokens = *details.CacheWriteTokens
+		}
+		u.InputTokensDetails = out
 	}
 	if u.OutputTokensDetails == nil && aux.CompletionTokensDetails != nil {
 		u.OutputTokensDetails = aux.CompletionTokensDetails
 	}
 	var canonicalCacheCreationTokens *int
 	switch {
-	case nestedPresence.InputTokensDetails != nil && nestedPresence.InputTokensDetails.CacheWriteTokens != nil:
-		canonicalCacheCreationTokens = nestedPresence.InputTokensDetails.CacheWriteTokens
-	case nestedPresence.PromptTokensDetails != nil && nestedPresence.PromptTokensDetails.CacheWriteTokens != nil:
-		canonicalCacheCreationTokens = nestedPresence.PromptTokensDetails.CacheWriteTokens
-	case nestedPresence.InputTokensDetails != nil && nestedPresence.InputTokensDetails.CacheCreationTokens != nil:
-		canonicalCacheCreationTokens = nestedPresence.InputTokensDetails.CacheCreationTokens
-	case nestedPresence.PromptTokensDetails != nil && nestedPresence.PromptTokensDetails.CacheCreationTokens != nil:
-		canonicalCacheCreationTokens = nestedPresence.PromptTokensDetails.CacheCreationTokens
+	case aux.InputTokensDetails != nil && aux.InputTokensDetails.CacheWriteTokens != nil:
+		canonicalCacheCreationTokens = aux.InputTokensDetails.CacheWriteTokens
+	case aux.PromptTokensDetails != nil && aux.PromptTokensDetails.CacheWriteTokens != nil:
+		canonicalCacheCreationTokens = aux.PromptTokensDetails.CacheWriteTokens
+	case aux.InputTokensDetails != nil && aux.InputTokensDetails.CacheCreationTokens != nil:
+		canonicalCacheCreationTokens = aux.InputTokensDetails.CacheCreationTokens
+	case aux.PromptTokensDetails != nil && aux.PromptTokensDetails.CacheCreationTokens != nil:
+		canonicalCacheCreationTokens = aux.PromptTokensDetails.CacheCreationTokens
 	}
 	if canonicalCacheCreationTokens != nil {
 		u.CacheCreationInputTokens = max(*canonicalCacheCreationTokens, 0)
@@ -597,8 +615,53 @@ func (u *ResponsesUsage) UnmarshalJSON(data []byte) error {
 	if u.TotalTokens == 0 && (u.InputTokens != 0 || u.OutputTokens != 0) {
 		u.TotalTokens = u.InputTokens + u.OutputTokens
 	}
-	u.CacheCreation30mInputTokens, u.CacheCreation12hInputTokens = CacheCreationTTLTokensFromUsage(gjson.ParseBytes(data), u.CacheCreationInputTokens)
+	u.CacheCreation30mInputTokens, u.CacheCreation12hInputTokens = CacheCreationTTLTokensFromUsage(raw, u.CacheCreationInputTokens)
 	return nil
+}
+
+// ReportedTokenCount 区分明确的零与 gjson.Int 对无效类型的默认零。
+func ReportedTokenCount(v gjson.Result) bool {
+	return v.Type == gjson.Number && v.Num >= 0 && v.Num <= math.MaxInt32 && v.Num == float64(v.Int())
+}
+
+// CacheReadTokenField 按字段而非明细对象取值。HTTP 兼容十进制数字串；
+// WS 保留原始嵌套值，由调用方按帧校验。
+func CacheReadTokenField(usage gjson.Result, allowString bool) gjson.Result {
+	read := func(path string) gjson.Result {
+		v := usage.Get(path)
+		if allowString && v.Type == gjson.String {
+			if n, err := strconv.ParseUint(v.Str, 10, 31); err == nil {
+				return gjson.Result{Type: gjson.Number, Num: float64(n)}
+			}
+		}
+		return v
+	}
+	for _, path := range [...]string{"input_tokens_details.cached_tokens", "prompt_tokens_details.cached_tokens", "input_token_details.cached_tokens"} {
+		if field := read(path); field.Exists() {
+			return field
+		}
+	}
+	// 顶层兼容字段沿用首个正数优先；只有合法零值才算明确上报零。
+	var zero gjson.Result
+	for _, key := range [...]string{"cache_read_input_tokens", "cache_read_tokens", "cached_tokens", "prompt_cache_hit_tokens"} {
+		field := read(key)
+		if !ReportedTokenCount(field) {
+			continue
+		}
+		if field.Num > 0 {
+			return field
+		}
+		zero = field
+	}
+	return zero
+}
+
+func CacheReadTokensFromUsage(usage gjson.Result) (int, bool) {
+	field := CacheReadTokenField(usage, true)
+	if !ReportedTokenCount(field) {
+		return 0, false
+	}
+	return int(field.Num), true
 }
 
 // CacheCreationTTLTokensFromUsage reads the reported OpenAI 30m/12h cache-write

@@ -160,6 +160,44 @@ func openAIUsageIngress(result *domain.OpenAIForwardResult) string {
 	return "ws-native"
 }
 
+// 用实际入站端点和最终成功的传输方式标记每轮，不用账号的当前 WS 开关倒推。
+func usageCacheObservation(input *OpenAIRecordUsageInput) *domain.CacheObservation {
+	r := input.Result
+	if !input.Account.IsOpenAIOAuth() || input.CyberBlocked || r.ImageCount > 0 || r.ImageEndpoint {
+		return nil
+	}
+	kind := "native"
+	if input.Account.IsOpenAISIWC() {
+		kind = "siwc"
+	}
+	var obs domain.CacheObservation
+	if r.CacheObservation != nil {
+		obs = *r.CacheObservation
+	}
+	switch input.InboundEndpoint {
+	case "/v1/chat/completions":
+		obs.Route = kind + "_chat"
+	case "/v1/responses":
+		obs.Route = kind + "_responses"
+	default:
+		return nil
+	}
+	switch {
+	case !r.Usage.CacheReadInputTokensPresent:
+		obs.State = "absent"
+	case r.Usage.CacheReadInputTokens > 0:
+		obs.State = "hit"
+	default:
+		obs.State = "zero"
+	}
+	if r.ClientProtocol != "" && r.UpstreamProtocol != "" {
+		obs.Transport = r.ClientProtocol + "_" + r.UpstreamProtocol
+	} else if !r.OpenAIWSMode && r.UpstreamProtocol == "" {
+		obs.Transport = "http_http"
+	}
+	return &obs
+}
+
 // RecordUsage records usage and deducts balance
 func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRecordUsageInput) error {
 	if input == nil {
@@ -474,6 +512,7 @@ func (s *OpenAIGatewayService) RecordUsage(ctx context.Context, input *OpenAIRec
 	usageLog.DurationMs = &durationMs
 	usageLog.FirstTokenMs = appbilling.UsageFirstTokenMs(result.FirstTokenMs, result.ImageCount)
 	usageLog.OpenAITiming = result.OpenAITiming
+	usageLog.CacheObservation = usageCacheObservation(input)
 	usageLog.CreatedAt = time.Now()
 	// 设置渠道信息
 	usageLog.ChannelID = appbilling.OptionalInt64Ptr(input.ChannelID)

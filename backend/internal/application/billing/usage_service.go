@@ -441,6 +441,11 @@ func (s *UsageService) ListWithFilters(ctx context.Context, params pagination.Pa
 	return logs, result, nil
 }
 
+// GetCacheAnalysis groups the complete filtered set, not just the current usage page.
+func (s *UsageService) GetCacheAnalysis(ctx context.Context, filters usagestats.UsageLogFilters, granularity string, loc *time.Location) ([]usagestats.CacheAnalysisBucket, error) {
+	return s.usageRepo.GetCacheAnalysis(ctx, filters, granularity, loc)
+}
+
 // GetGlobalStats returns global usage stats for a time range.
 func (s *UsageService) GetGlobalStats(ctx context.Context, startTime, endTime time.Time) (*usagestats.UsageStats, error) {
 	stats, err := s.usageRepo.GetGlobalStats(ctx, startTime, endTime)

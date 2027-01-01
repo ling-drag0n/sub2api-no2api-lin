@@ -6,6 +6,7 @@
 import { apiClient } from '@/core/networks/client'
 import type { AdminUsageLog, UsageQueryParams, PaginatedResponse, UsageRequestType } from '@/types'
 import type { EndpointStat } from '@/types'
+import type { CacheRoute } from '../dtos/cacheDiagnostic'
 
 // ==================== Types ====================
 
@@ -80,9 +81,23 @@ export interface CreateUsageCleanupTaskRequest {
   timezone?: string
 }
 
+export interface CacheBucket {
+  time: string
+  route: CacheRoute
+  requests: number
+  missing_requests: number
+  historical_requests: number
+  long_requests: number
+  total_input: number
+  cache_read: number
+}
+
 export interface AdminUsageQueryParams extends UsageQueryParams {
   user_id?: number
   exact_total?: boolean
+  include_cache_diagnostics?: 1
+  cache_route?: CacheRoute | 'all' | null
+  cache_input?: 'lt8k' | '8k_32k' | '32k_100k' | 'gte100k' | null
   billing_mode?: string
   upstream_model_mismatch?: boolean | null
   native_compaction_v2?: boolean | null
@@ -95,6 +110,14 @@ export interface AdminUsageQueryParams extends UsageQueryParams {
 }
 
 // ==================== API Functions ====================
+
+export async function getCacheAnalysis(
+  params: AdminUsageQueryParams & { granularity: 'hour' | 'day' },
+  signal: AbortSignal,
+): Promise<CacheBucket[]> {
+  const { data } = await apiClient.get<{ buckets: CacheBucket[] }>('/admin/usage/cache-analysis', { params, signal })
+  return data.buckets
+}
 
 /**
  * List all usage logs with optional filters (admin only)
@@ -117,7 +140,7 @@ export async function list(
  * @param params - Query parameters for filtering
  * @returns Usage statistics
  */
-export async function getStats(params: {
+export async function getStats(params: Pick<AdminUsageQueryParams, 'cache_route' | 'cache_input'> & {
   user_id?: number
   api_key_id?: number
   account_id?: number

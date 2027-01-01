@@ -83,8 +83,8 @@ func codexClientMetadataIDs(c *gin.Context, meta gjson.Result, sessionHeader, in
 }
 
 // Full 和 WS 桥接按同一条线程和任务边界复用历史，不使用已投影的出站 ID。
-func codexClientConversation(c *gin.Context, meta gjson.Result) (session, thread, lane string) {
-	session, thread, turn := codexClientMetadataIDs(c, meta, codexDeclaredSessionHeader(c), "")
+func codexClientConversation(c *gin.Context, meta gjson.Result, inheritedTurn string) (session, thread, lane string) {
+	session, thread, turn := codexClientMetadataIDs(c, meta, codexDeclaredSessionHeader(c), inheritedTurn)
 	first := gatewayprotocol.FirstNonEmptyString
 	switch kind := strings.ToLower(first(turn.Get("request_kind").Str, meta.Get("request_kind").Str)); kind {
 	case "", "turn", "prewarm", "compaction":

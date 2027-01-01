@@ -194,6 +194,11 @@ func (UsageLog) Fields() []ent.Field {
 			Default(time.Now).
 			Immutable().
 			SchemaType(map[string]string{dialect.Postgres: "timestamptz"}),
+		field.JSON("cache_observation", map[string]any{}).
+			Optional().
+			Immutable().
+			Sensitive().
+			SchemaType(map[string]string{dialect.Postgres: "jsonb"}),
 	}
 }
 

@@ -75,122 +75,12 @@ func (h *UsageHandler) List(c *gin.Context) {
 		exactTotal = parsed
 	}
 
-	// Parse filters
-	var userID, apiKeyID, accountID, groupID int64
-	if userIDStr := c.Query("user_id"); userIDStr != "" {
-		id, err := strconv.ParseInt(userIDStr, 10, 64)
-		if err != nil {
-			response.BadRequest(c, "Invalid user_id")
-			return
-		}
-		userID = id
+	filters, ok := parseAdminUsageFilters(c)
+	if !ok {
+		return
 	}
-
-	if apiKeyIDStr := c.Query("api_key_id"); apiKeyIDStr != "" {
-		id, err := strconv.ParseInt(apiKeyIDStr, 10, 64)
-		if err != nil {
-			response.BadRequest(c, "Invalid api_key_id")
-			return
-		}
-		apiKeyID = id
-	}
-
-	if accountIDStr := c.Query("account_id"); accountIDStr != "" {
-		id, err := strconv.ParseInt(accountIDStr, 10, 64)
-		if err != nil {
-			response.BadRequest(c, "Invalid account_id")
-			return
-		}
-		accountID = id
-	}
-
-	if groupIDStr := c.Query("group_id"); groupIDStr != "" {
-		id, err := strconv.ParseInt(groupIDStr, 10, 64)
-		if err != nil {
-			response.BadRequest(c, "Invalid group_id")
-			return
-		}
-		groupID = id
-	}
-
-	model := c.Query("model")
-	requestID := strings.TrimSpace(c.Query("request_id"))
-	billingMode := strings.TrimSpace(c.Query("billing_mode"))
-
-	var requestType *int16
-	var stream *bool
-	if requestTypeStr := strings.TrimSpace(c.Query("request_type")); requestTypeStr != "" {
-		parsed, err := appbilling.ParseUsageRequestType(requestTypeStr)
-		if err != nil {
-			response.BadRequest(c, err.Error())
-			return
-		}
-		value := int16(parsed)
-		requestType = &value
-	} else if streamStr := c.Query("stream"); streamStr != "" {
-		val, err := strconv.ParseBool(streamStr)
-		if err != nil {
-			response.BadRequest(c, "Invalid stream value, use true or false")
-			return
-		}
-		stream = &val
-	}
-
-	var billingType *int8
-	if billingTypeStr := c.Query("billing_type"); billingTypeStr != "" {
-		val, err := strconv.ParseInt(billingTypeStr, 10, 8)
-		if err != nil {
-			response.BadRequest(c, "Invalid billing_type")
-			return
-		}
-		bt := int8(val)
-		billingType = &bt
-	}
-
-	var upstreamModelMismatch *bool
-	if raw := strings.TrimSpace(c.Query("upstream_model_mismatch")); raw != "" {
-		value, err := strconv.ParseBool(raw)
-		if err != nil {
-			response.BadRequest(c, "Invalid upstream_model_mismatch value, use true or false")
-			return
-		}
-		upstreamModelMismatch = &value
-	}
-
-	var nativeCompactionV2 *bool
-	if raw := strings.TrimSpace(c.Query("native_compaction_v2")); raw != "" {
-		value, err := strconv.ParseBool(raw)
-		if err != nil {
-			response.BadRequest(c, "Invalid native_compaction_v2 value, use true or false")
-			return
-		}
-		nativeCompactionV2 = &value
-	}
-
-	// Parse date range
-	var startTime, endTime *time.Time
-	userTZ := c.Query("timezone") // Get user's timezone from request
-	if startDateStr := c.Query("start_date"); startDateStr != "" {
-		t, _, err := timezone.ParseDateOrDateTimeInUserLocation(startDateStr, userTZ)
-		if err != nil {
-			response.BadRequest(c, "Invalid start_date format, use YYYY-MM-DD or RFC3339")
-			return
-		}
-		startTime = &t
-	}
-
-	if endDateStr := c.Query("end_date"); endDateStr != "" {
-		t, hasTime, err := timezone.ParseDateOrDateTimeInUserLocation(endDateStr, userTZ)
-		if err != nil {
-			response.BadRequest(c, "Invalid end_date format, use YYYY-MM-DD or RFC3339")
-			return
-		}
-		// Use half-open range [start, end); date-only values cover the whole end day (DST-safe).
-		if !hasTime {
-			t = t.AddDate(0, 0, 1)
-		}
-		endTime = &t
-	}
+	filters.ExactTotal = exactTotal
+	filters.IncludeCacheDiagnostics = c.Query("include_cache_diagnostics") == "1"
 
 	params := pagination.PaginationParams{
 		Page:      page,
@@ -198,25 +88,6 @@ func (h *UsageHandler) List(c *gin.Context) {
 		SortBy:    c.DefaultQuery("sort_by", "created_at"),
 		SortOrder: c.DefaultQuery("sort_order", "desc"),
 	}
-	filters := usagestats.UsageLogFilters{
-		UserID:                userID,
-		APIKeyID:              apiKeyID,
-		AccountID:             accountID,
-		GroupID:               groupID,
-		RequestID:             requestID,
-		Model:                 model,
-		ModelFilterSource:     usagestats.ModelSourceRequested,
-		RequestType:           requestType,
-		Stream:                stream,
-		BillingType:           billingType,
-		BillingMode:           billingMode,
-		UpstreamModelMismatch: upstreamModelMismatch,
-		NativeCompactionV2:    nativeCompactionV2,
-		StartTime:             startTime,
-		EndTime:               endTime,
-		ExactTotal:            exactTotal,
-	}
-
 	records, result, err := h.usageService.ListWithFilters(c.Request.Context(), params, filters)
 	if err != nil {
 		response.ErrorFrom(c, err)
@@ -232,156 +103,158 @@ func (h *UsageHandler) List(c *gin.Context) {
 	response.Success(c, data)
 }
 
+// Keep list, statistics and cache drill-downs on the same predicates.
+func parseAdminUsageFilters(c *gin.Context) (usagestats.UsageLogFilters, bool) {
+	f := usagestats.UsageLogFilters{
+		RequestID:         strings.TrimSpace(c.Query("request_id")),
+		Model:             c.Query("model"),
+		ModelFilterSource: usagestats.ModelSourceRequested,
+		BillingMode:       strings.TrimSpace(c.Query("billing_mode")),
+		CacheRoute:        strings.TrimSpace(c.Query("cache_route")),
+		CacheInput:        strings.TrimSpace(c.Query("cache_input")),
+	}
+	switch f.CacheRoute {
+	case "", "all", "native_chat", "native_responses", "siwc_chat", "siwc_responses":
+	default:
+		response.BadRequest(c, "Invalid cache_route")
+		return f, false
+	}
+	switch f.CacheInput {
+	case "", "lt8k", "8k_32k", "32k_100k", "gte100k":
+	default:
+		response.BadRequest(c, "Invalid cache_input")
+		return f, false
+	}
+
+	for _, field := range []struct {
+		name string
+		dest *int64
+	}{
+		{"user_id", &f.UserID}, {"api_key_id", &f.APIKeyID},
+		{"account_id", &f.AccountID}, {"group_id", &f.GroupID},
+	} {
+		if raw := c.Query(field.name); raw != "" {
+			id, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				response.BadRequest(c, "Invalid "+field.name)
+				return f, false
+			}
+			*field.dest = id
+		}
+	}
+
+	if raw := strings.TrimSpace(c.Query("request_type")); raw != "" {
+		parsed, err := appbilling.ParseUsageRequestType(raw)
+		if err != nil {
+			response.BadRequest(c, err.Error())
+			return f, false
+		}
+		value := int16(parsed)
+		f.RequestType = &value
+	} else if raw := c.Query("stream"); raw != "" {
+		val, err := strconv.ParseBool(raw)
+		if err != nil {
+			response.BadRequest(c, "Invalid stream value, use true or false")
+			return f, false
+		}
+		f.Stream = &val
+	}
+
+	if raw := c.Query("billing_type"); raw != "" {
+		val, err := strconv.ParseInt(raw, 10, 8)
+		if err != nil {
+			response.BadRequest(c, "Invalid billing_type")
+			return f, false
+		}
+		bt := int8(val)
+		f.BillingType = &bt
+	}
+	for _, field := range []struct {
+		name string
+		dest **bool
+	}{
+		{"upstream_model_mismatch", &f.UpstreamModelMismatch},
+		{"native_compaction_v2", &f.NativeCompactionV2},
+	} {
+		if raw := strings.TrimSpace(c.Query(field.name)); raw != "" {
+			value, err := strconv.ParseBool(raw)
+			if err != nil {
+				response.BadRequest(c, "Invalid "+field.name+" value, use true or false")
+				return f, false
+			}
+			*field.dest = &value
+		}
+	}
+
+	userTZ := c.Query("timezone")
+	if raw := c.Query("start_date"); raw != "" {
+		t, _, err := timezone.ParseDateOrDateTimeInUserLocation(raw, userTZ)
+		if err != nil {
+			response.BadRequest(c, "Invalid start_date format, use YYYY-MM-DD or RFC3339")
+			return f, false
+		}
+		f.StartTime = &t
+	}
+	if raw := c.Query("end_date"); raw != "" {
+		t, hasTime, err := timezone.ParseDateOrDateTimeInUserLocation(raw, userTZ)
+		if err != nil {
+			response.BadRequest(c, "Invalid end_date format, use YYYY-MM-DD or RFC3339")
+			return f, false
+		}
+		if !hasTime {
+			t = t.AddDate(0, 0, 1) // 日历日期包含结束日，SQL 用左闭右开区间。
+		}
+		f.EndTime = &t
+	}
+	return f, true
+}
+
+func parseAdminUsageStatsFilters(c *gin.Context) (usagestats.UsageLogFilters, bool) {
+	f, ok := parseAdminUsageFilters(c)
+	if !ok || (f.StartTime != nil && f.EndTime != nil) {
+		return f, ok
+	}
+	userTZ := c.Query("timezone")
+	now := timezone.NowInUserLocation(userTZ)
+	var start time.Time
+	switch c.Query("period") {
+	case "week":
+		start = now.AddDate(0, 0, -7)
+	case "month":
+		start = now.AddDate(0, -1, 0)
+	default:
+		start = timezone.StartOfDayInUserLocation(now, userTZ)
+	}
+	f.StartTime, f.EndTime = &start, &now
+	return f, true
+}
+
+// CacheAnalysis handles GET /api/v1/admin/usage/cache-analysis.
+func (h *UsageHandler) CacheAnalysis(c *gin.Context) {
+	filters, ok := parseAdminUsageStatsFilters(c)
+	if !ok {
+		return
+	}
+	granularity := c.DefaultQuery("granularity", "hour")
+	if granularity != "hour" && granularity != "day" {
+		response.BadRequest(c, "Invalid granularity, use hour or day")
+		return
+	}
+	loc := timezone.NowInUserLocation(c.Query("timezone")).Location()
+	buckets, err := h.usageService.GetCacheAnalysis(c.Request.Context(), filters, granularity, loc)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, gin.H{"buckets": buckets})
+}
+
 // Stats handles getting usage statistics with filters
 // GET /api/v1/admin/usage/stats
 func (h *UsageHandler) Stats(c *gin.Context) {
-	// Parse filters - same as List endpoint
-	var userID, apiKeyID, accountID, groupID int64
-	if userIDStr := c.Query("user_id"); userIDStr != "" {
-		id, err := strconv.ParseInt(userIDStr, 10, 64)
-		if err != nil {
-			response.BadRequest(c, "Invalid user_id")
-			return
-		}
-		userID = id
-	}
-
-	if apiKeyIDStr := c.Query("api_key_id"); apiKeyIDStr != "" {
-		id, err := strconv.ParseInt(apiKeyIDStr, 10, 64)
-		if err != nil {
-			response.BadRequest(c, "Invalid api_key_id")
-			return
-		}
-		apiKeyID = id
-	}
-
-	if accountIDStr := c.Query("account_id"); accountIDStr != "" {
-		id, err := strconv.ParseInt(accountIDStr, 10, 64)
-		if err != nil {
-			response.BadRequest(c, "Invalid account_id")
-			return
-		}
-		accountID = id
-	}
-
-	if groupIDStr := c.Query("group_id"); groupIDStr != "" {
-		id, err := strconv.ParseInt(groupIDStr, 10, 64)
-		if err != nil {
-			response.BadRequest(c, "Invalid group_id")
-			return
-		}
-		groupID = id
-	}
-
-	model := c.Query("model")
-	billingMode := strings.TrimSpace(c.Query("billing_mode"))
-
-	var requestType *int16
-	var stream *bool
-	if requestTypeStr := strings.TrimSpace(c.Query("request_type")); requestTypeStr != "" {
-		parsed, err := appbilling.ParseUsageRequestType(requestTypeStr)
-		if err != nil {
-			response.BadRequest(c, err.Error())
-			return
-		}
-		value := int16(parsed)
-		requestType = &value
-	} else if streamStr := c.Query("stream"); streamStr != "" {
-		val, err := strconv.ParseBool(streamStr)
-		if err != nil {
-			response.BadRequest(c, "Invalid stream value, use true or false")
-			return
-		}
-		stream = &val
-	}
-
-	var billingType *int8
-	if billingTypeStr := c.Query("billing_type"); billingTypeStr != "" {
-		val, err := strconv.ParseInt(billingTypeStr, 10, 8)
-		if err != nil {
-			response.BadRequest(c, "Invalid billing_type")
-			return
-		}
-		bt := int8(val)
-		billingType = &bt
-	}
-
-	var upstreamModelMismatch *bool
-	if raw := strings.TrimSpace(c.Query("upstream_model_mismatch")); raw != "" {
-		value, err := strconv.ParseBool(raw)
-		if err != nil {
-			response.BadRequest(c, "Invalid upstream_model_mismatch value, use true or false")
-			return
-		}
-		upstreamModelMismatch = &value
-	}
-
-	var nativeCompactionV2 *bool
-	if raw := strings.TrimSpace(c.Query("native_compaction_v2")); raw != "" {
-		value, err := strconv.ParseBool(raw)
-		if err != nil {
-			response.BadRequest(c, "Invalid native_compaction_v2 value, use true or false")
-			return
-		}
-		nativeCompactionV2 = &value
-	}
-
-	// Parse date range
-	userTZ := c.Query("timezone")
-	now := timezone.NowInUserLocation(userTZ)
-	var startTime, endTime time.Time
-
-	startDateStr := c.Query("start_date")
-	endDateStr := c.Query("end_date")
-
-	if startDateStr != "" && endDateStr != "" {
-		var err error
-		startTime, _, err = timezone.ParseDateOrDateTimeInUserLocation(startDateStr, userTZ)
-		if err != nil {
-			response.BadRequest(c, "Invalid start_date format, use YYYY-MM-DD or RFC3339")
-			return
-		}
-		var endHasTime bool
-		endTime, endHasTime, err = timezone.ParseDateOrDateTimeInUserLocation(endDateStr, userTZ)
-		if err != nil {
-			response.BadRequest(c, "Invalid end_date format, use YYYY-MM-DD or RFC3339")
-			return
-		}
-		// 与 SQL 条件 created_at < end 对齐，纯日期使用次日 00:00 作为上边界（DST-safe）。
-		if !endHasTime {
-			endTime = endTime.AddDate(0, 0, 1)
-		}
-	} else {
-		period := c.DefaultQuery("period", "today")
-		switch period {
-		case "today":
-			startTime = timezone.StartOfDayInUserLocation(now, userTZ)
-		case "week":
-			startTime = now.AddDate(0, 0, -7)
-		case "month":
-			startTime = now.AddDate(0, -1, 0)
-		default:
-			startTime = timezone.StartOfDayInUserLocation(now, userTZ)
-		}
-		endTime = now
-	}
-
-	// Build filters and call GetStatsWithFilters
-	filters := usagestats.UsageLogFilters{
-		UserID:                userID,
-		APIKeyID:              apiKeyID,
-		AccountID:             accountID,
-		GroupID:               groupID,
-		Model:                 model,
-		ModelFilterSource:     usagestats.ModelSourceRequested,
-		RequestType:           requestType,
-		Stream:                stream,
-		BillingType:           billingType,
-		BillingMode:           billingMode,
-		UpstreamModelMismatch: upstreamModelMismatch,
-		NativeCompactionV2:    nativeCompactionV2,
-		StartTime:             &startTime,
-		EndTime:               &endTime,
+	filters, ok := parseAdminUsageStatsFilters(c)
+	if !ok {
+		return
 	}
 
 	var stats *usagestats.UsageStats

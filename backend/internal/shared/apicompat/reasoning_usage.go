@@ -2,10 +2,6 @@ package apicompat
 
 import "github.com/tidwall/gjson"
 
-func reasoningTokensFromJSON(data []byte) *int {
-	return ReasoningTokensFromUsage(gjson.ParseBytes(data))
-}
-
 func (u *ResponsesUsage) ReasoningTokenCount() *int {
 	if u == nil {
 		return nil
@@ -27,7 +23,7 @@ func ReasoningTokensFromUsage(usage gjson.Result) *int {
 		if !value.Exists() {
 			continue
 		}
-		if value.Type != gjson.Number || value.Float() < 0 || value.Float() > 2147483647 || value.Float() != float64(value.Int()) {
+		if !ReportedTokenCount(value) {
 			return nil
 		}
 		count := int(value.Int())

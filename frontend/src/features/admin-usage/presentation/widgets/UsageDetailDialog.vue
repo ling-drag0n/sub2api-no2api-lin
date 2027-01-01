@@ -177,6 +177,7 @@ import {
 } from '@/core/utils/usageBillingCalculation'
 import { usageBillingCostLineLabel } from '@/core/utils/usageLocale'
 import type { AdminUsageLog } from '@/types'
+import { observedCacheRead } from '../cacheComparison'
 
 const props = withDefaults(defineProps<{
   show: boolean
@@ -282,6 +283,7 @@ const usageDetails = computed(() => {
   }
 
   const speed = calculateOutputTokensPerSecond(usage)
+  const cacheRead = isAdminAudience.value ? observedCacheRead(usage) : usage.cache_read_tokens
   return [
     { key: 'input', label: t('usage.inputTokens'), value: usage.input_tokens.toLocaleString() },
     { key: 'output', label: t('usage.outputTokens'), value: usage.output_tokens.toLocaleString() },
@@ -291,7 +293,7 @@ const usageDetails = computed(() => {
     ...((usage.cache_creation_30m_tokens ?? 0) > 0 ? [{ key: 'cache_creation_30m', label: `${t('usage.cacheCreation30mTokens')} (30m)`, value: (usage.cache_creation_30m_tokens ?? 0).toLocaleString() }] : []),
     ...(usage.cache_creation_1h_tokens > 0 ? [{ key: 'cache_creation_1h', label: `${t('usage.cacheCreation1hTokens')} (1h)`, value: usage.cache_creation_1h_tokens.toLocaleString() }] : []),
     ...((usage.cache_creation_12h_tokens ?? 0) > 0 ? [{ key: 'cache_creation_12h', label: `${t('usage.cacheCreation12hTokens')} (12h)`, value: (usage.cache_creation_12h_tokens ?? 0).toLocaleString() }] : []),
-    { key: 'cache_read', label: t('usage.cacheReadTokens'), value: usage.cache_read_tokens.toLocaleString() },
+    { key: 'cache_read', label: t('usage.cacheReadTokens'), value: cacheRead?.toLocaleString() ?? t('usage.cacheDiagnostic.missing') },
     { key: 'first_token', label: t('usage.firstToken'), value: formatDuration(usage.first_token_ms) },
     { key: 'duration', label: t('usage.duration'), value: formatDuration(usage.duration_ms) },
     { key: 'speed', label: t('usage.outputSpeed'), value: speed == null ? '-' : `${speed.toFixed(2)} ${t('usage.tokensPerSecondUnit')}` },

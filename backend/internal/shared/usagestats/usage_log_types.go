@@ -306,7 +306,23 @@ type UsageLogFilters struct {
 	StartTime             *time.Time
 	EndTime               *time.Time
 	// ExactTotal requests exact COUNT(*) for pagination. Default false for fast large-table paging.
-	ExactTotal bool
+	ExactTotal              bool
+	CacheRoute              string
+	CacheInput              string
+	IncludeCacheDiagnostics bool
+}
+
+// CacheAnalysisBucket keeps token counts additive across routes and time buckets.
+type CacheAnalysisBucket struct {
+	Time  time.Time `json:"time"`
+	Route string    `json:"route"`
+	// Requests 与下钻明细一致，包含历史记录，不含明确缺失的读量。
+	Requests           int64 `json:"requests"`
+	MissingRequests    int64 `json:"missing_requests"`
+	HistoricalRequests int64 `json:"historical_requests"`
+	LongRequests       int64 `json:"long_requests"`
+	TotalInput         int64 `json:"total_input"`
+	CacheRead          int64 `json:"cache_read"`
 }
 
 // UsageStats represents usage statistics

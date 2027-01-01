@@ -399,11 +399,21 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	// identify the admitted turn whose AfterTurn callback is still pending.
 	activeHookTurn := atomic.Int32{}
 	activeHookTurn.Store(1)
+	var sessionDigest string
+	if account.IsOpenAIOAuth() {
+		sessionDigest = openaiws.OutboundSessionDigest(headers)
+	}
+	var cacheObservation atomic.Pointer[domain.CacheObservation]
 	var turnImages wsTurnImages
 	turnHookGate := &openAIWSPassthroughTurnHookGate{}
 	finishHookTurn := func(turnNo int, result *domain.OpenAIForwardResult, turnErr error) {
+		// 在释放本轮的 gate 前读取，避免把下一帧的快照归给当前终帧。
+		snapshot := completeCacheObservation(cacheObservation.Load())
 		if turnNo <= 0 || !activeHookTurn.CompareAndSwap(int32(turnNo), 0) {
 			return
+		}
+		if result != nil {
+			result.CacheObservation = snapshot
 		}
 		turnImages.take(result)
 		if hooks != nil && hooks.AfterTurn != nil {
@@ -419,6 +429,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		turnImages.take(result)
 		if result != nil && result.ImageCount == 0 && !openAIUsageHasBillableTokens(result.Usage) {
 			result = nil
+		}
+		if result != nil {
+			result.CacheObservation = completeCacheObservation(cacheObservation.Load())
 		}
 		if hooks != nil && hooks.AfterTurn != nil {
 			hooks.AfterTurn(int(turnNo), result, turnErr)
@@ -684,6 +697,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 				acceptedTurn = true
 				WithSIWCCapabilityDispatch(c, account, out, "ws")
+				cacheObservation.Store(cacheWSObservation(c, out, cacheConversation(c, account, clientPayload), sessionDigest))
 				s.observeOpenAIRequestIntegrity(ctx, c, account, integrityOriginalPayload, out, "websocket_passthrough")
 			}
 			return out, blocked, policyErr
@@ -705,6 +719,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	upstreamFirstMessageSent := false
 	firstWriteCtx, cancelFirstWrite := context.WithTimeout(ctx, s.openAIWSWriteTimeout())
 	WithSIWCCapabilityDispatch(c, account, firstClientMessage, "ws")
+	cacheObservation.Store(cacheWSObservation(c, firstClientMessage, cacheConversation(c, account, originalFirstMessage), sessionDigest))
 	firstWriteErr := relayUpstreamFrameConn.WriteFrame(firstWriteCtx, coderws.MessageText, firstClientMessage)
 	cancelFirstWrite()
 	if firstWriteErr != nil {

@@ -93,9 +93,13 @@ func validWSUsageCounters(value gjson.Result, depth int) bool {
 
 // 中间事件是累计快照，不能相加。非零终态优先，空终态不能抹去前面的计量。
 func mergeWSUsageSnapshot(dst *domain.OpenAIUsage, next domain.OpenAIUsage, terminal bool) {
-	if !dst.HasObservedTokens() || terminal && next.HasObservedTokens() {
+	if (terminal && next.HasObservedTokens()) || (!dst.HasObservedTokens() && !dst.CacheReadInputTokensPresent) {
 		*dst = next
 		return
+	}
+	// 中间帧可单独上报缓存零值；它是观测证据，不是已计费或已执行的证据。
+	if !terminal {
+		dst.CacheReadInputTokensPresent = dst.CacheReadInputTokensPresent || next.CacheReadInputTokensPresent
 	}
 	if !next.HasObservedTokens() {
 		return

@@ -12,6 +12,8 @@ import (
 // Forward forwards request to OpenAI API
 func (s *OpenAIGatewayService) Forward(ctx context.Context, c *gin.Context, account *domain.Account, body []byte) (result *domain.OpenAIForwardResult, err error) {
 	defer func() { finishSIWCCapabilityAttempt(c, account, result, err) }()
+	ctx, observation := beginCacheTurn(ctx, cacheConversation(c, account, body))
+	defer func() { observation.finish(result) }()
 	if s.invalidEncryptedLineage.Load() != nil {
 		body = s.stripKnownInvalidEncrypted(c, account, body, openaiws.InvalidEncryptedScope{})
 	}

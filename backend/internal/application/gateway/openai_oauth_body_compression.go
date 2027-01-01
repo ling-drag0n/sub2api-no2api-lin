@@ -63,7 +63,7 @@ func newOpenAIHTTPUpstreamRequest(
 	if err != nil {
 		return nil, fmt.Errorf("compress OpenAI OAuth request body: %w", err)
 	}
-	request, err := http.NewRequestWithContext(ctx, method, targetURL, bytes.NewReader(upstreamBody))
+	request, err := http.NewRequestWithContext(withCacheBody(ctx, c, body), method, targetURL, bytes.NewReader(upstreamBody))
 	if err != nil {
 		return nil, err
 	}

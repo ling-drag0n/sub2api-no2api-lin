@@ -25,4 +25,14 @@ func TestUsageStatsCacheKey_StableAndDistinct(t *testing.T) {
 	withUser := base
 	withUser.UserID = 7
 	require.NotEqual(t, k1, usageStatsCacheKey(withUser), "different user must change key")
+
+	byRoute := base
+	byRoute.CacheRoute = "native_chat"
+	byInput := byRoute
+	byInput.CacheInput = "lt8k"
+	byRequest := byInput
+	byRequest.RequestID = "test-request"
+	require.NotEqual(t, k1, usageStatsCacheKey(byRoute))
+	require.NotEqual(t, usageStatsCacheKey(byRoute), usageStatsCacheKey(byInput))
+	require.NotEqual(t, usageStatsCacheKey(byInput), usageStatsCacheKey(byRequest))
 }

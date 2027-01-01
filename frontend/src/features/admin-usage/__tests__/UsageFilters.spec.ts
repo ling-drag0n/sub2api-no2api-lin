@@ -120,6 +120,24 @@ function deferred<T>() {
   return { promise, resolve, reject }
 }
 
+it('keeps cache scope visible on drill-down without offering a broader cleanup', async () => {
+  const wrapper = mountFilters()
+  await wrapper.setProps({ mode: 'cache', showActions: true })
+  expect(wrapper.find('[aria-label="usage.analysis.route"]').exists()).toBe(true)
+  expect(wrapper.find('[aria-label="usage.analysis.allLengths"]').exists()).toBe(true)
+  expect(wrapper.text()).not.toContain('Cleanup')
+  await wrapper.setProps({ mode: 'usage', modelValue: { ...defaultFilters(), cache_route: 'native_chat' } })
+  const route = wrapper.getComponent('[aria-label="usage.analysis.route"]')
+  expect(route.props('options')[0].value).toBe('all')
+  await wrapper.setProps({ modelValue: { ...defaultFilters(), cache_route: 'all' } })
+  expect(wrapper.find('[aria-label="usage.analysis.route"]').exists()).toBe(true)
+  expect(wrapper.text()).not.toContain('Cleanup')
+  expect(wrapper.text()).toContain('Export')
+  await wrapper.setProps({ modelValue: defaultFilters() })
+  expect(wrapper.text()).toContain('Cleanup')
+  wrapper.unmount()
+})
+
 describe('UsageFilters — user search dropdown', () => {
   beforeEach(() => {
     vi.useFakeTimers()

@@ -127,6 +127,26 @@
           />
         </button>
 
+        <template v-if="mode === 'cache' || (mode === 'usage' && cacheScoped)">
+          <div class="w-44 max-w-full">
+            <Select
+              v-model="filters.cache_route"
+              :aria-label="t('usage.analysis.route')"
+              :placeholder="t('usage.analysis.allRoutes')"
+              :options="cacheRouteOptions"
+              @change="emitChange"
+            />
+          </div>
+          <div class="w-48 max-w-full">
+            <Select
+              v-model="filters.cache_input"
+              :aria-label="t('usage.analysis.allLengths')"
+              :placeholder="t('usage.analysis.allLengths')"
+              :options="cacheLengthOptions"
+              @change="emitChange"
+            />
+          </div>
+        </template>
         <div v-if="showActions" class="ml-auto flex flex-wrap items-center justify-end gap-2">
           <button type="button" @click="$emit('refresh')" class="btn btn-secondary">
             {{ t('common.refresh') }}
@@ -136,7 +156,7 @@
           </button>
           <slot name="after-reset" />
           <template v-if="mode === 'usage'">
-            <button type="button" @click="$emit('cleanup')" class="btn btn-danger">
+            <button v-if="!cacheScoped" type="button" @click="$emit('cleanup')" class="btn btn-danger">
               {{ t('admin.usage.cleanup.button') }}
             </button>
             <button type="button" @click="$emit('export')" :disabled="exporting" class="btn btn-primary">
@@ -210,22 +230,21 @@
             <Select v-model="filters.billing_type" :options="billingTypeOptions" @change="emitChange" />
           </div>
 
-          <!-- Billing Mode Filter (usage only；用户排行的 user-breakdown 接口不支持该维度) -->
-          <div v-if="mode === 'usage'" class="min-w-0">
+          <!-- 用户排行的 user-breakdown 接口不支持这些用量维度 -->
+          <div v-if="showUsageFilters" class="min-w-0">
             <label class="mb-1 block text-xs font-medium text-gray-500 dark:text-gray-400">
               {{ t('admin.usage.billingMode') }}
             </label>
             <Select v-model="filters.billing_mode" :options="billingModeOptions" @change="emitChange" />
           </div>
 
-          <!-- Upstream Model Audit Filter (usage only) -->
-          <div v-if="mode === 'usage'" class="min-w-0">
+          <div v-if="showUsageFilters" class="min-w-0">
             <label class="mb-1 block text-xs font-medium text-gray-500 dark:text-gray-400">
               {{ t('admin.usage.upstreamModelAudit') }}
             </label>
             <Select v-model="filters.upstream_model_mismatch" :options="upstreamModelMismatchOptions" @change="emitChange" />
           </div>
-          <div v-if="mode === 'usage' && showActions" class="min-w-0">
+          <div v-if="showUsageFilters && showActions" class="min-w-0">
             <label class="mb-1 block text-xs font-medium text-gray-500 dark:text-gray-400">
               {{ t('admin.usage.compactionFilter') }}
             </label>
@@ -275,6 +294,7 @@ import Icon from '@/common/widgets/icons/Icon.vue'
 import { COMMON_ERROR_STATUS_CODES } from '@/core/utils/errorBadges'
 import type { SimpleApiKey, SimpleUser } from '@/features/admin-usage/data/datasources/adminUsageDatasource'
 import { usageErrorCategoryLabel } from '@/core/utils/usageLocale'
+import { cacheRouteLabels } from '../cacheMetrics'
 
 type ModelValue = Record<string, any>
 
@@ -289,7 +309,7 @@ interface Props {
    * errors 模式:隐藏用量专属字段/按钮,显示错误类型+状态码(错误请求 tab 用)
    * ranking 模式:同 usage 但隐藏计费模式筛选与清理/导出按钮(用户排行 tab 用)
    */
-  mode?: 'usage' | 'errors' | 'ranking' | 'cleanup'
+  mode?: 'usage' | 'errors' | 'ranking' | 'cleanup' | 'cache'
   /** 嵌入统一卡片内使用：去掉自身卡片外观 */
   flat?: boolean
 }
@@ -310,6 +330,19 @@ const emit = defineEmits([
 
 const { t } = useI18n()
 const filters = toRef(props, 'modelValue')
+const showUsageFilters = computed(() => props.mode === 'usage' || props.mode === 'cache')
+const cacheScoped = computed(() => !!(filters.value.cache_route || filters.value.cache_input))
+const cacheRouteOptions = computed<SelectOption[]>(() => [
+  { value: 'all', label: t('usage.analysis.allRoutes') },
+  ...Object.entries(cacheRouteLabels(t)).map(([value, label]) => ({ value, label })),
+])
+const cacheLengthOptions = computed<SelectOption[]>(() => [
+  { value: null, label: t('usage.analysis.allLengths') },
+  { value: 'lt8k', label: t('usage.analysis.lengths.lt8k') },
+  { value: '8k_32k', label: t('usage.analysis.lengths.8k_32k') },
+  { value: '32k_100k', label: t('usage.analysis.lengths.32k_100k') },
+  { value: 'gte100k', label: t('usage.analysis.lengths.gte100k') },
+])
 
 const moreFiltersOpen = ref(false)
 const moreFiltersId = useId()
@@ -322,7 +355,7 @@ const activeSecondaryFilterCount = computed(() => {
     keys.push('error_phase', 'error_category', 'status_code')
   } else {
     keys.push('request_type', 'billing_type')
-    if (props.mode === 'usage') {
+    if (showUsageFilters.value) {
       keys.push('billing_mode', 'upstream_model_mismatch')
       if (props.showActions) {
         keys.push('native_compaction_v2')

@@ -59,6 +59,8 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	defaultMappedModel string,
 ) (forwardResult *domain.OpenAIForwardResult, returnErr error) {
 	defer func() { finishSIWCCapabilityAttempt(c, account, forwardResult, returnErr) }()
+	ctx, observation := beginCacheTurn(ctx, cacheConversation(c, account, body))
+	defer func() { observation.finish(forwardResult) }()
 	if err := ensureOllamaPricing(ctx, c, account, body, s.resolver, s.billingService); err != nil {
 		return nil, err
 	}

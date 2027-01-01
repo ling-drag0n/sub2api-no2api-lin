@@ -2,6 +2,8 @@ package openaiws
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -127,6 +129,25 @@ func (l *OpenAIWSConnLease) ConnID() string {
 		return ""
 	}
 	return l.conn.id
+}
+
+// OutboundSessionDigest 只比较实际会话头，不记录明文或把亲和路由键视为会话。
+func OutboundSessionDigest(headers http.Header) string {
+	for _, key := range []string{"session_id", "session-id", "conversation_id", "X-Session-ID", "X-OpenCode-Session"} {
+		if session := strings.TrimSpace(headers.Get(key)); session != "" {
+			sum := sha256.Sum256([]byte(session))
+			return hex.EncodeToString(sum[:12])
+		}
+	}
+	return ""
+}
+
+// 复用连接时，本次预备握手头并没有上网；必须读物理连接建立时的快照。
+func (l *OpenAIWSConnLease) OutboundSessionDigest() string {
+	if l == nil || l.conn == nil {
+		return ""
+	}
+	return l.conn.outboundSessionDigest
 }
 
 // HTTPWSSessionCheckpoint returns a copy of the baseline attached to this
@@ -285,6 +306,7 @@ type openAIWSConn struct {
 	ws OpenAIWSClientConn
 
 	handshakeHeaders       http.Header
+	outboundSessionDigest  string
 	handshakeCompatibility openAIWSHandshakeCompatibilityKey
 	routingAffinity        string
 
@@ -2367,6 +2389,9 @@ func (p *OpenAIWSConnPool) DialConn(ctx context.Context, req OpenAIWSAcquireRequ
 	RecordOpenAIWSUpstreamMessageLimit(req.Account.ID, handshakeHeaders)
 	id := p.nextConnID(req.Account.ID)
 	pooledConn := NewOpenAIWSConn(id, req.Account.ID, conn, handshakeHeaders)
+	if req.Account.IsOpenAIOAuth() {
+		pooledConn.outboundSessionDigest = OutboundSessionDigest(headers)
+	}
 	pooledConn.handshakeCompatibility = OpenAIWSAcquireCompatibility(req)
 	pooledConn.routingAffinity = normalizeOpenAIWSRoutingAffinity(req.Headers)
 	// The reader loop can observe a peer close before the dial result is

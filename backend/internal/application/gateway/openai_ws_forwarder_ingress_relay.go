@@ -44,6 +44,7 @@ type openAIWSIngressRelay struct {
 	toolHistory           *openAIWSToolHistory
 	modelObserver         gatewayprotocol.UpstreamResponseModelObserver
 	timing                openaitiming.Collector
+	cacheObservation      *domain.CacheObservation
 	firstTokenMs          *int
 	localFirstEventTTFTMs *int
 	eventCount            int
@@ -112,6 +113,7 @@ func (r *openAIWSIngressRelay) sendRequest() error {
 	}
 	r.service.notifyOpenAIUsageActivity(r.account)
 	WithSIWCCapabilityDispatch(r.c, r.account, upstreamPayload, "ws")
+	r.cacheObservation = cacheWSObservation(r.c, upstreamPayload, r.payload.cacheConversation, r.lease.OutboundSessionDigest())
 	if err := r.lease.WriteJSONWithContextTimeout(r.ctx, json.RawMessage(upstreamPayload), r.service.openAIWSWriteTimeout()); err != nil {
 		return openaiws.WrapOpenAIWSIngressTurnError(
 			"write_upstream",
@@ -508,6 +510,7 @@ func (r *openAIWSIngressRelay) completeResponse(upstreamMessage []byte) *domain.
 		UpstreamModel:                 r.mappedModel,
 		UpstreamResponseModel:         r.modelObserver.Model(),
 		OpenAITiming:                  r.timing.Snapshot(),
+		CacheObservation:              completeCacheObservation(r.cacheObservation),
 		UpstreamResponseModelConflict: r.modelObserver.Conflict(),
 		ServiceTier:                   extractOpenAIServiceTierFromBody(r.payload.payloadRaw),
 		ReasoningEffort:               gatewayprotocol.ApplyThinkingEnabledFallback(extractOpenAIReasoningEffortFromRequestBody(nil, r.account != nil && r.account.IsOpenAI(), r.payload.payloadRaw, r.mappedModel, r.payload.originalModel), r.payload.payloadRaw, r.mappedModel),

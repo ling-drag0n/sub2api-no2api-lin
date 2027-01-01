@@ -12,6 +12,7 @@ vi.mock('@/core/networks/client', () => ({
 import adminUsageAPI, {
   cancelCleanupTask,
   createCleanupTask,
+  getCacheAnalysis,
   getStats,
   list,
   listCleanupTasks,
@@ -46,6 +47,20 @@ describe('admin usage protocol owner', () => {
       params,
       signal: controller.signal,
     })
+  })
+
+  it('uses the same cache scope for aggregate buckets, drill-down and totals', async () => {
+    const { signal } = new AbortController()
+    const scope = { group_id: 4, cache_route: 'siwc_responses', cache_input: 'lt8k' } as const
+    get.mockResolvedValueOnce({ data: { buckets: [] } })
+      .mockResolvedValueOnce({ data: { items: [] } })
+      .mockResolvedValueOnce({ data: { total_requests: 0 } })
+    await expect(getCacheAnalysis({ ...scope, granularity: 'hour' }, signal)).resolves.toEqual([])
+    await list(scope, { signal })
+    await getStats(scope)
+    expect(get).toHaveBeenNthCalledWith(1, '/admin/usage/cache-analysis', { params: { ...scope, granularity: 'hour' }, signal })
+    expect(get).toHaveBeenNthCalledWith(2, '/admin/usage', { params: scope, signal })
+    expect(get).toHaveBeenNthCalledWith(3, '/admin/usage/stats', { params: scope })
   })
 
   it('keeps stats and search query mappings unchanged', async () => {

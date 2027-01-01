@@ -175,10 +175,14 @@
                   <span class="font-medium text-gray-900 dark:text-white">{{ row.output_tokens?.toLocaleString() || 0 }}</span>
                 </div>
               </div>
-              <div v-if="row.cache_read_tokens > 0 || row.cache_creation_tokens > 0" class="flex items-center gap-2">
-                <div v-if="row.cache_read_tokens > 0" class="inline-flex items-center gap-1">
+              <div v-if="row.cache_read_tokens > 0 || row.cache_creation_tokens > 0 || (isAdminAudience && row.cache_diagnostic)" class="flex items-center gap-2">
+                <div v-if="row.cache_read_tokens > 0 || (isAdminAudience && row.cache_diagnostic)" class="inline-flex items-center gap-1">
                   <svg class="h-3.5 w-3.5 text-sky-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 8h14M5 8a2 2 0 110-4h14a2 2 0 110 4M5 8v10a2 2 0 002 2h10a2 2 0 002-2V8m-9 4h4" /></svg>
-                  <span class="font-medium text-sky-600 dark:text-sky-400">{{ formatCacheTokens(row.cache_read_tokens) }}</span>
+                  <span class="font-medium text-sky-600 dark:text-sky-400">
+                    {{ isAdminAudience && row.cache_diagnostic
+                      ? observedCacheRead(row)?.toLocaleString() ?? '—'
+                      : formatCacheTokens(row.cache_read_tokens) }}
+                  </span>
                 </div>
                 <div v-if="row.cache_creation_tokens > 0" class="inline-flex items-center gap-1">
                   <svg class="h-3.5 w-3.5 text-amber-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z" /></svg>
@@ -190,13 +194,19 @@
                 </div>
               </div>
               <!-- 单次请求缓存命中率 -->
+              <UsageCacheBadge
+                v-if="isAdminAudience && row.cache_diagnostic"
+                :row="row"
+                @open="cacheRecordId = row.id"
+              />
               <div
-                v-if="
+                v-else-if="
                   (row.input_tokens || 0) +
                     (row.cache_read_tokens || 0) +
                     (row.cache_creation_tokens || 0) >
                   0
                 "
+                :title="isAdminAudience ? t('usage.cacheDiagnostic.unobserved') : undefined"
                 class="text-xs font-medium text-emerald-600 dark:text-emerald-400"
               >
                 {{ t('usage.cacheHitRate') }}:
@@ -480,9 +490,9 @@
               </span>
               <span class="font-medium text-rose-400">{{ tokenTooltipData.cache_creation_1h_tokens > 0 ? t('usage.cacheTtlOverridden1h') : t('usage.cacheTtlOverridden5m') }}</span>
             </div>
-            <div v-if="tokenTooltipData && tokenTooltipData.cache_read_tokens > 0" class="flex items-center justify-between gap-4">
+            <div v-if="tokenTooltipCacheRead" class="flex items-center justify-between gap-4">
               <span class="text-gray-400">{{ t('usage.cacheReadTokens') }}</span>
-              <span class="font-medium text-white">{{ tokenTooltipData.cache_read_tokens.toLocaleString() }}</span>
+              <span class="font-medium text-white">{{ tokenTooltipCacheRead }}</span>
             </div>
           </div>
           <div class="flex items-center justify-between gap-6 border-t border-gray-700 pt-1.5">
@@ -631,6 +641,12 @@
     </div>
   </Teleport>
 
+  <UsageCacheDrawer
+    v-if="isAdminAudience && cacheRecordId !== null"
+    :initial-id="cacheRecordId"
+    :rows="observedRows"
+    @close="cacheRecordId = null"
+  />
   <UsageDetailModal
     v-if="detailVisible"
     :show="detailVisible"
@@ -641,7 +657,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, nextTick, ref } from 'vue'
+import { computed, nextTick, ref, watch } from 'vue'
 import { getFloatingTooltipPosition } from '@/core/utils/floatingPanel'
 import { useI18n } from 'vue-i18n'
 import { useClipboard } from '@/common/composables/useClipboard'
@@ -695,6 +711,9 @@ import EmptyState from '@/common/widgets/feedback/EmptyState.vue'
 import IpGeoCell from '@/common/widgets/data/IpGeoCell.vue'
 import Icon from '@/common/widgets/icons/Icon.vue'
 import UsageDetailModal from './UsageDetailDialog.vue'
+import UsageCacheBadge from './UsageCacheBadge.vue'
+import UsageCacheDrawer from './UsageCacheDrawer.vue'
+import { observedCacheRead, type ObservedUsage } from '../cacheComparison'
 import { fetchBatch, getEntry } from '@/core/utils/ipGeoLookup'
 import type { AdminUsageLog } from '@/types'
 import type { Column } from '@/common/types/uiTypes'
@@ -834,9 +853,22 @@ const tokenTooltipVisible = ref(false)
 const tokenTooltipPanel = ref<HTMLElement | null>(null)
 const tokenTooltipPosition = ref({ x: 0, y: 0 })
 const tokenTooltipData = ref<AdminUsageLog | null>(null)
+const tokenTooltipCacheRead = computed(() => {
+  const row = tokenTooltipData.value
+  if (!row) return null
+  if (isAdminAudience.value && row.cache_diagnostic) {
+    return observedCacheRead(row)?.toLocaleString() ?? t('usage.cacheDiagnostic.missing')
+  }
+  return row.cache_read_tokens > 0 ? row.cache_read_tokens.toLocaleString() : null
+})
 
 const detailVisible = ref(false)
 const detailUsage = ref<AdminUsageLog | null>(null)
+const cacheRecordId = ref<number | null>(null)
+const observedRows = computed(() => props.data.filter((row): row is ObservedUsage =>
+  !!row.cache_diagnostic && !isImageUsage(row)
+))
+watch([() => props.data, audience], () => { cacheRecordId.value = null })
 
 const openUsageDetail = (row: AdminUsageLog) => {
   hideTooltip()

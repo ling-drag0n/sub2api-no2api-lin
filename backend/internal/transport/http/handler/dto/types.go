@@ -617,9 +617,19 @@ type UsageLog struct {
 	Subscription *UserSubscription `json:"subscription,omitempty"`
 }
 
+// CacheDiagnostic 始终投影本轮事实，只有管理员列表按需加载上轮。
+type CacheDiagnostic struct {
+	Route       string     `json:"route"`
+	Transport   string     `json:"transport,omitempty"`
+	State       string     `json:"state"`
+	CompletedAt *time.Time `json:"completed_at,omitempty"`
+	*domain.CacheComparison
+}
+
 // AdminUsageLog 是管理员接口使用的 usage log DTO（包含管理员字段）。
 type AdminUsageLog struct {
 	UsageLog
+	CacheDiagnostic   *CacheDiagnostic      `json:"cache_diagnostic,omitempty"`
 	ReasoningTokens   *int                  `json:"reasoning_tokens"`
 	LocalFirstTokenMs *int                  `json:"local_first_token_ms"`
 	LocalDurationMs   *int                  `json:"local_duration_ms"`
